@@ -65,12 +65,15 @@ describeIf("Spec Integration Tests", () => {
 				const stream = basin.stream(streamName);
 
 				try {
+					let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
 					try {
-						const batch = await stream.read({ start: { from: { seqNum: 0 } } });
-						expect(batch.records).toEqual([]);
-						expect(batch.tail?.seqNum).toBe(0);
+						batch = await stream.read({ start: { from: { seqNum: 0 } } });
 					} catch (err) {
 						expect(err).toMatchObject({ status: 416 });
+					}
+					if (batch) {
+						expect(batch.records).toEqual([]);
+						expect(batch.tail?.seqNum).toBe(0);
 					}
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
@@ -276,14 +279,17 @@ describeIf("Spec Integration Tests", () => {
 					await stream.append(
 						AppendInput.create([AppendRecord.string({ body: "record" })]),
 					);
+					let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
 					try {
-						const batch = await stream.read({
+						batch = await stream.read({
 							start: { from: { seqNum: 999_999 }, clamp: true },
 						});
-						expect(batch.records).toEqual([]);
-						expect(batch.tail?.seqNum).toBe(1);
 					} catch (err) {
 						expect(err).toMatchObject({ status: 416 });
+					}
+					if (batch) {
+						expect(batch.records).toEqual([]);
+						expect(batch.tail?.seqNum).toBe(1);
 					}
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
@@ -319,12 +325,15 @@ describeIf("Spec Integration Tests", () => {
 				const streamName = makeStreamName("auto-read");
 				const stream = autoBasin.stream(streamName);
 
+				let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
 				try {
-					const batch = await stream.read({ start: { from: { seqNum: 0 } } });
-					expect(batch.records).toEqual([]);
-					expect(batch.tail?.seqNum).toBe(0);
+					batch = await stream.read({ start: { from: { seqNum: 0 } } });
 				} catch (err) {
 					expect(err).toMatchObject({ status: 416 });
+				}
+				if (batch) {
+					expect(batch.records).toEqual([]);
+					expect(batch.tail?.seqNum).toBe(0);
 				}
 
 				const cfg = await autoBasin.streams.getConfig({ stream: streamName });
