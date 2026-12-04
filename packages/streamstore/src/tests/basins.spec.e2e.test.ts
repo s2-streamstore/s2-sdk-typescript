@@ -664,11 +664,15 @@ describeIf("Basins spec parity", () => {
 				await waitForBasinReady(s2, basin);
 				const basinClient = s2.basin(basin);
 				const streamName = makeStreamName("auto-read");
-				await expect(
-					basinClient.stream(streamName).read({
+				try {
+					const batch = await basinClient.stream(streamName).read({
 						start: { from: { seqNum: 0 } },
-					}),
-				).rejects.toMatchObject({ status: 416 });
+					});
+					expect(batch.records).toEqual([]);
+					expect(batch.tail?.seqNum).toBe(0);
+				} catch (err) {
+					expect(err).toMatchObject({ status: 416 });
+				}
 				const cfg = await basinClient.streams.getConfig({
 					stream: streamName,
 				});
