@@ -169,15 +169,15 @@ export interface SequencedRecord {
 export interface ReadBatch {
     /**
      * Records that are durably sequenced on the stream, retrieved based on the requested criteria.
-     * This can only be empty in response to a unary read if the request cannot be satisfied without violating an explicit bound (`count`, `bytes`, `until`, or `wait`).
-     * In the context of a session, it can be empty as a heartbeat message. A heartbeat will be sent whenever a switch to following in real-time happens, and then at a randomized gap between 5 and 15 seconds if no records have become available.
+     * On a single-batch read, empty when no records match before reaching the tail (including after `wait` elapses) or hitting a `count`, `bytes`, or `until` bound.
+     * On a session, empty only as a heartbeat carrying `tail`—sent upon reaching the tail (when entering live following or before ending cleanly, if the last batch did not already report it) and at least every 15 seconds while waiting.
      *
      * @generated from protobuf field: repeated s2.v1.SequencedRecord records = 1
      */
     records: SequencedRecord[];
     /**
      * Sequence number that will be assigned to the next record on the stream, and timestamp of the last record.
-     * It will only be present when reading recent records.
+     * Included on session heartbeats, whenever a read reaches the tail without hitting a `count` or `bytes` limit (for sessions, on the batch or a heartbeat), and on non-empty batches serving recent records.
      *
      * @generated from protobuf field: optional s2.v1.StreamPosition tail = 2
      */
