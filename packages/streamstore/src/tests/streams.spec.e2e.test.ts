@@ -1189,7 +1189,7 @@ describeIf("Streams spec parity", () => {
 		);
 
 		it(
-			"returns empty batch with tail (or 416 on older servers) when reading from tail without wait",
+			"returns empty batch with tail when reading from tail without wait",
 			async () => {
 				const streamName = await createStream("ts-read-tail");
 				const stream = basin.stream(streamName);
@@ -1197,18 +1197,11 @@ describeIf("Streams spec parity", () => {
 					await stream.append(
 						AppendInput.create([AppendRecord.string({ body: "record" })]),
 					);
-					let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
-					try {
-						batch = await stream.read({
-							start: { from: { tailOffset: 0 } },
-						});
-					} catch (err) {
-						expect(err).toMatchObject({ status: 416 });
-					}
-					if (batch) {
-						expect(batch.records).toEqual([]);
-						expect(batch.tail?.seqNum).toBe(1);
-					}
+					const batch = await stream.read({
+						start: { from: { tailOffset: 0 } },
+					});
+					expect(batch.records).toEqual([]);
+					expect(batch.tail?.seqNum).toBe(1);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
@@ -1354,7 +1347,7 @@ describeIf("Streams spec parity", () => {
 		);
 
 		it(
-			"returns empty batch with tail (or 416 on older servers) when clamping beyond tail without wait",
+			"returns empty batch with tail when clamping beyond tail without wait",
 			async () => {
 				const streamName = await createStream("ts-clamp");
 				const stream = basin.stream(streamName);
@@ -1362,18 +1355,11 @@ describeIf("Streams spec parity", () => {
 					await stream.append(
 						AppendInput.create([AppendRecord.string({ body: "record" })]),
 					);
-					let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
-					try {
-						batch = await stream.read({
-							start: { from: { seqNum: 999_999 }, clamp: true },
-						});
-					} catch (err) {
-						expect(err).toMatchObject({ status: 416 });
-					}
-					if (batch) {
-						expect(batch.records).toEqual([]);
-						expect(batch.tail?.seqNum).toBe(1);
-					}
+					const batch = await stream.read({
+						start: { from: { seqNum: 999_999 }, clamp: true },
+					});
+					expect(batch.records).toEqual([]);
+					expect(batch.tail?.seqNum).toBe(1);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}

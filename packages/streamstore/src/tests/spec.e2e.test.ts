@@ -1,12 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
-import {
-	AppendInput,
-	AppendRecord,
-	S2,
-	type S2Basin,
-	S2Error,
-} from "../index.js";
+import { AppendInput, AppendRecord, S2, type S2Basin } from "../index.js";
 import { meteredBytes } from "../utils.js";
 import { makeBasinName, makeStreamName, TEST_TIMEOUT_MS } from "./helpers.js";
 
@@ -65,22 +59,15 @@ describeIf("Spec Integration Tests", () => {
 
 	describe("Read semantics (unary)", () => {
 		it(
-			"returns empty batch with tail (or 416 on older servers) when reading an empty stream from seqNum=0",
+			"returns empty batch with tail when reading an empty stream from seqNum=0",
 			async () => {
 				const streamName = await createStream(basin, "empty-read");
 				const stream = basin.stream(streamName);
 
 				try {
-					let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
-					try {
-						batch = await stream.read({ start: { from: { seqNum: 0 } } });
-					} catch (err) {
-						expect(err).toMatchObject({ status: 416 });
-					}
-					if (batch) {
-						expect(batch.records).toEqual([]);
-						expect(batch.tail?.seqNum).toBe(0);
-					}
+					const batch = await stream.read({ start: { from: { seqNum: 0 } } });
+					expect(batch.records).toEqual([]);
+					expect(batch.tail?.seqNum).toBe(0);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
@@ -89,7 +76,7 @@ describeIf("Spec Integration Tests", () => {
 		);
 
 		it(
-			"returns empty records when count=0",
+			"rejects count=0 with 422 invalid",
 			async () => {
 				const streamName = await createStream(basin, "count-zero");
 				const stream = basin.stream(streamName);
@@ -98,21 +85,12 @@ describeIf("Spec Integration Tests", () => {
 					await stream.append(
 						AppendInput.create([AppendRecord.string({ body: "record" })]),
 					);
-					// Older servers return 200 with empty records for count=0;
-					// newer servers reject explicit count=0 with 422 invalid.
-					let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
-					try {
-						batch = await stream.read({
+					await expect(
+						stream.read({
 							start: { from: { seqNum: 0 } },
 							stop: { limits: { count: 0 } },
-						});
-					} catch (err) {
-						expect(err).toBeInstanceOf(S2Error);
-						expect(err).toMatchObject({ status: 422, code: "invalid" });
-					}
-					if (batch) {
-						expect(batch.records).toHaveLength(0);
-					}
+						}),
+					).rejects.toMatchObject({ status: 422, code: "invalid" });
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
@@ -121,7 +99,7 @@ describeIf("Spec Integration Tests", () => {
 		);
 
 		it(
-			"returns empty records when bytes=0",
+			"rejects bytes=0 with 422 invalid",
 			async () => {
 				const streamName = await createStream(basin, "bytes-zero");
 				const stream = basin.stream(streamName);
@@ -130,21 +108,12 @@ describeIf("Spec Integration Tests", () => {
 					await stream.append(
 						AppendInput.create([AppendRecord.string({ body: "record" })]),
 					);
-					// Older servers return 200 with empty records for bytes=0;
-					// newer servers reject explicit bytes=0 with 422 invalid.
-					let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
-					try {
-						batch = await stream.read({
+					await expect(
+						stream.read({
 							start: { from: { seqNum: 0 } },
 							stop: { limits: { bytes: 0 } },
-						});
-					} catch (err) {
-						expect(err).toBeInstanceOf(S2Error);
-						expect(err).toMatchObject({ status: 422, code: "invalid" });
-					}
-					if (batch) {
-						expect(batch.records).toHaveLength(0);
-					}
+						}),
+					).rejects.toMatchObject({ status: 422, code: "invalid" });
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
@@ -296,7 +265,7 @@ describeIf("Spec Integration Tests", () => {
 		);
 
 		it(
-			"returns empty batch with tail (or 416 on older servers) when clamping beyond tail without wait",
+			"returns empty batch with tail when clamping beyond tail without wait",
 			async () => {
 				const streamName = await createStream(basin, "clamp-tail");
 				const stream = basin.stream(streamName);
@@ -305,18 +274,11 @@ describeIf("Spec Integration Tests", () => {
 					await stream.append(
 						AppendInput.create([AppendRecord.string({ body: "record" })]),
 					);
-					let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
-					try {
-						batch = await stream.read({
-							start: { from: { seqNum: 999_999 }, clamp: true },
-						});
-					} catch (err) {
-						expect(err).toMatchObject({ status: 416 });
-					}
-					if (batch) {
-						expect(batch.records).toEqual([]);
-						expect(batch.tail?.seqNum).toBe(1);
-					}
+					const batch = await stream.read({
+						start: { from: { seqNum: 999_999 }, clamp: true },
+					});
+					expect(batch.records).toEqual([]);
+					expect(batch.tail?.seqNum).toBe(1);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
@@ -351,16 +313,9 @@ describeIf("Spec Integration Tests", () => {
 				const streamName = makeStreamName("auto-read");
 				const stream = autoBasin.stream(streamName);
 
-				let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
-				try {
-					batch = await stream.read({ start: { from: { seqNum: 0 } } });
-				} catch (err) {
-					expect(err).toMatchObject({ status: 416 });
-				}
-				if (batch) {
-					expect(batch.records).toEqual([]);
-					expect(batch.tail?.seqNum).toBe(0);
-				}
+				const batch = await stream.read({ start: { from: { seqNum: 0 } } });
+				expect(batch.records).toEqual([]);
+				expect(batch.tail?.seqNum).toBe(0);
 
 				const cfg = await autoBasin.streams.getConfig({ stream: streamName });
 				const retention = cfg.retentionPolicy;
