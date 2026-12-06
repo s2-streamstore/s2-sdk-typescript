@@ -1,6 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
-import { AppendInput, AppendRecord, S2, type S2Basin } from "../index.js";
+import {
+	AppendInput,
+	AppendRecord,
+	S2,
+	type S2Basin,
+	S2Error,
+} from "../index.js";
 import { meteredBytes } from "../utils.js";
 import { makeBasinName, makeStreamName, TEST_TIMEOUT_MS } from "./helpers.js";
 
@@ -92,11 +98,21 @@ describeIf("Spec Integration Tests", () => {
 					await stream.append(
 						AppendInput.create([AppendRecord.string({ body: "record" })]),
 					);
-					const batch = await stream.read({
-						start: { from: { seqNum: 0 } },
-						stop: { limits: { count: 0 } },
-					});
-					expect(batch.records).toHaveLength(0);
+					// Older servers return 200 with empty records for count=0;
+					// newer servers reject explicit count=0 with 422 invalid.
+					let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
+					try {
+						batch = await stream.read({
+							start: { from: { seqNum: 0 } },
+							stop: { limits: { count: 0 } },
+						});
+					} catch (err) {
+						expect(err).toBeInstanceOf(S2Error);
+						expect(err).toMatchObject({ status: 422, code: "invalid" });
+					}
+					if (batch) {
+						expect(batch.records).toHaveLength(0);
+					}
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
@@ -114,11 +130,21 @@ describeIf("Spec Integration Tests", () => {
 					await stream.append(
 						AppendInput.create([AppendRecord.string({ body: "record" })]),
 					);
-					const batch = await stream.read({
-						start: { from: { seqNum: 0 } },
-						stop: { limits: { bytes: 0 } },
-					});
-					expect(batch.records).toHaveLength(0);
+					// Older servers return 200 with empty records for bytes=0;
+					// newer servers reject explicit bytes=0 with 422 invalid.
+					let batch: Awaited<ReturnType<typeof stream.read>> | undefined;
+					try {
+						batch = await stream.read({
+							start: { from: { seqNum: 0 } },
+							stop: { limits: { bytes: 0 } },
+						});
+					} catch (err) {
+						expect(err).toBeInstanceOf(S2Error);
+						expect(err).toMatchObject({ status: 422, code: "invalid" });
+					}
+					if (batch) {
+						expect(batch.records).toHaveLength(0);
+					}
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
