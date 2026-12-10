@@ -669,3 +669,25 @@ export function isServerDraining(error: unknown): boolean {
 		error.code === "server_draining"
 	);
 }
+
+/**
+ * Runs one attempt of a delete. The resource already being gone, reported
+ * with its own not-found `code`, is what the delete asked for.
+ */
+export async function deleted(
+	code: string,
+	attempt: () => Promise<unknown>,
+): Promise<void> {
+	try {
+		await attempt();
+	} catch (error) {
+		if (
+			error instanceof ServerError &&
+			error.status === 404 &&
+			error.code === code
+		) {
+			return;
+		}
+		throw error;
+	}
+}

@@ -515,11 +515,9 @@ describeIf("Basins spec parity", () => {
 		);
 
 		it(
-			"returns 404 when deleting non-existent basin",
+			"succeeds when deleting a basin that does not exist",
 			async () => {
-				await expect(
-					s2.basins.delete({ basin: makeBasinName("ts-missing") }),
-				).rejects.toMatchObject({ status: 404 });
+				await s2.basins.delete({ basin: makeBasinName("ts-missing") });
 			},
 			TEST_TIMEOUT_MS,
 		);

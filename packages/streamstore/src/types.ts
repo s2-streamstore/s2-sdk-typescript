@@ -912,10 +912,7 @@ export interface ListAccessTokensInput {
 	limit?: number;
 }
 
-export type ListAllAccessTokensInput = Omit<
-	ListAccessTokensInput,
-	"startAfter"
->;
+export type ListAllAccessTokensInput = ListAccessTokensInput;
 
 /**
  * Scope for an access token.
@@ -1063,10 +1060,7 @@ export interface ListNetworkPoliciesInput {
 	limit?: number;
 }
 
-export type ListAllNetworkPoliciesInput = Omit<
-	ListNetworkPoliciesInput,
-	"startAfter"
->;
+export type ListAllNetworkPoliciesInput = ListNetworkPoliciesInput;
 
 /**
  * Input for creating a network policy.

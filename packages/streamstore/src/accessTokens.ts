@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { ValidationError, withS2Data } from "./error.js";
+import { deleted, ValidationError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	issueAccessToken,
@@ -8,7 +8,7 @@ import {
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
-import { paginate } from "./lib/paginate.js";
+import { checkPage, paginate } from "./lib/paginate.js";
 import { onlyAfterDefiniteError, withRetries } from "./lib/retry.js";
 import { toRfc3339 } from "./lib/validate.js";
 import type * as Types from "./types.js";
@@ -92,6 +92,7 @@ export class S2AccessTokens {
 			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 		const camelCased = toCamelCase<any>(response);
+		checkPage(camelCased.accessTokens, camelCased.hasMore);
 		return {
 			...camelCased,
 			accessTokens: camelCased.accessTokens.map(transformTokenInfo),
@@ -102,7 +103,7 @@ export class S2AccessTokens {
 	 * List all access tokens with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional filtering options: `prefix` to filter by ID prefix, `limit` for max results per page
+	 * @param args - Optional filtering options: `prefix` to filter by ID prefix, `startAfter` to start after a key, `limit` for max results per page
 	 *
 	 * @example
 	 * ```ts
@@ -177,12 +178,14 @@ export class S2AccessTokens {
 		await withRetries(
 			this.retryConfig,
 			async (attempt) => {
-				return await withS2Data(() =>
-					revokeAccessToken({
-						client: this.client,
-						path: args,
-						...attempt,
-					}),
+				return await deleted("access_token_not_found", () =>
+					withS2Data(() =>
+						revokeAccessToken({
+							client: this.client,
+							path: args,
+							...attempt,
+						}),
+					),
 				);
 			},
 			{ signal: options?.signal, lifecycle: this.lifecycle },

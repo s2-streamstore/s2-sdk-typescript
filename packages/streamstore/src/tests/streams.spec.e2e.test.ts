@@ -410,11 +410,9 @@ describeIf("Streams spec parity", () => {
 		);
 
 		it(
-			"returns 404 for non-existent stream",
+			"succeeds for a stream that does not exist",
 			async () => {
-				await expect(
-					basin.streams.delete({ stream: "nonexistent-stream-12345" }),
-				).rejects.toMatchObject({ status: 404 });
+				await basin.streams.delete({ stream: "nonexistent-stream-12345" });
 			},
 			TEST_TIMEOUT_MS,
 		);

@@ -1,4 +1,5 @@
 import createDebug from "debug";
+import { ProtocolError } from "../error.js";
 
 const debug = createDebug("s2:paginate");
 
@@ -30,45 +31,72 @@ export type PageFetcher<TItem, TArgs> = (
 
 /**
  * Arguments for listAll pagination methods.
- * Omits startAfter since pagination is handled automatically.
  * Adds includeDeleted option to include resources pending deletion.
  */
-export type ListAllArgs<TArgs> = Omit<TArgs, "startAfter"> & {
+export type ListAllArgs<TArgs> = TArgs & {
 	/** Include resources that are pending deletion (default: false). */
 	includeDeleted?: boolean;
 };
 
+/** Compares strings by Unicode code point, which is also UTF-8 byte order. */
+function compareCodePoints(a: string, b: string): number {
+	const x = a[Symbol.iterator]();
+	const y = b[Symbol.iterator]();
+	while (true) {
+		const p = x.next();
+		const q = y.next();
+		if (p.done || q.done) {
+			return (p.done ? 0 : 1) - (q.done ? 0 : 1);
+		}
+		const diff = p.value.codePointAt(0)! - q.value.codePointAt(0)!;
+		if (diff !== 0) {
+			return diff;
+		}
+	}
+}
+
 /**
- * Creates a lazy async iterable that automatically paginates through all results.
+ * Checks a page the server sent.
  *
- * @template TItem The type of items being paginated
- * @template TArgs The query arguments type
- * @param fetcher Function that fetches a single page of results
- * @param args Query arguments (startAfter is managed internally)
- * @param getCursor Function to extract the cursor value from an item for the next page
- * @returns An async iterable that yields items one at a time, fetching pages as needed
- *
- * @example
- * ```ts
- * const allBasins = paginate(
- *   (args) => this.list(args).then(r => ({ items: r.basins, hasMore: r.hasMore })),
- *   { prefix: "my-" },
- *   (basin) => basin.name
- * );
- *
- * for await (const basin of allBasins) {
- *   console.log(basin.name);
- * }
- * ```
+ * @throws {ProtocolError} If following the page could not make progress
  */
-export function paginate<TItem, TArgs>(
+export function checkPage<T>(
+	items: readonly T[],
+	hasMore: boolean,
+	startAfter?: string,
+	getCursor?: (item: T) => string,
+): void {
+	if (items.length === 0) {
+		if (hasMore) {
+			throw new ProtocolError("empty page that reports more pages");
+		}
+		return;
+	}
+	if (
+		startAfter &&
+		getCursor &&
+		compareCodePoints(getCursor(items[items.length - 1]!), startAfter) <= 0
+	) {
+		throw new ProtocolError("page does not advance past startAfter");
+	}
+}
+
+/**
+ * Creates a lazy async iterable that fetches the next page only when the
+ * previous one has been consumed.
+ *
+ * @param fetcher Function that fetches a single page of results
+ * @param args Query arguments; `startAfter` is where the first page starts
+ * @param getCursor The key of an item, used as `startAfter` for the next page
+ */
+export function paginate<TItem, TArgs extends { startAfter?: string }>(
 	fetcher: PageFetcher<TItem, TArgs>,
 	args: TArgs,
 	getCursor: (item: TItem) => string,
 ): AsyncIterable<TItem> {
 	return {
 		[Symbol.asyncIterator]: async function* () {
-			let cursor: string | undefined;
+			let cursor = args.startAfter;
 
 			while (true) {
 				debug({ args, cursor });
@@ -76,16 +104,15 @@ export function paginate<TItem, TArgs>(
 					...args,
 					startAfter: cursor,
 				});
+				checkPage(items, hasMore, cursor, getCursor);
 
 				for (const item of items) {
 					yield item;
 				}
 
-				if (!hasMore || items.length === 0) {
+				if (!hasMore) {
 					break;
 				}
-
-				// Safe: we just checked items.length > 0
 				cursor = getCursor(items[items.length - 1]!);
 			}
 		},

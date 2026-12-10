@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { ValidationError, withS2Data } from "./error.js";
+import { deleted, ValidationError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createBasin,
@@ -18,7 +18,7 @@ import {
 } from "./internal/provisioning.js";
 import { randomToken } from "./lib/base64.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
-import { filterAsync, paginate } from "./lib/paginate.js";
+import { checkPage, filterAsync, paginate } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
@@ -139,6 +139,7 @@ export class S2Basins {
 			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 		const camelCased = toCamelCase<any>(response);
+		checkPage(camelCased.basins, camelCased.hasMore);
 		return {
 			...camelCased,
 			basins: camelCased.basins.map(transformBasinInfo),
@@ -149,7 +150,7 @@ export class S2Basins {
 	 * List all basins with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional options: `prefix` to filter by name prefix, `limit` for max results per page, `includeDeleted` to include basins pending deletion
+	 * @param args - Optional options: `prefix` to filter by name prefix, `startAfter` to start after a key, `limit` for max results per page, `includeDeleted` to include basins pending deletion
 	 *
 	 * @example
 	 * ```ts
@@ -260,12 +261,14 @@ export class S2Basins {
 		await withRetries(
 			this.retryConfig,
 			async (attempt) => {
-				return await withS2Data(() =>
-					deleteBasin({
-						client: this.client,
-						path: { basin },
-						...attempt,
-					}),
+				return await deleted("basin_not_found", () =>
+					withS2Data(() =>
+						deleteBasin({
+							client: this.client,
+							path: { basin },
+							...attempt,
+						}),
+					),
 				);
 			},
 			{ signal: options?.signal, lifecycle: this.lifecycle },

@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { withS2Data } from "./error.js";
+import { deleted, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createNetworkPolicy,
@@ -9,7 +9,7 @@ import {
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
-import { paginate } from "./lib/paginate.js";
+import { checkPage, paginate } from "./lib/paginate.js";
 import { onlyAfterDefiniteError, withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
@@ -64,6 +64,7 @@ export class S2NetworkPolicies {
 			},
 			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
+		checkPage(response.network_policies, response.has_more);
 		return {
 			networkPolicies: response.network_policies.map(transformPolicyInfo),
 			hasMore: response.has_more,
@@ -74,7 +75,7 @@ export class S2NetworkPolicies {
 	 * List all network policies with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional filtering options: `prefix` to filter by slug prefix, `limit` for max results per page
+	 * @param args - Optional filtering options: `prefix` to filter by slug prefix, `startAfter` to start after a key, `limit` for max results per page
 	 */
 	public listAll(
 		args?: Types.ListAllNetworkPoliciesInput,
@@ -158,12 +159,14 @@ export class S2NetworkPolicies {
 		await withRetries(
 			this.retryConfig,
 			async (attempt) => {
-				return await withS2Data(() =>
-					deleteNetworkPolicy({
-						client: this.client,
-						path: args,
-						...attempt,
-					}),
+				return await deleted("network_policy_not_found", () =>
+					withS2Data(() =>
+						deleteNetworkPolicy({
+							client: this.client,
+							path: args,
+							...attempt,
+						}),
+					),
 				);
 			},
 			{ signal: options?.signal, lifecycle: this.lifecycle },

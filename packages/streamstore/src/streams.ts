@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { ValidationError, withS2Data } from "./error.js";
+import { deleted, ValidationError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createStream,
@@ -23,7 +23,7 @@ import {
 } from "./internal/provisioning.js";
 import { randomToken } from "./lib/base64.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
-import { filterAsync, paginate } from "./lib/paginate.js";
+import { checkPage, filterAsync, paginate } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 import { utf8ByteLength } from "./utils.js";
@@ -99,6 +99,7 @@ export class S2Streams {
 			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 		const camelCased = toCamelCase<any>(response);
+		checkPage(camelCased.streams, camelCased.hasMore);
 		return {
 			...camelCased,
 			streams: camelCased.streams.map(transformStreamInfo),
@@ -109,7 +110,7 @@ export class S2Streams {
 	 * List all streams in the basin with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional options: `prefix` to filter by name prefix, `limit` for max results per page, `includeDeleted` to include streams pending deletion
+	 * @param args - Optional options: `prefix` to filter by name prefix, `startAfter` to start after a key, `limit` for max results per page, `includeDeleted` to include streams pending deletion
 	 *
 	 * @example
 	 * ```ts
@@ -213,12 +214,14 @@ export class S2Streams {
 		await withRetries(
 			this.retryConfig,
 			async (attempt) => {
-				return await withS2Data(() =>
-					deleteStream({
-						client: this.client,
-						path: args,
-						...attempt,
-					}),
+				return await deleted("stream_not_found", () =>
+					withS2Data(() =>
+						deleteStream({
+							client: this.client,
+							path: args,
+							...attempt,
+						}),
+					),
 				);
 			},
 			{ signal: options?.signal, lifecycle: this.lifecycle },
