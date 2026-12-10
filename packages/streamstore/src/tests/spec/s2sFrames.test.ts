@@ -62,28 +62,40 @@ function decodeAll(bytes: Uint8Array, chunkSize: number) {
 // spec: r1 C6, E2, F1, T9
 describe("s2s-frames.json vectors", () => {
 	const cases = loadVectors<FrameCase>("s2s-frames.json");
-	beforeAll(() => assertCompressionSupported("zstd"));
-	it.each(cases.map((c, i) => [caseTitle(c, i), c] as const))("%s", (_, c) => {
-		const bytes = bytesOf(c.bytes);
-		// Whole, and split mid-frame, since the network may split anywhere.
-		const split = bytes.length < 4096 ? 7 : 64 * 1024;
-		for (const chunkSize of [Math.max(bytes.length, 1), split]) {
-			const decoded = decodeAll(bytes, chunkSize);
-			expect(decoded.end).toEqual(c.expect.end);
-			expect(decoded.messages.map((m) => m.reconnect_advised)).toEqual(
-				c.expect.messages.map((m) => m.reconnect_advised),
-			);
-			decoded.messages.forEach((m, i) => {
-				const want = c.expect.messages[i]!;
-				if (want.payload_hex !== undefined) {
-					expect(m.payload.toString("hex")).toBe(want.payload_hex);
-				} else {
-					expect(m.payload.length).toBe(want.payload_len);
-					expect(createHash("sha256").update(m.payload).digest("hex")).toBe(
-						want.payload_sha256,
-					);
-				}
-			});
-		}
+	// Node gained zstd in 22.15; the SDK never negotiates it on older versions.
+	let zstd = true;
+	beforeAll(async () => {
+		await assertCompressionSupported("gzip");
+		zstd = await assertCompressionSupported("zstd").then(
+			() => true,
+			() => false,
+		);
 	});
+	it.for(cases.map((c, i) => [caseTitle(c, i), c] as const))(
+		"%s",
+		([, c], ctx) => {
+			if (!zstd && c.name.includes("zstd")) ctx.skip();
+			const bytes = bytesOf(c.bytes);
+			// Whole, and split mid-frame, since the network may split anywhere.
+			const split = bytes.length < 4096 ? 7 : 64 * 1024;
+			for (const chunkSize of [Math.max(bytes.length, 1), split]) {
+				const decoded = decodeAll(bytes, chunkSize);
+				expect(decoded.end).toEqual(c.expect.end);
+				expect(decoded.messages.map((m) => m.reconnect_advised)).toEqual(
+					c.expect.messages.map((m) => m.reconnect_advised),
+				);
+				decoded.messages.forEach((m, i) => {
+					const want = c.expect.messages[i]!;
+					if (want.payload_hex !== undefined) {
+						expect(m.payload.toString("hex")).toBe(want.payload_hex);
+					} else {
+						expect(m.payload.length).toBe(want.payload_len);
+						expect(createHash("sha256").update(m.payload).digest("hex")).toBe(
+							want.payload_sha256,
+						);
+					}
+				});
+			}
+		},
+	);
 });

@@ -313,7 +313,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 			// An ended session can't be cancelled later, so release the stream
 			// now: a graceful close of its connection waits for it.
 			if (http2Stream && !http2Stream.closed) {
-				http2Stream.close();
+				http2Stream.close(NGHTTP2_CANCEL);
 			}
 			// A paused stream holds its unread data and never finishes closing.
 			http2Stream?.resume();
