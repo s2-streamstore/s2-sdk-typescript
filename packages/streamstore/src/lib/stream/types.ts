@@ -298,6 +298,8 @@ export interface TransportConfig {
 	 * Basin name to include in s2-basin header when using account endpoint
 	 */
 	basinName?: string;
+	/** The basin's name, for error messages. */
+	basin?: string;
 	/**
 	 * Maximum time in milliseconds to wait for an append ack before timing out.
 	 */

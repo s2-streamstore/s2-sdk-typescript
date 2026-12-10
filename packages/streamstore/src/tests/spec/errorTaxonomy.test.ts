@@ -49,7 +49,7 @@ describe("error taxonomy", () => {
 		);
 	});
 
-	// spec: r1 E1, E3, E4d
+	// spec: r1 E1, E3, E4, E4d
 	it("SDK errors are told apart by type and classified per the E3 table", () => {
 		const table: [S2Error, string, boolean, boolean][] = [
 			[new ValidationError("x"), "ValidationError", true, false],

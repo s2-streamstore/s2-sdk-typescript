@@ -1,5 +1,10 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { ClientClosedError, ValidationError, withS2Data } from "./error.js";
+import {
+	ClientClosedError,
+	type FailureContext,
+	ValidationError,
+	withS2Data,
+} from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { checkTail } from "./generated/index.js";
 import {
@@ -88,6 +93,14 @@ export class S2Stream {
 		return this._transportPromise;
 	}
 
+	private context(operation: string): FailureContext {
+		return {
+			operation,
+			basin: this.transportConfig.basin,
+			stream: this.name,
+		};
+	}
+
 	private ensureOpen(): void {
 		this.transportConfig.lifecycle?.ensureOpen();
 		if (this.closed) {
@@ -167,7 +180,11 @@ export class S2Stream {
 				);
 				return fromAPITailResponse(response);
 			},
-			{ signal: options?.signal, lifecycle: this.transportConfig.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.transportConfig.lifecycle,
+				context: this.context("checkTail"),
+			},
 		);
 	}
 
@@ -225,6 +242,7 @@ export class S2Stream {
 			{
 				signal: options?.signal,
 				lifecycle: this.transportConfig.lifecycle,
+				context: this.context("read"),
 				unbounded: input?.retryPolicy === "unbounded",
 				// The server may hold the response for `wait` seconds.
 				extraTimeoutMillis: (readArgs.wait ?? 0) * 1000,
@@ -265,6 +283,7 @@ export class S2Stream {
 			{
 				signal: options?.signal,
 				lifecycle: this.transportConfig.lifecycle,
+				context: this.context("append"),
 				safeToRepeat: (config, error) =>
 					(config.appendRetryPolicy ?? "all") !== "noSideEffects" ||
 					error.hasNoSideEffects(),
@@ -343,6 +362,7 @@ export class S2Stream {
 			sessionOptions,
 			this.retryConfig,
 			{
+				context: this.context("appendSession"),
 				signal: requestOptions?.signal,
 				sessions: transport.sessions,
 				lifecycle: this.transportConfig.lifecycle,
@@ -375,6 +395,7 @@ export class S2Stream {
 		);
 		this.ensureOpen();
 		return new Producer(openAttempt, producerOptions, this.retryConfig, {
+			context: this.context("producer"),
 			signal: requestOptions?.signal,
 			sessions: transport.sessions,
 			lifecycle: this.transportConfig.lifecycle,

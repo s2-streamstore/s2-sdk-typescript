@@ -3,6 +3,8 @@ import type { RetryConfig } from "../common.js";
 import {
 	AbortedError,
 	abortedError,
+	describeFailure,
+	type FailureContext,
 	IndefiniteAppendError,
 	ProtocolError,
 	retryAfterMillis,
@@ -83,6 +85,8 @@ type Flush = {
 export type AppendCoreConfig = {
 	maxUnackedBytes: number;
 	retry?: RetryConfig;
+	/** Named in the message of the error the session fails with. */
+	context?: FailureContext;
 	/** Called once, when the session closes, before `close()` settles. */
 	onClosed?: (failure: S2Error | undefined) => void;
 	/** Called for each ack, after the session's state reflects it. */
@@ -551,6 +555,7 @@ export class AppendCore {
 		if (this.state === "closed") {
 			return;
 		}
+		describeFailure(error, this.config.context, this.attemptNumber);
 		if (!marked && !error.hasNoSideEffects()) {
 			for (const batch of this.pending) {
 				if (batch.sent) {

@@ -494,6 +494,11 @@ export class FetchTransport implements SessionTransport {
 				signal: options?.signal,
 				sessions: this.sessions,
 				lifecycle: this.transportConfig.lifecycle,
+				context: {
+					operation: "readSession",
+					basin: this.transportConfig.basin,
+					stream,
+				},
 				retryPolicy,
 			},
 		);

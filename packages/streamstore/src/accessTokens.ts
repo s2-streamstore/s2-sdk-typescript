@@ -99,7 +99,11 @@ export class S2AccessTokens {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "accessTokens.list" },
+			},
 		);
 		const camelCased = toCamelCase<any>(response);
 		checkPage(camelCased.accessTokens, camelCased.hasMore);
@@ -173,6 +177,7 @@ export class S2AccessTokens {
 			{
 				signal: options?.signal,
 				lifecycle: this.lifecycle,
+				context: { operation: "accessTokens.issue" },
 				safeToRepeat: onlyAfterDefiniteError,
 			},
 		);
@@ -201,7 +206,11 @@ export class S2AccessTokens {
 					),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "accessTokens.revoke" },
+			},
 		);
 	}
 }

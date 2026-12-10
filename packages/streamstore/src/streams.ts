@@ -69,6 +69,7 @@ export class S2Streams {
 		client: Client,
 		retryConfig?: RetryConfig,
 		private readonly lifecycle?: ClientLifecycle,
+		private readonly basin?: string,
 	) {
 		this.client = client;
 		this.retryConfig = retryConfig;
@@ -96,7 +97,11 @@ export class S2Streams {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "streams.list", basin: this.basin },
+			},
 		);
 		const camelCased = toCamelCase<any>(response);
 		checkPage(camelCased.streams, camelCased.hasMore);
@@ -171,7 +176,15 @@ export class S2Streams {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "streams.create",
+					basin: this.basin,
+					stream: args.stream,
+				},
+			},
 		);
 		return transformStreamInfo(toCamelCase<any>(response));
 	}
@@ -196,7 +209,15 @@ export class S2Streams {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "streams.getConfig",
+					basin: this.basin,
+					stream: args.stream,
+				},
+			},
 		);
 		// Convert API format to SDK (age → ageSecs)
 		return toSDKStreamConfig(toCamelCase(response));
@@ -224,7 +245,15 @@ export class S2Streams {
 					),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "streams.delete",
+					basin: this.basin,
+					stream: args.stream,
+				},
+			},
 		);
 	}
 
@@ -261,7 +290,15 @@ export class S2Streams {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "streams.ensure",
+					basin: this.basin,
+					stream: args.stream,
+				},
+			},
 		);
 		const stream = toCamelCase<any>(response.data);
 		return {
@@ -298,7 +335,15 @@ export class S2Streams {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "streams.reconfigure",
+					basin: this.basin,
+					stream: args.stream,
+				},
+			},
 		);
 		// Convert API format to SDK (age → ageSecs)
 		const camelCased = toCamelCase<any>(response);

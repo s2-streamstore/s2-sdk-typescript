@@ -51,6 +51,7 @@ export class S2Basin {
 			baseUrl: options.baseUrl,
 			accessToken: options.accessToken,
 			basinName: options.includeBasinHeader ? name : undefined,
+			basin: name,
 			connectionTimeoutMillis: options.retryConfig?.connectionTimeoutMillis,
 			requestTimeoutMillis: options.retryConfig?.requestTimeoutMillis,
 			retry: options.retryConfig,
@@ -75,6 +76,7 @@ export class S2Basin {
 			this.client,
 			this.retryConfig,
 			options.lifecycle,
+			name,
 		);
 	}
 

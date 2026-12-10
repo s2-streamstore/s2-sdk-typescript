@@ -3,6 +3,8 @@ import type { RetryConfig } from "../common.js";
 import {
 	type AbortedError,
 	abortedError,
+	describeFailure,
+	type FailureContext,
 	isReadOnly,
 	markReadOnly,
 	retryAfterMillis,
@@ -156,6 +158,8 @@ export type UnaryCall = {
 	unbounded?: boolean;
 	/** Time the server may take on top of `requestTimeoutMillis`. */
 	extraTimeoutMillis?: number;
+	/** Named in the message of the error the call fails with. */
+	context?: FailureContext;
 };
 
 /** For a call that changes state and sends no request token. */
@@ -182,105 +186,117 @@ export async function withRetries<T>(
 		config.requestTimeoutMillis + (call.extraTimeoutMillis ?? 0);
 	const { signal, lifecycle } = call;
 
-	lifecycle?.ensureOpen();
-	if (signal?.aborted) {
-		throw abortedError(undefined, signal.reason);
-	}
-	// Set once the caller cancels or the client closes.
-	let aborted: AbortedError | undefined;
-	const canceled = new AbortController();
-	const cancel = (error: AbortedError) => {
-		aborted ??= error;
-		canceled.abort(aborted);
-	};
-	const onSignal = () => cancel(abortedError(undefined, signal?.reason));
-	signal?.addEventListener("abort", onSignal);
-	const unregister = lifecycle?.register(cancel);
-
-	let priorUncertainty = false;
+	let attempts = 1;
 	try {
-		for (let retries = 0; ; retries++) {
-			const attempt = new AbortController();
-			const onCanceled = () => attempt.abort(aborted);
-			canceled.signal.addEventListener("abort", onCanceled);
-			let timedOut = false;
-			const timer = setTimeout(() => {
-				timedOut = true;
-				attempt.abort();
-			}, timeoutMillis);
+		lifecycle?.ensureOpen();
+		if (signal?.aborted) {
+			throw abortedError(undefined, signal.reason);
+		}
+		return await run();
+	} catch (error) {
+		throw describeFailure(error, call.context, attempts);
+	}
 
-			let error: S2Error;
-			try {
-				const result = await fn({
-					signal: attempt.signal,
-					headers: { "s2-attempt": String(retries + 1) },
-				});
-				if (retries > 0) {
-					debugWith("succeeded after %d retries", retries);
+	async function run(): Promise<T> {
+		// Set once the caller cancels or the client closes.
+		let aborted: AbortedError | undefined;
+		const canceled = new AbortController();
+		const cancel = (error: AbortedError) => {
+			aborted ??= error;
+			canceled.abort(aborted);
+		};
+		const onSignal = () => cancel(abortedError(undefined, signal?.reason));
+		signal?.addEventListener("abort", onSignal);
+		const unregister = lifecycle?.register(cancel);
+
+		let priorUncertainty = false;
+		try {
+			for (let retries = 0; ; retries++) {
+				attempts = retries + 1;
+				const attempt = new AbortController();
+				const onCanceled = () => attempt.abort(aborted);
+				canceled.signal.addEventListener("abort", onCanceled);
+				let timedOut = false;
+				const timer = setTimeout(() => {
+					timedOut = true;
+					attempt.abort();
+				}, timeoutMillis);
+
+				let error: S2Error;
+				try {
+					const result = await fn({
+						signal: attempt.signal,
+						headers: { "s2-attempt": String(retries + 1) },
+					});
+					if (retries > 0) {
+						debugWith("succeeded after %d retries", retries);
+					}
+					return result;
+				} catch (thrown) {
+					if (aborted) {
+						throw withPriorUncertainty(aborted, priorUncertainty);
+					}
+					// A timeout while reading an error response's body still
+					// reports that response.
+					if (timedOut && !(thrown instanceof ServerError)) {
+						error = new TimeoutError(`no response within ${timeoutMillis} ms`);
+						if (thrown instanceof S2Error && isReadOnly(thrown)) {
+							markReadOnly(error);
+						}
+					} else if (thrown instanceof S2Error) {
+						error = thrown;
+					} else {
+						debugWith("non-S2Error thrown, rethrowing immediately: %s", thrown);
+						throw thrown;
+					}
+				} finally {
+					clearTimeout(timer);
+					canceled.signal.removeEventListener("abort", onCanceled);
 				}
-				return result;
-			} catch (thrown) {
+
+				const outOfBudget = !call.unbounded && retries + 1 >= maxAttempts;
+				if (
+					outOfBudget ||
+					!isRetryable(error) ||
+					!(call.safeToRepeat?.(config, error) ?? true)
+				) {
+					throw withPriorUncertainty(error, priorUncertainty);
+				}
+				if (call.trackAppendUncertainty && !error.hasNoSideEffects()) {
+					priorUncertainty = true;
+				}
+
+				// A server retry-after-ms hint raises the delay, and is not capped
+				// by maxBaseDelayMillis.
+				const delay = Math.max(
+					calculateDelay(
+						retries,
+						config.minBaseDelayMillis,
+						config.maxBaseDelayMillis,
+					),
+					retryAfterMillis(error) ?? 0,
+				);
+				debugWith(
+					"retryable error, backing off for %dms, error=%s",
+					delay,
+					error.name,
+				);
+				await sleep(delay, canceled.signal);
 				if (aborted) {
 					throw withPriorUncertainty(aborted, priorUncertainty);
 				}
-				// A timeout while reading an error response's body still
-				// reports that response.
-				if (timedOut && !(thrown instanceof ServerError)) {
-					error = new TimeoutError(`no response within ${timeoutMillis} ms`);
-					if (thrown instanceof S2Error && isReadOnly(thrown)) {
-						markReadOnly(error);
-					}
-				} else if (thrown instanceof S2Error) {
-					error = thrown;
-				} else {
-					debugWith("non-S2Error thrown, rethrowing immediately: %s", thrown);
-					throw thrown;
-				}
-			} finally {
-				clearTimeout(timer);
-				canceled.signal.removeEventListener("abort", onCanceled);
 			}
-
-			const outOfBudget = !call.unbounded && retries + 1 >= maxAttempts;
-			if (
-				outOfBudget ||
-				!isRetryable(error) ||
-				!(call.safeToRepeat?.(config, error) ?? true)
-			) {
-				throw withPriorUncertainty(error, priorUncertainty);
-			}
-			if (call.trackAppendUncertainty && !error.hasNoSideEffects()) {
-				priorUncertainty = true;
-			}
-
-			// A server retry-after-ms hint raises the delay, and is not capped
-			// by maxBaseDelayMillis.
-			const delay = Math.max(
-				calculateDelay(
-					retries,
-					config.minBaseDelayMillis,
-					config.maxBaseDelayMillis,
-				),
-				retryAfterMillis(error) ?? 0,
-			);
-			debugWith(
-				"retryable error, backing off for %dms, error=%s",
-				delay,
-				error.name,
-			);
-			await sleep(delay, canceled.signal);
-			if (aborted) {
-				throw withPriorUncertainty(aborted, priorUncertainty);
-			}
+		} finally {
+			signal?.removeEventListener("abort", onSignal);
+			unregister?.();
 		}
-	} finally {
-		signal?.removeEventListener("abort", onSignal);
-		unregister?.();
 	}
 }
 
 /** What ends a session early: its caller's signal, or its transport closing. */
 export type SessionOptions = {
+	/** Named in the message of the error the session fails with. */
+	context?: FailureContext;
 	signal?: AbortSignal;
 	sessions?: OpenSessions;
 	lifecycle?: ClientLifecycle;

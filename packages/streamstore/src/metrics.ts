@@ -125,7 +125,11 @@ export class S2Metrics {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "metrics.account" },
+			},
 		);
 		return fromAPIMetricSetResponse(response);
 	}
@@ -162,7 +166,11 @@ export class S2Metrics {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "metrics.basin", basin: args.basin },
+			},
 		);
 		return fromAPIMetricSetResponse(response);
 	}
@@ -200,7 +208,15 @@ export class S2Metrics {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "metrics.stream",
+					basin: args.basin,
+					stream: args.stream,
+				},
+			},
 		);
 		return fromAPIMetricSetResponse(response);
 	}

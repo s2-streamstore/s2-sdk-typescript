@@ -3,6 +3,8 @@ import type { RetryConfig } from "../common.js";
 import {
 	type AbortedError,
 	ConnectionLostError,
+	describeFailure,
+	type FailureContext,
 	isServerDraining,
 	ProtocolError,
 	retryAfterMillis,
@@ -50,6 +52,8 @@ export type { ReadRetryPolicy };
 export type ReadCoreConfig = {
 	retry?: RetryConfig;
 	retryPolicy?: ReadRetryPolicy;
+	/** Named in the message of the error the session fails with. */
+	context?: FailureContext;
 	/** Called once, when the session closes. */
 	onClosed?: () => void;
 };
@@ -162,7 +166,7 @@ export class ReadCore<Format extends "string" | "bytes"> {
 		if (!this.open) {
 			return;
 		}
-		this.failure = error;
+		this.failure = describeFailure(error, this.config.context);
 		this.settle();
 	}
 
@@ -179,7 +183,11 @@ export class ReadCore<Format extends "string" | "bytes"> {
 		if (!this.open) {
 			return;
 		}
-		this.failure = failure;
+		this.failure = describeFailure(
+			failure,
+			this.config.context,
+			this.retries + 1,
+		);
 		this.open = false;
 		this.endAttempt();
 		this.config.onClosed?.();

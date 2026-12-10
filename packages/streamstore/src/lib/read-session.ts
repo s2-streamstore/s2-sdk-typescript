@@ -115,6 +115,7 @@ export class ReadSessionImpl<Format extends "string" | "bytes" = "string">
 		const core: ReadCore<Format> = new ReadCore(openAttempt, args, {
 			retry,
 			retryPolicy: options?.retryPolicy,
+			context: options?.context,
 			onClosed: () => release(),
 		});
 		super(

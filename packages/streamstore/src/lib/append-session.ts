@@ -127,6 +127,7 @@ export class AppendSessionImpl implements AppendSessionType {
 			maxUnackedBytes:
 				sessionOptions?.maxUnackedBytes ?? DEFAULT_MAX_UNACKED_BYTES,
 			retry,
+			context: options?.context,
 			onAck: (ack) => this.streams.push(ack),
 			onClosed: (failure) => {
 				this.release();

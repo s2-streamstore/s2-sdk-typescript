@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { expect, it } from "vitest";
 import { AbortedError, ServerError, TimeoutError } from "../error.js";
-import { S2 } from "../index.js";
+import { AppendInput, AppendRecord, S2 } from "../index.js";
 import { cleanupAfterEach, serveHttp1, withinDeadline } from "./helpers.js";
 
 const cleanup = cleanupAfterEach();
@@ -129,3 +129,50 @@ it.each(["signal", "close"] as const)(
 		expect(seen.length).toBe(1);
 	},
 );
+
+// spec: r1 E7, E8
+it("names the operation, basin, stream and attempts in the error", async () => {
+	const { s2 } = await serve((_req, res) => unavailable(res));
+	const stream = s2
+		.basin("my-basin")
+		.stream("my-stream", { forceTransport: "fetch" });
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => unhandled.push(reason);
+	process.on("unhandledRejection", onUnhandled);
+	cleanup(async () => {
+		process.off("unhandledRejection", onUnhandled);
+	});
+	const where =
+		'(basin "my-basin", stream "my-stream") failed after 3 attempts: try again';
+
+	const unary = await withinDeadline(stream.checkTail().catch((e) => e));
+	expect(unary.message).toBe(`checkTail ${where}`);
+
+	const readSession = await stream.readSession({
+		start: { from: { seqNum: 0 } },
+	});
+	const read = await withinDeadline(
+		readSession[Symbol.asyncIterator]()
+			.next()
+			.catch((e) => e),
+	);
+	expect(read.message).toBe(`readSession ${where}`);
+
+	// The ticket is never awaited, which must not surface as an unhandled rejection.
+	const appendSession = await stream.appendSession();
+	await appendSession.submit(
+		AppendInput.create([AppendRecord.string({ body: "x" })]),
+	);
+	const closed = await withinDeadline(appendSession.close().catch((e) => e));
+	expect(closed).toBeInstanceOf(ServerError);
+	expect(closed.message).toBe(`appendSession ${where}`);
+
+	// Only the first attempt is counted when there was no retry.
+	const once = await s2.accessTokens
+		.issue({ id: "t", scope: {} })
+		.catch((e) => e);
+	expect(once.message).toBe("accessTokens.issue failed: try again");
+
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	expect(unhandled).toEqual([]);
+});

@@ -51,7 +51,11 @@ export class S2Locations {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "locations.list" },
+			},
 		);
 		return response.map(transformLocationInfo);
 	}
@@ -72,7 +76,11 @@ export class S2Locations {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "locations.getDefault" },
+			},
 		);
 		return transformLocationInfo(response);
 	}
@@ -97,7 +105,11 @@ export class S2Locations {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "locations.setDefault" },
+			},
 		);
 		return transformLocationInfo(response);
 	}

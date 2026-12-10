@@ -19,6 +19,43 @@ export function isReadOnly(error: S2Error): boolean {
 	return readOnlyErrors.has(error);
 }
 
+/** What a failed call or session was doing, named in its error's message. */
+export type FailureContext = {
+	operation: string;
+	basin?: string;
+	stream?: string;
+};
+
+const described = new WeakSet<object>();
+
+/**
+ * Prefixes the error's message with the operation that failed, the basin and
+ * stream it was for, and the attempts made if more than one. An error is
+ * described once, by the call or session it ended.
+ */
+export function describeFailure<E>(
+	error: E,
+	context: FailureContext | undefined,
+	attempts = 1,
+): E {
+	if (!context || !(error instanceof S2Error) || described.has(error)) {
+		return error;
+	}
+	described.add(error);
+	const resources = [
+		context.basin === undefined ? undefined : `basin "${context.basin}"`,
+		context.stream === undefined ? undefined : `stream "${context.stream}"`,
+	].filter((part) => part !== undefined);
+	error.message = [
+		context.operation,
+		resources.length > 0 ? ` (${resources.join(", ")})` : "",
+		" failed",
+		attempts > 1 ? ` after ${attempts} attempts` : "",
+		`: ${error.message}`,
+	].join("");
+	return error;
+}
+
 /**
  * Base class of every error thrown by the SDK.
  *

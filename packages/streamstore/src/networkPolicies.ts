@@ -72,7 +72,11 @@ export class S2NetworkPolicies {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "networkPolicies.list" },
+			},
 		);
 		checkPage(response.network_policies, response.has_more);
 		return {
@@ -128,6 +132,7 @@ export class S2NetworkPolicies {
 			{
 				signal: options?.signal,
 				lifecycle: this.lifecycle,
+				context: { operation: "networkPolicies.create" },
 				safeToRepeat: onlyAfterDefiniteError,
 			},
 		);
@@ -154,7 +159,11 @@ export class S2NetworkPolicies {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "networkPolicies.get" },
+			},
 		);
 		return transformPolicyInfo(response);
 	}
@@ -181,7 +190,11 @@ export class S2NetworkPolicies {
 					),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "networkPolicies.delete" },
+			},
 		);
 	}
 }

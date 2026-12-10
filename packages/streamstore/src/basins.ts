@@ -137,7 +137,11 @@ export class S2Basins {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.list" },
+			},
 		);
 		const camelCased = toCamelCase<any>(response);
 		checkPage(camelCased.basins, camelCased.hasMore);
@@ -215,7 +219,11 @@ export class S2Basins {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.create", basin: args.basin },
+			},
 		);
 		return transformBasinInfo(toCamelCase(response));
 	}
@@ -242,7 +250,11 @@ export class S2Basins {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.getConfig", basin: args.basin },
+			},
 		);
 		// Convert API format to SDK (age → ageSecs)
 		return toSDKBasinConfig(toCamelCase(response));
@@ -272,7 +284,11 @@ export class S2Basins {
 					),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.delete", basin: args.basin },
+			},
 		);
 	}
 
@@ -310,7 +326,11 @@ export class S2Basins {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.ensure", basin: args.basin },
+			},
 		);
 		return {
 			result: provisionResultFromResponse(response.response),
@@ -347,7 +367,11 @@ export class S2Basins {
 					}),
 				);
 			},
-			{ signal: options?.signal, lifecycle: this.lifecycle },
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.reconfigure", basin: args.basin },
+			},
 		);
 		// Convert API format to SDK (age → ageSecs)
 		return toSDKBasinConfig(toCamelCase(response));

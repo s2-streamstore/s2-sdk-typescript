@@ -143,6 +143,7 @@ export class Producer implements AsyncDisposable {
 			maxUnackedBytes:
 				producerOptions?.maxUnackedBytes ?? DEFAULT_MAX_UNACKED_BYTES,
 			retry,
+			context: options?.context,
 			onAck: (ack) => this.onAck(ack),
 			onClosed: (failure) => this.onClosed(failure),
 		});
