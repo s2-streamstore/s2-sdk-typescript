@@ -728,7 +728,7 @@ async function runCase(
 	}
 }
 
-// spec: r1 A1, A2, A3, A4a, A4b, A4c, A5, A5a, A6a, A6b, A7, A8a, A8b, A8c, A9a, A9b, A9c, A9d, A9e, C12, E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
+// spec: r1 A1, A2, A3, A3a, A3b, A4, A4a, A4b, A4c, A5, A5a, A6, A6a, A6b, A7, A8, A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d, A9e, C12, E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
 describe("append_state.json vectors", () => {
 	const cleanup = cleanupAfterEach();
 	const cases = loadVectors<AppendStateCase>("append_state.json");

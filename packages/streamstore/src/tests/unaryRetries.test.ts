@@ -176,3 +176,32 @@ it("names the operation, basin, stream and attempts in the error", async () => {
 	await new Promise((resolve) => setTimeout(resolve, 20));
 	expect(unhandled).toEqual([]);
 });
+
+// spec: r1 R3, R4
+it("returns a read's batch as the server sent it, and the tail", async () => {
+	const tail = { seq_num: 7, timestamp: 1700000000000 };
+	const batches = [
+		{ records: [], tail },
+		{
+			records: [{ seq_num: 5, timestamp: 9, body: "a", headers: [["k", "v"]] }],
+		},
+	];
+	const { s2 } = await serve((req, res) => {
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify(req.url?.includes("/tail") ? { tail } : batches.shift()),
+		);
+	});
+	const stream = s2.basin("my-basin").stream("s", { forceTransport: "fetch" });
+	const sdkTail = { seqNum: 7, timestamp: 1700000000000 };
+
+	// An empty batch is returned, not retried or turned into an error.
+	expect(await stream.read({ start: { from: { seqNum: 7 } } })).toEqual({
+		records: [],
+		tail: sdkTail,
+	});
+	expect(await stream.read({ start: { from: { seqNum: 5 } } })).toEqual({
+		records: [{ seqNum: 5, timestamp: 9, body: "a", headers: [["k", "v"]] }],
+	});
+	expect(await stream.checkTail()).toEqual({ tail: sdkTail });
+});
