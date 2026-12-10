@@ -20,6 +20,7 @@ import type * as API from "../generated/index.js";
 import { toAPIStreamConfig } from "../internal/mappers.js";
 import * as Types from "../types.js";
 import { isCommandRecord, meteredBytes } from "../utils.js";
+import { validateAppendAck } from "./ack.js";
 import { FifoQueue } from "./queue.js";
 import type { AppendResult, CloseResult } from "./result.js";
 import { err, errClose, ok, okClose } from "./result.js";
@@ -1442,37 +1443,19 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					ack.end.seqNum,
 				);
 
-				// Invariant check: ack count matches batch count
-				const ackCount = ack.end.seqNum - ack.start.seqNum;
-				if (ackCount !== head.expectedCount) {
-					const error = invariantViolation(
-						`Ack count mismatch: expected ${head.expectedCount}, got ${ackCount}`,
+				try {
+					validateAppendAck(
+						ack,
+						{
+							recordCount: head.expectedCount,
+							matchSeqNum: head.input.matchSeqNum,
+						},
+						this._lastAckedPosition,
 					);
-					debugSession(
-						"[%s] invariant violation: %s",
-						this.streamName,
-						error.message,
-					);
-					await this.abort(error);
+				} catch (error) {
+					debugSession("[%s] %s", this.streamName, (error as Error).message);
+					await this.abort(error as S2Error);
 					return;
-				}
-
-				// Invariant check: sequence numbers must be strictly increasing
-				if (this._lastAckedPosition) {
-					const prevEnd = this._lastAckedPosition.end.seqNum;
-					const currentEnd = ack.end.seqNum;
-					if (currentEnd <= prevEnd) {
-						const error = invariantViolation(
-							`Sequence number not strictly increasing: previous=${prevEnd}, current=${currentEnd}`,
-						);
-						debugSession(
-							"[%s] invariant violation: %s",
-							this.streamName,
-							error.message,
-						);
-						await this.abort(error);
-						return;
-					}
 				}
 
 				// Update last acked position

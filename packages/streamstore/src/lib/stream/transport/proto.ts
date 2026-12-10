@@ -175,11 +175,10 @@ export const protoAppendAckToJson = (ack: Proto.AppendAck): Types.AppendAck => {
 	const start = fromProtoPosition(ack.start);
 	const end = fromProtoPosition(ack.end);
 
-	if (!start || !end) {
-		throw new ProtocolError("AppendAck missing start or end positions");
+	const tail = fromProtoPosition(ack.tail);
+	if (!start || !end || !tail) {
+		throw new ProtocolError("append ack is missing a position");
 	}
-
-	const tail = fromProtoPosition(ack.tail) ?? end;
 	return {
 		start: toSDKStreamPosition(start),
 		end: toSDKStreamPosition(end),

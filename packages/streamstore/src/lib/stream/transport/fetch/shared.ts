@@ -10,6 +10,7 @@ import {
 } from "../../../../internal/mappers.js";
 import type * as Types from "../../../../types.js";
 import { computeAppendRecordFormat } from "../../../../utils.js";
+import { appendAckFromJson, validateAppendAck } from "../../../ack.js";
 import { streamConfigHeaders } from "../../../stream-config.js";
 import type {
 	AppendRecordForFormat,
@@ -124,6 +125,10 @@ export async function streamAppend(
 		...requestOptions
 	} = options ?? {};
 
+	const batch = {
+		recordCount: input.records.length,
+		matchSeqNum: input.matchSeqNum,
+	};
 	const hasAnyBytesRecords = input.records.some(
 		(record) => computeAppendRecordFormat(record) === "bytes",
 	);
@@ -160,10 +165,11 @@ export async function streamAppend(
 			throw s2Error(error);
 		}
 
-		return decodeProto("AppendAck", () => {
-			const ack = decodeProtoAppendAck(response.data as ArrayBuffer);
-			return protoAppendAckToJson(ack);
-		});
+		const ack = decodeProto("AppendAck", () =>
+			protoAppendAckToJson(decodeProtoAppendAck(response.data as ArrayBuffer)),
+		);
+		validateAppendAck(ack, batch);
+		return ack;
 	}
 
 	const encodedRecords: API.AppendRecord[] = [...input.records].map(
@@ -187,5 +193,7 @@ export async function streamAppend(
 	} catch (error) {
 		throw s2Error(error);
 	}
-	return fromAPIAppendAck(response.data);
+	const ack = appendAckFromJson(response.data);
+	validateAppendAck(ack, batch);
+	return ack;
 }

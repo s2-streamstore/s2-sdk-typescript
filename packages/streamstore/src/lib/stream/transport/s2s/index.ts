@@ -770,9 +770,12 @@ class S2SAppendSession implements TransportAppendSession {
 
 					// Resolve the pending ack promise (FIFO)
 					const pending = this.pendingAcks.shift();
-					if (pending) {
-						pending.resolve(ok(ack));
+					if (!pending) {
+						throw new ProtocolError(
+							"invalid append ack: no batch is awaiting an ack",
+						);
 					}
+					pending.resolve(ok(ack));
 					if (this.pendingAcks.length === 0) {
 						// Everything submitted was acknowledged; half-close so the
 						// draining server can end the response cleanly.
@@ -999,9 +1002,7 @@ function toSDKStreamPosition(pos: API.StreamPosition): Types.StreamPosition {
 }
 function convertAppendAck(proto: Proto.AppendAck): Types.AppendAck {
 	if (!proto.start || !proto.end || !proto.tail) {
-		throw new Error(
-			"Invariant violation: AppendAck is missing required fields",
-		);
+		throw new ProtocolError("append ack is missing a position");
 	}
 	return {
 		start: toSDKStreamPosition(convertStreamPosition(proto.start)),

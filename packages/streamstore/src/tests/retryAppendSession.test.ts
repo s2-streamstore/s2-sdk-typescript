@@ -613,17 +613,13 @@ describe("AppendSessionImpl (unit)", () => {
 			AppendInput.create([AppendRecord.string({ body: "b" })]),
 		);
 		await expect(ticket2.ack()).rejects.toMatchObject({
-			message: expect.stringContaining(
-				"Sequence number not strictly increasing",
-			),
+			message: expect.stringContaining("behind the previous ack"),
 			name: "ProtocolError",
 		});
 
 		// Session should expose the failure cause
 		expect(session.failureCause()).toMatchObject({
-			message: expect.stringContaining(
-				"Sequence number not strictly increasing",
-			),
+			message: expect.stringContaining("behind the previous ack"),
 			name: "ProtocolError",
 		});
 
@@ -669,9 +665,7 @@ describe("AppendSessionImpl (unit)", () => {
 			AppendInput.create([AppendRecord.string({ body: "b" })]),
 		);
 		const error = await ticket2.ack().catch((e) => e);
-		expect(error.message).toContain("Sequence number not strictly increasing");
-		expect(error.message).toContain("previous=10");
-		expect(error.message).toContain("current=10");
+		expect(error.message).toContain("behind the previous ack");
 		expect(error).toBeInstanceOf(ProtocolError);
 	});
 
