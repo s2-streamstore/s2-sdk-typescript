@@ -1,0 +1,1 @@
+{ "private": true, "type": "module", "scripts": { "test": "deno run --allow-net --allow-env --allow-read --node-modules-dir=manual main.mjs" } }

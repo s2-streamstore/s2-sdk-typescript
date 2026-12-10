@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "esbuild entry.mjs --bundle --format=esm --platform=browser --outfile=out/bundle.js" },
+  "devDependencies": { "esbuild": "0.25.12" }
+}

@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "scripts": { "test": "node check.mjs" },
+  "devDependencies": {
+    "typescript-oldest": "npm:typescript@5.0.4",
+    "typescript-latest": "npm:typescript@5.9.3",
+    "@types/node": "20.19.0"
+  }
+}

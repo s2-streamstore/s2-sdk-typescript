@@ -1,0 +1,161 @@
+// A short end-to-end run of the SDK that uses only web-standard globals, so
+// the same file runs in Node, Bun, Deno, Workers and browsers.
+//
+// `sdk` is the module under test, however the environment loaded it.
+
+const BYTES = new Uint8Array([0, 255, 128, 10, 13, 34]);
+
+function check(condition, message) {
+	if (!condition) throw new Error(`smoke check failed: ${message}`);
+}
+
+function sameBytes(a, b) {
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+async function withTimeout(promise, what, ms = 30_000) {
+	let timer;
+	const timeout = new Promise((_, reject) => {
+		timer = setTimeout(() => reject(new Error(`${what} timed out`)), ms);
+	});
+	try {
+		return await Promise.race([promise, timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function smokeTransport(sdk, basin, transport) {
+	const { AppendInput, AppendRecord, S2Error } = sdk;
+	const name = `smoke-${transport ?? "default"}-${Math.random().toString(36).slice(2, 10)}`;
+	await basin.streams.create({ stream: name });
+	const stream = basin.stream(
+		name,
+		transport ? { forceTransport: transport } : undefined,
+	);
+
+	// Unary append and read keep text, arbitrary bytes and headers intact.
+	const ack = await stream.append(
+		AppendInput.create([
+			AppendRecord.string({ body: "héllo", headers: [["k", "v"]] }),
+			AppendRecord.bytes({ body: BYTES, headers: [[BYTES, BYTES]] }),
+		]),
+	);
+	check(ack.end.seqNum === 2, `unary append ack ends at ${ack.end.seqNum}`);
+
+	const text = await stream.read({ start: { from: { seqNum: 0 } }, stop: { limits: { count: 1 } } });
+	check(text.records[0]?.body === "héllo", "unary read returns the text body");
+	const binary = await stream.read(
+		{ start: { from: { seqNum: 1 } }, stop: { limits: { count: 1 } } },
+		{ as: "bytes" },
+	);
+	check(sameBytes(binary.records[0].body, BYTES), "unary read returns the bytes");
+	check(
+		sameBytes(binary.records[0].headers[0][0], BYTES),
+		"unary read returns byte headers",
+	);
+
+	// A tailing read session receives what an append session writes after it opens.
+	const BATCHES = 20;
+	const reader = await stream.readSession(
+		// With a limit the server stops at the tail unless told to wait.
+		{
+			start: { from: { seqNum: 2 } },
+			stop: { limits: { count: BATCHES * 2 }, waitSecs: 30 },
+		},
+		{ as: "bytes" },
+	);
+	const received = (async () => {
+		const seqNums = [];
+		for await (const record of reader) {
+			check(sameBytes(record.body, BYTES), `record ${record.seqNum} body`);
+			seqNums.push(record.seqNum);
+		}
+		return seqNums;
+	})();
+
+	const writer = await stream.appendSession();
+	const tickets = [];
+	for (let i = 0; i < BATCHES; i++) {
+		tickets.push(
+			await writer.submit(
+				AppendInput.create([
+					AppendRecord.bytes({ body: BYTES }),
+					AppendRecord.bytes({ body: BYTES }),
+				]),
+			),
+		);
+	}
+	const acks = await withTimeout(
+		Promise.all(tickets.map((ticket) => ticket.ack())),
+		"append session acks",
+	);
+	acks.forEach((sessionAck, i) => {
+		check(sessionAck.start.seqNum === 2 + i * 2, `batch ${i} acked in order`);
+	});
+	await withTimeout(writer.close(), "append session close");
+
+	const seqNums = await withTimeout(received, "read session");
+	check(
+		seqNums.length === BATCHES * 2 && seqNums.every((seqNum, i) => seqNum === 2 + i),
+		`read session yields ${BATCHES * 2} records in order, got ${seqNums.join(",")}`,
+	);
+
+	const tail = await stream.checkTail();
+	check(tail.tail.seqNum === 2 + BATCHES * 2, `tail is ${tail.tail.seqNum}`);
+
+	// A server error arrives as the SDK's own error type.
+	const missing = basin.stream(
+		`${name}-missing`,
+		transport ? { forceTransport: transport } : undefined,
+	);
+	const failure = await missing.checkTail().then(
+		() => undefined,
+		(error) => error,
+	);
+	check(failure instanceof S2Error, `missing stream fails with S2Error, got ${failure}`);
+
+	await missing.close();
+	await stream.close();
+	await basin.streams.delete({ stream: name });
+}
+
+/**
+ * @param sdk the `@s2-dev/streamstore` module
+ * @param options.accessToken
+ * @param options.account account endpoint
+ * @param options.basin basin endpoint
+ * @param options.transports transports to force; `undefined` in the list means the SDK's own choice
+ */
+export async function smoke(sdk, options) {
+	const s2 = new sdk.S2({
+		accessToken: options.accessToken,
+		endpoints: { account: options.account, basin: options.basin },
+	});
+	const basinName = `compat-${Math.random().toString(36).slice(2, 12)}`;
+	await s2.basins.create({ basin: basinName });
+	try {
+		const basin = s2.basin(basinName);
+		for (const transport of options.transports ?? [undefined]) {
+			await smokeTransport(sdk, basin, transport);
+		}
+	} finally {
+		await s2.basins.delete({ basin: basinName });
+	}
+	return "ok";
+}
+
+/** Options from the same environment variables the SDK's e2e tests use. */
+export function optionsFromEnv(env) {
+	const transports = (env.S2_TEST_TRANSPORTS ?? "fetch,s2s").split(",");
+	// Without endpoints the SDK would use production.
+	if (!env.S2_ACCOUNT_ENDPOINT || !env.S2_BASIN_ENDPOINT) {
+		throw new Error("set S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT");
+	}
+	return {
+		accessToken: env.S2_ACCESS_TOKEN ?? "test",
+		account: env.S2_ACCOUNT_ENDPOINT,
+		basin: env.S2_BASIN_ENDPOINT,
+		transports,
+	};
+}
