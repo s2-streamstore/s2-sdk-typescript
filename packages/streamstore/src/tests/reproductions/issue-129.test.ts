@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { S2Error } from "../../error.js";
+import { S2Error, ValidationError } from "../../error.js";
 import type { AppendResult, CloseResult } from "../../lib/result.js";
 import { RetryAppendSession } from "../../lib/retry.js";
 import type { TransportAppendSession } from "../../lib/stream/types.js";
@@ -69,7 +69,7 @@ describe("Issue #129: maxInflightBytes below 1 MiB should throw S2Error", () => 
 		} catch (err) {
 			expect(err).toBeInstanceOf(S2Error);
 			const s2err = err as S2Error;
-			expect(s2err.origin).toBe("sdk");
+			expect(s2err).toBeInstanceOf(ValidationError);
 			expect(s2err.message).toMatch(/maxInflightBytes/i);
 			expect(s2err.message).toMatch(/1 MiB/i);
 		}

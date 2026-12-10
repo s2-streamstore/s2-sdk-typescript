@@ -1,4 +1,4 @@
-import { S2Error } from "../../error.js";
+import { type S2Error, SessionClosedError } from "../../error.js";
 import type { StreamPosition } from "../../types.js";
 
 /**
@@ -42,12 +42,7 @@ function copyPosition(position: StreamPosition): StreamPosition {
 
 /** Error a pending {@link CaughtUpTracker.caughtUp} call rejects with on a clean end. */
 function sessionClosedError(): S2Error {
-	return new S2Error({
-		message: "Read session ended before catching up",
-		code: "SESSION_CLOSED",
-		status: 0,
-		origin: "sdk",
-	});
+	return new SessionClosedError("read session ended before catching up");
 }
 
 class Boundary implements CaughtUpBoundary {

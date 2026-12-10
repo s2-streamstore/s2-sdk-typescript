@@ -8,7 +8,7 @@
  * from "./generated/types.gen.js" as the `API` namespace.
  */
 
-import { S2Error } from "./error.js";
+import { ValidationError } from "./error.js";
 import type * as API from "./generated/types.gen.js";
 import type { EncryptionAlgorithm } from "./lib/encryption.js";
 import type { ListAllArgs } from "./lib/paginate.js";
@@ -91,11 +91,9 @@ function isValidTimestamp(timestamp: number | Date): boolean {
 
 function validateTimestamp(timestamp: number | Date | null | undefined): void {
 	if (timestamp != null && !isValidTimestamp(timestamp)) {
-		throw new S2Error({
-			message:
-				"timestamp must be a valid Date or a non-negative number of milliseconds, at most Number.MAX_SAFE_INTEGER",
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			"timestamp must be a valid Date or a non-negative number of milliseconds, at most Number.MAX_SAFE_INTEGER",
+		);
 	}
 }
 
@@ -104,15 +102,13 @@ function validateTimestamp(timestamp: number | Date | null | undefined): void {
  * {@link AppendRecord.string} or {@link AppendRecord.bytes}.
  *
  * @internal
- * @throws {S2Error} If `meteredBytes` is not a non-negative safe integer, or `timestamp` is invalid
+ * @throws {ValidationError} If `meteredBytes` is not a non-negative safe integer, or `timestamp` is invalid
  */
 export function validateAppendRecord(record: AppendRecord): void {
 	if (!Number.isSafeInteger(record.meteredBytes) || record.meteredBytes < 0) {
-		throw new S2Error({
-			message:
-				"record meteredBytes must be a non-negative safe integer; create records with AppendRecord.string() or AppendRecord.bytes()",
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			"record meteredBytes must be a non-negative safe integer; create records with AppendRecord.string() or AppendRecord.bytes()",
+		);
 	}
 	validateTimestamp(record.timestamp);
 }
@@ -123,7 +119,7 @@ export function validateAppendRecord(record: AppendRecord): void {
  * bytes.
  *
  * @internal
- * @throws {S2Error} If the batch is empty, exceeds record/byte limits, has an invalid record, or has an invalid `fencingToken` / `matchSeqNum`
+ * @throws {ValidationError} If the batch is empty, exceeds record/byte limits, has an invalid record, or has an invalid `fencingToken` / `matchSeqNum`
  */
 export function validateAppendInput(input: {
 	readonly records: ReadonlyArray<AppendRecord>;
@@ -132,17 +128,13 @@ export function validateAppendInput(input: {
 }): number {
 	const { records } = input;
 	if (records.length === 0) {
-		throw new S2Error({
-			message: "AppendInput must contain at least one record",
-			origin: "sdk",
-		});
+		throw new ValidationError("AppendInput must contain at least one record");
 	}
 
 	if (records.length > MAX_APPEND_RECORDS) {
-		throw new S2Error({
-			message: `AppendInput cannot contain more than ${MAX_APPEND_RECORDS} records (got ${records.length})`,
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			`AppendInput cannot contain more than ${MAX_APPEND_RECORDS} records (got ${records.length})`,
+		);
 	}
 
 	let totalBytes = 0;
@@ -151,28 +143,24 @@ export function validateAppendInput(input: {
 		totalBytes += record.meteredBytes;
 	}
 	if (totalBytes > MAX_APPEND_BYTES) {
-		throw new S2Error({
-			message: `AppendInput exceeds maximum of ${MAX_APPEND_BYTES} bytes (got ${totalBytes} bytes)`,
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			`AppendInput exceeds maximum of ${MAX_APPEND_BYTES} bytes (got ${totalBytes} bytes)`,
+		);
 	}
 
 	if (input.fencingToken != null && utf8ByteLength(input.fencingToken) > 36) {
-		throw new S2Error({
-			message: "fencing token must not exceed 36 bytes in length",
-			origin: "sdk",
-			status: 422,
-		});
+		throw new ValidationError(
+			"fencing token must not exceed 36 bytes in length",
+		);
 	}
 
 	if (
 		input.matchSeqNum !== undefined &&
 		(!Number.isSafeInteger(input.matchSeqNum) || input.matchSeqNum < 0)
 	) {
-		throw new S2Error({
-			message: "matchSeqNum must be a non-negative safe integer",
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			"matchSeqNum must be a non-negative safe integer",
+		);
 	}
 
 	return totalBytes;
@@ -246,11 +234,9 @@ export namespace AppendRecord {
 	): StringAppendRecord {
 		const tokenBytes = utf8ByteLength(fencingToken);
 		if (tokenBytes > 36) {
-			throw new S2Error({
-				message: "fencing token must not exceed 36 bytes in length",
-				origin: "sdk",
-				status: 422,
-			});
+			throw new ValidationError(
+				"fencing token must not exceed 36 bytes in length",
+			);
 		}
 		return string({
 			body: fencingToken,
@@ -268,10 +254,7 @@ export namespace AppendRecord {
 		timestamp?: number | Date,
 	): BytesAppendRecord {
 		if (!Number.isSafeInteger(seqNum) || seqNum < 0) {
-			throw new S2Error({
-				message: "seqNum must be a non-negative safe integer",
-				origin: "sdk",
-			});
+			throw new ValidationError("seqNum must be a non-negative safe integer");
 		}
 		const buffer = new Uint8Array(8);
 		const view = new DataView(buffer.buffer);
@@ -357,7 +340,7 @@ export namespace AppendInput {
 	 * Create an AppendInput with validation.
 	 * A batch may contain both string and bytes records.
 	 *
-	 * @throws {S2Error} If validation fails (empty, too many records, too large, or a record has an invalid `meteredBytes` or `timestamp`)
+	 * @throws {ValidationError} If validation fails (empty, too many records, too large, or a record has an invalid `meteredBytes` or `timestamp`)
 	 */
 	export function create(
 		records: ReadonlyArray<AppendRecord>,

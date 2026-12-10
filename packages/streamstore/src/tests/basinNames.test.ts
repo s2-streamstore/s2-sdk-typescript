@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { S2Basin } from "../basin.js";
-import { S2Error } from "../error.js";
+import { S2Error, ValidationError } from "../error.js";
 import { S2 } from "../index.js";
 import * as Redacted from "../lib/redacted.js";
 import { cleanupAfterEach, serveHttp1 } from "./helpers.js";
@@ -94,10 +94,9 @@ describe("basin name validation (C9)", () => {
 				expect(error, `${label}(${JSON.stringify(bad)})`).toBeInstanceOf(
 					S2Error,
 				);
-				expect(
-					(error as S2Error).origin,
-					`${label}(${JSON.stringify(bad)})`,
-				).toBe("sdk");
+				expect(error, `${label}(${JSON.stringify(bad)})`).toBeInstanceOf(
+					ValidationError,
+				);
 			}
 		}
 

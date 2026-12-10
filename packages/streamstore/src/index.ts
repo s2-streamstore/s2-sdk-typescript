@@ -184,11 +184,20 @@ export type { S2EndpointsInit } from "./endpoints.js";
 // =============================================================================
 
 export {
-	AppendIndefiniteFailureError,
+	AbortedError,
+	ClientClosedError,
+	ConnectError,
+	ConnectionLostError,
 	FencingTokenMismatchError,
-	RangeNotSatisfiableError,
+	IndefiniteAppendError,
+	ProtocolError,
+	ReadUnwrittenError,
 	S2Error,
 	SeqNumMismatchError,
+	ServerError,
+	SessionClosedError,
+	TimeoutError,
+	ValidationError,
 } from "./error.js";
 
 // =============================================================================

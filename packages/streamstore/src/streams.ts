@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { S2Error, withS2Data } from "./error.js";
+import { ValidationError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createStream,
@@ -44,15 +44,14 @@ function transformStreamInfo(stream: any): Types.StreamInfo {
 /**
  * Validate a stream name (1-512 bytes, no NUL bytes).
  *
- * @throws {S2Error} If the stream name is invalid.
+ * @throws {ValidationError} If the stream name is invalid.
  */
 export function validateStreamName(name: string): void {
 	const bytes = utf8ByteLength(name);
 	if (bytes < 1 || bytes > 512 || name.includes("\0")) {
-		throw new S2Error({
-			message: `Invalid stream name: ${JSON.stringify(name)}. Stream names must be 1-512 bytes and must not contain NUL bytes.`,
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			`Invalid stream name: ${JSON.stringify(name)}. Stream names must be 1-512 bytes and must not contain NUL bytes.`,
+		);
 	}
 }
 

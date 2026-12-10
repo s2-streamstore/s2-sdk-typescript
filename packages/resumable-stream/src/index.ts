@@ -6,9 +6,9 @@ import type {
 import {
 	AppendRecord,
 	FencingTokenMismatchError,
-	RangeNotSatisfiableError,
 	S2,
 	S2Environment,
+	ServerError,
 } from "@s2-dev/streamstore";
 import {
 	appendFenceCommand,
@@ -148,8 +148,8 @@ export async function createResumableStream(
 			return null;
 		}
 	} catch (error: unknown) {
-		if (error instanceof RangeNotSatisfiableError) {
-			debugLog("Got RangeNotSatisfiableError:", error);
+		if (error instanceof ServerError && error.status === 416) {
+			debugLog("Read started past the tail:", error);
 		} else {
 			debugLog("Error checking stream status:", error);
 			return null;

@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { S2Error, withS2Data } from "./error.js";
+import { ValidationError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	issueAccessToken,
@@ -41,15 +41,14 @@ function transformTokenInfo(token: any): Types.AccessTokenInfo {
 /**
  * Validate an access token ID (1-96 bytes, no NUL bytes).
  *
- * @throws {S2Error} If the access token ID is invalid.
+ * @throws {ValidationError} If the access token ID is invalid.
  */
 function validateAccessTokenId(id: string): void {
 	const bytes = utf8ByteLength(id);
 	if (bytes < 1 || bytes > 96 || id.includes("\0")) {
-		throw new S2Error({
-			message: `Invalid access token ID: ${JSON.stringify(id)}. Access token IDs must be 1-96 bytes and must not contain NUL bytes.`,
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			`Invalid access token ID: ${JSON.stringify(id)}. Access token IDs must be 1-96 bytes and must not contain NUL bytes.`,
+		);
 	}
 }
 

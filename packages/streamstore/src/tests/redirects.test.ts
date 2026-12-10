@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { S2Error } from "../error.js";
+import { ServerError } from "../error.js";
 import { S2 } from "../index.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
@@ -64,8 +64,8 @@ it.each(["fetch", "s2s"] as const)(
 		];
 		for (const call of calls) {
 			const error = await withinDeadline(call()).catch((e: unknown) => e);
-			expect(error).toBeInstanceOf(S2Error);
-			expect((error as S2Error).status).toBe(307);
+			expect(error).toBeInstanceOf(ServerError);
+			expect((error as ServerError).status).toBe(307);
 		}
 		expect(requests).toBe(calls.length);
 		expect(redirected).toBe(0);

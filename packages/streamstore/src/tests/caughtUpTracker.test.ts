@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { S2Error } from "../error.js";
+import { S2Error, ServerError } from "../error.js";
 import { CaughtUpTracker } from "../lib/stream/caught-up-tracker.js";
 import type { StreamPosition } from "../types.js";
 
@@ -158,9 +158,11 @@ describe("CaughtUpTracker", () => {
 		tracker.end();
 		stale?.markDelivered();
 
-		await expect(caughtUp).rejects.toMatchObject({ code: "SESSION_CLOSED" });
+		await expect(caughtUp).rejects.toMatchObject({
+			name: "SessionClosedError",
+		});
 		await expect(tracker.caughtUp()).rejects.toMatchObject({
-			code: "SESSION_CLOSED",
+			name: "SessionClosedError",
 		});
 		expect(tracker.isCaughtUp()).toBe(false);
 		expect(
@@ -183,7 +185,10 @@ describe("CaughtUpTracker", () => {
 		tracker.observeBatch({ recordCount: 0, tail: tailAt(6) })?.markDelivered();
 		tracker.observeBatch({ recordCount: 1, lastSeqNum: 6 });
 		const caughtUp = tracker.caughtUp();
-		const error = new S2Error({ message: "read failed", status: 503 });
+		const error = new ServerError({
+			message: "read failed",
+			status: 503,
+		});
 
 		tracker.end(error);
 

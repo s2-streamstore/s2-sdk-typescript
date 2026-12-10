@@ -1,4 +1,4 @@
-import { S2Error, withS2Error } from "../error.js";
+import { ProtocolError, withS2Error } from "../error.js";
 import type { ProvisionResult } from "../types.js";
 
 const PROVISION_RESULT_HEADER = "s2-provision-result";
@@ -45,11 +45,7 @@ export async function withS2DataAndResponse<T>(
 		if (typeof data !== "undefined") {
 			return { data, response };
 		}
-		throw new S2Error({
-			message: "Empty response",
-			status: response?.status ?? 500,
-			origin: "server",
-		});
+		throw new ProtocolError("empty response");
 	}
 	return { data: result as T };
 }

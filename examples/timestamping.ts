@@ -3,7 +3,7 @@ import {
 	AppendRecord,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -36,7 +36,7 @@ await streams
 		},
 	})
 	.catch((error: unknown) => {
-		if (error instanceof S2Error && error.status === 409) {
+		if (error instanceof ServerError && error.status === 409) {
 			console.log(`Stream ${streamName} already exists.`);
 			return;
 		}
@@ -52,7 +52,7 @@ try {
 		"Append without timestamp unexpectedly succeeded - timestamping mode should reject it.",
 	);
 } catch (error: unknown) {
-	if (error instanceof S2Error && error.status === 400) {
+	if (error instanceof ServerError && error.status === 400) {
 		console.log("Stream correctly rejected append without a timestamp.");
 	} else {
 		throw error;

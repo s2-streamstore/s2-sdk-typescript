@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { S2Error } from "../error.js";
+import { ValidationError } from "../error.js";
 import { EncryptionKey, EncryptionKeyLengthError } from "../index.js";
 
 const KEY_B64 = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
@@ -27,19 +27,17 @@ describe("EncryptionKey", () => {
 		);
 	});
 
-	it("reports invalid key length as an sdk error without an HTTP status", () => {
+	it("reports invalid key length as a validation error", () => {
 		try {
 			EncryptionKey.from("   ");
 			throw new Error("expected EncryptionKey.from() to throw");
 		} catch (error) {
 			expect(error).toBeInstanceOf(EncryptionKeyLengthError);
-			expect(error).toBeInstanceOf(S2Error);
+			expect(error).toBeInstanceOf(ValidationError);
 			expect(error).toMatchObject({
 				message:
 					"invalid encryption key: key material length 0 is out of range",
 				length: 0,
-				origin: "sdk",
-				status: 0,
 			});
 		}
 	});

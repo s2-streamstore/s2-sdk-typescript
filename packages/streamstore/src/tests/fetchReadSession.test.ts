@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ConnectionLostError } from "../error.js";
 import { FetchReadSession } from "../lib/stream/transport/fetch/index.js";
 
 function sseBody(events: string[]): ReadableStream<Uint8Array> {
@@ -68,8 +69,7 @@ describe("FetchReadSession", () => {
 		const result = first.value!;
 		expect(result.ok).toBe(false);
 		if (!result.ok) {
-			expect(result.error.status).toBe(502);
-			expect(result.error.code).toBe("NETWORK_ERROR");
+			expect(result.error).toBeInstanceOf(ConnectionLostError);
 		}
 
 		await expect(reader.read()).resolves.toEqual({

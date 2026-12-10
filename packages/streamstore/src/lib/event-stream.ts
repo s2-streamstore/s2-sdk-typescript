@@ -3,7 +3,7 @@
  */
 
 import createDebug from "debug";
-import { S2Error } from "../error.js";
+import { ConnectionLostError } from "../error.js";
 
 const debug = createDebug("s2:event-stream");
 
@@ -57,12 +57,9 @@ export class EventStream<T>
 							const chunk = await upstream.read();
 							if (chunk.done) {
 								if (buffer.length > 0) {
-									throw new S2Error({
-										message: "SSE stream closed with incomplete data remaining",
-										status: 502,
-										code: "STREAM_CLOSED_PREMATURELY",
-										origin: "sdk",
-									});
+									throw new ConnectionLostError(
+										"SSE stream closed with incomplete data remaining",
+									);
 								}
 								return downstream.close();
 							}

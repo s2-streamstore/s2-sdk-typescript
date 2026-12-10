@@ -443,7 +443,7 @@ describe("Http2ConnectionPool", () => {
 				proxy.blackhole();
 
 				await expect(failed).resolves.toMatchObject({
-					code: "KEEP_ALIVE_TIMEOUT",
+					name: "ConnectionLostError",
 				});
 				await waitFor(() => pool.connectionCount(proxy.origin) === 0);
 				await pool.detach(proxy.origin);
@@ -460,15 +460,7 @@ describe("S2STransport http2 settings", () => {
 		"plumbs configured windows through to the pooled connection",
 		async () => {
 			const server = await startServer((stream) => {
-				stream.end(
-					Buffer.from(
-						frameMessage({
-							terminal: true,
-							statusCode: 200,
-							body: new Uint8Array(0),
-						}),
-					),
-				);
+				stream.end();
 			});
 
 			try {
@@ -546,17 +538,9 @@ describe("S2STransport connection sharing", () => {
 	it(
 		"shares one connection across transports and closes it on last close",
 		async () => {
-			// The server replies with a terminal s2s frame (status 200), which ends a read session cleanly.
+			// The server ends the response with no messages, which ends a read session cleanly.
 			const server = await startServer((stream) => {
-				stream.end(
-					Buffer.from(
-						frameMessage({
-							terminal: true,
-							statusCode: 200,
-							body: new Uint8Array(0),
-						}),
-					),
-				);
+				stream.end();
 			});
 
 			try {

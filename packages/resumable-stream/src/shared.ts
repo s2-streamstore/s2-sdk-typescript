@@ -1,9 +1,4 @@
-import {
-	AppendInput,
-	RangeNotSatisfiableError,
-	S2Error,
-	type S2Stream,
-} from "@s2-dev/streamstore";
+import { AppendInput, type S2Stream, ServerError } from "@s2-dev/streamstore";
 import {
 	appendFenceCommand,
 	appendTrimCommand,
@@ -173,9 +168,14 @@ function createEmptySharedStreamState(): SharedStreamState {
 	};
 }
 
+/** A read that started past the stream's tail. */
+function isUnwrittenReadError(error: unknown): boolean {
+	return error instanceof ServerError && error.status === 416;
+}
+
 export function isMissingStreamError(error: unknown): boolean {
 	return (
-		error instanceof S2Error &&
+		error instanceof ServerError &&
 		error.status === 404 &&
 		(error.code === "stream_not_found" || error.code === undefined)
 	);
@@ -302,7 +302,7 @@ export async function claimSessionGeneration({
 		)
 		.catch((error: unknown) => {
 			if (isMissingStreamError(error)) return null;
-			if (error instanceof RangeNotSatisfiableError) return null;
+			if (isUnwrittenReadError(error)) return null;
 			throw error;
 		});
 	const lastRecord = batch?.records.at(-1);

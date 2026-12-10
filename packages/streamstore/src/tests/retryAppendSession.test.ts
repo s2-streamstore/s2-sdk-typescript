@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AppendIndefiniteFailureError, S2Error } from "../error.js";
+import {
+	IndefiniteAppendError,
+	ProtocolError,
+	S2Error,
+	ServerError,
+	SessionClosedError,
+} from "../error.js";
 import { AppendInput, AppendRecord } from "../index.js";
 import type { AppendResult, CloseResult } from "../lib/result.js";
 import { err, errClose, ok, okClose } from "../lib/result.js";
@@ -41,7 +47,7 @@ class FakeAppendSession {
 		this.writable = new WritableStream<AppendInput>({
 			write: async (input) => {
 				if (this.closed) {
-					throw new S2Error({ message: "AppendSession is closed" });
+					throw new SessionClosedError("AppendSession is closed");
 				}
 				if (this.behavior.rejectWritesWith) {
 					throw this.behavior.rejectWritesWith;
@@ -85,7 +91,7 @@ class FakeAppendSession {
 					this.acksController.error(
 						reason instanceof S2Error
 							? reason
-							: new S2Error({ message: String(reason) }),
+							: new ProtocolError(String(reason)),
 					);
 				} catch {}
 			},
@@ -135,7 +141,12 @@ class FakeTransportAppendSession implements TransportAppendSession {
 
 	async submit(input: AppendInput, onSend?: () => void): Promise<AppendResult> {
 		if (this.closed) {
-			return err(new S2Error({ message: "session is closed", status: 400 }));
+			return err(
+				new ServerError({
+					message: "session is closed",
+					status: 400,
+				}),
+			);
 		}
 
 		if (!this.behavior.unsent) {
@@ -190,18 +201,13 @@ class FakeTransportAppendSession implements TransportAppendSession {
 }
 
 /** A non-retryable error that the SDK regards as definite. */
-class DefiniteTerminalError extends S2Error {
+class DefiniteTerminalError extends ServerError {
 	constructor() {
 		super({
 			message: "permission denied",
 			status: 403,
 			code: "permission_denied",
-			origin: "server",
 		});
-	}
-
-	override hasNoSideEffects(): boolean {
-		return true;
 	}
 }
 
@@ -241,7 +247,7 @@ describe("AppendSessionImpl (unit)", () => {
 		// Time out after ~0.5s
 		await vi.advanceTimersByTimeAsync(20);
 		await Promise.resolve();
-		await expect(ackP).rejects.toMatchObject({ status: 408 });
+		await expect(ackP).rejects.toMatchObject({ name: "TimeoutError" });
 	});
 
 	it("recovers from send-phase transient error and resolves after recovery", async () => {
@@ -252,7 +258,10 @@ describe("AppendSessionImpl (unit)", () => {
 				call++;
 				if (call === 1) {
 					return new FakeTransportAppendSession({
-						submitError: new S2Error({ message: "boom", status: 500 }),
+						submitError: new ServerError({
+							message: "boom",
+							status: 500,
+						}),
 					});
 				}
 				return new FakeTransportAppendSession();
@@ -279,7 +288,10 @@ describe("AppendSessionImpl (unit)", () => {
 	});
 
 	it("fails immediately when retries are disabled and send-phase errors persist", async () => {
-		const error = new S2Error({ message: "boom", status: 500 });
+		const error = new ServerError({
+			message: "boom",
+			status: 500,
+		});
 		const session = await AppendSessionImpl.create(
 			async () => new FakeTransportAppendSession({ submitError: error }),
 			undefined,
@@ -295,7 +307,7 @@ describe("AppendSessionImpl (unit)", () => {
 			AppendInput.create([AppendRecord.string({ body: "x" })]),
 		);
 		await expect(ticket.ack()).rejects.toMatchObject({
-			message: "Max attempts (1) exhausted: boom",
+			message: "boom",
 			status: 500,
 		});
 	});
@@ -349,7 +361,7 @@ describe("AppendSessionImpl (unit)", () => {
 			AppendInput.create([AppendRecord.string({ body: "x" })]),
 		);
 		await expect(withinDeadline(ticket.ack())).rejects.toMatchObject({
-			code: "SESSION_CLOSED",
+			name: "SessionClosedError",
 		});
 		expect(session.failureCause()?.message).toContain("Message too large");
 		await expect(withinDeadline(session.close())).rejects.toThrow(
@@ -358,11 +370,7 @@ describe("AppendSessionImpl (unit)", () => {
 	});
 
 	it("does not retry under noSideEffects policy when error may have side effects", async () => {
-		const error = new S2Error({
-			message: "boom",
-			status: 500,
-			origin: "server",
-		});
+		const error = new ServerError({ message: "boom", status: 500 });
 		const session = await AppendSessionImpl.create(
 			async () => new FakeTransportAppendSession({ submitError: error }),
 			undefined,
@@ -388,11 +396,10 @@ describe("AppendSessionImpl (unit)", () => {
 				call++;
 				if (call === 1) {
 					return new FakeTransportAppendSession({
-						submitError: new S2Error({
+						submitError: new ServerError({
 							message: "unavailable",
 							status: 503,
 							code: "unavailable",
-							origin: "server",
 						}),
 					});
 				}
@@ -419,11 +426,11 @@ describe("AppendSessionImpl (unit)", () => {
 		await Promise.resolve();
 
 		const error: unknown = await ackP.catch((e) => e);
-		expect(error).toBeInstanceOf(AppendIndefiniteFailureError);
-		const indefinite = error as AppendIndefiniteFailureError;
+		expect(error).toBeInstanceOf(IndefiniteAppendError);
+		const indefinite = error as IndefiniteAppendError;
 		expect(indefinite.hasNoSideEffects()).toBe(false);
-		expect(indefinite.finalAttemptError.status).toBe(403);
-		expect(session.failureCause()).toBeInstanceOf(AppendIndefiniteFailureError);
+		expect(indefinite.finalAttemptError).toMatchObject({ status: 403 });
+		expect(session.failureCause()).toBeInstanceOf(IndefiniteAppendError);
 	});
 
 	it("retries under noSideEffects policy when error guarantees no mutation (rate_limited)", async () => {
@@ -433,11 +440,10 @@ describe("AppendSessionImpl (unit)", () => {
 				call++;
 				if (call === 1) {
 					return new FakeTransportAppendSession({
-						submitError: new S2Error({
+						submitError: new ServerError({
 							message: "rate limited",
 							status: 429,
 							code: "rate_limited",
-							origin: "server",
 						}),
 					});
 				}
@@ -471,21 +477,19 @@ describe("AppendSessionImpl (unit)", () => {
 				if (call === 1) {
 					// Sent, but rejected with no side effects.
 					return new FakeTransportAppendSession({
-						submitError: new S2Error({
+						submitError: new ServerError({
 							message: "rate limited",
 							status: 429,
 							code: "rate_limited",
-							origin: "server",
 						}),
 					});
 				}
 				if (call === 2) {
 					// Fails unsent: the first attempt's send must not count.
 					return new FakeTransportAppendSession({
-						submitError: new S2Error({
+						submitError: new ServerError({
 							message: "stream closed",
 							status: 502,
-							origin: "server",
 						}),
 						unsent: true,
 					});
@@ -513,11 +517,7 @@ describe("AppendSessionImpl (unit)", () => {
 	});
 
 	it("does not retry under noSideEffects when the transport sent the batch", async () => {
-		const error = new S2Error({
-			message: "stream closed",
-			status: 502,
-			origin: "server",
-		});
+		const error = new ServerError({ message: "stream closed", status: 502 });
 		const session = await AppendSessionImpl.create(
 			async () =>
 				new FakeTransportAppendSession({
@@ -546,11 +546,10 @@ describe("AppendSessionImpl (unit)", () => {
 				const s =
 					sessions.length < 2
 						? new FakeTransportAppendSession({
-								submitError: new S2Error({
+								submitError: new ServerError({
 									message: "server draining",
 									status: 503,
 									code: "server_draining",
-									origin: "server",
 								}),
 								// Data reached the wire; only the drain contract makes this safe.
 							})
@@ -617,8 +616,7 @@ describe("AppendSessionImpl (unit)", () => {
 			message: expect.stringContaining(
 				"Sequence number not strictly increasing",
 			),
-			status: 0,
-			code: "INTERNAL_ERROR",
+			name: "ProtocolError",
 		});
 
 		// Session should expose the failure cause
@@ -626,14 +624,15 @@ describe("AppendSessionImpl (unit)", () => {
 			message: expect.stringContaining(
 				"Sequence number not strictly increasing",
 			),
-			status: 0,
+			name: "ProtocolError",
 		});
 
 		// Subsequent submits should also fail
 		await expect(
 			session.submit(AppendInput.create([AppendRecord.string({ body: "c" })])),
 		).rejects.toMatchObject({
-			status: 0,
+			name: "SessionClosedError",
+			failure: expect.objectContaining({ name: "ProtocolError" }),
 		});
 	});
 
@@ -673,7 +672,7 @@ describe("AppendSessionImpl (unit)", () => {
 		expect(error.message).toContain("Sequence number not strictly increasing");
 		expect(error.message).toContain("previous=10");
 		expect(error.message).toContain("current=10");
-		expect(error.status).toBe(0);
+		expect(error).toBeInstanceOf(ProtocolError);
 	});
 
 	it("writable.abort() aborts immediately while write() is blocked on capacity", async () => {
@@ -727,14 +726,14 @@ describe("AppendSessionImpl (unit)", () => {
 
 		expect(sent).toEqual(["first"]);
 		await expect(withinDeadline(t1.ack())).rejects.toMatchObject({
-			code: "ABORTED",
+			name: "AbortedError",
 			cause: reason,
 		});
 		expect(await withinDeadline(write2)).toMatchObject({
-			code: "SESSION_CLOSED",
+			name: "SessionClosedError",
 		});
 		await expect(withinDeadline(session.close())).rejects.toMatchObject({
-			code: "ABORTED",
+			name: "AbortedError",
 			cause: reason,
 		});
 	});

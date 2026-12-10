@@ -4,12 +4,15 @@ import {
 	abortedError,
 	abortedFromReason,
 	appendSessionClosedError,
+	ConnectError,
 	invariantViolation,
+	isReconnectAdvised,
 	isServerDraining,
-	RECONNECT_ADVISED_CODE,
 	retryAfterMillis,
 	S2Error,
 	s2Error,
+	TimeoutError,
+	ValidationError,
 	withPriorUncertainty,
 	withS2Error,
 } from "../error.js";
@@ -98,38 +101,9 @@ export const DEFAULT_RETRY_CONFIG: Required<RetryConfig> = {
 	connectionTimeoutMillis: 3000, // 3 seconds
 };
 
-const RETRYABLE_STATUS_CODES = new Set([
-	408, // request_timeout
-	429, // too_many_requests
-	500, // internal_server_error
-	502, // bad_gateway
-	503, // service_unavailable
-	504, // gateway_timeout
-]);
-
-/**
- * Determines if an error should be retried based on its characteristics.
- * 400-level errors (except 408, 429) are non-retryable validation/client errors.
- */
+/** Whether repeating the failed call might succeed. */
 export function isRetryable(error: S2Error): boolean {
-	if (!error.status) return false;
-
-	// Explicit retryable codes (including some 4xx like 408, 429)
-	if (RETRYABLE_STATUS_CODES.has(error.status)) {
-		return true;
-	}
-
-	// Transaction conflicts are transiently retryable
-	if (error.status === 409 && error.code === "transaction_conflict") {
-		return true;
-	}
-
-	// 400-level errors are generally non-retryable (validation, bad request)
-	if (error.status >= 400 && error.status < 500) {
-		return false;
-	}
-
-	return false;
+	return error.isRetryable();
 }
 
 /**
@@ -271,9 +245,9 @@ export async function withRetries<T>(
 				retryAfterMillis(error) ?? 0,
 			);
 			debugWith(
-				"retryable error, backing off for %dms, status=%s",
+				"retryable error, backing off for %dms, error=%s",
 				delay,
-				error.status,
+				error.name,
 			);
 			await sleep(delay, signal);
 			if (signal?.aborted) {
@@ -391,9 +365,9 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 									retryConfig.maxBaseDelayMillis,
 								);
 						debugRead(
-							"connection error in create, will retry after %dms, status=%s",
+							"connection error in create, will retry after %dms, error=%s",
 							delay,
-							error.status,
+							error.name,
 						);
 						await sleep(delay, abort.signal);
 						if (!draining) {
@@ -575,9 +549,9 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 										retryConfig.maxBaseDelayMillis,
 									);
 							debugRead(
-								"connection error, will retry after %dms, status=%s",
+								"connection error, will retry after %dms, error=%s",
 								delay,
-								error.status,
+								error.name,
 							);
 							await sleep(delay, abortSignal);
 							if (!draining) {
@@ -605,10 +579,8 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 					} catch (err) {
 						const error = s2Error(err);
 						debugRead(
-							"transport stream threw, normalized status=%d code=%s origin=%s message=%s",
-							error.status,
-							error.code,
-							error.origin,
+							"transport stream threw, normalized error=%s message=%s",
+							error.name,
 							error.message,
 						);
 						read = {
@@ -643,7 +615,7 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 
 						// Planned drain handoffs do not consume retry attempts.
 						const draining =
-							error.code === RECONNECT_ADVISED_CODE || isServerDraining(error);
+							isReconnectAdvised(error) || isServerDraining(error);
 						const effectiveMax = Math.max(1, retryConfig.maxAttempts);
 						if (
 							isRetryable(error) &&
@@ -712,10 +684,9 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 								);
 							} else {
 								debugRead(
-									"will retry after %dms, status=%s code=%s attempt=%d/%d next_seq_num=%s records_read=%d",
+									"will retry after %dms, error=%s attempt=%d/%d next_seq_num=%s records_read=%d",
 									delay,
-									error.status,
-									error.code,
+									error.name,
 									attempt + 1,
 									effectiveMax - 1,
 									retryFromSeqNum ?? "unknown",
@@ -1004,6 +975,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	private abortPromise?: Promise<void>;
 	private closePromise?: Promise<void>;
 	private fatalError?: S2Error;
+	// Why the latest attempt to open a transport session failed.
+	private sessionCreateError?: S2Error;
 
 	private _lastAckedPosition?: Types.AppendAck;
 	private acksController?: ReadableStreamDefaultController<Types.AppendAck>;
@@ -1021,7 +994,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 
 	/**
 	 * The error the session failed with, as the acks stream and `close()`
-	 * report it, or undefined. It is an {@link AppendIndefiniteFailureError} if
+	 * report it, or undefined. It is an {@link IndefiniteAppendError} if
 	 * an earlier attempt may have applied an inflight append.
 	 */
 	failureCause(): S2Error | undefined {
@@ -1050,10 +1023,9 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			!Number.isFinite(configuredBytes) ||
 			configuredBytes < MIN_MAX_INFLIGHT_BYTES
 		) {
-			throw new S2Error({
-				message: `maxInflightBytes must be a finite number at least 1 MiB (${MIN_MAX_INFLIGHT_BYTES} bytes), got ${configuredBytes}`,
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				`maxInflightBytes must be a finite number at least 1 MiB (${MIN_MAX_INFLIGHT_BYTES} bytes), got ${configuredBytes}`,
+			);
 		}
 		this.maxQueuedBytes = configuredBytes;
 		// Clamp maxInflightBatches to at least 1 if set
@@ -1153,17 +1125,14 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		}
 		// A NaN here would stick in queuedBytes and stall capacity for good.
 		if (!Number.isSafeInteger(input.meteredBytes) || input.meteredBytes < 0) {
-			throw new S2Error({
-				message:
-					"AppendInput meteredBytes must be a non-negative safe integer; create inputs with AppendInput.create()",
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				"AppendInput meteredBytes must be a non-negative safe integer; create inputs with AppendInput.create()",
+			);
 		}
 		if (input.meteredBytes > Types.MAX_APPEND_BYTES) {
-			throw new S2Error({
-				message: `AppendInput exceeds maximum of ${Types.MAX_APPEND_BYTES} bytes (got ${input.meteredBytes} bytes)`,
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				`AppendInput exceeds maximum of ${Types.MAX_APPEND_BYTES} bytes (got ${input.meteredBytes} bytes)`,
+			);
 		}
 		Types.validateAppendInput(input);
 
@@ -1358,12 +1327,9 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 						this.streamName,
 						effectiveMax,
 					);
-					const wrappedError = new S2Error({
-						message: `Max attempts (${effectiveMax}) exhausted: connection failed`,
-						status: 502,
-						code: "connection_failed",
-					});
-					await this.abort(wrappedError);
+					await this.abort(
+						this.sessionCreateError ?? new ConnectError("connection failed"),
+					);
 					return;
 				}
 
@@ -1411,14 +1377,11 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					head.attemptStartedMonotonicMs != null
 						? Math.round(performance.now() - head.attemptStartedMonotonicMs)
 						: undefined;
-				const error = new S2Error({
-					message: `Request timeout after ${attemptElapsed ?? "unknown"}ms (${
+				const error = new TimeoutError(
+					`no ack after ${attemptElapsed ?? "unknown"}ms (${
 						head.expectedCount
 					} records, ${head.input.meteredBytes} bytes)`,
-					status: 408,
-					code: "REQUEST_TIMEOUT",
-					origin: "sdk",
-				});
+				);
 				debugSession(
 					"[%s] ack timeout for head entry: %s",
 					this.streamName,
@@ -1502,9 +1465,9 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				// Error result
 				const error = appendResult.error;
 				debugSession(
-					"[%s] [PUMP] error: status=%s, message=%s",
+					"[%s] [PUMP] error: %s, message=%s",
 					this.streamName,
-					error.status,
+					error.name,
 					error.message,
 				);
 
@@ -1522,8 +1485,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				// registered. If the server's drain window lapses instead, the
 				// connection drops without `server_draining` and the ordinary
 				// ambiguous-disconnect handling below applies.
-				const draining =
-					error.code === RECONNECT_ADVISED_CODE || isServerDraining(error);
+				const draining = isReconnectAdvised(error) || isServerDraining(error);
 
 				// Check policy compliance: under noSideEffects, only retry when
 				// we can determine no mutation occurred. This is true if either:
@@ -1580,15 +1542,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 						this.streamName,
 						effectiveMax,
 					);
-					const wrappedError = new S2Error({
-						message: `Max attempts (${effectiveMax}) exhausted: ${error.message}`,
-						status: error.status,
-						code: error.code,
-						// Keep the origin so hasNoSideEffects() matches the final error.
-						origin: error.origin,
-						data: error.data,
-					});
-					await this.abort(wrappedError);
+					await this.abort(error);
 					return;
 				}
 
@@ -1768,9 +1722,11 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				return;
 			}
 			this.session = session;
+			this.sessionCreateError = undefined;
 			debugSession("[%s] transport session created", this.streamName);
 		} catch (e) {
 			const error = s2Error(e);
+			this.sessionCreateError = error;
 			debugSession(
 				"[%s] failed to create session: %s",
 				this.streamName,

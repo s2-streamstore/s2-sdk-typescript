@@ -13,7 +13,7 @@ import {
 	Producer,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -36,7 +36,7 @@ const streamName = `docs-streams-${Date.now()}`;
 
 // Ensure stream exists
 await basin.streams.create({ stream: streamName }).catch((e) => {
-	if (!(e instanceof S2Error && e.status === 409)) throw e;
+	if (!(e instanceof ServerError && e.status === 409)) throw e;
 });
 
 

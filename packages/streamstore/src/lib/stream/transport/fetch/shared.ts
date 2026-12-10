@@ -1,11 +1,5 @@
 import type { S2RequestOptions } from "../../../../common.js";
-import {
-	makeAppendPreconditionError,
-	makeServerError,
-	RangeNotSatisfiableError,
-	S2Error,
-	s2Error,
-} from "../../../../error.js";
+import { ProtocolError, S2Error, s2Error } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
 import type * as API from "../../../../generated/index.js";
 import { append, read } from "../../../../generated/index.js";
@@ -27,13 +21,10 @@ const loadProtoCodec = async () => {
 	try {
 		return await import("../proto.js");
 	} catch (cause) {
-		// Not s2Error: a browser may word a failed import like a failed fetch,
-		// which s2Error would treat as a retryable network error.
-		const error = new S2Error({
-			message: `Failed to load the protobuf codec: ${cause instanceof Error ? cause.message : String(cause)}`,
-		});
-		error.cause = cause;
-		throw error;
+		throw new ProtocolError(
+			`failed to load the protobuf codec: ${cause instanceof Error ? cause.message : String(cause)}`,
+			{ cause },
+		);
 	}
 };
 
@@ -44,15 +35,10 @@ function decodeProto<T>(label: string, decode: () => T): T {
 		if (cause instanceof S2Error) {
 			throw cause;
 		}
-		// A complete HTTP 200 body that cannot be decoded is a non-retryable
-		// protocol error; don't pass through s2Error() message matching.
-		const error = new S2Error({
-			message: `Failed to decode ${label} protobuf response: ${cause instanceof Error ? cause.message : String(cause)}`,
-			code: "INVALID_RESPONSE",
-			origin: "sdk",
-		});
-		error.cause = cause;
-		throw error;
+		throw new ProtocolError(
+			`failed to decode ${label} protobuf response: ${cause instanceof Error ? cause.message : String(cause)}`,
+			{ cause },
+		);
 	}
 }
 
@@ -71,25 +57,6 @@ function mergeHeaders(
 	);
 
 	return Object.keys(merged).length > 0 ? merged : undefined;
-}
-
-/** The error for a failed read response. A 416 carries the stream's tail. */
-export function readResponseError(
-	response: Parameters<typeof makeServerError>[0] & { status: number },
-	payload: unknown,
-): S2Error {
-	if (response.status === 416) {
-		const err =
-			typeof payload === "object" && payload !== null
-				? (payload as { code?: string; tail?: API.StreamPosition })
-				: undefined;
-		return new RangeNotSatisfiableError({
-			status: response.status,
-			code: err?.code,
-			tail: err?.tail ? fromAPIStreamPosition(err.tail) : undefined,
-		});
-	}
-	return makeServerError(response, payload);
 }
 
 export async function streamRead<Format extends "string" | "bytes" = "string">(
@@ -120,9 +87,6 @@ export async function streamRead<Format extends "string" | "bytes" = "string">(
 		});
 	} catch (error) {
 		throw s2Error(error);
-	}
-	if (response.error || !response.response.ok) {
-		throw readResponseError(response.response, response.error);
 	}
 
 	if (wantsBytes) {
@@ -195,13 +159,6 @@ export async function streamAppend(
 		} catch (error) {
 			throw s2Error(error);
 		}
-		if (response.error || !response.response.ok) {
-			const status = response.response.status;
-			if (status === 412) {
-				throw makeAppendPreconditionError(status, response.error);
-			}
-			throw makeServerError(response.response, response.error);
-		}
 
 		return decodeProto("AppendAck", () => {
 			const ack = decodeProtoAppendAck(response.data as ArrayBuffer);
@@ -229,13 +186,6 @@ export async function streamAppend(
 		});
 	} catch (error) {
 		throw s2Error(error);
-	}
-	if (response.error || !response.response.ok) {
-		const status = response.response.status;
-		if (status === 412) {
-			throw makeAppendPreconditionError(status, response.error);
-		}
-		throw makeServerError(response.response, response.error);
 	}
 	return fromAPIAppendAck(response.data);
 }

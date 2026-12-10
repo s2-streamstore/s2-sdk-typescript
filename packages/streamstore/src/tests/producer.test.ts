@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { BatchTransform } from "../batch-transform.js";
-import { S2Error } from "../error.js";
+import { S2Error, ServerError, SessionClosedError } from "../error.js";
 import { AppendRecord } from "../index.js";
 import type { AppendResult, CloseResult } from "../lib/result.js";
 import { ok, okClose } from "../lib/result.js";
@@ -402,10 +402,9 @@ describe("Producer", () => {
 	it.each(["submit", "ack"] as const)(
 		"flush propagates %s failures from prior submissions",
 		async (failurePhase) => {
-			const error = new S2Error({
+			const error = new ServerError({
 				message: `${failurePhase} failed`,
 				status: 412,
-				origin: "server",
 			});
 			const session = new ControlledAppendSession(
 				failurePhase === "submit" ? { submitNumber: 2, error } : undefined,
@@ -438,7 +437,7 @@ describe("Producer", () => {
 				// Never sent if the session rejected its batch.
 				failurePhase === "submit"
 					? expect(secondTicket.ack()).rejects.toMatchObject({
-							code: "SESSION_CLOSED",
+							name: "SessionClosedError",
 						})
 					: expect(secondTicket.ack()).rejects.toBe(error),
 				expect(flushPromise).rejects.toBe(error),
@@ -464,7 +463,10 @@ describe("Producer", () => {
 		const closePromise = producer.close();
 		const lateWrite = expect(
 			writer.write(AppendRecord.string({ body: "late" })),
-		).rejects.toMatchObject({ name: "S2Error", message: "Producer is closed" });
+		).rejects.toMatchObject({
+			name: "SessionClosedError",
+			message: "Producer is closed",
+		});
 
 		await closePromise;
 		expect(session.getValues()).toEqual(["a", "b", "c"]);
@@ -516,7 +518,10 @@ describe("Producer", () => {
 			name: "a failed sink write with writes queued",
 			session: new ControlledAppendSession({
 				submitNumber: 1,
-				error: new S2Error({ message: "append failed", status: 500 }),
+				error: new ServerError({
+					message: "append failed",
+					status: 500,
+				}),
 			}),
 			drop: (writer) => {
 				for (const body of ["a", "b", "c", "d", "e"]) {
@@ -630,21 +635,19 @@ describe("Producer", () => {
 			expect(closeCalls).toContainEqual({ cancel: true });
 
 			await expect(withinDeadline(r1.ack())).rejects.toMatchObject({
-				code: "ABORTED",
-				status: 499,
+				name: "AbortedError",
 				cause: reason,
 			});
 			await expect(withinDeadline(r2.ack())).rejects.toMatchObject({
-				code: "SESSION_CLOSED",
-				cause: expect.objectContaining({ code: "ABORTED", cause: reason }),
+				name: "SessionClosedError",
+				cause: expect.objectContaining({ name: "AbortedError", cause: reason }),
 			});
 			expect(await withinDeadline(r3Write)).toMatchObject({
-				code: "ABORTED",
+				name: "AbortedError",
 				cause: reason,
 			});
 			await expect(withinDeadline(producer.close())).rejects.toMatchObject({
-				code: "ABORTED",
-				status: 499,
+				name: "AbortedError",
 				cause: reason,
 			});
 		});
@@ -693,7 +696,7 @@ describe("Producer", () => {
 			await new Promise((r) => setTimeout(r, 20));
 			expect(sent.map((entry) => entry.bodies)).toEqual([["r1"]]);
 			await expect(withinDeadline(producer.close())).rejects.toMatchObject({
-				code: "ABORTED",
+				name: "AbortedError",
 				cause: sourceError,
 			});
 		});
@@ -728,10 +731,9 @@ describe("Producer", () => {
 			);
 			await waitFor(() => (session as any).capacityWaiters.length === 1);
 
-			const flushError = new S2Error({
+			const flushError = new ServerError({
 				message: "batch flush failed",
 				status: 500,
-				origin: "sdk",
 			});
 			vi.spyOn(batchTransform, "flush").mockImplementationOnce(() => {
 				throw flushError;
@@ -742,10 +744,10 @@ describe("Producer", () => {
 			const flushPromise = producer.flush();
 			await Promise.all([
 				expect(withinDeadline(r2.ack())).rejects.toMatchObject({
-					code: "SESSION_CLOSED",
+					name: "SessionClosedError",
 				}),
 				expect(withinDeadline(r3.ack())).rejects.toMatchObject({
-					code: "SESSION_CLOSED",
+					name: "SessionClosedError",
 				}),
 			]);
 
@@ -775,10 +777,9 @@ describe("Producer", () => {
 			const r1 = await producer.submit(AppendRecord.string({ body: "r1" }));
 			await waitFor(() => sent.length === 1);
 
-			const flushError = new S2Error({
+			const flushError = new ServerError({
 				message: "batch flush failed",
 				status: 500,
-				origin: "sdk",
 			});
 			vi.spyOn(batchTransform, "flush").mockImplementationOnce(() => {
 				throw flushError;
@@ -793,7 +794,7 @@ describe("Producer", () => {
 			await withinDeadline(writer.abort(abortReason));
 
 			await expect(withinDeadline(r1.ack())).rejects.toMatchObject({
-				code: "ABORTED",
+				name: "AbortedError",
 				cause: abortReason,
 			});
 			await expect(withinDeadline(flushPromise)).rejects.toBe(flushError);
@@ -808,10 +809,7 @@ describe("Producer", () => {
 				submit: () => parkedSubmit.promise,
 				close: async () => {
 					parkedSubmit.reject(
-						new S2Error({
-							message: "AppendSession is closed",
-							code: "SESSION_CLOSED",
-						}),
+						new SessionClosedError("AppendSession is closed"),
 					);
 				},
 				acks: () => new ReadableStream<AppendAck>() as AcksStream,
@@ -830,10 +828,10 @@ describe("Producer", () => {
 			const writer = producer.writable.getWriter();
 			await withinDeadline(writer.abort("stop"));
 			await expect(withinDeadline(r1.ack())).rejects.toMatchObject({
-				code: "SESSION_CLOSED",
+				name: "SessionClosedError",
 			});
 			await expect(withinDeadline(producer.close())).rejects.toMatchObject({
-				code: "ABORTED",
+				name: "AbortedError",
 				cause: "stop",
 			});
 		});

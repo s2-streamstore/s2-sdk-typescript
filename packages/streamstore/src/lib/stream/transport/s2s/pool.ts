@@ -10,7 +10,12 @@
 import type { OutgoingHttpHeaders } from "node:http";
 import type { ClientHttp2Session, ClientHttp2Stream } from "node:http2";
 import createDebug from "debug";
-import { S2Error } from "../../../../error.js";
+import {
+	ConnectError,
+	ConnectionLostError,
+	invariantViolation,
+	ValidationError,
+} from "../../../../error.js";
 import type { Http2Settings } from "../../types.js";
 
 const debug = createDebug("s2:s2s:pool");
@@ -36,11 +41,9 @@ function validateWindowSize(name: string, value: number): void {
 		value < MIN_WINDOW_SIZE ||
 		value > MAX_WINDOW_SIZE
 	) {
-		throw new S2Error({
-			message: `http2.${name} must be an integer between ${MIN_WINDOW_SIZE} and ${MAX_WINDOW_SIZE}, got ${value}`,
-			status: 400,
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			`http2.${name} must be an integer between ${MIN_WINDOW_SIZE} and ${MAX_WINDOW_SIZE}, got ${value}`,
+		);
 	}
 }
 
@@ -204,11 +207,9 @@ export class Http2ConnectionPool {
 		for (let attempt = 0; attempt < 3; attempt++) {
 			const endpoint = this.endpoints.get(key);
 			if (!endpoint) {
-				throw new S2Error({
-					message: `HTTP/2 connection pool is not attached to ${origin}`,
-					status: 500,
-					origin: "sdk",
-				});
+				throw invariantViolation(
+					`HTTP/2 connection pool is not attached to ${origin}`,
+				);
 			}
 
 			const usable = endpoint.connections.find(
@@ -233,11 +234,10 @@ export class Http2ConnectionPool {
 			// The reservation was already counted into activeStreams on connect.
 			return this.pooledStream(key, connection, headers, { reserved: true });
 		}
-		throw new S2Error({
-			message: `HTTP/2 connections to ${origin} closed repeatedly before use`,
-			status: 500,
-			origin: "sdk",
-		});
+		throw new ConnectionLostError(
+			`HTTP/2 connections to ${origin} closed repeatedly before use`,
+			{ unprocessed: true },
+		);
 	}
 
 	private pooledStream(
@@ -352,7 +352,10 @@ export class Http2ConnectionPool {
 				resolve(connection);
 			});
 			session.once("error", (err) => {
-				reject(err);
+				// Before "connect", so no request was written.
+				reject(
+					new ConnectError(`connection failed: ${err.message}`, { cause: err }),
+				);
 			});
 		});
 
@@ -372,12 +375,7 @@ export class Http2ConnectionPool {
 					session.destroy();
 				}
 				reject(
-					new S2Error({
-						message: `Connection timeout after ${connectionTimeout}ms`,
-						status: 408,
-						code: "CONNECTION_TIMEOUT",
-						origin: "sdk",
-					}),
+					new ConnectError(`connection timeout after ${connectionTimeout}ms`),
 				);
 			}, connectionTimeout);
 		});
@@ -407,12 +405,9 @@ export class Http2ConnectionPool {
 			const timeout = setTimeout(() => {
 				debug("keep-alive ping timed out, destroying connection");
 				session.destroy(
-					new S2Error({
-						message: `HTTP/2 keep-alive ping timed out after ${this.keepAliveTimeoutMillis}ms`,
-						status: 502,
-						code: "KEEP_ALIVE_TIMEOUT",
-						origin: "sdk",
-					}),
+					new ConnectionLostError(
+						`HTTP/2 keep-alive ping timed out after ${this.keepAliveTimeoutMillis}ms`,
+					),
 				);
 			}, this.keepAliveTimeoutMillis);
 			timeout.unref?.();

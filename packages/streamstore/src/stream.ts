@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { S2Error, withS2Data } from "./error.js";
+import { ClientClosedError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { checkTail } from "./generated/index.js";
 import {
@@ -80,7 +80,7 @@ export class S2Stream {
 
 	private ensureOpen(): void {
 		if (this.closed) {
-			throw new S2Error({ message: "S2Stream is closed" });
+			throw new ClientClosedError("S2Stream is closed");
 		}
 	}
 
@@ -246,7 +246,7 @@ export class S2Stream {
 	 * the read auto-creates the stream.
 	 *
 	 * Once `options.signal` aborts, at any point, the session ends with an
-	 * `S2Error` with code `ABORTED` (status 499) on either transport: a pending
+	 * `AbortedError` on either transport: a pending
 	 * `readSession()` rejects with it, and reading the session throws it. An
 	 * abort is never retried.
 	 */
@@ -275,10 +275,10 @@ export class S2Stream {
 	 * `sessionOptions.streamConfig` is sent whenever the session connects and is
 	 * applied only if the append auto-creates the stream.
 	 *
-	 * Aborting `requestOptions.signal` fails the session with code `ABORTED`,
+	 * Aborting `requestOptions.signal` fails the session with an `AbortedError`,
 	 * without retrying: `appendSession()` rejects if it has already aborted, and
 	 * otherwise appends that may have reached the server do. As after any
-	 * failure, other appends reject with code `SESSION_CLOSED`.
+	 * failure, other appends reject with a `SessionClosedError`.
 	 *
 	 * @param sessionOptions Options that control append session behavior
 	 * @param requestOptions Optional request options
@@ -299,7 +299,7 @@ export class S2Stream {
 	/**
 	 * Close the stream handle and every session opened from it.
 	 *
-	 * Read sessions end with an `S2Error` with code `ABORTED`, as when their
+	 * Read sessions end with an `AbortedError`, as when their
 	 * `signal` aborts. Append sessions close as {@link AppendSession.close}
 	 * does, waiting for inflight appends to settle; their errors surface on
 	 * the sessions, not here. The transport is then released, and `close()`

@@ -1,6 +1,6 @@
 import {
 	FencingTokenMismatchError,
-	RangeNotSatisfiableError,
+	ReadUnwrittenError,
 } from "@s2-dev/streamstore";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -104,12 +104,18 @@ describe("Issue #237: no stream is created when validation fails", () => {
 
 	it("does not invoke makeStream when another writer holds the fence", async () => {
 		mock.handle = {
-			read: () => Promise.reject(new RangeNotSatisfiableError()),
+			read: () =>
+				Promise.reject(
+					new ReadUnwrittenError({
+						message: "unwritten",
+						tail: { seqNum: 0, timestamp: new Date(0) },
+					}),
+				),
 			append: () =>
 				Promise.reject(
 					new FencingTokenMismatchError({
 						message: "fencing token mismatch",
-						expectedFencingToken: "other-writer",
+						currentFencingToken: "other-writer",
 					}),
 				),
 			// resumeStream path; reject so it resolves to null.
@@ -126,7 +132,13 @@ describe("Issue #237: no stream is created when validation fails", () => {
 
 	it("does not invoke makeStream when the fence append fails", async () => {
 		mock.handle = {
-			read: () => Promise.reject(new RangeNotSatisfiableError()),
+			read: () =>
+				Promise.reject(
+					new ReadUnwrittenError({
+						message: "unwritten",
+						tail: { seqNum: 0, timestamp: new Date(0) },
+					}),
+				),
 			append: () => Promise.reject(new Error("append failed")),
 		};
 		const makeStream = vi.fn(() => new ReadableStream<string>());
@@ -140,7 +152,13 @@ describe("Issue #237: no stream is created when validation fails", () => {
 
 	it("creates the stream once and passes values through on success", async () => {
 		mock.handle = {
-			read: () => Promise.reject(new RangeNotSatisfiableError()),
+			read: () =>
+				Promise.reject(
+					new ReadUnwrittenError({
+						message: "unwritten",
+						tail: { seqNum: 0, timestamp: new Date(0) },
+					}),
+				),
 			append: () =>
 				Promise.resolve({
 					start: { seqNum: 0, timestamp: new Date(0) },

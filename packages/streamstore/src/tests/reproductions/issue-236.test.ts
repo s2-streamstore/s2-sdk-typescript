@@ -59,14 +59,14 @@ describe("Issue #236: submit() preserves the pump error type", () => {
 	it("rethrows the original FencingTokenMismatchError from later submits", async () => {
 		const fencing = new FencingTokenMismatchError({
 			message: "fencing token mismatch",
-			expectedFencingToken: "other-writer",
+			currentFencingToken: "other-writer",
 		});
 		const producer = makeProducer(fencing);
 
 		// The session rejects the first batch, so its record was never sent.
 		const ticket = await producer.submit(AppendRecord.string({ body: "a" }));
 		await expect(ticket.ack()).rejects.toMatchObject({
-			code: "SESSION_CLOSED",
+			name: "SessionClosedError",
 		});
 
 		// Later submits must surface the same error, not a generic wrapper.
@@ -81,7 +81,7 @@ describe("Issue #236: submit() preserves the pump error type", () => {
 	it("keeps the error recognizable via instanceof across submit and close", async () => {
 		const fencing = new FencingTokenMismatchError({
 			message: "fencing token mismatch",
-			expectedFencingToken: "other-writer",
+			currentFencingToken: "other-writer",
 		});
 		const producer = makeProducer(fencing);
 

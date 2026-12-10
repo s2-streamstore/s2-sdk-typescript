@@ -3,7 +3,7 @@ import { S2Basin } from "./basin.js";
 import { S2Basins, validateBasinName } from "./basins.js";
 import type { RetryConfig, S2ClientOptions, S2Compression } from "./common.js";
 import { S2Endpoints } from "./endpoints.js";
-import { makeServerError, S2Error } from "./error.js";
+import { ValidationError } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { createApiClient } from "./lib/client.js";
 import * as Redacted from "./lib/redacted.js";
@@ -54,7 +54,7 @@ export class S2 {
 	 * Create a new S2 client.
 	 *
 	 * @param options Access token configuration.
-	 * @throws {S2Error} If the access token is empty or not valid in an HTTP header.
+	 * @throws {ValidationError} If the access token is empty or not valid in an HTTP header.
 	 */
 	constructor(options: S2ClientOptions) {
 		const { accessToken } = options;
@@ -62,11 +62,9 @@ export class S2 {
 			typeof accessToken !== "string" ||
 			!ACCESS_TOKEN_REGEX.test(accessToken)
 		) {
-			throw new S2Error({
-				message:
-					"Invalid access token: it must be non-empty and valid in an HTTP header.",
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				"Invalid access token: it must be non-empty and valid in an HTTP header.",
+			);
 		}
 		this.accessToken = Redacted.make(accessToken);
 		// Merge timeout config: top-level options take precedence over retry.* for backwards compatibility
@@ -96,10 +94,6 @@ export class S2 {
 			headers,
 		);
 
-		this.client.interceptors.error.use((err, res) => {
-			return makeServerError(res, err);
-		});
-
 		this.basins = new S2Basins(this.client, this.retryConfig);
 		this.accessTokens = new S2AccessTokens(this.client, this.retryConfig);
 		this.networkPolicies = new S2NetworkPolicies(this.client, this.retryConfig);
@@ -111,7 +105,7 @@ export class S2 {
 	 * Create a basin-scoped client bound to a specific basin name.
 	 *
 	 * @param name Basin name (8-48 characters, lowercase alphanumeric and hyphens, no leading/trailing hyphens).
-	 * @throws {S2Error} If the basin name is invalid.
+	 * @throws {ValidationError} If the basin name is invalid.
 	 */
 	public basin(name: string) {
 		validateBasinName(name);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RECONNECT_ADVISED_CODE, reconnectAdvisedError } from "../error.js";
+import { isReconnectAdvised, reconnectAdvisedError } from "../error.js";
 import { AdvisedReconnects } from "../lib/reconnect.js";
 import { isRetryable } from "../lib/retry.js";
 import { S2SFrameParser } from "../lib/stream/transport/s2s/framing.js";
@@ -56,8 +56,7 @@ describe("reconnect advice frame flag", () => {
 describe("reconnect advice error", () => {
 	it("is retryable and free of side effects", () => {
 		const error = reconnectAdvisedError();
-		expect(error.code).toBe(RECONNECT_ADVISED_CODE);
-		expect(error.status).toBe(503);
+		expect(isReconnectAdvised(error)).toBe(true);
 		expect(isRetryable(error)).toBe(true);
 		expect(error.hasNoSideEffects()).toBe(true);
 	});

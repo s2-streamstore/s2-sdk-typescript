@@ -56,12 +56,12 @@ async function exercise(transport: SessionTransport, server: StallServer) {
 	);
 
 	await expect(withinDeadline(ticket.ack(), DEADLINE_MS)).rejects.toThrow(
-		`Max attempts (${MAX_ATTEMPTS}) exhausted`,
+		"no ack after",
 	);
 	expect(server.appends()).toBe(MAX_ATTEMPTS);
 
 	await expect(withinDeadline(session.close(), DEADLINE_MS)).rejects.toThrow(
-		`Max attempts (${MAX_ATTEMPTS}) exhausted`,
+		"no ack after",
 	);
 }
 

@@ -37,11 +37,9 @@ describe("Issue #150: RetryAppendSession ignores maxAttempts on connection failu
 
 		// Never sent, so closed; failureCause() says why.
 		await expect(ticket.ack()).rejects.toMatchObject({
-			code: "SESSION_CLOSED",
+			name: "SessionClosedError",
 		});
-		expect(session.failureCause()?.message).toContain(
-			"Max attempts (3) exhausted",
-		);
+		expect(session.failureCause()?.message).toContain("connection refused");
 
 		// With maxAttempts=3, we expect 3 total creation attempts (1 initial + 2 retries)
 		expect(createCalls).toBe(3);
@@ -73,11 +71,9 @@ describe("Issue #150: RetryAppendSession ignores maxAttempts on connection failu
 		}
 
 		await expect(ticket.ack()).rejects.toMatchObject({
-			code: "SESSION_CLOSED",
+			name: "SessionClosedError",
 		});
-		expect(session.failureCause()?.message).toContain(
-			"Max attempts (1) exhausted",
-		);
+		expect(session.failureCause()?.message).toContain("connection refused");
 
 		// With maxAttempts=1, only 1 creation attempt (no retries)
 		expect(createCalls).toBe(1);

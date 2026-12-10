@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-	AppendIndefiniteFailureError,
+	ConnectError,
+	IndefiniteAppendError,
+	ProtocolError,
 	S2Error,
+	ServerError,
 	withPriorUncertainty,
 } from "../error.js";
 import { AppendInput, AppendRecord } from "../types.js";
@@ -23,11 +26,10 @@ describe("Unary append retry policy", () => {
 		const appendMock = vi.mocked(streamAppend);
 		appendMock
 			.mockRejectedValueOnce(
-				new S2Error({
+				new ServerError({
 					message: "rate limited",
 					status: 429,
 					code: "rate_limited",
-					origin: "server",
 				}),
 			)
 			.mockResolvedValue({
@@ -55,12 +57,7 @@ describe("Unary append retry policy", () => {
 		const appendMock = vi.mocked(streamAppend);
 		appendMock
 			.mockRejectedValueOnce(
-				new S2Error({
-					message: "Connection failed: ECONNREFUSED",
-					status: 502,
-					code: "ECONNREFUSED",
-					origin: "sdk",
-				}),
+				new ConnectError("Connection failed: ECONNREFUSED"),
 			)
 			.mockResolvedValue({
 				start: { seqNum: 0, timestamp: new Date(0) },
@@ -87,11 +84,10 @@ describe("Unary append retry policy", () => {
 		const appendMock = vi.mocked(streamAppend);
 		appendMock
 			.mockRejectedValueOnce(
-				new S2Error({
+				new ServerError({
 					message: "hot server",
 					status: 502,
 					code: "hot_server",
-					origin: "server",
 				}),
 			)
 			.mockResolvedValue({
@@ -118,7 +114,7 @@ describe("Unary append retry policy", () => {
 	it("does not retry with appendRetryPolicy=noSideEffects when error may have side effects", async () => {
 		const appendMock = vi.mocked(streamAppend);
 		appendMock.mockRejectedValueOnce(
-			new S2Error({ message: "transient", status: 503, origin: "server" }),
+			new ServerError({ message: "transient", status: 503 }),
 		);
 
 		const stream = new S2Stream("test", {} as any, {} as any, {
@@ -138,7 +134,7 @@ describe("Unary append retry policy", () => {
 	it("does not retry with appendRetryPolicy=noSideEffects even when matchSeqNum is present", async () => {
 		const appendMock = vi.mocked(streamAppend);
 		appendMock.mockRejectedValueOnce(
-			new S2Error({ message: "unavailable", status: 503, origin: "server" }),
+			new ServerError({ message: "unavailable", status: 503 }),
 		);
 
 		const stream = new S2Stream("test", {} as any, {} as any, {
@@ -163,7 +159,7 @@ describe("Unary append retry policy", () => {
 		const appendMock = vi.mocked(streamAppend);
 		appendMock
 			.mockRejectedValueOnce(
-				new S2Error({ message: "transient", status: 503, origin: "server" }),
+				new ServerError({ message: "transient", status: 503 }),
 			)
 			.mockResolvedValue({
 				start: { seqNum: 0, timestamp: new Date(0) },
@@ -188,22 +184,17 @@ describe("Unary append retry policy", () => {
 });
 
 function serverError(status: number, code: string): S2Error {
-	return new S2Error({ message: code, status, code, origin: "server" });
+	return new ServerError({ message: code, status, code });
 }
 
 /** A non-retryable error that the SDK regards as definite. */
-class DefiniteTerminalError extends S2Error {
+class DefiniteTerminalError extends ServerError {
 	constructor() {
 		super({
 			message: "permission_denied",
 			status: 403,
 			code: "permission_denied",
-			origin: "server",
 		});
-	}
-
-	override hasNoSideEffects(): boolean {
-		return true;
 	}
 }
 
@@ -221,14 +212,11 @@ describe("withPriorUncertainty", () => {
 	it("wraps a definite error and does not double wrap", () => {
 		const final = serverError(429, "rate_limited");
 		const wrapped = withPriorUncertainty(final, true);
-		expect(wrapped).toBeInstanceOf(AppendIndefiniteFailureError);
+		expect(wrapped).toBeInstanceOf(IndefiniteAppendError);
 		expect(wrapped.hasNoSideEffects()).toBe(false);
-		expect(wrapped.status).toBe(429);
-		expect(wrapped.code).toBe("rate_limited");
+		expect(wrapped).not.toHaveProperty("status");
 		expect(wrapped.cause).toBe(final);
-		expect((wrapped as AppendIndefiniteFailureError).finalAttemptError).toBe(
-			final,
-		);
+		expect((wrapped as IndefiniteAppendError).finalAttemptError).toBe(final);
 		expect(withPriorUncertainty(wrapped, true)).toBe(wrapped);
 	});
 });
@@ -262,10 +250,12 @@ describe("Unary append uncertainty across retries", () => {
 			.append(AppendInput.create([AppendRecord.string({ body: "x" })]))
 			.catch((e) => e);
 
-		expect(error).toBeInstanceOf(AppendIndefiniteFailureError);
+		expect(error).toBeInstanceOf(IndefiniteAppendError);
 		expect(error.hasNoSideEffects()).toBe(false);
-		expect(error.finalAttemptError.code).toBe("rate_limited");
-		expect(error.status).toBe(429);
+		expect(error.finalAttemptError).toMatchObject({
+			status: 429,
+			code: "rate_limited",
+		});
 	});
 
 	it("indefinite then non-retryable definite: wraps and stops retrying", async () => {
@@ -277,7 +267,7 @@ describe("Unary append uncertainty across retries", () => {
 			.append(AppendInput.create([AppendRecord.string({ body: "x" })]))
 			.catch((e) => e);
 
-		expect(error).toBeInstanceOf(AppendIndefiniteFailureError);
+		expect(error).toBeInstanceOf(IndefiniteAppendError);
 		expect(error.finalAttemptError.status).toBe(403);
 		expect(vi.mocked(streamAppend)).toHaveBeenCalledTimes(2);
 	});
@@ -291,7 +281,7 @@ describe("Unary append uncertainty across retries", () => {
 			.append(AppendInput.create([AppendRecord.string({ body: "x" })]))
 			.catch((e) => e);
 
-		expect(error).not.toBeInstanceOf(AppendIndefiniteFailureError);
+		expect(error).not.toBeInstanceOf(IndefiniteAppendError);
 		expect(error.hasNoSideEffects()).toBe(true);
 	});
 
@@ -304,7 +294,7 @@ describe("Unary append uncertainty across retries", () => {
 			.append(AppendInput.create([AppendRecord.string({ body: "x" })]))
 			.catch((e) => e);
 
-		expect(error).not.toBeInstanceOf(AppendIndefiniteFailureError);
+		expect(error).not.toBeInstanceOf(IndefiniteAppendError);
 		expect(error.hasNoSideEffects()).toBe(false);
 	});
 

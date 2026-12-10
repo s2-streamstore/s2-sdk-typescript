@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BatchTransform } from "../../batch-transform.js";
-import { S2Error } from "../../error.js";
+import { S2Error, ServerError } from "../../error.js";
 import { BatchSubmitTicket } from "../../lib/stream/types.js";
 import { Producer } from "../../producer.js";
 import { type AppendAck, type AppendInput, AppendRecord } from "../../types.js";
@@ -23,10 +23,9 @@ function makeMockAppendSession(opts: {
 			const ackPromise =
 				opts.ackBehavior === "reject"
 					? Promise.reject(
-							new S2Error({
+							new ServerError({
 								message: "Ack failure: fencing token mismatch",
 								status: 412,
-								origin: "server",
 							}),
 						)
 					: Promise.resolve({
@@ -75,10 +74,9 @@ describe("Issue #165: Producer.close() should propagate original error, not Type
 	it("close() does not throw TypeError when submit fails", async () => {
 		const mockSession: any = {
 			submit: async () => {
-				throw new S2Error({
+				throw new ServerError({
 					message: "Submit failure: capacity exceeded",
 					status: 500,
-					origin: "sdk",
 				});
 			},
 			close: async () => {},

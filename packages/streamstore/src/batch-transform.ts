@@ -1,4 +1,4 @@
-import { S2Error } from "./error.js";
+import { ValidationError } from "./error.js";
 import {
 	AppendInput,
 	type AppendRecord,
@@ -94,11 +94,9 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 				args.maxBatchRecords < 1 ||
 				args.maxBatchRecords > 1000
 			) {
-				throw new S2Error({
-					message: `maxBatchRecords must be a finite number between 1 and 1000 (inclusive); got ${args.maxBatchRecords}`,
-					status: 400,
-					origin: "sdk",
-				});
+				throw new ValidationError(
+					`maxBatchRecords must be a finite number between 1 and 1000 (inclusive); got ${args.maxBatchRecords}`,
+				);
 			}
 		}
 		if (args?.maxBatchBytes !== undefined) {
@@ -108,11 +106,9 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 				args.maxBatchBytes < 1 ||
 				args.maxBatchBytes > max
 			) {
-				throw new S2Error({
-					message: `maxBatchBytes must be a finite number between 1 and ${max} (1 MiB) bytes (inclusive); got ${args.maxBatchBytes}`,
-					status: 400,
-					origin: "sdk",
-				});
+				throw new ValidationError(
+					`maxBatchBytes must be a finite number between 1 and ${max} (1 MiB) bytes (inclusive); got ${args.maxBatchBytes}`,
+				);
 			}
 		}
 		if (args?.lingerDurationMillis !== undefined) {
@@ -120,11 +116,9 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 				!Number.isFinite(args.lingerDurationMillis) ||
 				args.lingerDurationMillis < 0
 			) {
-				throw new S2Error({
-					message: `lingerDurationMillis must be a finite number >= 0; got ${args.lingerDurationMillis}`,
-					status: 400,
-					origin: "sdk",
-				});
+				throw new ValidationError(
+					`lingerDurationMillis must be a finite number >= 0; got ${args.lingerDurationMillis}`,
+				);
 			}
 		}
 
@@ -141,11 +135,9 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 		validateAppendRecord(record);
 		const recordSize = record.meteredBytes;
 		if (recordSize > this.maxBatchBytes) {
-			throw new S2Error({
-				message: `Record size ${recordSize} bytes exceeds maximum batch size of ${this.maxBatchBytes} bytes`,
-				status: 400,
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				`Record size ${recordSize} bytes exceeds maximum batch size of ${this.maxBatchBytes} bytes`,
+			);
 		}
 
 		// Start linger timer on first record added to an empty batch
@@ -239,7 +231,7 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 						// Stream lifecycle issue (closed/errored controller) — safe to discard.
 						return;
 					}
-					// Validation or application error (e.g. S2Error from AppendInput.create) —
+					// Validation or application error (e.g. ValidationError from AppendInput.create) —
 					// propagate to the readable side so downstream consumers see the failure.
 					try {
 						this.controller?.error(err);

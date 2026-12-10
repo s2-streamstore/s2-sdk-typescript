@@ -1,9 +1,13 @@
 import createDebug from "debug";
 import { type BatchOutput, BatchTransform } from "./batch-transform.js";
 import {
+	AbortedError,
 	abortedFromReason,
 	appendSessionClosedError,
-	S2Error,
+	invariantViolation,
+	type S2Error,
+	SessionClosedError,
+	s2Error,
 } from "./error.js";
 import type { AppendSession, BatchSubmitTicket } from "./lib/stream/types.js";
 import {
@@ -14,29 +18,10 @@ import {
 
 const debugProducer = createDebug("s2:producer");
 
-const toS2Error = (err: unknown): S2Error => {
-	if (err instanceof S2Error) {
-		return err;
-	}
-	let message = "Unknown error";
-	try {
-		message = String(err);
-	} catch {
-		// Keep fallback if err has no string coercion (e.g. null-prototype object).
-	}
-	return new S2Error({
-		message,
-		status: 500,
-		origin: "sdk",
-	});
-};
+const toS2Error = s2Error;
 
 const producerClosedError = (): S2Error =>
-	new S2Error({
-		message: "Producer is closed",
-		status: 400,
-		origin: "sdk",
-	});
+	new SessionClosedError("Producer is closed");
 
 export class IndexedAppendAck {
 	constructor(
@@ -257,11 +242,9 @@ export class Producer implements AsyncDisposable {
 				// these.
 				const recordCount = batch.records.length;
 				if (this.inflightRecords.length < recordCount) {
-					throw new S2Error({
-						message: `Internal error: flushed ${recordCount} records but only ${this.inflightRecords.length} inflight entries`,
-						status: 500,
-						origin: "sdk",
-					});
+					throw invariantViolation(
+						`flushed ${recordCount} records but only ${this.inflightRecords.length} inflight entries`,
+					);
 				}
 				const associatedRecords = this.inflightRecords.splice(0, recordCount);
 
@@ -592,7 +575,7 @@ export class Producer implements AsyncDisposable {
 
 	private fail(cause: unknown, abortError?: S2Error): S2Error {
 		if (!this.terminalError) {
-			// The session's own error, not the SESSION_CLOSED a later batch gets.
+			// The session's own error, not the SessionClosedError a later batch gets.
 			this.terminalError = toS2Error(
 				this.appendSession.failureCause() ?? cause,
 			);
@@ -662,13 +645,7 @@ export class Producer implements AsyncDisposable {
 
 		// Reject any remaining inflight records (shouldn't happen in normal operation)
 		if (this.inflightRecords.length > 0) {
-			this.fail(
-				new S2Error({
-					message: "Producer closed with pending records",
-					status: 499,
-					origin: "sdk",
-				}),
-			);
+			this.fail(new AbortedError("producer closed with pending records"));
 		}
 
 		// Close the readable stream

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { S2Error } from "../../error.js";
+import { S2Error, ServerError } from "../../error.js";
 import { type AppendResult, err, okClose } from "../../lib/result.js";
 import { RetryAppendSession } from "../../lib/retry.js";
 import { AppendInput, AppendRecord } from "../../types.js";
@@ -19,21 +19,19 @@ describe("Issue #135: noSideEffects policy and pipelined non-idempotent requests
 	});
 
 	it("hasNoSideEffects returns true for rate_limited errors", () => {
-		const error = new S2Error({
+		const error = new ServerError({
 			message: "rate limited",
 			status: 429,
 			code: "rate_limited",
-			origin: "server",
 		});
 		expect(error.hasNoSideEffects()).toBe(true);
 	});
 
 	it("hasNoSideEffects returns true for hot_server errors", () => {
-		const error = new S2Error({
+		const error = new ServerError({
 			message: "hot server",
 			status: 502,
 			code: "hot_server",
-			origin: "server",
 		});
 		expect(error.hasNoSideEffects()).toBe(true);
 	});
@@ -75,11 +73,10 @@ describe("Issue #135: noSideEffects policy and pipelined non-idempotent requests
 		// The head was not appended, but the pipelined batch may have been.
 		answers[0]!(
 			err(
-				new S2Error({
+				new ServerError({
 					message: "rate limited",
 					status: 429,
 					code: "rate_limited",
-					origin: "server",
 				}),
 			),
 		);
