@@ -422,9 +422,9 @@ export interface ReadInput {
 	readonly stop?: ReadStop;
 	readonly ignoreCommandRecords?: boolean;
 	/**
-	 * How long a read session keeps retrying. `"budgeted"`, the default, gives
-	 * up after the client's `maxAttempts` without progress; `"unbounded"`
-	 * retries every retryable error. Unary `read()` does not use it yet.
+	 * How long a read keeps retrying. `"budgeted"`, the default, gives up
+	 * after the client's `maxAttempts` without progress; `"unbounded"`
+	 * retries every retryable error.
 	 */
 	readonly retryPolicy?: ReadRetryPolicy;
 	/**

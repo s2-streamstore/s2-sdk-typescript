@@ -33,8 +33,13 @@ See it in action on the [playground](https://s2.dev/playground).
 - Patterns [package](packages/patterns)
 - SDK [documentation](https://s2-streamstore.github.io/s2-sdk-typescript/)
 - S2 REST API [documentation](https://s2.dev/docs/rest/protocol)
+- [Migration guide](./MIGRATION.md) for upgrading from an earlier version
 
 > **Note:** The repository for releases prior to 0.16.x can be found at this [link](https://github.com/s2-streamstore/s2-sdk-typescript-old).
+
+## SDK specification
+
+This SDK targets revision 1 (draft) of the [S2 SDK specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md).
 
 ## Install
 
@@ -296,7 +301,7 @@ for await (const record of readSession) {
 
 To stop a read session early, break out of its loop, or abort the `signal` passed to `readSession()`. An aborted session throws an `AbortedError`.
 
-To stop an append session, abort the `signal` passed to `appendSession()`: appends that may have reached the server reject with an `AbortedError`. Once an append session fails, appends it never sent and later ones reject with a `SessionClosedError`, as do unsent `Producer` records. The error's `failure`, or `failureCause()`, gives the reason.
+To stop an append session, abort the `signal` passed to `appendSession()`: appends that may have reached the server reject with an `AbortedError`. Once an append session fails, appends it never sent and later ones reject with a `SessionClosedError`, as do unsent `Producer` records. The error's `failure` gives the reason.
 
 `stream.close()` ends every session opened from that handle, then releases its connection: read sessions throw an `AbortedError`, and append sessions finish their inflight appends, as `appendSession.close()` does.
 
