@@ -1,7 +1,12 @@
 import { S2AccessTokens } from "./accessTokens.js";
 import { S2Basin } from "./basin.js";
 import { S2Basins, validateBasinName } from "./basins.js";
-import type { RetryConfig, S2ClientOptions, S2Compression } from "./common.js";
+import {
+	type RetryConfig,
+	type S2ClientOptions,
+	type S2Compression,
+	S2Environment,
+} from "./common.js";
 import { S2Endpoints } from "./endpoints.js";
 import { ValidationError } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
@@ -99,6 +104,27 @@ export class S2 {
 		this.networkPolicies = new S2NetworkPolicies(this.client, this.retryConfig);
 		this.locations = new S2Locations(this.client, this.retryConfig);
 		this.metrics = new S2Metrics(this.client, this.retryConfig);
+	}
+
+	/**
+	 * Create a client from `S2_ACCESS_TOKEN`, and from `S2_ACCOUNT_ENDPOINT` and
+	 * `S2_BASIN_ENDPOINT` when both are set. Empty endpoint variables count as unset.
+	 *
+	 * @param options Other client settings.
+	 * @throws {ValidationError} If `S2_ACCESS_TOKEN` is unset or empty, or only one endpoint variable is set.
+	 */
+	public static fromEnv(
+		options?: Omit<S2ClientOptions, "accessToken" | "endpoints">,
+	): S2 {
+		const env = S2Environment.parse();
+		if (!env.accessToken) {
+			throw new ValidationError("S2_ACCESS_TOKEN is not set");
+		}
+		return new S2({
+			...options,
+			accessToken: env.accessToken,
+			endpoints: env.endpoints,
+		});
 	}
 
 	/**
