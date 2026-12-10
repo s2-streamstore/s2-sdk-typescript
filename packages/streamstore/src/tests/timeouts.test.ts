@@ -179,3 +179,29 @@ it("times a read session out only while a read waits 20 s for a message", async 
 	expect(failure).toBeInstanceOf(TimeoutError);
 	expect(streams.length).toBe(2);
 });
+
+// spec: r1 T7b, D5
+it("waits for a read whose wait is longer than one timer can run", async () => {
+	const server = await serveHttp1((_req, res: ServerResponse) => {
+		setTimeout(() => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({ records: [], tail: { seq_num: 3, timestamp: 0 } }),
+			);
+		}, 50);
+	});
+	cleanup(server.close);
+
+	const batch = await withinDeadline(
+		client(server.origin)
+			.basin("my-basin")
+			.stream("s", { forceTransport: "fetch" })
+			.read({
+				start: { from: { seqNum: 3 } },
+				// About 136 years; Node runs a timer this long after 1 ms.
+				stop: { waitSecs: 2 ** 32 - 1 },
+			}),
+	);
+
+	expect(batch.tail?.seqNum).toBe(3);
+});

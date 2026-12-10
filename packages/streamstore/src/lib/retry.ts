@@ -217,10 +217,13 @@ export async function withRetries<T>(
 				const onCanceled = () => attempt.abort(aborted);
 				canceled.signal.addEventListener("abort", onCanceled);
 				let timedOut = false;
-				const timer = setTimeout(() => {
+				// A read's `wait` can make the timeout longer than one timer allows.
+				const timer = new AbortController();
+				void sleep(timeoutMillis, timer.signal).then(() => {
+					if (timer.signal.aborted) return;
 					timedOut = true;
 					attempt.abort();
-				}, timeoutMillis);
+				});
 
 				let error: S2Error;
 				try {
@@ -250,7 +253,7 @@ export async function withRetries<T>(
 						throw thrown;
 					}
 				} finally {
-					clearTimeout(timer);
+					timer.abort();
 					canceled.signal.removeEventListener("abort", onCanceled);
 				}
 
