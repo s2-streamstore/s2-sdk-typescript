@@ -1,13 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
 import { S2Endpoints } from "../endpoints.js";
-import {
-	AppendInput,
-	AppendRecord,
-	BatchTransform,
-	Producer,
-	S2,
-} from "../index.js";
+import { AppendInput, AppendRecord, Batcher, Producer, S2 } from "../index.js";
 import type { SessionTransports } from "../lib/stream/types.js";
 
 const transports: SessionTransports[] = ["fetch", "s2s"];
@@ -94,7 +88,7 @@ describeIf("Correctness Integration Tests", () => {
 				);
 
 				const producer = new Producer(
-					new BatchTransform({
+					new Batcher({
 						lingerDurationMillis: 5,
 						maxBatchRecords: 4,
 					}),

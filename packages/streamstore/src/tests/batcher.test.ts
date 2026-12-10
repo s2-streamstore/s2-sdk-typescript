@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../batch-transform.js";
+import { Batcher } from "../batching.js";
 import { S2Error } from "../error.js";
 import { AppendInput, AppendRecord } from "../index.js";
 
-describe("BatchTransform", () => {
+describe("Batcher", () => {
 	it("close() flushes remaining records", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 1000,
 			maxBatchRecords: 10,
 		});
@@ -27,7 +27,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("propagates fencingToken and auto-increments matchSeqNum across batches", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 0,
 			maxBatchRecords: 2,
 			fencingToken: "ft",
@@ -65,7 +65,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("flushes immediately when max records reached", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 1000, // Long linger
 			maxBatchRecords: 2,
 		});
@@ -95,7 +95,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("flushes when max bytes reached", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 1000,
 			maxBatchBytes: 30, // Small batch size
 		});

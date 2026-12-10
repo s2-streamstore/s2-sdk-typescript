@@ -1,5 +1,5 @@
 import createDebug from "debug";
-import { type BatchOutput, BatchTransform } from "./batch-transform.js";
+import type { Batcher } from "./batching.js";
 import {
 	AbortedError,
 	abortedFromReason,
@@ -12,6 +12,7 @@ import {
 import type { AppendSession, BatchSubmitTicket } from "./lib/stream/types.js";
 import {
 	type AppendAck,
+	type AppendInput,
 	type AppendRecord,
 	validateAppendRecord,
 } from "./types.js";
@@ -75,7 +76,7 @@ type InflightRecord = {
  * @example
  * ```ts
  * const appendSession = await stream.appendSession();
- * const producer = new Producer(new BatchTransform(), appendSession);
+ * const producer = new Producer(new Batcher(), appendSession);
  * const writer = producer.writable.getWriter();
  * await writer.write(AppendRecord.string({ body: "hello" }));
  * await writer.close();
@@ -88,9 +89,9 @@ type InflightRecord = {
  * ```
  */
 export class Producer implements AsyncDisposable {
-	readonly batchTransform: BatchTransform;
+	readonly batchTransform: Batcher;
 	readonly transformWriter: WritableStreamDefaultWriter<AppendRecord>;
-	readonly transformReader: ReadableStreamDefaultReader<BatchOutput>;
+	readonly transformReader: ReadableStreamDefaultReader<AppendInput>;
 
 	readonly pump: Promise<void>;
 
@@ -125,7 +126,7 @@ export class Producer implements AsyncDisposable {
 	private closeFence = Number.POSITIVE_INFINITY;
 
 	constructor(
-		batchTransform: BatchTransform,
+		batchTransform: Batcher,
 		appendSession: AppendSession,
 		debugName?: string,
 	) {

@@ -25,7 +25,7 @@ export { S2Streams } from "./streams.js";
 // =============================================================================
 
 /** High-level helper for transforming streams in batches. */
-export { BatchTransform } from "./batch-transform.js";
+export { BatchAccumulator, Batcher, batchRecords } from "./batching.js";
 /** High-level producer with automatic batching. */
 export { IndexedAppendAck, Producer, RecordSubmitTicket } from "./producer.js";
 
@@ -208,7 +208,7 @@ export {
 // =============================================================================
 
 export type { StreamOptions } from "./basin.js";
-export type { BatchOutput, BatchTransformOptions } from "./batch-transform.js";
+export type { BatcherOptions, BatchingOptions } from "./batching.js";
 export type {
 	CaughtUpBatch,
 	CaughtUpBoundary,

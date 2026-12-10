@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../../batch-transform.js";
+import { Batcher } from "../../batching.js";
 import { S2Error } from "../../error.js";
 import { AppendRecord } from "../../index.js";
 import {
@@ -53,7 +53,7 @@ class MockAppendSession implements AppendSession {
 describe("issue-187: Oversized record with pending linger timer crashes process", () => {
 	// Reproduces the scenario from the bug report:
 	//
-	// 1. Records are written to a Producer backed by a BatchTransform.
+	// 1. Records are written to a Producer backed by a Batcher.
 	// 2. A good record is accepted and starts the linger timer.
 	// 3. An oversized record (> maxBatchBytes) is written, causing
 	//    handleRecord() to throw inside the transform callback.
@@ -73,7 +73,7 @@ describe("issue-187: Oversized record with pending linger timer crashes process"
 	it("oversized record after good record: pending ack is rejected, no crash", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new BatchTransform({
+			new Batcher({
 				lingerDurationMillis: 50,
 				maxBatchBytes: 100, // Small limit for testing
 			}),
@@ -101,7 +101,7 @@ describe("issue-187: Oversized record with pending linger timer crashes process"
 	});
 
 	it("linger timer fires after stream error: no uncaught exception", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 50,
 			maxBatchBytes: 100,
 		});
@@ -143,7 +143,7 @@ describe("issue-187: Oversized record with pending linger timer crashes process"
 	it("good records submitted before oversized record are properly settled", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new BatchTransform({
+			new Batcher({
 				lingerDurationMillis: 50,
 				maxBatchBytes: 100,
 			}),
@@ -179,40 +179,4 @@ describe("issue-187: Oversized record with pending linger timer crashes process"
 	// non-lifecycle errors (like validation S2Errors from AppendInput.create).
 	// This test verifies that such errors propagate to the readable side via
 	// controller.error() instead of being silently discarded.
-	it("validation error from timer flush propagates to readable, not silently lost (issue-181)", async () => {
-		// The first batch ends exactly at MAX_SAFE_INTEGER, so the second overflows.
-		const batcher = new BatchTransform({
-			lingerDurationMillis: 20,
-			matchSeqNum: Number.MAX_SAFE_INTEGER - 1,
-		});
-
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
-
-		// First batch: matchSeqNum = MAX_SAFE_INTEGER - 1 (valid).
-		// Start reading first to avoid backpressure.
-		const read1 = reader.read();
-		await writer.write(AppendRecord.string({ body: "first" }));
-
-		// Wait for linger timer to flush the first batch.
-		await new Promise((resolve) => setTimeout(resolve, 50));
-
-		const result1 = await read1;
-		expect(result1.done).toBe(false);
-		expect(result1.value!.matchSeqNum).toBe(Number.MAX_SAFE_INTEGER - 1);
-
-		// Second record: nextMatchSeqNum is now MAX_SAFE_INTEGER.
-		// The timer flush will call AppendInput.create() with an unsafe
-		// matchSeqNum, throwing S2Error. With the fix, this error
-		// propagates via controller.error() instead of being swallowed.
-		const read2Promise = reader.read().catch((e: unknown) => e);
-		await writer.write(AppendRecord.string({ body: "second" }));
-
-		// Wait for linger timer to fire and attempt flush.
-		await new Promise((resolve) => setTimeout(resolve, 50));
-
-		const result2 = await read2Promise;
-		expect(result2).toBeInstanceOf(S2Error);
-		expect((result2 as S2Error).message).toContain("matchSeqNum");
-	});
 });

@@ -1,6 +1,6 @@
 import {
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	S2,
 	S2Environment,
@@ -45,7 +45,7 @@ const tail = await stream.checkTail();
 
 // snippet-region producer-core start
 const producer = new Producer(
-	new BatchTransform({
+	new Batcher({
 		// Linger and collect new records for up to 25ms per batch.
 		lingerDurationMillis: 25,
 		maxBatchRecords: 200,

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
-import { AppendRecord, BatchTransform, S2 } from "../index.js";
+import { AppendRecord, Batcher, S2 } from "../index.js";
 import type { SessionTransports } from "../lib/stream/types.js";
 import { Producer } from "../producer.js";
 
@@ -79,7 +79,7 @@ describeIf("Producer Integration Tests", () => {
 				maxInflightBatches: 4,
 			});
 			const producer = new Producer(
-				new BatchTransform({
+				new Batcher({
 					lingerDurationMillis: 10,
 					maxBatchRecords: 1000,
 					maxBatchBytes: 1024 * 1024,
@@ -154,7 +154,7 @@ describeIf("Producer Integration Tests", () => {
 				maxInflightBatches: 2,
 			});
 			const producer = new Producer(
-				new BatchTransform({
+				new Batcher({
 					lingerDurationMillis: 0,
 					maxBatchRecords: 1,
 					matchSeqNum: (await stream.checkTail()).tail.seqNum,

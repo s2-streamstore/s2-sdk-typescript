@@ -3,7 +3,7 @@
 
 import {
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	S2,
 	S2Environment,
@@ -64,7 +64,7 @@ await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
 const stream = basin.stream(streamName);
 
 const producer = new Producer(
-	new BatchTransform({
+	new Batcher({
 		lingerDurationMillis: 50,
 		maxBatchRecords: 100,
 	}),

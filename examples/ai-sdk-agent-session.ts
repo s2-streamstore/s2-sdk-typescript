@@ -19,7 +19,7 @@ import * as crypto from "node:crypto";
 import { openai } from "@ai-sdk/openai";
 import {
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	S2,
 	S2Environment,
@@ -275,7 +275,7 @@ await basin.streams.create({ stream: streamName }).catch((err: unknown) => {
 const streamClient = basin.stream(streamName);
 
 const producer = new Producer(
-	new BatchTransform({ lingerDurationMillis: 10 }),
+	new Batcher({ lingerDurationMillis: 10 }),
 	await streamClient.appendSession(),
 );
 

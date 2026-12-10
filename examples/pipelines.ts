@@ -1,6 +1,6 @@
 import {
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	type ReadRecord,
 	S2,
@@ -39,7 +39,7 @@ const startTail = await stream.checkTail();
 
 // Producer lets us treat batches as a writable stream with built-in retry/backpressure.
 const producer = new Producer(
-	new BatchTransform({
+	new Batcher({
 		lingerDurationMillis: 500,
 		maxBatchRecords: 200,
 		matchSeqNum: startTail.tail.seqNum,

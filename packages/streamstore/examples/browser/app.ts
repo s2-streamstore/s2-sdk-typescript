@@ -1,7 +1,7 @@
 import {
 	AppendInput,
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	S2,
 } from "../../src/index.js";
@@ -401,7 +401,7 @@ document.getElementById("btnProducer")!.addEventListener("click", async () => {
 		btn.disabled = true;
 
 		const session = await ctx.stream.appendSession();
-		const batchTransform = new BatchTransform({
+		const batchTransform = new Batcher({
 			lingerDurationMillis: linger,
 			maxBatchRecords: maxRecords,
 		});

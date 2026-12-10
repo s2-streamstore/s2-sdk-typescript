@@ -234,12 +234,12 @@ Streams can support up to 200 appended batches per second (per single stream), b
 
 For throughput, you typically want fewer, but larger batches.
 
-The `Producer` API simplifies this by connecting an `appendSession` with an auto-batcher (via `BatchTransform`), which lingers and accumulates records for a configurable amount of time. This is the recommended path for most high-throughput writers.
+The `Producer` API simplifies this by connecting an `appendSession` with an auto-batcher (via `Batcher`), which lingers and accumulates records for a configurable amount of time. This is the recommended path for most high-throughput writers.
 
 <!-- snippet:start producer-core -->
 ```ts
 const producer = new Producer(
-	new BatchTransform({
+	new Batcher({
 		// Linger and collect new records for up to 25ms per batch.
 		lingerDurationMillis: 25,
 		maxBatchRecords: 200,

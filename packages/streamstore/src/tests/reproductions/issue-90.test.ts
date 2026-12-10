@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../../batch-transform.js";
+import { Batcher } from "../../batching.js";
 import { AppendRecord } from "../../index.js";
 import {
 	type AcksStream,
@@ -52,7 +52,7 @@ describe("Issue #90: Producer.close() idempotency", () => {
 	it("concurrent close() calls should not throw TypeError", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 5 }),
+			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 5 }),
 			session,
 		);
 
@@ -66,7 +66,7 @@ describe("Issue #90: Producer.close() idempotency", () => {
 	it("explicit close() after writable stream close should not throw", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 5 }),
+			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 5 }),
 			session,
 		);
 

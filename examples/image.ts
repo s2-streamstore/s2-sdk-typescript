@@ -2,7 +2,7 @@ import { createWriteStream } from "node:fs";
 
 import {
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	type ReadRecord,
 	S2,
@@ -72,7 +72,7 @@ const stream = basin.stream(streamName);
 const startAt = await stream.checkTail();
 
 const producer = new Producer(
-	new BatchTransform({
+	new Batcher({
 		lingerDurationMillis: 100,
 		matchSeqNum: startAt.tail.seqNum,
 	}),

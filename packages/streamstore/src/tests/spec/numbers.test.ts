@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BatchTransform } from "../../batch-transform.js";
+import { Batcher } from "../../batching.js";
 import { ValidationError } from "../../error.js";
 import { AppendInput, AppendRecord, S2 } from "../../index.js";
 import { caseTitle, loadVectors } from "./vectors.js";
@@ -25,11 +25,10 @@ const FIELDS: Record<string, (n: number) => unknown> = {
 	"record.timestamp": (n) => AppendRecord.string({ body: "x", timestamp: n }),
 	"append.match_seq_num": (n) =>
 		stream().append(AppendInput.create([record], { matchSeqNum: n })),
-	"batching.match_seq_num": (n) => new BatchTransform({ matchSeqNum: n }),
-	"batching.linger": (n) => new BatchTransform({ lingerDurationMillis: n }),
-	"batching.max_batch_records": (n) =>
-		new BatchTransform({ maxBatchRecords: n }),
-	"batching.max_batch_bytes": (n) => new BatchTransform({ maxBatchBytes: n }),
+	"batching.match_seq_num": (n) => new Batcher({ matchSeqNum: n }),
+	"batching.linger": (n) => new Batcher({ lingerDurationMillis: n }),
+	"batching.max_batch_records": (n) => new Batcher({ maxBatchRecords: n }),
+	"batching.max_batch_bytes": (n) => new Batcher({ maxBatchBytes: n }),
 	"trim.seq_num": (n) => AppendRecord.trim(n),
 	"read.start.seq_num": (n) =>
 		stream().read({ start: { from: { seqNum: n } } }),

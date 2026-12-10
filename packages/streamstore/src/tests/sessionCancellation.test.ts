@@ -1,6 +1,6 @@
 import { getEventListeners } from "node:events";
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../batch-transform.js";
+import { Batcher } from "../batching.js";
 import type { RetryConfig } from "../common.js";
 import { IndefiniteAppendError, S2Error } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
@@ -588,7 +588,7 @@ describe.each(TRANSPORTS)(
 				// The second batch waits for capacity, so the session never
 				// accepts it.
 				const producer = new Producer(
-					new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+					new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
 					session,
 				);
 				const sent = await producer.submit(AppendRecord.string({ body: "a" }));

@@ -9,7 +9,7 @@
 import {
 	AppendInput,
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	S2,
 	S2Environment,
@@ -87,7 +87,7 @@ async function appendSessionExample() {
 async function producerExample() {
 	// ANCHOR: producer
 	const producer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 5 }),
+		new Batcher({ lingerDurationMillis: 5 }),
 		await stream.appendSession(),
 	);
 

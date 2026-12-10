@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../../batch-transform.js";
+import { Batcher } from "../../batching.js";
 import { AppendRecord } from "../../index.js";
 import {
 	type AcksStream,
@@ -98,7 +98,7 @@ describe("Issue #138: Producer.runPump exits before awaiting acks", () => {
 	it("close() waits for all pending acks to resolve", async () => {
 		const session = new DelayedAckSession();
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
 			session,
 		);
 
@@ -123,7 +123,7 @@ describe("Issue #138: Producer.runPump exits before awaiting acks", () => {
 	it("readable stream receives all acks before closing", async () => {
 		const session = new DelayedAckSession();
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
 			session,
 		);
 
@@ -154,7 +154,7 @@ describe("Issue #138: Producer.runPump exits before awaiting acks", () => {
 	it("submit error rejects remaining queued inflight records", async () => {
 		const session = new FailOnSecondSubmitSession();
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
 			session,
 		);
 

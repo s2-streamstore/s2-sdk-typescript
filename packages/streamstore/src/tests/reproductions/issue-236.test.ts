@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../../batch-transform.js";
+import { Batcher } from "../../batching.js";
 import { FencingTokenMismatchError } from "../../error.js";
 import { AppendRecord } from "../../index.js";
 import {
@@ -50,7 +50,7 @@ class FencedAppendSession implements AppendSession {
 
 function makeProducer(error: FencingTokenMismatchError): Producer {
 	return new Producer(
-		new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+		new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
 		new FencedAppendSession(error),
 	);
 }

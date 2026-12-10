@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../batch-transform.js";
+import { Batcher } from "../batching.js";
 import { S2Error } from "../error.js";
 import { AppendInput, AppendRecord } from "../index.js";
 
-describe("BatchTransform", () => {
+describe("Batcher", () => {
 	it("batches records based on linger duration", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 50,
 			maxBatchRecords: 100,
 		});
@@ -34,7 +34,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("flushes immediately when max records reached", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 1000, // Long linger, should flush before this
 			maxBatchRecords: 2,
 		});
@@ -64,7 +64,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("flushes when max bytes reached", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 1000,
 			maxBatchBytes: 30, // Small batch size
 		});
@@ -97,7 +97,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("flushes remaining records on close", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 10000, // Very long linger
 			maxBatchRecords: 100,
 		});
@@ -126,7 +126,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("works with bytes format", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 50,
 		});
 
@@ -147,7 +147,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("can be used with pipeTo", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 10,
 		});
 
@@ -185,7 +185,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("handles rapid writes with linger", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 20,
 			maxBatchRecords: 10,
 		});
@@ -211,15 +211,13 @@ describe("BatchTransform", () => {
 
 	it("rejects invalid configuration (records > 1000 or bytes > 1 MiB)", () => {
 		// maxBatchRecords > 1000 should throw
-		expect(() => new BatchTransform({ maxBatchRecords: 5000 })).toThrow();
+		expect(() => new Batcher({ maxBatchRecords: 5000 })).toThrow();
 		// maxBatchBytes > 1 MiB should throw
-		expect(
-			() => new BatchTransform({ maxBatchBytes: 10 * 1024 * 1024 }),
-		).toThrow();
+		expect(() => new Batcher({ maxBatchBytes: 10 * 1024 * 1024 })).toThrow();
 	});
 
 	it("handles empty batches gracefully", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 10,
 		});
 
@@ -237,7 +235,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("cancels linger timer when batch is flushed early", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 1000, // Long linger
 			maxBatchRecords: 2,
 		});
@@ -270,7 +268,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("works in a for-await loop", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 10,
 		});
 
@@ -300,7 +298,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("rejects individual records that exceed max batch bytes", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			maxBatchBytes: 30, // Small limit
 		});
 
@@ -329,7 +327,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("rejects oversized bytes records", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			maxBatchBytes: 20,
 		});
 
@@ -358,7 +356,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("includes fencingToken in batch output", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 10,
 			fencingToken: "my-fence-token",
 		});
@@ -382,7 +380,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("auto-increments matchSeqNum across batches", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 10,
 			maxBatchRecords: 2,
 			matchSeqNum: 0, // Start at 0
@@ -425,7 +423,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("works without fencingToken or matchSeqNum", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 10,
 		});
 

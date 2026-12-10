@@ -18,7 +18,7 @@ import * as readline from "node:readline";
 import { openai } from "@ai-sdk/openai";
 import {
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	S2,
 	S2Environment,
@@ -143,7 +143,7 @@ if (tail.seqNum > 0) {
 // ---------------------------------------------------------------------------
 
 const producer = new Producer(
-	new BatchTransform({ lingerDurationMillis: 10 }),
+	new Batcher({ lingerDurationMillis: 10 }),
 	await stream.appendSession(),
 );
 

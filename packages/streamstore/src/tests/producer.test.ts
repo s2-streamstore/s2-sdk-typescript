@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { BatchTransform } from "../batch-transform.js";
+import { Batcher } from "../batching.js";
 import { S2Error, ServerError, SessionClosedError } from "../error.js";
 import { AppendRecord } from "../index.js";
 import type { AppendResult, CloseResult } from "../lib/result.js";
@@ -264,7 +264,7 @@ describe("Producer", () => {
 	it("preserves record order when batching", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 5 }),
+			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 5 }),
 			session,
 		);
 
@@ -283,7 +283,7 @@ describe("Producer", () => {
 	it("rejects only the submit of an invalid hand-built record", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 10, maxBatchRecords: 3 }),
+			new Batcher({ lingerDurationMillis: 10, maxBatchRecords: 3 }),
 			session,
 		);
 
@@ -300,7 +300,7 @@ describe("Producer", () => {
 	it("waits for appendSession submissions to preserve ordering", async () => {
 		const session = new AsyncMockAppendSession();
 		const producer = new Producer(
-			new BatchTransform({
+			new Batcher({
 				lingerDurationMillis: 0,
 				maxBatchRecords: 2,
 				matchSeqNum: 0,
@@ -325,7 +325,7 @@ describe("Producer", () => {
 	it("flush emits the current partial batch and waits for all prior acks", async () => {
 		const session = new ControlledAppendSession();
 		const producer = new Producer(
-			new BatchTransform({
+			new Batcher({
 				lingerDurationMillis: 60_000,
 				maxBatchRecords: 2,
 			}),
@@ -365,7 +365,7 @@ describe("Producer", () => {
 	it("flush is reusable, does nothing when empty, and excludes later submissions", async () => {
 		const session = new ControlledAppendSession();
 		const producer = new Producer(
-			new BatchTransform({
+			new Batcher({
 				lingerDurationMillis: 60_000,
 				maxBatchRecords: 100,
 			}),
@@ -410,7 +410,7 @@ describe("Producer", () => {
 				failurePhase === "submit" ? { submitNumber: 2, error } : undefined,
 			);
 			const producer = new Producer(
-				new BatchTransform({
+				new Batcher({
 					lingerDurationMillis: 60_000,
 					maxBatchRecords: 1,
 				}),
@@ -452,7 +452,7 @@ describe("Producer", () => {
 	it("close appends records already written to the writable and rejects later writes", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 2 }),
+			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 2 }),
 			session,
 		);
 		const writer = producer.writable.getWriter();
@@ -477,7 +477,7 @@ describe("Producer", () => {
 	it("flush covers records already written to the writable", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 60_000 }),
+			new Batcher({ lingerDurationMillis: 60_000 }),
 			session,
 		);
 		const writer = producer.writable.getWriter();
@@ -531,7 +531,7 @@ describe("Producer", () => {
 		},
 	])("close settles after $name", async ({ session, drop }) => {
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
 			session ?? new MockAppendSession(),
 		);
 		drop(producer.writable.getWriter());
@@ -541,7 +541,7 @@ describe("Producer", () => {
 
 	it("close ends a pipe into the writable", async () => {
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0 }),
+			new Batcher({ lingerDurationMillis: 0 }),
 			new MockAppendSession(),
 		);
 		const piped = new ReadableStream<AppendRecordType>().pipeTo(
@@ -604,7 +604,7 @@ describe("Producer", () => {
 				},
 			);
 			const producer = new Producer(
-				new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+				new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
 				session,
 			);
 			const writer = producer.writable.getWriter();
@@ -665,7 +665,7 @@ describe("Producer", () => {
 				},
 			);
 			const producer = new Producer(
-				new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+				new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
 				session,
 			);
 
@@ -708,7 +708,7 @@ describe("Producer", () => {
 				{ maxInflightBatches: 1 },
 				{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
 			);
-			const batchTransform = new BatchTransform({
+			const batchTransform = new Batcher({
 				lingerDurationMillis: 60_000,
 				maxBatchRecords: 10,
 				maxBatchBytes: 60,
@@ -768,7 +768,7 @@ describe("Producer", () => {
 				{ maxInflightBatches: 1 },
 				{ maxAttempts: 3, requestTimeoutMillis: 10_000 },
 			);
-			const batchTransform = new BatchTransform({
+			const batchTransform = new Batcher({
 				lingerDurationMillis: 60_000,
 				maxBatchRecords: 1,
 			});
@@ -818,7 +818,7 @@ describe("Producer", () => {
 				[Symbol.asyncDispose]: async () => {},
 			};
 			const producer = new Producer(
-				new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+				new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
 				customSession,
 			);
 

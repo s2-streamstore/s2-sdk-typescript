@@ -2,7 +2,7 @@ import {
 	type AppendAck,
 	AppendInput,
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	type ReadRecord,
 	S2,
@@ -137,7 +137,7 @@ export async function persistToS2<T>({
 	const handle = s2.basin(basin).stream(stream);
 	try {
 		const session = await handle.appendSession();
-		const transform = new BatchTransform({
+		const transform = new Batcher({
 			lingerDurationMillis: lingerDuration,
 			maxBatchRecords: batchSize,
 			fencingToken,

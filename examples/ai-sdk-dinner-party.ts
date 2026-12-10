@@ -24,7 +24,7 @@ import * as readline from "node:readline";
 import { openai } from "@ai-sdk/openai";
 import {
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	S2,
 	S2Environment,
@@ -158,7 +158,7 @@ async function createGuestState(guest: Guest): Promise<GuestState> {
 	const stream = basin.stream(streamName);
 
 	const producer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 10 }),
+		new Batcher({ lingerDurationMillis: 10 }),
 		await stream.appendSession(),
 	);
 
@@ -226,7 +226,7 @@ const busStreamName = `${prefix}/bus`;
 const busStream = basin.stream(busStreamName);
 
 const busProducer = new Producer(
-	new BatchTransform({ lingerDurationMillis: 10 }),
+	new Batcher({ lingerDurationMillis: 10 }),
 	await busStream.appendSession(),
 );
 

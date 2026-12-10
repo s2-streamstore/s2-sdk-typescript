@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../../batch-transform.js";
+import { Batcher } from "../../batching.js";
 import { S2Error, ServerError } from "../../error.js";
 import { BatchSubmitTicket } from "../../lib/stream/types.js";
 import { Producer } from "../../producer.js";
@@ -47,7 +47,7 @@ describe("Issue #165: Producer.close() should propagate original error, not Type
 	it("close() throws the original S2Error when ack fails, not a TypeError", async () => {
 		const mockSession = makeMockAppendSession({ ackBehavior: "reject" });
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0 }),
+			new Batcher({ lingerDurationMillis: 0 }),
 			mockSession,
 		);
 
@@ -87,7 +87,7 @@ describe("Issue #165: Producer.close() should propagate original error, not Type
 		};
 
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 0 }),
+			new Batcher({ lingerDurationMillis: 0 }),
 			mockSession,
 		);
 
