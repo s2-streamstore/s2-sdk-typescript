@@ -38,7 +38,7 @@ const responses: Record<string, unknown> = {
 	},
 };
 
-// spec: r1 F1, F2
+// spec: r1 F1, F2, F3
 it("names kinds and enum values added after this SDK version", async () => {
 	const sent: string[] = [];
 	const server = await serveHttp1((req, res) => {

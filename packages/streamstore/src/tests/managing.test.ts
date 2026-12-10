@@ -7,9 +7,14 @@ const cleanup = cleanupAfterEach();
 
 async function serve(respond: (url: URL) => [number, unknown]) {
 	const seen: string[] = [];
-	const server = await serveHttp1((req, res) => {
+	const bodies: unknown[] = [];
+	const server = await serveHttp1(async (req, res) => {
 		const url = new URL(req.url!, "http://localhost");
 		seen.push(`${req.method} ${url.pathname}${url.search}`);
+		const chunks: Buffer[] = [];
+		for await (const chunk of req) chunks.push(chunk);
+		if (chunks.length)
+			bodies.push(JSON.parse(Buffer.concat(chunks).toString()));
 		const [status, body] = respond(url);
 		res.writeHead(status, { "content-type": "application/json" });
 		res.end(JSON.stringify(body));
@@ -20,7 +25,7 @@ async function serve(respond: (url: URL) => [number, unknown]) {
 		endpoints: { account: server.origin, basin: server.origin },
 		retry: { maxAttempts: 1 },
 	});
-	return { seen, s2 };
+	return { seen, bodies, s2 };
 }
 
 // spec: r1 M4
@@ -85,4 +90,33 @@ it("lists all from startAfter, past a page of deleted items", async () => {
 
 	// A single page that is empty yet reports more pages cannot be followed.
 	await expect(s2.basins.list()).rejects.toBeInstanceOf(ProtocolError);
+});
+
+// spec: r1 M3
+it("reconfigure sends a set field, a reset field as null, and nothing else", async () => {
+	const { bodies, s2 } = await serve(() => [200, {}]);
+
+	await s2.basin("my-basin").streams.reconfigure({
+		stream: "my-stream",
+		storageClass: "express",
+		retentionPolicy: null,
+		timestamping: { mode: "arrival", uncapped: null },
+	});
+	await s2.basins.reconfigure({
+		basin: "my-basin",
+		createStreamOnAppend: true,
+		defaultStreamConfig: { deleteOnEmpty: null },
+	});
+
+	expect(bodies).toEqual([
+		{
+			storage_class: "express",
+			retention_policy: null,
+			timestamping: { mode: "arrival", uncapped: null },
+		},
+		{
+			create_stream_on_append: true,
+			default_stream_config: { delete_on_empty: null },
+		},
+	]);
 });

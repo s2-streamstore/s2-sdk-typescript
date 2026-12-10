@@ -53,7 +53,7 @@ function typedPayload(error: ServerError) {
 	return {};
 }
 
-// spec: r1 C8, E2, E2a, E2b, E4a, E4b, E4c, E4e
+// spec: r1 C8, E2, E2a, E2b, E4a, E4b, E4c, E4e, F4
 describe("errors.json vectors", () => {
 	const cases = loadVectors<ErrorCase>("errors.json");
 	it.each(cases.map((c, i) => [caseTitle(c, i), c] as const))("%s", (_, c) => {

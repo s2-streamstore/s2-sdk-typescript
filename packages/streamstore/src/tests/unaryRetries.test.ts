@@ -35,7 +35,7 @@ const unavailable = (res: ServerResponse) => {
 	res.end(JSON.stringify({ code: "unavailable", message: "try again" }));
 };
 
-// spec: r1 T1, T2b, T4
+// spec: r1 T1, T2b, T4, M1
 it("retries a create with one request token and counts attempts", async () => {
 	const { seen, s2 } = await serve((_req, res) => unavailable(res));
 
@@ -51,7 +51,7 @@ it("retries a create with one request token and counts attempts", async () => {
 	expect(new Set(seen.map((r) => r.token)).size).toBe(1);
 });
 
-// spec: r1 T2d
+// spec: r1 T2d, M5
 it("does not repeat issuing a token that may have been issued", async () => {
 	const { seen, s2 } = await serve((_req, res) => {
 		res.writeHead(500, { "content-type": "application/json" });

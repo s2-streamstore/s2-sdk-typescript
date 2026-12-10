@@ -17,6 +17,7 @@ import { S2Basins } from "../basins.js";
 import * as Generated from "../generated/index.js";
 import { S2Streams } from "../streams.js";
 
+// spec: r1 M2
 describe("ensure provisioning", () => {
 	beforeEach(() => {
 		vi.resetAllMocks();
