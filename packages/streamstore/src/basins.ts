@@ -12,6 +12,7 @@ import {
 import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { toAPIStreamConfig } from "./internal/mappers.js";
+import { openUnion } from "./internal/open.js";
 import {
 	provisionResultFromResponse,
 	withS2DataAndResponse,
@@ -46,7 +47,7 @@ function toSDKRetentionPolicy(
 	if ("age" in policy) {
 		return { ageSecs: policy.age };
 	}
-	return policy; // { infinite: ... } passes through
+	return openUnion(policy, ["infinite"]) as Types.RetentionPolicy;
 }
 
 /** Convert API StreamConfig to SDK format (handles retentionPolicy.age → ageSecs). */

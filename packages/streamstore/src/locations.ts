@@ -7,12 +7,14 @@ import {
 	setDefaultLocation,
 } from "./generated/index.js";
 import { toCamelCase } from "./internal/case-transform.js";
+import { openUnion } from "./internal/open.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
 function transformLocationInfo(location: unknown): Types.LocationInfo {
-	return toCamelCase<Types.LocationInfo>(location);
+	const info = toCamelCase<Types.LocationInfo>(location);
+	return { ...info, privateNet: openUnion(info.privateNet, ["aws"]) };
 }
 
 /**

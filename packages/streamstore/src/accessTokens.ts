@@ -7,6 +7,7 @@ import {
 	revokeAccessToken,
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { checkKnownVariant, openUnion } from "./internal/open.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { checkPage, paginate } from "./lib/paginate.js";
 import { onlyAfterDefiniteError, withRetries } from "./lib/retry.js";
@@ -27,10 +28,19 @@ function toDate(value: string | null | undefined): Date | null | undefined {
 	return new Date(value);
 }
 
+const RESOURCE_SET_KINDS = ["exact", "prefix"];
+
 /** Transform AccessTokenInfo response: convert expiresAt to Date. */
 function transformTokenInfo(token: any): Types.AccessTokenInfo {
+	const scope = token.scope;
 	return {
 		...token,
+		scope: scope && {
+			...scope,
+			accessTokens: openUnion(scope.accessTokens, RESOURCE_SET_KINDS),
+			basins: openUnion(scope.basins, RESOURCE_SET_KINDS),
+			streams: openUnion(scope.streams, RESOURCE_SET_KINDS),
+		},
 		expiresAt: toDate(token.expiresAt),
 	};
 }
@@ -141,6 +151,9 @@ export class S2AccessTokens {
 		options?: S2RequestOptions,
 	): Promise<Types.IssueAccessTokenResponse> {
 		validateAccessTokenId(args.id);
+		for (const kind of ["accessTokens", "basins", "streams"] as const) {
+			checkKnownVariant(`scope.${kind}`, args.scope?.[kind]);
+		}
 		// Convert Date to ISO string for API
 		const apiArgs = {
 			...args,

@@ -8,6 +8,7 @@ import {
 	listNetworkPolicies,
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { checkKnownVariant, openUnion } from "./internal/open.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { checkPage, paginate } from "./lib/paginate.js";
 import { onlyAfterDefiniteError, withRetries } from "./lib/retry.js";
@@ -16,7 +17,16 @@ import type * as Types from "./types.js";
 /** Transform NetworkPolicyInfo response: camelCase keys and convert createdAt to Date. */
 function transformPolicyInfo(policy: unknown): Types.NetworkPolicyInfo {
 	const camelCased = toCamelCase<any>(policy);
-	return { ...camelCased, createdAt: new Date(camelCased.createdAt) };
+	const restriction = camelCased.policy;
+	return {
+		...camelCased,
+		policy: restriction && {
+			...restriction,
+			publicNet: openUnion(restriction.publicNet, ["cidrs"]),
+			privateNet: openUnion(restriction.privateNet, ["aws"]),
+		},
+		createdAt: new Date(camelCased.createdAt),
+	};
 }
 
 /**
@@ -102,6 +112,8 @@ export class S2NetworkPolicies {
 		args: Types.CreateNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<Types.NetworkPolicyInfo> {
+		checkKnownVariant("policy.publicNet", args.policy?.publicNet);
+		checkKnownVariant("policy.privateNet", args.policy?.privateNet);
 		const response = await withRetries(
 			this.retryConfig,
 			async (attempt) => {

@@ -10,8 +10,12 @@
 
 import { ValidationError } from "./error.js";
 import type * as API from "./generated/types.gen.js";
+import type { Open, UnknownVariant } from "./internal/open.js";
 import type { EncryptionAlgorithm } from "./lib/encryption.js";
 import type { ListAllArgs } from "./lib/paginate.js";
+
+export type { Open, UnknownVariant };
+
 import { checkInteger } from "./lib/validate.js";
 import {
 	meteredBytes as calculateMeteredBytes,
@@ -586,7 +590,7 @@ export interface StreamInfo {
 	/** Deletion time, if the stream is being deleted. */
 	deletedAt?: Date | null;
 	/** Encryption algorithm for this stream, if encryption is enabled. */
-	cipher?: EncryptionAlgorithm | null;
+	cipher?: Open<EncryptionAlgorithm> | null;
 }
 
 /**
@@ -605,7 +609,7 @@ export interface DeleteOnEmptyConfig {
  */
 export interface TimestampingConfig {
 	/** Timestamping mode. */
-	mode?: API.TimestampingMode | null;
+	mode?: Open<API.TimestampingMode> | null;
 	/**
 	 * Allow client-specified timestamps to exceed the arrival time.
 	 * If false or not set, client timestamps will be capped at the arrival time.
@@ -626,7 +630,8 @@ export type RetentionPolicy =
 	| {
 			/** Retain records unless explicitly trimmed. */
 			infinite: API.InfiniteRetention;
-	  };
+	  }
+	| UnknownVariant;
 
 /**
  * Stream configuration.
@@ -692,10 +697,12 @@ export interface AwsPrivateNet {
 /**
  * How the account can reach a location over a private network. Exactly one kind applies.
  */
-export interface PrivateNet {
-	/** AWS PrivateLink. Absent for a kind this SDK version does not know. */
-	aws?: AwsPrivateNet;
-}
+export type PrivateNet =
+	| {
+			/** AWS PrivateLink. */
+			aws: AwsPrivateNet;
+	  }
+	| UnknownVariant;
 
 /**
  * Information about a location.
@@ -914,20 +921,23 @@ export interface ListAccessTokensInput {
 
 export type ListAllAccessTokensInput = ListAccessTokensInput;
 
+/** Which resources of one kind a token may act on. */
+export type ResourceSet = API.ResourceSet | UnknownVariant;
+
 /**
  * Scope for an access token.
  */
 export interface AccessTokenScope {
 	/** Resource set for access tokens. */
-	accessTokens?: API.ResourceSet | null;
+	accessTokens?: ResourceSet | null;
 	/** Resource set for basins. */
-	basins?: API.ResourceSet | null;
+	basins?: ResourceSet | null;
 	/** Permitted operation groups. */
 	opGroups?: API.PermittedOperationGroups | null;
 	/** Operations allowed for the token. */
-	ops?: API.Operation[] | null;
+	ops?: Open<API.Operation>[] | null;
 	/** Resource set for streams. */
-	streams?: API.ResourceSet | null;
+	streams?: ResourceSet | null;
 }
 
 /**
@@ -1010,10 +1020,12 @@ export interface IssueAccessTokenResponse {
 /**
  * What a token may be used from over the public path.
  */
-export interface PublicNetPolicy {
-	/** Source addresses that may use the token, in CIDR notation, e.g. `203.0.113.0/24`. Between 1 and 32. */
-	cidrs: string[];
-}
+export type PublicNetPolicy =
+	| {
+			/** Source addresses that may use the token, in CIDR notation, e.g. `203.0.113.0/24`. Between 1 and 32. */
+			cidrs: string[];
+	  }
+	| UnknownVariant;
 
 /**
  * AWS PrivateLink restriction.
@@ -1026,10 +1038,12 @@ export interface AwsPrivateNetPolicy {
 /**
  * Private networks a token may be used through.
  */
-export interface PrivateNetPolicy {
-	/** AWS PrivateLink. */
-	aws: AwsPrivateNetPolicy;
-}
+export type PrivateNetPolicy =
+	| {
+			/** AWS PrivateLink. */
+			aws: AwsPrivateNetPolicy;
+	  }
+	| UnknownVariant;
 
 /**
  * What a token may be used from, per path.
@@ -1188,7 +1202,7 @@ export interface ScalarMetric {
 	/** Metric name. */
 	name: string;
 	/** Unit of the metric. */
-	unit: API.MetricUnit;
+	unit: Open<API.MetricUnit>;
 	/** Metric value. */
 	value: number;
 }
@@ -1198,11 +1212,11 @@ export interface ScalarMetric {
  */
 export interface AccumulationMetric {
 	/** The interval at which data points are accumulated. */
-	interval: API.TimeseriesInterval;
+	interval: Open<API.TimeseriesInterval>;
 	/** Timeseries name. */
 	name: string;
 	/** Unit of the metric. */
-	unit: API.MetricUnit;
+	unit: Open<API.MetricUnit>;
 	/**
 	 * Timeseries values.
 	 * Each element is a pair `[timestamp, value]`.
@@ -1217,7 +1231,7 @@ export interface GaugeMetric {
 	/** Timeseries name. */
 	name: string;
 	/** Unit of the metric. */
-	unit: API.MetricUnit;
+	unit: Open<API.MetricUnit>;
 	/**
 	 * Timeseries values.
 	 * Each element is a pair `[timestamp, value]`.
@@ -1257,7 +1271,8 @@ export type Metric =
 	| { accumulation: AccumulationMetric }
 	| { gauge: GaugeMetric }
 	| { label: LabelMetric }
-	| { record: RecordMetric };
+	| { record: RecordMetric }
+	| UnknownVariant;
 
 /**
  * Response from a metrics query.

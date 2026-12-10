@@ -44,13 +44,15 @@ export type CamelToSnake<S extends string> =
  * type API = { seq_num: number; created_at: string };
  * type SDK = CamelCaseKeys<API>; // { seqNum: number; createdAt: string }
  */
-export type CamelCaseKeys<T> = T extends object
-	? T extends Array<infer U>
-		? Array<CamelCaseKeys<U>>
-		: T extends ReadonlyArray<infer U>
-			? ReadonlyArray<CamelCaseKeys<U>>
-			: { [K in keyof T as SnakeToCamel<K & string>]: CamelCaseKeys<T[K]> }
-	: T;
+export type CamelCaseKeys<T> = T extends string
+	? T
+	: T extends object
+		? T extends Array<infer U>
+			? Array<CamelCaseKeys<U>>
+			: T extends ReadonlyArray<infer U>
+				? ReadonlyArray<CamelCaseKeys<U>>
+				: { [K in keyof T as SnakeToCamel<K & string>]: CamelCaseKeys<T[K]> }
+		: T;
 
 /**
  * Recursively transform all keys in an object type from camelCase to snake_case.
@@ -59,13 +61,15 @@ export type CamelCaseKeys<T> = T extends object
  * type SDK = { seqNum: number; createdAt: string };
  * type API = SnakeCaseKeys<SDK>; // { seq_num: number; created_at: string }
  */
-export type SnakeCaseKeys<T> = T extends object
-	? T extends Array<infer U>
-		? Array<SnakeCaseKeys<U>>
-		: T extends ReadonlyArray<infer U>
-			? ReadonlyArray<SnakeCaseKeys<U>>
-			: { [K in keyof T as CamelToSnake<K & string>]: SnakeCaseKeys<T[K]> }
-	: T;
+export type SnakeCaseKeys<T> = T extends string
+	? T
+	: T extends object
+		? T extends Array<infer U>
+			? Array<SnakeCaseKeys<U>>
+			: T extends ReadonlyArray<infer U>
+				? ReadonlyArray<SnakeCaseKeys<U>>
+				: { [K in keyof T as CamelToSnake<K & string>]: SnakeCaseKeys<T[K]> }
+		: T;
 
 // =============================================================================
 // Runtime Transformations
@@ -88,7 +92,7 @@ function snakeToCamelString(str: string): string {
 /**
  * Convert a camelCase string to snake_case at runtime.
  */
-function camelToSnakeString(str: string): string {
+export function camelToSnakeString(str: string): string {
 	return str.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
 }
 

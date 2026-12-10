@@ -10,6 +10,7 @@ import { decodeFromBase64, encodeToBase64 } from "../lib/base64.js";
 import type * as InternalTypes from "../lib/stream/types.js";
 import { checkInteger } from "../lib/validate.js";
 import * as Types from "../types.js";
+import { checkKnownVariant, openUnion } from "./open.js";
 
 const MAX_U32 = 2 ** 32 - 1;
 
@@ -283,10 +284,11 @@ export function toAPIRetentionPolicy(
 ): API.RetentionPolicy | null | undefined {
 	if (policy === null) return null;
 	if (policy === undefined) return undefined;
+	checkKnownVariant("retentionPolicy", policy);
 	if ("ageSecs" in policy) {
 		return { age: checkInteger("retentionPolicy.ageSecs", policy.ageSecs) };
 	}
-	return policy; // { infinite: ... } passes through
+	return policy as API.RetentionPolicy; // { infinite: ... } passes through
 }
 
 /** Convert API RetentionPolicy (age) to SDK RetentionPolicy (ageSecs). */
@@ -298,7 +300,7 @@ function toSDKRetentionPolicy(
 	if ("age" in policy) {
 		return { ageSecs: policy.age };
 	}
-	return policy; // { infinite: ... } passes through
+	return openUnion(policy, ["infinite"]) as Types.RetentionPolicy;
 }
 
 /** Validate deleteOnEmpty.minAgeSecs. */

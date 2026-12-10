@@ -8,6 +8,7 @@ import {
 	streamMetrics,
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { openUnion } from "./internal/open.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { withRetries } from "./lib/retry.js";
 import { toUnixSeconds } from "./lib/validate.js";
@@ -29,7 +30,7 @@ export function fromAPIMetricSetResponse(
 
 	// Convert timeseries timestamps from seconds to Date
 	return {
-		values: camelCased.values.map((metric, i) => {
+		values: camelCased.values.map((metric, i): Types.Metric => {
 			if ("accumulation" in metric) {
 				return {
 					accumulation: {
@@ -71,7 +72,7 @@ export function fromAPIMetricSetResponse(
 					},
 				};
 			}
-			return metric;
+			return openUnion(metric, ["scalar", "label"]) as Types.Metric;
 		}),
 	};
 }
