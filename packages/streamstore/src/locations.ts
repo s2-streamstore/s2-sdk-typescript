@@ -8,6 +8,7 @@ import {
 } from "./generated/index.js";
 import { toCamelCase } from "./internal/case-transform.js";
 import { openUnion } from "./internal/open.js";
+import { snapshot } from "./internal/snapshot.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
@@ -94,6 +95,7 @@ export class S2Locations {
 		args: Types.SetDefaultLocationInput,
 		options?: S2RequestOptions,
 	): Promise<Types.SetDefaultLocationResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
 			async (attempt) => {

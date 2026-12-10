@@ -17,6 +17,7 @@ import {
 	provisionResultFromResponse,
 	withS2DataAndResponse,
 } from "./internal/provisioning.js";
+import { snapshot } from "./internal/snapshot.js";
 import { randomToken } from "./lib/base64.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { checkPage, filterAsync, paginate } from "./lib/paginate.js";
@@ -126,6 +127,7 @@ export class S2Basins {
 		args?: Types.ListBasinsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListBasinsResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
 			async (attempt) => {
@@ -168,6 +170,7 @@ export class S2Basins {
 		args?: Types.ListAllBasinsInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.BasinInfo> {
+		args = snapshot(args);
 		const { includeDeleted, ...listArgs } = args ?? {};
 		const allItems = paginate(
 			(a) =>
@@ -195,6 +198,7 @@ export class S2Basins {
 		args: Types.CreateBasinInput,
 		options?: S2RequestOptions,
 	): Promise<Types.CreateBasinResponse> {
+		args = snapshot(args);
 		const basin = args?.basin;
 		validateBasinName(basin);
 		const requestToken = randomToken();
@@ -237,6 +241,7 @@ export class S2Basins {
 		args: Types.GetBasinConfigInput,
 		options?: S2RequestOptions,
 	): Promise<Types.BasinConfig> {
+		args = snapshot(args);
 		const basin = args?.basin;
 		validateBasinName(basin);
 		const response = await withRetries(
@@ -269,6 +274,7 @@ export class S2Basins {
 		args: Types.DeleteBasinInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
+		args = snapshot(args);
 		const basin = args?.basin;
 		validateBasinName(basin);
 		await withRetries(
@@ -306,6 +312,7 @@ export class S2Basins {
 		args: Types.EnsureBasinInput,
 		options?: S2RequestOptions,
 	): Promise<Types.EnsureBasinResponse> {
+		args = snapshot(args);
 		const { basin, ...ensureArgs } = args ?? ({} as Types.EnsureBasinInput);
 		validateBasinName(basin);
 		const apiArgs = {
@@ -347,6 +354,7 @@ export class S2Basins {
 		args: Types.ReconfigureBasinInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ReconfigureBasinResponse> {
+		args = snapshot(args);
 		// Convert SDK config to API format (ageSecs → age)
 		const { basin, ...reconfigArgs } =
 			args ?? ({} as Types.ReconfigureBasinInput);

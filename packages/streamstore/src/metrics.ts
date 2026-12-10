@@ -9,6 +9,7 @@ import {
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { openUnion } from "./internal/open.js";
+import { snapshot } from "./internal/snapshot.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { withRetries } from "./lib/retry.js";
 import { toUnixSeconds } from "./lib/validate.js";
@@ -108,6 +109,7 @@ export class S2Metrics {
 		args: Types.AccountMetricsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
 			async (attempt) => {
@@ -147,6 +149,7 @@ export class S2Metrics {
 		args: Types.BasinMetricsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
+		args = snapshot(args);
 		const basin = args?.basin;
 		validateBasinName(basin);
 		const response = await withRetries(
@@ -189,6 +192,7 @@ export class S2Metrics {
 		args: Types.StreamMetricsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
+		args = snapshot(args);
 		const basin = args?.basin;
 		validateBasinName(basin);
 		const response = await withRetries(

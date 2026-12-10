@@ -63,7 +63,10 @@ function options(c: BatcherCase): BatchingOptions {
 	};
 }
 
-/** Builds each record only when it is fed, tagging its body with its index. */
+/**
+ * Builds each record only when it is fed, tagged with its index. The batcher
+ * copies records, so the tag is a field that the copy keeps.
+ */
 function* feed(c: BatcherCase): Generator<AppendRecord> {
 	for (const [index, spec] of c.records.entries()) {
 		const record = AppendRecord.bytes({
@@ -71,17 +74,19 @@ function* feed(c: BatcherCase): Generator<AppendRecord> {
 			timestamp:
 				spec.timestamp === undefined ? undefined : Number(spec.timestamp),
 		});
-		indexOf.set(record, index);
-		yield record;
+		yield Object.assign(record, { index });
 	}
 	if (c.input_end !== "clean") {
 		throw upstream;
 	}
 }
-const indexOf = new WeakMap<AppendRecord, number>();
 
 function describeBatch(batch: AppendInput): Batch {
-	const out: Batch = { records: batch.records.map((r) => indexOf.get(r)!) };
+	const out: Batch = {
+		records: batch.records.map(
+			(r) => (r as AppendRecord & { index: number }).index,
+		),
+	};
 	if (batch.matchSeqNum !== undefined) {
 		out.match_seq_num = String(batch.matchSeqNum);
 	}

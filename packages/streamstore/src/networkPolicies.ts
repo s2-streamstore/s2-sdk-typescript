@@ -9,6 +9,7 @@ import {
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { checkKnownVariant, openUnion } from "./internal/open.js";
+import { snapshot } from "./internal/snapshot.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { checkPage, paginate } from "./lib/paginate.js";
 import { onlyAfterDefiniteError, withRetries } from "./lib/retry.js";
@@ -61,6 +62,7 @@ export class S2NetworkPolicies {
 		args?: Types.ListNetworkPoliciesInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListNetworkPoliciesResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
 			async (attempt) => {
@@ -95,6 +97,7 @@ export class S2NetworkPolicies {
 		args?: Types.ListAllNetworkPoliciesInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.NetworkPolicyInfo> {
+		args = snapshot(args);
 		return paginate(
 			(a) =>
 				this.list(a, options).then((r) => ({
@@ -116,6 +119,7 @@ export class S2NetworkPolicies {
 		args: Types.CreateNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<Types.NetworkPolicyInfo> {
+		args = snapshot(args);
 		checkKnownVariant("policy.publicNet", args.policy?.publicNet);
 		checkKnownVariant("policy.privateNet", args.policy?.privateNet);
 		const response = await withRetries(
@@ -148,6 +152,7 @@ export class S2NetworkPolicies {
 		args: Types.GetNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<Types.NetworkPolicyInfo> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
 			async (attempt) => {
@@ -177,6 +182,7 @@ export class S2NetworkPolicies {
 		args: Types.DeleteNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
+		args = snapshot(args);
 		await withRetries(
 			this.retryConfig,
 			async (attempt) => {

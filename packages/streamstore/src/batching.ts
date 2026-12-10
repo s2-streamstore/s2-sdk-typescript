@@ -1,4 +1,5 @@
 import { ValidationError } from "./error.js";
+import { snapshot } from "./internal/snapshot.js";
 import { checkInteger, checkMillis } from "./lib/validate.js";
 import {
 	AppendInput,
@@ -141,7 +142,7 @@ export class BatchAccumulator {
 				"matchSeqNum plus the number of records exceeds Number.MAX_SAFE_INTEGER",
 			);
 		}
-		this.records.push(record);
+		this.records.push(snapshot(record));
 		this.bytes += size;
 		return true;
 	}

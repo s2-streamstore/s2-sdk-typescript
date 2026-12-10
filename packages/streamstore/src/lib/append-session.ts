@@ -1,6 +1,7 @@
 import type { RetryConfig } from "../common.js";
 import { abortedFromReason, ValidationError } from "../error.js";
 import { toAPIStreamConfig } from "../internal/mappers.js";
+import { snapshot } from "../internal/snapshot.js";
 import * as Types from "../types.js";
 import {
 	AppendCore,
@@ -179,6 +180,7 @@ export class AppendSessionImpl implements AppendSessionType {
 		input: Types.AppendInput,
 		options?: { signal?: AbortSignal },
 	): Promise<BatchSubmitTicket> {
+		input = snapshot(input);
 		try {
 			// A NaN here would stick in unackedBytes and stall capacity for good.
 			if (!Number.isSafeInteger(input.meteredBytes) || input.meteredBytes < 0) {

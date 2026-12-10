@@ -14,6 +14,7 @@ import {
 	toAPIReadQuery,
 	toAPIStreamConfig,
 } from "./internal/mappers.js";
+import { snapshot } from "./internal/snapshot.js";
 import {
 	AppendSessionImpl,
 	validateAppendSessionOptions,
@@ -203,6 +204,7 @@ export class S2Stream {
 		input?: Types.ReadInput,
 		options?: S2RequestOptions & { as?: Format },
 	): Promise<Types.ReadBatch<Format>> {
+		input = snapshot(input);
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
 		// Invalid input fails here, before any request is sent.
@@ -267,6 +269,7 @@ export class S2Stream {
 		input: Types.AppendInput,
 		options?: S2RequestOptions,
 	): Promise<Types.AppendAck> {
+		input = snapshot(input);
 		this.ensureOpen();
 		Types.validateAppendInput(input);
 		const callOptions = this.withDataPlaneHeaders(options, input.streamConfig);
@@ -308,6 +311,7 @@ export class S2Stream {
 		input?: Types.ReadInput,
 		options?: S2RequestOptions & { as?: Format },
 	): Promise<ReadSession<Format>> {
+		input = snapshot(input);
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
 		// Invalid input fails here, before a connection is made.
@@ -348,6 +352,7 @@ export class S2Stream {
 		sessionOptions?: Types.AppendSessionOptions,
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
+		sessionOptions = snapshot(sessionOptions);
 		this.ensureOpen();
 		validateAppendSessionOptions(sessionOptions);
 		const transport = await this.getTransport();
@@ -385,6 +390,7 @@ export class S2Stream {
 		producerOptions?: ProducerOptions,
 		requestOptions?: S2RequestOptions,
 	): Promise<Producer> {
+		producerOptions = snapshot(producerOptions);
 		this.ensureOpen();
 		validateProducerOptions(producerOptions);
 		const transport = await this.getTransport();

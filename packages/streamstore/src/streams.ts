@@ -21,6 +21,7 @@ import {
 	provisionResultFromResponse,
 	withS2DataAndResponse,
 } from "./internal/provisioning.js";
+import { snapshot } from "./internal/snapshot.js";
 import { randomToken } from "./lib/base64.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { checkPage, filterAsync, paginate } from "./lib/paginate.js";
@@ -86,6 +87,7 @@ export class S2Streams {
 		args?: Types.ListStreamsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListStreamsResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
 			async (attempt) => {
@@ -128,6 +130,7 @@ export class S2Streams {
 		args?: Types.ListAllStreamsInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.StreamInfo> {
+		args = snapshot(args);
 		const { includeDeleted, ...listArgs } = args ?? {};
 		const allItems = paginate(
 			(a) =>
@@ -154,6 +157,7 @@ export class S2Streams {
 		args: Types.CreateStreamInput,
 		options?: S2RequestOptions,
 	): Promise<Types.CreateStreamResponse> {
+		args = snapshot(args);
 		validateStreamName(args.stream);
 		const requestToken = randomToken();
 		// Convert SDK config to API format (ageSecs → age)
@@ -198,6 +202,7 @@ export class S2Streams {
 		args: Types.GetStreamConfigInput,
 		options?: S2RequestOptions,
 	): Promise<Types.StreamConfig> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
 			async (attempt) => {
@@ -232,6 +237,7 @@ export class S2Streams {
 		args: Types.DeleteStreamInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
+		args = snapshot(args);
 		await withRetries(
 			this.retryConfig,
 			async (attempt) => {
@@ -271,6 +277,7 @@ export class S2Streams {
 		args: Types.EnsureStreamInput,
 		options?: S2RequestOptions,
 	): Promise<Types.EnsureStreamResponse> {
+		args = snapshot(args);
 		validateStreamName(args.stream);
 		const body =
 			args.config === undefined
@@ -316,6 +323,7 @@ export class S2Streams {
 		args: Types.ReconfigureStreamInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ReconfigureStreamResponse> {
+		args = snapshot(args);
 		// Convert SDK config to API format (ageSecs → age)
 		const { stream, ...reconfigArgs } = args;
 		const apiArgs = {

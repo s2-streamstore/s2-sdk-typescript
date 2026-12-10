@@ -8,6 +8,7 @@ import {
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { checkKnownVariant, openUnion } from "./internal/open.js";
+import { snapshot } from "./internal/snapshot.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { checkPage, paginate } from "./lib/paginate.js";
 import { onlyAfterDefiniteError, withRetries } from "./lib/retry.js";
@@ -88,6 +89,7 @@ export class S2AccessTokens {
 		args?: Types.ListAccessTokensInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListAccessTokensResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
 			async (attempt) => {
@@ -130,6 +132,7 @@ export class S2AccessTokens {
 		args?: Types.ListAllAccessTokensInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.AccessTokenInfo> {
+		args = snapshot(args);
 		return paginate(
 			(a) =>
 				this.list(a, options).then((r) => ({
@@ -154,6 +157,7 @@ export class S2AccessTokens {
 		args: Types.IssueAccessTokenInput,
 		options?: S2RequestOptions,
 	): Promise<Types.IssueAccessTokenResponse> {
+		args = snapshot(args);
 		validateAccessTokenId(args.id);
 		for (const kind of ["accessTokens", "basins", "streams"] as const) {
 			checkKnownVariant(`scope.${kind}`, args.scope?.[kind]);
@@ -193,6 +197,7 @@ export class S2AccessTokens {
 		args: Types.RevokeAccessTokenInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
+		args = snapshot(args);
 		await withRetries(
 			this.retryConfig,
 			async (attempt) => {
