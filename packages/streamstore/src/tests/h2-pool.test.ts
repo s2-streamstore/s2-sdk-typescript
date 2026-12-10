@@ -660,7 +660,20 @@ describe("S2STransport read backpressure", () => {
 					seen.push(next.value.seqNum);
 				}
 				expect(seen).toEqual(Array.from({ length: TOTAL }, (_, i) => i));
+
+				// Canceling a parked session must still release its request, or
+				// closing the connection waits on it forever.
+				sent = 0;
+				const parked = await transport.makeReadSession("test-stream", {
+					seq_num: 0,
+					as: "bytes",
+				});
+				const parkedReader = parked.getReader();
+				await parkedReader.read();
+				await sleep(100);
+				await parkedReader.cancel();
 				await transport.close();
+				await waitFor(() => server.openSessions().size === 0);
 			} finally {
 				await server.close().catch(() => {});
 			}
