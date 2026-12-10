@@ -9,8 +9,6 @@
 import {
 	AppendInput,
 	AppendRecord,
-	Batcher,
-	Producer,
 	S2,
 	S2Environment,
 	ServerError,
@@ -86,10 +84,7 @@ async function appendSessionExample() {
 
 async function producerExample() {
 	// ANCHOR: producer
-	const producer = new Producer(
-		new Batcher({ lingerDurationMillis: 5 }),
-		await stream.appendSession(),
-	);
+	const producer = await stream.producer({ lingerDurationMillis: 5 });
 
 	// Submit individual records
 	const ticket = await producer.submit(
@@ -98,7 +93,7 @@ async function producerExample() {
 
 	// Get the exact sequence number for this record
 	const ack = await ticket.ack();
-	console.log(`Record durable at seqNum ${ack.seqNum()}`);
+	console.log(`Record durable at seqNum ${ack.seqNum}`);
 
 	await producer.close();
 	// ANCHOR_END: producer

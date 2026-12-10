@@ -658,19 +658,6 @@ export function abortedFromReason(
 }
 
 /**
- * For an append on a closed append session. A failed session is closed to all
- * but the appends that may have reached the server, which get its own error.
- */
-export function appendSessionClosedError(
-	failure?: S2Error,
-): SessionClosedError {
-	// Why the session closed, not another closed-session error.
-	const reason =
-		failure instanceof SessionClosedError ? failure.failure : failure;
-	return new SessionClosedError("AppendSession is closed", reason);
-}
-
-/**
  * A draining server flagged session frames with reconnect advice. The session
  * ended at a frame boundary, so retrying on a fresh connection cannot
  * duplicate a mutation.

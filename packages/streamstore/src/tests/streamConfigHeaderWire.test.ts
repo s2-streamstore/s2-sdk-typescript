@@ -5,7 +5,13 @@ import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import type { SessionTransport } from "../lib/stream/types.js";
 import { S2_STREAM_CONFIG_HEADER } from "../lib/stream-config.js";
 import { AppendInput, AppendRecord, type StreamConfig } from "../types.js";
-import { s2sAckFrame, serveHttp1, serveHttp2, waitFor } from "./helpers.js";
+import {
+	makeAppendSession,
+	s2sAckFrame,
+	serveHttp1,
+	serveHttp2,
+	waitFor,
+} from "./helpers.js";
 
 const TEST_TIMEOUT_MS = 15_000;
 
@@ -113,7 +119,7 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 		seq_num: 0,
 		stream_config: streamConfig,
 	});
-	const appendSession = await transport.makeAppendSession("events", {
+	const appendSession = await makeAppendSession(transport, "events", {
 		streamConfig,
 	});
 	const ticket = await appendSession.submit(

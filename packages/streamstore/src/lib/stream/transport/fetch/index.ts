@@ -7,44 +7,38 @@ type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 
 import type { S2RequestOptions } from "../../../../common.js";
 import {
-	appendSessionClosedError,
 	ProtocolError,
 	type S2Error,
 	s2Error,
 	serverError,
 	TimeoutError,
-	ValidationError,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
 import type * as API from "../../../../generated/index.js";
 import { read } from "../../../../generated/index.js";
 import type * as Types from "../../../../types.js";
-import { computeAppendRecordFormat } from "../../../../utils.js";
+
+import type {
+	AppendAttempt,
+	AppendAttemptEvents,
+	OpenAppendAttempt,
+} from "../../../append-core.js";
 import { decodeFromBase64 } from "../../../base64.js";
 import { createApiClient } from "../../../client.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
 import { EventStream } from "../../../event-stream.js";
-import { FifoQueue } from "../../../queue.js";
+
 import * as Redacted from "../../../redacted.js";
-import type { AppendResult, CloseResult } from "../../../result.js";
-import { err, errClose, ok, okClose } from "../../../result.js";
-import {
-	RetryAppendSession as AppendSessionImpl,
-	RetryReadSession as ReadSessionImpl,
-} from "../../../retry.js";
+import { RetryReadSession as ReadSessionImpl } from "../../../retry.js";
 import { streamConfigHeaders } from "../../../stream-config.js";
 import { OpenSessions } from "../../open-sessions.js";
 import { canSetUserAgentHeader, DEFAULT_USER_AGENT } from "../../runtime.js";
 import type {
-	AppendRecord,
-	AppendSession,
 	AppendSessionOptions,
 	ReadArgs,
 	ReadBatch,
-	ReadRecord,
 	ReadSession,
 	SessionTransport,
-	TransportAppendSession,
 	TransportConfig,
 	TransportReadEvent,
 	TransportReadSession,
@@ -372,234 +366,47 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
  * Queues append requests and ensures only one is in-flight at a time (single-flight).
  * No backpressure, no retry logic, no streams - just submit/close with value-encoded errors.
  */
-export class FetchAppendSession implements TransportAppendSession {
-	// Unsent appends, sent one at a time.
-	private readonly pending = new FifoQueue<{
-		input: Types.AppendInput;
-		resolve: (result: AppendResult) => void;
-		onSend: () => void;
-	}>();
-	private readonly stream: string;
-	// Why the session sends nothing more: it closed, or an append failed.
-	private endedWith?: S2Error;
-	private processingPromise: Promise<void> | null = null;
-	private readonly client: Client;
-	// Cancels in-flight appends on close().
+/** One append `POST`, as an attempt of an append session. */
+class FetchAppendAttempt implements AppendAttempt {
+	readonly singleBatch = true;
 	private readonly abortController = new AbortController();
+	private ended = false;
 
-	static async create(
-		stream: string,
-		transportConfig: TransportConfig,
-		sessionOptions?: AppendSessionOptions,
-	): Promise<FetchAppendSession> {
-		return new FetchAppendSession(stream, transportConfig, sessionOptions);
-	}
+	constructor(
+		private readonly stream: string,
+		private readonly client: Client,
+		private readonly attempt: number,
+		private readonly events: AppendAttemptEvents,
+	) {}
 
-	private constructor(
-		stream: string,
-		transportConfig: TransportConfig,
-		sessionOptions?: AppendSessionOptions,
-	) {
-		this.stream = stream;
-		debug("[%s] FetchAppendSession created", stream);
-		const headers: Record<string, string> = {};
-		if (transportConfig.basinName) {
-			headers["s2-basin"] = transportConfig.basinName;
-		}
-		if (transportConfig.encryptionKey) {
-			headers[S2_ENCRYPTION_KEY_HEADER] = Redacted.value(
-				transportConfig.encryptionKey,
-			);
-		}
-		Object.assign(headers, streamConfigHeaders(sessionOptions?.streamConfig));
-		if (canSetUserAgentHeader()) {
-			headers["user-agent"] = DEFAULT_USER_AGENT;
-		}
-		this.client = createApiClient(
-			transportConfig.baseUrl,
-			() => Redacted.value(transportConfig.accessToken),
-			headers,
+	send(input: Types.AppendInput, onSent: () => void): void {
+		onSent();
+		streamAppend(this.stream, this.client, input, {
+			signal: this.abortController.signal,
+			headers: { "s2-attempt": String(this.attempt) },
+		}).then(
+			(ack) => {
+				if (!this.ended) {
+					this.ended = true;
+					this.events.onAck(ack, false);
+				}
+			},
+			(error) => {
+				if (!this.ended) {
+					this.ended = true;
+					this.events.onEnd(s2Error(error));
+				}
+			},
 		);
 	}
 
-	/**
-	 * Close the append session.
-	 * Cancels any in-flight append and fails queued ones, rather than waiting
-	 * for them: the retry layer closes a session either once every append is
-	 * acknowledged, or to abandon a stalled attempt.
-	 * Never throws - returns CloseResult.
-	 */
-	async close(): Promise<CloseResult> {
-		debug("[%s] FetchAppendSession close requested", this.stream);
-		try {
-			this.endedWith ??= appendSessionClosedError();
-			// Fails the append in flight; the loop then fails the queued ones.
+	finish(): void {}
+
+	end(): void {
+		if (!this.ended) {
+			this.ended = true;
 			this.abortController.abort();
-			await this.processingPromise;
-			debug("[%s] FetchAppendSession close complete", this.stream);
-			return okClose();
-		} catch (error) {
-			const s2Err = s2Error(error);
-			debug(
-				"[%s] FetchAppendSession close error: %s",
-				this.stream,
-				s2Err.message,
-			);
-			return errClose(s2Err);
 		}
-	}
-
-	/**
-	 * Submit an append request to the session.
-	 * The request will be queued and sent when no other request is in-flight.
-	 * Never throws - returns AppendResult discriminated union.
-	 */
-	submit(input: Types.AppendInput, onSend: () => void): Promise<AppendResult> {
-		debug(
-			"[%s] FetchAppendSession.submit: records=%d, match_seq_num=%s, queueLen=%d",
-			this.stream,
-			input.records.length,
-			input.matchSeqNum ?? "none",
-			this.pending.length,
-		);
-
-		if (this.endedWith) {
-			debug(
-				"[%s] FetchAppendSession.submit: session ended, rejecting",
-				this.stream,
-			);
-			return Promise.resolve(err(this.endedWith));
-		}
-
-		// Validate batch size limits (non-retryable 400-level error)
-		// Note: This should already be validated by AppendInput.create(), but we check defensively
-		if (input.records.length > 1000) {
-			debug(
-				"[%s] FetchAppendSession.submit: batch too large (%d records)",
-				this.stream,
-				input.records.length,
-			);
-			return Promise.resolve(
-				err(
-					new ValidationError(
-						`Batch of ${input.records.length} exceeds maximum batch size of 1000 records`,
-					),
-				),
-			);
-		}
-
-		// Validate metered size (use cached value from AppendInput)
-		const batchMeteredSize = input.meteredBytes;
-
-		if (batchMeteredSize > 1024 * 1024) {
-			debug(
-				"[%s] FetchAppendSession.submit: batch too large (%d bytes)",
-				this.stream,
-				batchMeteredSize,
-			);
-			return Promise.resolve(
-				err(
-					new ValidationError(
-						`Batch size ${batchMeteredSize} bytes exceeds maximum of 1 MiB (1048576 bytes)`,
-					),
-				),
-			);
-		}
-
-		return new Promise((resolve) => {
-			this.pending.push({ input, resolve, onSend });
-			debug(
-				"[%s] FetchAppendSession.submit: queued, queueLen=%d",
-				this.stream,
-				this.pending.length,
-			);
-
-			// Start processing if not already running
-			if (!this.processingPromise) {
-				// Attach a catch to avoid unhandled rejection warnings on hard failures
-				this.processingPromise = this.processLoop().catch(() => {});
-			}
-		});
-	}
-
-	/**
-	 * Main processing loop that sends queued requests one at a time.
-	 * Single-flight: only one request in progress at a time.
-	 */
-	private async processLoop(): Promise<void> {
-		debug("[%s] FetchAppendSession.processLoop: starting", this.stream);
-		while (this.pending.length > 0) {
-			if (this.endedWith) {
-				this.failPending(this.endedWith);
-				break;
-			}
-			const { input, resolve, onSend } = this.pending.shift()!;
-
-			debug(
-				"[%s] FetchAppendSession.processLoop: sending %d records, match_seq_num=%s",
-				this.stream,
-				input.records.length,
-				input.matchSeqNum ?? "none",
-			);
-
-			onSend();
-
-			try {
-				const preferProtobuf = input.records.some(
-					(record) => computeAppendRecordFormat(record) === "bytes",
-				);
-				const appendOptions = {
-					signal: this.abortController.signal,
-					preferProtobuf,
-				};
-
-				const ack = await streamAppend(
-					this.stream,
-					this.client,
-					input,
-					appendOptions,
-				);
-
-				debug(
-					"[%s] FetchAppendSession.processLoop: success, seq_num=%d-%d",
-					this.stream,
-					ack.start.seqNum,
-					ack.end.seqNum,
-				);
-
-				// Resolve with success result
-				resolve(ok(ack));
-			} catch (error) {
-				// Convert error to S2Error and resolve with error result
-				const s2Err = s2Error(error);
-
-				debug(
-					"[%s] FetchAppendSession.processLoop: error %s, message=%s",
-					this.stream,
-					s2Err.name,
-					s2Err.message,
-				);
-
-				// The loop then fails the queued requests with the same error.
-				resolve(err(s2Err));
-				this.endedWith ??= s2Err;
-			}
-		}
-
-		debug("[%s] FetchAppendSession.processLoop: done", this.stream);
-		this.processingPromise = null;
-	}
-
-	private failPending(error: S2Error): void {
-		debug(
-			"[%s] FetchAppendSession.processLoop: failing %d queued requests",
-			this.stream,
-			this.pending.length,
-		);
-		for (const queued of this.pending) {
-			queued.resolve(err(error));
-		}
-		this.pending.clear();
 	}
 }
 
@@ -610,7 +417,7 @@ export class FetchAppendSession implements TransportAppendSession {
 export class FetchTransport implements SessionTransport {
 	private readonly client: Client;
 	private readonly transportConfig: TransportConfig;
-	private readonly sessions = new OpenSessions();
+	readonly sessions = new OpenSessions();
 	constructor(config: TransportConfig) {
 		const headers: Record<string, string> = {};
 		if (config.basinName) {
@@ -630,24 +437,29 @@ export class FetchTransport implements SessionTransport {
 		this.transportConfig = config;
 	}
 
-	async makeAppendSession(
+	async openAppendAttempt(
 		stream: string,
 		sessionOptions?: AppendSessionOptions,
-		requestOptions?: S2RequestOptions,
-	): Promise<AppendSession> {
-		return AppendSessionImpl.create(
-			(myOptions) => {
-				return FetchAppendSession.create(
-					stream,
-					this.transportConfig,
-					myOptions,
-				);
-			},
-			sessionOptions,
-			this.transportConfig.retry,
-			stream, // Pass stream name for debug context
-			{ signal: requestOptions?.signal, sessions: this.sessions },
+	): Promise<OpenAppendAttempt> {
+		const config = this.transportConfig;
+		const headers: Record<string, string> = {};
+		if (config.basinName) {
+			headers["s2-basin"] = config.basinName;
+		}
+		if (config.encryptionKey) {
+			headers[S2_ENCRYPTION_KEY_HEADER] = Redacted.value(config.encryptionKey);
+		}
+		Object.assign(headers, streamConfigHeaders(sessionOptions?.streamConfig));
+		if (canSetUserAgentHeader()) {
+			headers["user-agent"] = DEFAULT_USER_AGENT;
+		}
+		const client = createApiClient(
+			config.baseUrl,
+			() => Redacted.value(config.accessToken),
+			headers,
 		);
+		return (attempt, events) =>
+			new FetchAppendAttempt(stream, client, attempt, events);
 	}
 
 	async makeReadSession<Format extends "string" | "bytes" = "string">(

@@ -2,12 +2,11 @@ import {
 	type AppendAck,
 	AppendInput,
 	AppendRecord,
-	Batcher,
-	Producer,
 	type ReadRecord,
 	S2,
 	type S2Stream,
 	SeqNumMismatchError,
+	SessionClosedError,
 } from "@s2-dev/streamstore";
 
 export function isFenceRecord(
@@ -106,6 +105,16 @@ function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
 }
 
 /**
+ * A failed producer rejects later submits with a `SessionClosedError` that
+ * holds the failure. Unwrap it so every phase reports the same error.
+ */
+function producerFailure(error: unknown): unknown {
+	return error instanceof SessionClosedError && error.failure
+		? error.failure
+		: error;
+}
+
+/**
  * Locate a {@link SeqNumMismatchError} in a persist failure. A mismatch is a
  * terminal pump error, so it surfaces from `producer.close()` and may be
  * combined with distinct errors from other phases (e.g. a source failure) —
@@ -136,14 +145,12 @@ export async function persistToS2<T>({
 }: PersistToS2Options<T>): Promise<void> {
 	const handle = s2.basin(basin).stream(stream);
 	try {
-		const session = await handle.appendSession();
-		const transform = new Batcher({
+		const producer = await handle.producer({
 			lingerDurationMillis: lingerDuration,
 			maxBatchRecords: batchSize,
 			fencingToken,
 			matchSeqNum: matchSeqNumStart ?? 1,
 		});
-		const producer = new Producer(transform, session);
 
 		let sourceError: unknown | undefined;
 		try {
@@ -151,7 +158,7 @@ export async function persistToS2<T>({
 				await producer.submit(toRecord(value));
 			}
 		} catch (err) {
-			sourceError = err;
+			sourceError = producerFailure(err);
 		}
 
 		let finalizationError: unknown | undefined;
@@ -160,7 +167,7 @@ export async function persistToS2<T>({
 				await producer.submit(record);
 			}
 		} catch (err) {
-			finalizationError = err;
+			finalizationError = producerFailure(err);
 		}
 
 		let closeError: unknown | undefined;

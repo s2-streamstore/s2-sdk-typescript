@@ -16,8 +16,6 @@ type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 
 import type { S2RequestOptions } from "../../../../common.js";
 import {
-	abortedError,
-	appendSessionClosedError,
 	ClientClosedError,
 	ConnectionLostError,
 	isServerDraining,
@@ -30,34 +28,30 @@ import {
 	setRetryAfter,
 	TimeoutError,
 	transportError,
-	ValidationError,
 } from "../../../../error.js";
 import type * as API from "../../../../generated/index.js";
 import * as Proto from "../../../../generated/proto/s2.js";
-import { fromAPIStreamPosition } from "../../../../internal/mappers.js";
+
 import type * as Types from "../../../../types.js";
+import type {
+	AppendAttempt,
+	AppendAttemptEvents,
+	OpenAppendAttempt,
+} from "../../../append-core.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
-import { FifoQueue } from "../../../queue.js";
+
 import { AdvisedReconnects } from "../../../reconnect.js";
 import * as Redacted from "../../../redacted.js";
-import type { AppendResult, CloseResult } from "../../../result.js";
-import { err, errClose, ok, okClose } from "../../../result.js";
-import {
-	RetryAppendSession as AppendSessionImpl,
-	RetryReadSession as ReadSessionImpl,
-} from "../../../retry.js";
+import { RetryReadSession as ReadSessionImpl } from "../../../retry.js";
 import { streamConfigHeaders } from "../../../stream-config.js";
 import { OpenSessions } from "../../open-sessions.js";
 import { DEFAULT_USER_AGENT } from "../../runtime.js";
 import type {
-	AppendRecord,
-	AppendSession,
 	AppendSessionOptions,
 	ReadArgs,
 	ReadRecord,
 	ReadSession,
 	SessionTransport,
-	TransportAppendSession,
 	TransportConfig,
 	TransportReadEvent,
 	TransportReadSession,
@@ -71,7 +65,6 @@ import {
 	acceptEncodingHeader,
 	assertCompressionSupported,
 	compressFrameBody,
-	decompressFrameBody,
 } from "./compression.js";
 import { S2SDecoder } from "./decode.js";
 import { type CompressionType, frameMessage } from "./framing.js";
@@ -151,7 +144,7 @@ export class S2STransport implements SessionTransport {
 	private readonly transportConfig: TransportConfig;
 	private readonly compression: CompressionType;
 	private readonly endpointOrigin: string;
-	private readonly sessions = new OpenSessions();
+	readonly sessions = new OpenSessions();
 	private attached = false;
 	private closed = false;
 	private closingPromise?: Promise<void>;
@@ -162,32 +155,22 @@ export class S2STransport implements SessionTransport {
 		this.endpointOrigin = new URL(config.baseUrl).origin;
 	}
 
-	async makeAppendSession(
+	async openAppendAttempt(
 		stream: string,
 		sessionOptions?: AppendSessionOptions,
-		requestOptions?: S2RequestOptions,
-	): Promise<AppendSession> {
+	): Promise<OpenAppendAttempt> {
 		await assertCompressionSupported(this.compression);
-		const advisedReconnects = new AdvisedReconnects();
-		return AppendSessionImpl.create(
-			(myOptions) => {
-				return S2SAppendSession.create(
-					this.transportConfig.baseUrl,
-					this.transportConfig.accessToken,
-					stream,
-					(headers) => this.openH2Stream(headers),
-					this.transportConfig.basinName,
-					this.transportConfig.encryptionKey,
-					this.compression,
-					advisedReconnects,
-					myOptions,
-				);
-			},
+		const request: S2SAppendRequest = {
+			baseUrl: this.transportConfig.baseUrl,
+			authToken: this.transportConfig.accessToken,
+			streamName: stream,
+			openH2Stream: (headers) => this.openH2Stream(headers),
+			basinName: this.transportConfig.basinName,
+			encryptionKey: this.transportConfig.encryptionKey,
+			compression: this.compression,
 			sessionOptions,
-			this.transportConfig.retry,
-			stream, // Pass stream name for debug context
-			{ signal: requestOptions?.signal, sessions: this.sessions },
-		);
+		};
+		return (attempt, events) => new S2SAppendAttempt(request, attempt, events);
 	}
 
 	async makeReadSession<Format extends "string" | "bytes" = "string">(
@@ -610,128 +593,115 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
  * Pipelined: multiple requests can be in-flight simultaneously.
  * No backpressure, no retry logic, no streams - just submit/close with value-encoded errors.
  */
-class S2SAppendSession implements TransportAppendSession {
+type S2SAppendRequest = {
+	baseUrl: string;
+	authToken: Redacted.Redacted;
+	streamName: string;
+	openH2Stream: OpenH2Stream;
+	basinName: string | undefined;
+	encryptionKey: Redacted.Redacted<string> | undefined;
+	compression: CompressionType;
+	sessionOptions?: AppendSessionOptions;
+};
+
+/** One `s2s` append request: batches are pipelined and acks arrive in order. */
+class S2SAppendAttempt implements AppendAttempt {
+	readonly singleBatch = false;
+	private readonly decoder = new S2SDecoder();
 	private http2Stream?: ClientHttp2Stream;
-	private decoder = new S2SDecoder();
-	private closed = false;
-	private pendingAcks = new FifoQueue<{
-		resolve: (result: AppendResult) => void;
-		batchSize: number;
-	}>();
-	private initPromise?: Promise<void>;
-	private reconnectAdvised = false;
-	private reconnectDeclined = false;
-	private terminalError?: S2Error;
+	private ended = false;
+	private finished = false;
+	/** Resolves once frames can be written; sends are chained on it in order. */
+	private readonly ready: Promise<void>;
 
-	static async create(
-		baseUrl: string,
-		bearerToken: Redacted.Redacted,
-		streamName: string,
-		openH2Stream: OpenH2Stream,
-		basinName: string | undefined,
-		encryptionKey: Redacted.Redacted<string> | undefined,
-		compression: CompressionType,
-		advisedReconnects: AdvisedReconnects,
-		sessionOptions?: AppendSessionOptions,
-	): Promise<S2SAppendSession> {
-		return new S2SAppendSession(
-			baseUrl,
-			bearerToken,
-			streamName,
-			openH2Stream,
-			basinName,
-			encryptionKey,
-			compression,
-			advisedReconnects,
-			sessionOptions,
-		);
-	}
-
-	private constructor(
-		private baseUrl: string,
-		private authToken: Redacted.Redacted,
-		private streamName: string,
-		private openH2Stream: OpenH2Stream,
-		private basinName: string | undefined,
-		private encryptionKey: Redacted.Redacted<string> | undefined,
-		private compression: CompressionType,
-		private advisedReconnects: AdvisedReconnects,
-		private sessionOptions?: AppendSessionOptions,
+	constructor(
+		private readonly request: S2SAppendRequest,
+		private readonly attempt: number,
+		private readonly events: AppendAttemptEvents,
 	) {
-		// No stream setup
-		// Initialization happens lazily on first submit
+		this.ready = this.open().catch((error) => this.fail(s2Error(error)));
 	}
 
-	private async initializeStream(): Promise<void> {
-		const url = new URL(this.baseUrl);
+	/** Report the first error, and reset the stream. */
+	private fail(error: S2Error): void {
+		if (this.ended) {
+			return;
+		}
+		this.end();
+		this.events.onEnd(error);
+	}
 
-		const path = recordsPath(url, this.streamName);
-
-		const acceptEncoding = await acceptEncodingHeader(this.compression);
-		const { stream, poison } = await this.openH2Stream({
+	private async open(): Promise<void> {
+		const { request } = this;
+		const url = new URL(request.baseUrl);
+		const acceptEncoding = await acceptEncodingHeader(request.compression);
+		if (this.ended) {
+			return;
+		}
+		const { stream, poison } = await request.openH2Stream({
 			":method": "POST",
-			":path": path,
+			":path": recordsPath(url, request.streamName),
 			":scheme": url.protocol.slice(0, -1),
 			":authority": url.host,
 			"user-agent": DEFAULT_USER_AGENT,
-			authorization: `Bearer ${Redacted.value(this.authToken)}`,
+			authorization: `Bearer ${Redacted.value(request.authToken)}`,
 			"content-type": "s2s/proto",
 			accept: "application/protobuf",
+			"s2-attempt": String(this.attempt),
 			...(acceptEncoding ? { "accept-encoding": acceptEncoding } : {}),
-			...(this.basinName ? { "s2-basin": this.basinName } : {}),
-			...(this.encryptionKey
+			...(request.basinName ? { "s2-basin": request.basinName } : {}),
+			...(request.encryptionKey
 				? {
-						[S2_ENCRYPTION_KEY_HEADER]: Redacted.value(this.encryptionKey),
+						[S2_ENCRYPTION_KEY_HEADER]: Redacted.value(request.encryptionKey),
 					}
 				: {}),
-			...streamConfigHeaders(this.sessionOptions?.streamConfig),
+			...streamConfigHeaders(request.sessionOptions?.streamConfig),
 		});
-
+		if (this.ended) {
+			stream.on("error", () => {});
+			stream.close(NGHTTP2_CANCEL);
+			return;
+		}
 		this.http2Stream = stream;
 
-		const safeError = (error: unknown) => {
-			// Keep the first failure: what follows is fallout from it.
-			const normalized = this.terminalError ?? s2Error(error);
-			this.terminalError = normalized;
-			// Resolve all pending acks with error result
-			for (const pending of this.pendingAcks) {
-				pending.resolve(err(normalized));
-			}
-			this.pendingAcks.clear();
-		};
-		const handleServerError = (error: S2Error) => {
-			if (isServerDraining(error)) {
+		const failServer = (error: S2Error) => {
+			if (
+				error instanceof ServerError &&
+				(error.code === "server_draining" || error.code === "hot_server")
+			) {
+				// No new request goes to a server that asked to be left.
 				poison();
-				if (!this.reconnectAdvised || this.reconnectDeclined) {
-					this.advisedReconnects.record();
-				}
 			}
-			safeError(error);
+			this.fail(error);
 		};
 
 		let httpError: HttpErrorResponse | undefined;
 		const failWithHttpError = () => {
 			if (httpError) {
-				const error = httpErrorFrom(httpError);
-				queueMicrotask(() => handleServerError(error));
+				failServer(httpErrorFrom(httpError));
 			}
 		};
 
 		stream.on("response", (headers) => {
+			if (this.ended) return;
 			const status = headers[":status"] ?? 0;
+			if (status === 200) {
+				this.events.onOpen();
+				return;
+			}
 			if (status >= 200 && status < 300) {
+				this.fail(new ProtocolError(`unexpected HTTP status ${status}`));
 				return;
 			}
 			httpError = { status, headers, chunks: [] };
 			if (status >= 300 && status < 400) {
 				// S2 never redirects; don't wait for a body.
 				failWithHttpError();
-				stream.close(NGHTTP2_CANCEL);
 			}
 		});
 
-		// Handle incoming data (acks or error response)
-		const processChunk = (chunk: Buffer) => {
+		stream.on("data", (chunk: Buffer) => {
+			if (this.ended) return;
 			if (httpError) {
 				httpError.chunks.push(chunk);
 				if (hasWholeBody(httpError)) failWithHttpError();
@@ -741,21 +711,11 @@ class S2SAppendSession implements TransportAppendSession {
 				this.decoder.push(chunk);
 				for (
 					let message = this.decoder.next();
-					message;
+					message && !this.ended;
 					message = this.decoder.next()
 				) {
-					// The first advice poisons the pooled connection immediately,
-					// so no new stream reuses a connection pinned to the draining
-					// server, whatever this session goes on to do.
-					if (message.reconnectAdvised && !this.reconnectAdvised) {
-						this.reconnectAdvised = true;
+					if (message.reconnectAdvised) {
 						poison();
-						if (this.advisedReconnects.shouldReconnect()) {
-							this.advisedReconnects.record();
-							debug("reconnect advised, draining append session");
-						} else {
-							this.reconnectDeclined = true;
-						}
 					}
 					let ack: Types.AppendAck;
 					try {
@@ -767,215 +727,90 @@ class S2SAppendSession implements TransportAppendSession {
 									cause,
 								});
 					}
-
-					// Resolve the pending ack promise (FIFO)
-					const pending = this.pendingAcks.shift();
-					if (!pending) {
-						throw new ProtocolError(
-							"invalid append ack: no batch is awaiting an ack",
-						);
-					}
-					pending.resolve(ok(ack));
-					if (this.pendingAcks.length === 0) {
-						// Everything submitted was acknowledged; half-close so the
-						// draining server can end the response cleanly.
-						if (
-							this.reconnectAdvised &&
-							!this.reconnectDeclined &&
-							!stream.writableEnded
-						) {
-							stream.end();
-						}
-					}
+					this.events.onAck(ack, message.reconnectAdvised);
 				}
 			} catch (error) {
-				const normalized = s2Error(error);
-				queueMicrotask(() => handleServerError(normalized));
-				if (normalized instanceof ServerError) {
-					// A terminal message ends the session.
-					stream.close();
-				}
+				failServer(s2Error(error));
 			}
-		};
+		});
 
-		stream.on("data", processChunk);
-
-		stream.on("end", failWithHttpError);
+		stream.on("end", () => {
+			if (this.ended) return;
+			if (httpError) {
+				failWithHttpError();
+				return;
+			}
+			try {
+				this.decoder.finish();
+			} catch (error) {
+				this.fail(s2Error(error));
+				return;
+			}
+			this.fail(new ConnectionLostError("append session response ended"));
+		});
 
 		stream.on("error", (streamErr: Error) => {
-			queueMicrotask(() => safeError(transportError(streamErr)));
+			this.fail(transportError(streamErr));
 		});
 
 		stream.on("close", () => {
 			failWithHttpError();
-			// Stream closed - resolve any remaining pending acks with error
-			// This can happen if the server closes the stream without sending all acks
-			if (this.pendingAcks.length > 0) {
-				queueMicrotask(() =>
-					safeError(
-						new ConnectionLostError("session closed with pending acks"),
-					),
-				);
-			}
+			this.fail(new ConnectionLostError("append session request closed"));
 		});
 	}
 
-	/**
-	 * Send a batch and wait for ack. Returns AppendResult (never throws).
-	 * Pipelined: multiple sends can be in-flight; acks resolve FIFO.
-	 */
-	private async sendBatch(
-		input: Types.AppendInput,
-		onSend: () => void,
-	): Promise<AppendResult> {
-		if (this.closed) {
-			return err(appendSessionClosedError());
-		}
-		if (this.reconnectAdvised && !this.reconnectDeclined) {
-			// Refuse the advised stream without writing, so the retry layer can
-			// resubmit on a fresh session with no risk of duplication.
-			return err(reconnectAdvisedError());
-		}
-		if (this.terminalError) {
-			return err(this.terminalError);
-		}
-		if (!this.http2Stream || this.http2Stream.closed) {
-			return err(
-				new ConnectionLostError("HTTP/2 stream is not open", {
-					unprocessed: true,
-				}),
-			);
-		}
-
-		const protoBytes = encodeProtoAppendInput(input);
-		const shouldCompress =
-			this.compression !== "none" &&
-			protoBytes.byteLength >= COMPRESSION_THRESHOLD_BYTES;
-		const frameCompression: CompressionType = shouldCompress
-			? this.compression
-			: "none";
-		const bodyBytes = shouldCompress
-			? compressFrameBody(protoBytes, this.compression)
-			: protoBytes;
-
-		const frame = frameMessage({
-			terminal: false,
-			compression: frameCompression,
-			body: bodyBytes,
-		});
-
-		// Track pending ack - this promise resolves when the ack is received (FIFO)
-		return new Promise((resolve) => {
-			this.pendingAcks.push({
-				resolve,
-				batchSize: input.meteredBytes,
-			});
-
-			// Send the frame (pipelined - non-blocking)
-			onSend();
-			this.http2Stream!.write(frame, (writeErr) => {
+	send(input: Types.AppendInput, onSent: () => void): void {
+		void this.ready.then(() => {
+			const stream = this.http2Stream;
+			if (this.ended || this.finished || !stream) {
+				return;
+			}
+			let frame: Uint8Array;
+			try {
+				const { compression } = this.request;
+				const protoBytes = encodeProtoAppendInput(input);
+				const shouldCompress =
+					compression !== "none" &&
+					protoBytes.byteLength >= COMPRESSION_THRESHOLD_BYTES;
+				frame = frameMessage({
+					terminal: false,
+					compression: shouldCompress ? compression : "none",
+					body: shouldCompress
+						? compressFrameBody(protoBytes, compression)
+						: protoBytes,
+				});
+			} catch (error) {
+				this.fail(s2Error(error));
+				return;
+			}
+			onSent();
+			stream.write(frame, (writeErr) => {
 				if (writeErr) {
-					// Remove from pending acks on write error
-					this.pendingAcks.removeFirst((p) => p.resolve === resolve);
-					// Resolve with error result
-					resolve(err(s2Error(writeErr)));
+					this.fail(transportError(writeErr));
 				}
-				// Write completed successfully - promise resolves later when ack is received
 			});
 		});
 	}
 
-	/**
-	 * Close the append session.
-	 * Fails pending appends and cancels the stream, rather than waiting for
-	 * acks: the retry layer closes a session either once every append is
-	 * acknowledged, or to abandon a stalled attempt. `cancel` resets the
-	 * stream even with no pending acks, so the server cannot hold it open.
-	 * Never throws - returns CloseResult.
-	 */
-	async close(options?: { cancel?: boolean }): Promise<CloseResult> {
-		try {
-			this.closed = true;
-
-			// Wait for any in-flight lazy initialization to finish. Otherwise a
-			// concurrent initializeStream() can open and assign the HTTP/2 stream
-			// after close() has already returned, orphaning it and permanently
-			// holding a pool slot (activeStreams only decrements on stream close).
-			// initPromise is only set by submit(), so if it's unset no stream was
-			// ever opened and there is nothing to await.
-			if (this.initPromise) {
-				await this.initPromise.catch(() => {});
+	finish(): void {
+		void this.ready.then(() => {
+			if (this.ended || this.finished) {
+				return;
 			}
-
-			const abandoned = this.pendingAcks.length > 0;
-			if (abandoned) {
-				const error = abortedError("Append session closed with pending acks");
-				for (const pending of this.pendingAcks) {
-					pending.resolve(err(error));
-				}
-				this.pendingAcks.clear();
-			}
-
-			// Client doesn't send a terminal frame for a clean close; reset the
-			// stream instead if acks were abandoned or the caller cancels.
-			if (this.http2Stream && !this.http2Stream.closed) {
-				if (abandoned || options?.cancel) {
-					this.http2Stream.close(NGHTTP2_CANCEL);
-				} else {
-					this.http2Stream.end();
-				}
-			}
-
-			return okClose();
-		} catch (error) {
-			return errClose(s2Error(error));
-		}
+			this.finished = true;
+			this.http2Stream?.end();
+		});
 	}
 
-	/**
-	 * Submit an append request to the session.
-	 * Returns AppendResult (never throws).
-	 * Pipelined: multiple submits can be in-flight; acks resolve FIFO.
-	 */
-	async submit(
-		input: Types.AppendInput,
-		onSend: () => void,
-	): Promise<AppendResult> {
-		// Validate closed state
-		if (this.closed) {
-			return err(appendSessionClosedError());
+	end(): void {
+		if (this.ended) {
+			return;
 		}
-
-		// Lazy initialize HTTP/2 stream on first submit
-		if (!this.initPromise) {
-			this.initPromise = this.initializeStream();
+		this.ended = true;
+		const stream = this.http2Stream;
+		if (stream && !stream.closed) {
+			stream.close(NGHTTP2_CANCEL);
 		}
-
-		try {
-			await this.initPromise;
-		} catch (initErr) {
-			return err(s2Error(initErr));
-		}
-
-		// Validate batch size limits (non-retryable 400-level error)
-		// Note: This should already be validated by AppendInput.create(), but we check defensively
-		if (input.records.length > 1000) {
-			return err(
-				new ValidationError(
-					`Batch of ${input.records.length} exceeds maximum batch size of 1000 records`,
-				),
-			);
-		}
-
-		if (input.meteredBytes > 1024 * 1024) {
-			return err(
-				new ValidationError(
-					`Batch size ${input.meteredBytes} bytes exceeds maximum of 1 MiB (1048576 bytes)`,
-				),
-			);
-		}
-
-		return this.sendBatch(input, onSend);
 	}
 }
 

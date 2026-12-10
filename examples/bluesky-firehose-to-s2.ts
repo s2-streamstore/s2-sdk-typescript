@@ -3,8 +3,6 @@
 
 import {
 	AppendRecord,
-	Batcher,
-	Producer,
 	S2,
 	S2Environment,
 	ServerError,
@@ -63,13 +61,10 @@ await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
 
 const stream = basin.stream(streamName);
 
-const producer = new Producer(
-	new Batcher({
-		lingerDurationMillis: 50,
-		maxBatchRecords: 100,
-	}),
-	await stream.appendSession(),
-);
+const producer = await stream.producer({
+	lingerDurationMillis: 50,
+	maxBatchRecords: 100,
+});
 
 // Wrap WebSocket in a ReadableStream.
 function websocketToReadable(ws: WebSocket): ReadableStream<JetstreamEvent> {

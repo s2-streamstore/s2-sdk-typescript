@@ -2,8 +2,10 @@ import type { RetryConfig, S2RequestOptions } from "../../common.js";
 import { S2Error } from "../../error.js";
 import type * as API from "../../generated/index.js";
 import type * as Types from "../../types.js";
+import type { OpenAppendAttempt } from "../append-core.js";
+import type { ClientLifecycle } from "../lifecycle.js";
 import type * as Redacted from "../redacted.js";
-import type * as Result from "../result.js";
+import type { OpenSessions } from "./open-sessions.js";
 import type { CompressionType } from "./transport/s2s/framing.js";
 
 export type ReadHeaders<Format extends "string" | "bytes" = "string"> =
@@ -60,28 +62,6 @@ export interface AcksStream
 	extends ReadableStream<Types.AppendAck>,
 		AsyncIterable<Types.AppendAck> {}
 
-/**
- * Low-level append session implemented by transports.
- *
- * - Returns errors in the {@link AppendResult}; a rejection is treated as one.
- * - Sends nothing once a sent append has failed: the retry layer resends on
- *   a new session.
- * - Does not implement retry or backpressure; those are added by {@link AppendSession}.
- */
-export interface TransportAppendSession {
-	/**
-	 * Send `input`, calling `onSend` before any of it can reach the server. A
-	 * batch that fails without calling `onSend` was never sent, so is safe to
-	 * retry.
-	 */
-	submit(
-		input: Types.AppendInput,
-		onSend: () => void,
-	): Promise<Result.AppendResult>;
-	/** Close the session. `cancel` ends it without letting the server finish. */
-	close(options?: { cancel?: boolean }): Promise<Result.CloseResult>;
-}
-
 export class BatchSubmitTicket {
 	constructor(
 		private readonly promise: Promise<Types.AppendAck>,
@@ -134,23 +114,34 @@ export interface AppendSession extends AsyncDisposable {
 	 * If the session fails, the ticket's ack() rejects with its error if the
 	 * batch may have reached the server, and otherwise with a `SessionClosedError`.
 	 */
-	submit(input: Types.AppendInput): Promise<BatchSubmitTicket>;
+	submit(
+		input: Types.AppendInput,
+		options?: { signal?: AbortSignal },
+	): Promise<BatchSubmitTicket>;
 	/**
-	 * Close the append session, waiting for all inflight appends to settle.
+	 * Wait until every batch accepted before this call is acknowledged.
+	 * Rejects with the session's failure if one of them was not.
+	 */
+	flush(): Promise<void>;
+	/**
+	 * Stop accepting batches and wait for the accepted ones to settle. Rejects
+	 * with the session's failure, if it failed; every call gives the same result.
 	 */
 	close(): Promise<void>;
 	/**
 	 * Get a stream of acknowledgements for appends.
 	 */
 	acks(): AcksStream;
-	/**
-	 * Get the last acknowledged position, if any.
-	 */
-	lastAckedPosition(): Types.AppendAck | undefined;
-	/**
-	 * If the session failed, returns the fatal error that caused it to stop.
-	 */
-	failureCause(): S2Error | undefined;
+	/** Whether the session accepts new batches: false once closing or closed. */
+	readonly isOpen: boolean;
+	/** Metered bytes of the batches accepted and not yet settled. */
+	readonly unackedBytes: number;
+	/** Number of batches accepted and not yet settled. */
+	readonly unackedBatches: number;
+	/** Number of batches acknowledged so far. */
+	readonly ackedBatches: number;
+	/** The latest acknowledgement, if any. */
+	readonly lastAck: Types.AppendAck | undefined;
 }
 
 /** Result from a transport read session. */
@@ -235,14 +226,10 @@ export interface ReadSession<Format extends "string" | "bytes" = "string">
  */
 export interface AppendSessionOptions {
 	/**
-	 * Aggregate size of records, as calculated by {@link meteredBytes}, to allow in-flight before applying backpressure (default: 3 MiB).
+	 * Metered bytes of accepted, unacknowledged batches allowed before
+	 * `submit()` waits (default: 5 MiB, minimum: 1 MiB).
 	 */
-	maxInflightBytes?: number;
-	/**
-	 * Maximum number of batches allowed in-flight before
-	 * applying backpressure.
-	 */
-	maxInflightBatches?: number;
+	maxUnackedBytes?: number;
 	/**
 	 * Stream configuration sent as the `s2-stream-config` header when the
 	 * transport session connects.
@@ -251,11 +238,13 @@ export interface AppendSessionOptions {
 }
 
 export interface SessionTransport {
-	makeAppendSession(
+	/** The sessions opened from this transport, ended when it closes. */
+	readonly sessions: OpenSessions;
+	/** Returns what opens the requests of one append session or producer. */
+	openAppendAttempt(
 		stream: string,
-		args?: AppendSessionOptions,
-		options?: S2RequestOptions,
-	): Promise<AppendSession>;
+		options?: AppendSessionOptions,
+	): Promise<OpenAppendAttempt>;
 	makeReadSession<Format extends "string" | "bytes" = "string">(
 		stream: string,
 		args?: ReadArgs<Format>,
@@ -299,6 +288,8 @@ export interface Http2Settings {
 }
 
 export interface TransportConfig {
+	/** Closes with the client the transport belongs to. */
+	lifecycle?: ClientLifecycle;
 	baseUrl: string;
 	accessToken: Redacted.Redacted;
 	/**

@@ -11,6 +11,7 @@ import { S2Endpoints } from "./endpoints.js";
 import { ValidationError } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { createApiClient } from "./lib/client.js";
+import { ClientLifecycle } from "./lib/lifecycle.js";
 import * as Redacted from "./lib/redacted.js";
 import { validateRetryConfig } from "./lib/retry.js";
 import {
@@ -40,6 +41,7 @@ export class S2 {
 	private readonly retryConfig: RetryConfig;
 	private readonly compression?: S2Compression;
 	private readonly http2?: Http2Settings;
+	private readonly lifecycle = new ClientLifecycle();
 
 	/**
 	 * Account-scoped basin management operations.
@@ -136,6 +138,7 @@ export class S2 {
 	 * @throws {ValidationError} If the basin name is invalid.
 	 */
 	public basin(name: string) {
+		this.lifecycle.ensureOpen();
 		validateBasinName(name);
 		return new S2Basin(name, {
 			accessToken: this.accessToken,
@@ -144,6 +147,17 @@ export class S2 {
 			retryConfig: this.retryConfig,
 			compression: this.compression,
 			http2: this.http2,
+			lifecycle: this.lifecycle,
 		});
+	}
+
+	/**
+	 * Close the client. Every open append session, producer and read session
+	 * of the client fails with an `AbortedError`, and later calls on the
+	 * client and its basin and stream handles throw a `ClientClosedError`.
+	 * Calling it again does nothing.
+	 */
+	public async close(): Promise<void> {
+		this.lifecycle.close();
 	}
 }

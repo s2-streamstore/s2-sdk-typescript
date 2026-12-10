@@ -66,11 +66,10 @@ const FIELDS: Record<string, (n: number) => unknown> = {
 	"client.max_base_delay": (n) =>
 		client({ retry: { minBaseDelayMillis: 0, maxBaseDelayMillis: n } }),
 	"session.max_unacked_bytes": (n) =>
-		stream().appendSession({ maxInflightBytes: n }),
+		stream().appendSession({ maxUnackedBytes: n }),
+	"producer.max_unacked_bytes": (n) =>
+		stream().producer({ maxUnackedBytes: n }),
 };
-
-// The producer does not own its session yet, so it has no capacity option.
-const NOT_YET = new Set(["producer.max_unacked_bytes"]);
 
 // spec: r1 A2d, A2e, C2, D5, R2
 describe("numbers.json vectors", () => {
@@ -84,7 +83,7 @@ describe("numbers.json vectors", () => {
 		const unmapped = new Set(
 			cases.map((c) => c.field).filter((f) => !(f in FIELDS)),
 		);
-		expect(unmapped).toEqual(NOT_YET);
+		expect(unmapped).toEqual(new Set());
 	});
 
 	it.each(

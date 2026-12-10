@@ -91,11 +91,11 @@ const byteSummaries = byteBatch.records.map(
 console.dir(byteSummaries);
 
 // snippet-region data-plane-append-session start
-console.log("Opening appendSession with maxInflightBytes=1MiB.");
+console.log("Opening appendSession with maxUnackedBytes=1MiB.");
 const appendSession = await stream.appendSession({
 	// This determines the maximum amount of unacknowledged, pending appends,
 	// which can be outstanding at any given time. This is used to apply backpressure.
-	maxInflightBytes: 1024 * 1024,
+	maxUnackedBytes: 1024 * 1024,
 });
 
 const startSeq = mixedAck.end.seqNum;

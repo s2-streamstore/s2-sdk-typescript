@@ -18,8 +18,6 @@ import * as readline from "node:readline";
 import { openai } from "@ai-sdk/openai";
 import {
 	AppendRecord,
-	Batcher,
-	Producer,
 	S2,
 	S2Environment,
 	ServerError,
@@ -142,10 +140,7 @@ if (tail.seqNum > 0) {
 // Producer for appending messages
 // ---------------------------------------------------------------------------
 
-const producer = new Producer(
-	new Batcher({ lingerDurationMillis: 10 }),
-	await stream.appendSession(),
-);
+const producer = await stream.producer({ lingerDurationMillis: 10 });
 
 // ---------------------------------------------------------------------------
 // Chat loop

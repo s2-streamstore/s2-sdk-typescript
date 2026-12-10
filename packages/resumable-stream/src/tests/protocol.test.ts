@@ -80,10 +80,12 @@ class RecordingStreamHandle {
 		this.session = new RecordingAppendSession(failOnSubmit);
 	}
 
-	async appendSession() {
-		return this.session as unknown as {
-			submit(input: AppendInput): Promise<SubmitTicket>;
-			close(): Promise<void>;
+	async producer() {
+		const session = this.session;
+		return {
+			submit: (record: AppendRecordType) =>
+				session.submit({ records: [record] } as unknown as AppendInput),
+			close: () => session.close(),
 		};
 	}
 
@@ -221,7 +223,7 @@ describe("persistToS2", () => {
 	});
 
 	it("passes producer submit failures to finalRecords", async () => {
-		const handle = new RecordingStreamHandle();
+		const handle = new RecordingStreamHandle(1);
 		let finalRecordsError: unknown;
 
 		await expect(
@@ -229,7 +231,7 @@ describe("persistToS2", () => {
 				s2: makeFakeS2(handle),
 				basin: "test-basin",
 				stream: "test-stream",
-				source: fromValues(["x".repeat(1024 * 1024 + 1)]),
+				source: fromValues(["alpha"]),
 				fencingToken: "session-1",
 				batchSize: 1,
 				lingerDuration: 0,
@@ -239,7 +241,7 @@ describe("persistToS2", () => {
 					return [AppendRecord.fence("end-token")];
 				},
 			}),
-		).rejects.toThrow();
+		).rejects.toThrow("submit #1 failed");
 
 		expect(finalRecordsError).toBeInstanceOf(Error);
 	});

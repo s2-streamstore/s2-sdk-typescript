@@ -1,7 +1,5 @@
 import {
 	AppendRecord,
-	Batcher,
-	Producer,
 	type ReadRecord,
 	S2,
 	S2Environment,
@@ -38,16 +36,12 @@ const stream = basin.stream(streamName);
 const startTail = await stream.checkTail();
 
 // Producer lets us treat batches as a writable stream with built-in retry/backpressure.
-const producer = new Producer(
-	new Batcher({
-		lingerDurationMillis: 500,
-		maxBatchRecords: 200,
-		matchSeqNum: startTail.tail.seqNum,
-	}),
-	await stream.appendSession({
-		maxInflightBytes: 4 * 1024 * 1024,
-	}),
-);
+const producer = await stream.producer({
+	lingerDurationMillis: 500,
+	maxBatchRecords: 200,
+	matchSeqNum: startTail.tail.seqNum,
+	maxUnackedBytes: 4 * 1024 * 1024,
+});
 
 type SensorReading = {
 	id: string;
@@ -87,15 +81,12 @@ const toAppendRecord = new TransformStream<SensorReading, AppendRecord>({
 
 // Pipe the sensor stream through the transform stream and the producer's writable stream.
 // The producer can exhibit backpressure on the sensor stream.
-// The amount of backpressure can be configured via the `maxInflightBytes` and `maxInflightBatches` options
-// on the append session provided to the producer.
+// The amount of backpressure can be configured via the producer's `maxUnackedBytes` option.
 await sensorStream.pipeThrough(toAppendRecord).pipeTo(producer.writable);
 
-const producedCount =
-	producer.appendSession.lastAckedPosition()!.end.seqNum -
-	startTail.tail.seqNum;
+const producedCount = producer.lastAck!.end.seqNum - startTail.tail.seqNum;
 console.log("Appended %d sensor readings.", producedCount);
-const lastAckedPosition = producer.appendSession.lastAckedPosition();
+const lastAckedPosition = producer.lastAck;
 console.log("Last acknowledged append:");
 console.dir(lastAckedPosition, { depth: null });
 
@@ -104,9 +95,7 @@ const readSession = await stream.readSession({
 	start: { from: { seqNum: startTail.tail.seqNum } },
 	stop: {
 		limits: {
-			count:
-				producer.appendSession.lastAckedPosition()!.end.seqNum -
-				startTail.tail.seqNum,
+			count: producer.lastAck!.end.seqNum - startTail.tail.seqNum,
 		},
 	},
 });

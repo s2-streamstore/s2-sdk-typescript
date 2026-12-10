@@ -151,7 +151,7 @@ describeIf("AppendSession Integration Tests", () => {
 			const session = await stream.appendSession();
 
 			// Initially, lastSeenPosition should be undefined
-			expect(session.lastAckedPosition()).toBeUndefined();
+			expect(session.lastAck).toBeUndefined();
 
 			// Submit a record
 			const ticket = await session.submit(
@@ -160,11 +160,9 @@ describeIf("AppendSession Integration Tests", () => {
 			const ack = await ticket.ack();
 
 			// Verify lastSeenPosition is updated
-			expect(session.lastAckedPosition()).toBeDefined();
-			expect(session.lastAckedPosition()?.end.seqNum).toBe(ack.end.seqNum);
-			expect(session.lastAckedPosition()?.end.timestamp).toBe(
-				ack.end.timestamp,
-			);
+			expect(session.lastAck).toBeDefined();
+			expect(session.lastAck?.end.seqNum).toBe(ack.end.seqNum);
+			expect(session.lastAck?.end.timestamp).toBe(ack.end.timestamp);
 
 			await session.close();
 		},

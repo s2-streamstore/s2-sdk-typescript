@@ -1,13 +1,11 @@
 import { getEventListeners } from "node:events";
 import { describe, expect, it } from "vitest";
-import { Batcher } from "../batching.js";
 import type { RetryConfig } from "../common.js";
 import { IndefiniteAppendError, S2Error } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import type { SessionTransports } from "../lib/stream/types.js";
-import { Producer } from "../producer.js";
 import type { S2Stream } from "../stream.js";
 import {
 	AppendInput,
@@ -58,10 +56,10 @@ interface SessionServerOptions {
 
 const TRANSPORTS: SessionTransports[] = ["s2s", "fetch"];
 
-const ABORTED = { name: "AbortedError", message: "Request cancelled" };
+const ABORTED = { name: "AbortedError" };
 const SESSION_CLOSED = {
 	name: "SessionClosedError",
-	message: expect.stringContaining("AppendSession is closed"),
+	message: expect.stringContaining("append session is closed"),
 };
 
 /** The error `promise` rejects with, or undefined if it resolves. */
@@ -411,7 +409,7 @@ describe.each(TRANSPORTS)(
 					name: "AbortedError",
 				});
 				await expect(appends.submit(record())).rejects.toThrow(
-					"AppendSession is closed",
+					"append session is closed",
 				);
 				if (otherRecords) {
 					// Still waiting at the tail: neither failed nor reconnected.
@@ -580,18 +578,14 @@ describe.each(TRANSPORTS)(
 				const server = await startSessionServer(transport, {
 					appends: "hold",
 				});
-				const { controller, session } = await abortableSession(
-					server,
-					transport,
-					{ session: { maxInflightBatches: 1 } },
-				);
-				// The second batch waits for capacity, so the session never
-				// accepts it.
-				const producer = new Producer(
-					new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
-					session,
+				const controller = new AbortController();
+				// The second record lingers, so it is never sent.
+				const producer = await streamOn(server, transport).producer(
+					{ lingerDurationMillis: 60_000 },
+					{ signal: controller.signal },
 				);
 				const sent = await producer.submit(AppendRecord.string({ body: "a" }));
+				producer.flush().catch(() => {});
 				await waitFor(() => server.requests() === 1);
 				const unsent = await producer.submit(
 					AppendRecord.string({ body: "b" }),

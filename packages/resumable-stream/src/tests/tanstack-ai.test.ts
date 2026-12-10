@@ -69,9 +69,14 @@ class FakeStream {
 		this.nextSeqOnAppend = options.readRecords?.length ?? 0;
 	}
 
-	async appendSession() {
-		this.session.setNextSeqNum(this.nextSeqOnAppend);
-		return this.session;
+	async producer() {
+		const session = this.session;
+		session.setNextSeqNum(this.nextSeqOnAppend);
+		return {
+			submit: (record: AppendInput["records"][number]) =>
+				session.submit({ records: [record] } as unknown as AppendInput),
+			close: () => session.close(),
+		};
 	}
 
 	async append(input: AppendInput): Promise<AppendAck> {

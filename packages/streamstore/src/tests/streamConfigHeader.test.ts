@@ -11,6 +11,7 @@ vi.mock("../lib/stream/transport/fetch/shared.js", () => ({
 
 import * as Redacted from "../lib/redacted.js";
 import { createSessionTransport } from "../lib/stream/factory.js";
+import { OpenSessions } from "../lib/stream/open-sessions.js";
 import * as SharedTransport from "../lib/stream/transport/fetch/shared.js";
 import {
 	S2_STREAM_CONFIG_HEADER,
@@ -116,26 +117,23 @@ describe("s2-stream-config header", () => {
 	});
 
 	it("reaches the session transport for append and read sessions", async () => {
-		const makeAppendSession = vi.fn().mockResolvedValue({});
+		const openAppendAttempt = vi.fn().mockResolvedValue(() => {});
 		const makeReadSession = vi.fn().mockResolvedValue({});
 		vi.mocked(createSessionTransport).mockResolvedValue({
-			makeAppendSession,
+			openAppendAttempt,
+			sessions: new OpenSessions(),
 			makeReadSession,
 			close: vi.fn(),
 		} as any);
 
 		const stream = makeStream();
-		await stream.appendSession({ maxInflightBatches: 2, streamConfig });
+		await stream.appendSession({ streamConfig });
 		await stream.readSession({
 			start: { from: { seqNum: 7 } },
 			streamConfig,
 		});
 
-		expect(makeAppendSession).toHaveBeenCalledWith(
-			"events",
-			{ maxInflightBatches: 2, streamConfig },
-			undefined,
-		);
+		expect(openAppendAttempt).toHaveBeenCalledWith("events", { streamConfig });
 		expect(makeReadSession.mock.calls[0]?.[1]).toMatchObject({
 			seq_num: 7,
 			stream_config: streamConfig,

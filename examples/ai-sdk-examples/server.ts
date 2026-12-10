@@ -5,7 +5,6 @@ import { dirname, join } from "node:path";
 import { openai } from "@ai-sdk/openai";
 import {
 	AppendRecord,
-	Batcher,
 	Producer,
 	S2,
 	S2Environment,
@@ -170,10 +169,7 @@ function messagePreview(msg: ModelMessage): string {
 async function initChat() {
 	const streamName = "ai-sdk-demo/chat";
 	chatStream = basin.stream(streamName);
-	chatProducer = new Producer(
-		new Batcher({ lingerDurationMillis: 10 }),
-		await chatStream.appendSession(),
-	);
+	chatProducer = await chatStream.producer({ lingerDurationMillis: 10 });
 
 	const { tail } = await chatStream.checkTail();
 	if (tail.seqNum > 0) {
@@ -224,7 +220,7 @@ async function handleChatSend(req: Request): Promise<Response> {
 
 	const userTicket = await chatProducer.submit(messageToRecord(userMsg));
 	const userAck = await userTicket.ack();
-	const userRec: StreamRecordInfo = { seq: userAck.seqNum(), type: "user", preview: messagePreview(userMsg) };
+	const userRec: StreamRecordInfo = { seq: userAck.seqNum, type: "user", preview: messagePreview(userMsg) };
 	chatRecords.push(userRec);
 	broadcast(chatClients, "stream-record", userRec);
 
@@ -245,7 +241,7 @@ async function handleChatSend(req: Request): Promise<Response> {
 
 	const assistantTicket = await chatProducer.submit(messageToRecord(assistantMsg));
 	const assistantAck = await assistantTicket.ack();
-	const assistantRec: StreamRecordInfo = { seq: assistantAck.seqNum(), type: "assistant", preview: messagePreview(assistantMsg) };
+	const assistantRec: StreamRecordInfo = { seq: assistantAck.seqNum, type: "assistant", preview: messagePreview(assistantMsg) };
 	chatRecords.push(assistantRec);
 	chatEmit("stream-record", assistantRec);
 	chatEmit("assistant-end");
@@ -490,10 +486,7 @@ async function handleAgentRun(req: Request): Promise<Response> {
 	const streamName = `ai-sdk-demo/agent/run-${runId}`;
 
 	const streamClient = basin.stream(streamName);
-	const producer = new Producer(
-		new Batcher({ lingerDurationMillis: 10 }),
-		await streamClient.appendSession(),
-	);
+	const producer = await streamClient.producer({ lingerDurationMillis: 10 });
 
 	const runState: AgentRunState = {
 		clients: new Set<SSEClient>(),
@@ -516,7 +509,7 @@ async function handleAgentRun(req: Request): Promise<Response> {
 		);
 		const ack = await ticket.ack();
 		const rec: StreamRecordInfo = {
-			seq: ack.seqNum(),
+			seq: ack.seqNum,
 			type: event.type,
 			preview:
 				event.type === "step"
@@ -717,10 +710,7 @@ let dinnerRecords: { seq: number; stream: string; type: string; preview: string 
 async function initDinnerGuest(guest: Guest): Promise<DinnerGuestState> {
 	const streamName = `${DINNER_PREFIX}/guest/${guest.name.toLowerCase().replace(/\s+/g, "-")}`;
 	const stream = basin.stream(streamName);
-	const producer = new Producer(
-		new Batcher({ lingerDurationMillis: 10 }),
-		await stream.appendSession(),
-	);
+	const producer = await stream.producer({ lingerDurationMillis: 10 });
 
 	const messages: ModelMessage[] = [];
 	let lastBusSeqNum = -1;
@@ -775,7 +765,7 @@ async function dinnerPostToBus(msg: BusMessage): Promise<number> {
 		}),
 	);
 	const ack = await ticket.ack();
-	return ack.seqNum();
+	return ack.seqNum;
 }
 
 async function dinnerReadBusAfter(
@@ -824,7 +814,7 @@ async function dinnerSaveToMemory(
 		state.lastBusSeqNum = busSeqNum;
 	}
 	broadcast(dinnerClients, "stream-record", {
-		seq: ack.seqNum(),
+		seq: ack.seqNum,
 		stream: state.guest.name,
 		type: role,
 		preview: content.slice(0, 40),
@@ -849,10 +839,7 @@ async function dinnerSaveReasoning(
 async function initDinner() {
 	const busStreamName = `${DINNER_PREFIX}/bus`;
 	dinnerBusStream = basin.stream(busStreamName);
-	dinnerBusProducer = new Producer(
-		new Batcher({ lingerDurationMillis: 10 }),
-		await dinnerBusStream.appendSession(),
-	);
+	dinnerBusProducer = await dinnerBusStream.producer({ lingerDurationMillis: 10 });
 
 	dinnerGuestStates = [];
 	for (const guest of guests) {

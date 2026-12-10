@@ -36,7 +36,7 @@ await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
 const streamClient = basin.stream(streamName, { forceTransport: "s2s" });
 
 const appendSession = await streamClient.appendSession({
-	maxInflightBytes: 2 * 1024 * 1024,
+	maxUnackedBytes: 2 * 1024 * 1024,
 });
 
 // AbortController lets the append loop signal when we're done tailing.

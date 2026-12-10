@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
 import { S2Endpoints } from "../endpoints.js";
-import { AppendInput, AppendRecord, Batcher, Producer, S2 } from "../index.js";
+import { AppendInput, AppendRecord, type Producer, S2 } from "../index.js";
 import type { SessionTransports } from "../lib/stream/types.js";
 
 const transports: SessionTransports[] = ["fetch", "s2s"];
@@ -79,20 +79,14 @@ describeIf("Correctness Integration Tests", () => {
 			let concurrentTasks: readonly Promise<unknown>[] = [];
 
 			try {
-				const appendSession = await stream.appendSession(
+				const producer = await stream.producer(
 					{
-						maxInflightBatches: 4,
-						maxInflightBytes: 1024 * 1024,
-					},
-					{ signal: abortController.signal },
-				);
-
-				const producer = new Producer(
-					new Batcher({
 						lingerDurationMillis: 5,
 						maxBatchRecords: 4,
-					}),
-					appendSession,
+						maxBatchBytes: 512 * 1024,
+						maxUnackedBytes: 1024 * 1024,
+					},
+					{ signal: abortController.signal },
 				);
 
 				const readSession = await stream.readSession(
@@ -170,7 +164,7 @@ describeIf("Correctness Integration Tests", () => {
 						await Promise.all(
 							pendingTickets.map(async (ticket) => {
 								const ack = await ticket.ack();
-								expect(ack.seqNum()).toBeGreaterThanOrEqual(0);
+								expect(ack.seqNum).toBeGreaterThanOrEqual(0);
 							}),
 						);
 					} finally {

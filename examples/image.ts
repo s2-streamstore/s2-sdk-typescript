@@ -2,8 +2,6 @@ import { createWriteStream } from "node:fs";
 
 import {
 	AppendRecord,
-	Batcher,
-	Producer,
 	type ReadRecord,
 	S2,
 	S2Environment,
@@ -71,15 +69,11 @@ await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
 const stream = basin.stream(streamName);
 const startAt = await stream.checkTail();
 
-const producer = new Producer(
-	new Batcher({
-		lingerDurationMillis: 100,
-		matchSeqNum: startAt.tail.seqNum,
-	}),
-	await stream.appendSession({
-		maxInflightBytes: 5 * 1024 * 1024,
-	}),
-);
+const producer = await stream.producer({
+	lingerDurationMillis: 100,
+	matchSeqNum: startAt.tail.seqNum,
+	maxUnackedBytes: 5 * 1024 * 1024,
+});
 
 // Fetch an image stream from the web.
 let image = await fetch(
@@ -102,7 +96,7 @@ await image
 	.pipeTo(producer.writable);
 
 console.log(
-	`image written to S2 over ${producer.appendSession.lastAckedPosition()!.end!.seqNum - startAt.tail.seqNum} records, starting at seq_num=${startAt.tail.seqNum}`,
+	`image written to S2 over ${producer.lastAck!.end!.seqNum - startAt.tail.seqNum} records, starting at seq_num=${startAt.tail.seqNum}`,
 );
 
 let readSession = await stream.readSession(
@@ -110,9 +104,7 @@ let readSession = await stream.readSession(
 		start: { from: { seqNum: startAt.tail.seqNum } },
 		stop: {
 			limits: {
-				count:
-					producer.appendSession.lastAckedPosition()!.end.seqNum -
-					startAt.tail.seqNum,
+				count: producer.lastAck!.end.seqNum - startAt.tail.seqNum,
 			},
 		},
 	},

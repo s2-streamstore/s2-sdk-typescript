@@ -22,13 +22,7 @@
 
 import * as readline from "node:readline";
 import { openai } from "@ai-sdk/openai";
-import {
-	AppendRecord,
-	Batcher,
-	Producer,
-	S2,
-	S2Environment,
-} from "@s2-dev/streamstore";
+import { AppendRecord, Producer, S2, S2Environment } from "@s2-dev/streamstore";
 import { generateText, type ModelMessage } from "ai";
 
 // ---------------------------------------------------------------------------
@@ -157,10 +151,7 @@ async function createGuestState(guest: Guest): Promise<GuestState> {
 	const streamName = `${prefix}/guest/${guest.name.toLowerCase().replace(/\s+/g, "-")}`;
 	const stream = basin.stream(streamName);
 
-	const producer = new Producer(
-		new Batcher({ lingerDurationMillis: 10 }),
-		await stream.appendSession(),
-	);
+	const producer = await stream.producer({ lingerDurationMillis: 10 });
 
 	// Restore from the guest's memory stream.
 	const messages: ModelMessage[] = [];
@@ -225,10 +216,7 @@ async function createGuestState(guest: Guest): Promise<GuestState> {
 const busStreamName = `${prefix}/bus`;
 const busStream = basin.stream(busStreamName);
 
-const busProducer = new Producer(
-	new Batcher({ lingerDurationMillis: 10 }),
-	await busStream.appendSession(),
-);
+const busProducer = await busStream.producer({ lingerDurationMillis: 10 });
 
 /** Append a message to the shared bus. Returns the bus seqNum. */
 async function postToBus(msg: BusMessage): Promise<number> {
@@ -239,7 +227,7 @@ async function postToBus(msg: BusMessage): Promise<number> {
 		}),
 	);
 	const ack = await ticket.ack();
-	return ack.seqNum();
+	return ack.seqNum;
 }
 
 /** Read bus messages after a given seqNum. Returns messages + their seqNums. */

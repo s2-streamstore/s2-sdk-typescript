@@ -167,7 +167,7 @@ describe("hand-built AppendInput validation (bug_b68786e2)", () => {
 				}),
 			).rejects.toBeInstanceOf(S2Error);
 			expect(requests).toBe(0);
-			expect(session.failureCause()).toBeUndefined();
+			expect(session.isOpen).toBe(true);
 
 			const valid = await session.submit(
 				AppendInput.create([AppendRecord.string({ body: "good" })]),

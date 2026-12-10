@@ -4,6 +4,7 @@ import type { Client } from "./generated/client/types.gen.js";
 import { createApiClient } from "./lib/client.js";
 import type { EncryptionKeyInput } from "./lib/encryption.js";
 import { resolveEncryptionKey } from "./lib/encryption.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
 import * as Redacted from "./lib/redacted.js";
 import {
 	canSetUserAgentHeader,
@@ -40,6 +41,7 @@ export class S2Basin {
 			retryConfig?: RetryConfig;
 			compression?: S2Compression;
 			http2?: Http2Settings;
+			lifecycle?: ClientLifecycle;
 		},
 	) {
 		validateBasinName(name);
@@ -54,6 +56,7 @@ export class S2Basin {
 			retry: options.retryConfig,
 			compression: options.compression,
 			http2: options.http2,
+			lifecycle: options.lifecycle,
 		};
 		const headers: Record<string, string> = {};
 		if (options.includeBasinHeader) {
@@ -77,6 +80,7 @@ export class S2Basin {
 	 * @throws {S2Error} If the stream name is invalid.
 	 */
 	public stream(name: string, options?: StreamOptions) {
+		this.transportConfig.lifecycle?.ensureOpen();
 		validateStreamName(name);
 		return new S2Stream(
 			name,

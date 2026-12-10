@@ -10,12 +10,16 @@ import {
 	toAPIStreamConfig,
 } from "./internal/mappers.js";
 import {
+	AppendSessionImpl,
+	validateAppendSessionOptions,
+} from "./lib/append-session.js";
+import {
 	type EncryptionKeyInput,
 	resolveEncryptionKey,
 	S2_ENCRYPTION_KEY_HEADER,
 } from "./lib/encryption.js";
 import * as Redacted from "./lib/redacted.js";
-import { validateAppendSessionOptions, withRetries } from "./lib/retry.js";
+import { withRetries } from "./lib/retry.js";
 import { createSessionTransport } from "./lib/stream/factory.js";
 import {
 	streamAppend,
@@ -29,6 +33,11 @@ import type {
 	TransportConfig,
 } from "./lib/stream/types.js";
 import { streamConfigHeaders } from "./lib/stream-config.js";
+import {
+	Producer,
+	type ProducerOptions,
+	validateProducerOptions,
+} from "./producer.js";
 import * as Types from "./types.js";
 import { isCommandRecord } from "./utils.js";
 
@@ -80,6 +89,7 @@ export class S2Stream {
 	}
 
 	private ensureOpen(): void {
+		this.transportConfig.lifecycle?.ensureOpen();
 		if (this.closed) {
 			throw new ClientClosedError("S2Stream is closed");
 		}
@@ -295,11 +305,52 @@ export class S2Stream {
 		validateAppendSessionOptions(sessionOptions);
 		const transport = await this.getTransport();
 		this.ensureOpen(); // Re-check after async gap
-		return await transport.makeAppendSession(
+		const openAttempt = await transport.openAppendAttempt(
 			this.name,
 			sessionOptions,
-			requestOptions,
 		);
+		this.ensureOpen();
+		return new AppendSessionImpl(
+			openAttempt,
+			sessionOptions,
+			this.retryConfig,
+			{
+				signal: requestOptions?.signal,
+				sessions: transport.sessions,
+				lifecycle: this.transportConfig.lifecycle,
+			},
+		);
+	}
+
+	/**
+	 * Create a producer, which appends records one at a time and groups them
+	 * into batches on an append session of its own.
+	 *
+	 * Rejects with a `ValidationError` for an invalid option. No request is
+	 * made until a batch is ready to send. Aborting `requestOptions.signal`
+	 * aborts the producer.
+	 *
+	 * @param producerOptions Batching, capacity and stream-creation options
+	 * @param requestOptions Optional request options
+	 */
+	public async producer(
+		producerOptions?: ProducerOptions,
+		requestOptions?: S2RequestOptions,
+	): Promise<Producer> {
+		this.ensureOpen();
+		validateProducerOptions(producerOptions);
+		const transport = await this.getTransport();
+		this.ensureOpen(); // Re-check after async gap
+		const openAttempt = await transport.openAppendAttempt(
+			this.name,
+			producerOptions,
+		);
+		this.ensureOpen();
+		return new Producer(openAttempt, producerOptions, this.retryConfig, {
+			signal: requestOptions?.signal,
+			sessions: transport.sessions,
+			lifecycle: this.transportConfig.lifecycle,
+		});
 	}
 	/**
 	 * Close the stream handle and every session opened from it.

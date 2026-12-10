@@ -3,20 +3,12 @@ import { ProtocolError, S2Error, s2Error } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
 import type * as API from "../../../../generated/index.js";
 import { append, read } from "../../../../generated/index.js";
-import {
-	fromAPIAppendAck,
-	fromAPIStreamPosition,
-	toAPIAppendRecord,
-} from "../../../../internal/mappers.js";
+import { toAPIAppendRecord } from "../../../../internal/mappers.js";
 import type * as Types from "../../../../types.js";
 import { computeAppendRecordFormat } from "../../../../utils.js";
 import { appendAckFromJson, validateAppendAck } from "../../../ack.js";
 import { streamConfigHeaders } from "../../../stream-config.js";
-import type {
-	AppendRecordForFormat,
-	ReadArgs,
-	ReadBatch,
-} from "../../types.js";
+import type { ReadArgs, ReadBatch } from "../../types.js";
 
 const loadProtoCodec = async () => {
 	try {

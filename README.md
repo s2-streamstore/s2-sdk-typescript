@@ -198,11 +198,11 @@ Use an `AppendSession` when you want higher throughput and ordering guarantees:
 
 <!-- snippet:start data-plane-append-session -->
 ```ts
-console.log("Opening appendSession with maxInflightBytes=1MiB.");
+console.log("Opening appendSession with maxUnackedBytes=1MiB.");
 const appendSession = await stream.appendSession({
 	// This determines the maximum amount of unacknowledged, pending appends,
 	// which can be outstanding at any given time. This is used to apply backpressure.
-	maxInflightBytes: 1024 * 1024,
+	maxUnackedBytes: 1024 * 1024,
 });
 
 const startSeq = mixedAck.end.seqNum;
@@ -234,18 +234,15 @@ Streams can support up to 200 appended batches per second (per single stream), b
 
 For throughput, you typically want fewer, but larger batches.
 
-The `Producer` API simplifies this by connecting an `appendSession` with an auto-batcher (via `Batcher`), which lingers and accumulates records for a configurable amount of time. This is the recommended path for most high-throughput writers.
+The `Producer` API simplifies this by owning an append session and an auto-batcher, which lingers and accumulates records for a configurable amount of time. This is the recommended path for most high-throughput writers.
 
 <!-- snippet:start producer-core -->
 ```ts
-const producer = new Producer(
-	new Batcher({
-		// Linger and collect new records for up to 25ms per batch.
-		lingerDurationMillis: 25,
-		maxBatchRecords: 200,
-	}),
-	await stream.appendSession(),
-);
+const producer = await stream.producer({
+	// Linger and collect new records for up to 25ms per batch.
+	lingerDurationMillis: 25,
+	maxBatchRecords: 200,
+});
 
 const tickets = [];
 for (let i = 0; i < 10; i += 1) {
@@ -259,12 +256,12 @@ for (let i = 0; i < 10; i += 1) {
 
 const acks = await Promise.all(tickets.map((ticket) => ticket.ack()));
 for (const ack of acks) {
-	console.log("Record durable at seqNum:", ack.seqNum());
+	console.log("Record durable at seqNum:", ack.seqNum);
 }
 
 // Use the seqNum of the third ack as a coordinate for reading it back.
 let record3 = await stream.read({
-	start: { from: { seqNum: acks[3].seqNum() } },
+	start: { from: { seqNum: acks[3].seqNum } },
 	stop: { limits: { count: 1 } },
 });
 console.dir(record3, { depth: null });

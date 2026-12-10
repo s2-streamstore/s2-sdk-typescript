@@ -38,7 +38,7 @@ const stream = basin.stream(streamName, {
 // snippet-region force-transport end
 
 const appendSession = await stream.appendSession({
-	maxInflightBytes: 1024 * 1024 * 2,
+	maxUnackedBytes: 1024 * 1024 * 2,
 });
 
 let submitTickets = [];

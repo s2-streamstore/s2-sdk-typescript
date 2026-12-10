@@ -4,7 +4,12 @@ import { FetchTransport } from "../lib/stream/transport/fetch/index.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import type { SessionTransport } from "../lib/stream/types.js";
 import { AppendInput, AppendRecord } from "../types.js";
-import { serveHttp1, serveHttp2, withinDeadline } from "./helpers.js";
+import {
+	makeAppendSession,
+	serveHttp1,
+	serveHttp2,
+	withinDeadline,
+} from "./helpers.js";
 
 const TEST_TIMEOUT_MS = 15_000;
 
@@ -50,18 +55,23 @@ async function startH1StallServer(): Promise<StallServer> {
 const DEADLINE_MS = MAX_ATTEMPTS * REQUEST_TIMEOUT_MS + 2_000;
 
 async function exercise(transport: SessionTransport, server: StallServer) {
-	const session = await transport.makeAppendSession("events");
+	const session = await makeAppendSession(
+		transport,
+		"events",
+		undefined,
+		retry,
+	);
 	const ticket = await session.submit(
 		AppendInput.create([AppendRecord.string({ body: "a" })]),
 	);
 
 	await expect(withinDeadline(ticket.ack(), DEADLINE_MS)).rejects.toThrow(
-		"no ack after",
+		"timed out waiting for an append ack",
 	);
 	expect(server.appends()).toBe(MAX_ATTEMPTS);
 
 	await expect(withinDeadline(session.close(), DEADLINE_MS)).rejects.toThrow(
-		"no ack after",
+		"timed out waiting for an append ack",
 	);
 }
 

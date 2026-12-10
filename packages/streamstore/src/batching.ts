@@ -310,17 +310,6 @@ export class Batcher
 		});
 	}
 
-	/**
-	 * Emits the partial batch now instead of waiting for `lingerDurationMillis`.
-	 *
-	 * @internal
-	 */
-	flush(): void {
-		if (!this.ended && !this.emitted) {
-			void this.emit();
-		}
-	}
-
 	/** Hands the partial batch to the reader, resolving once it is taken. */
 	private emit(): Promise<void> {
 		this.stopLinger();

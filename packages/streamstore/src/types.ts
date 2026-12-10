@@ -458,10 +458,11 @@ export interface TailResponse {
  * Options for append sessions (backpressure control).
  */
 export interface AppendSessionOptions {
-	/** Max in-flight bytes before backpressure (default: 3 MiB). */
-	readonly maxInflightBytes?: number;
-	/** Max in-flight batches before backpressure. */
-	readonly maxInflightBatches?: number;
+	/**
+	 * Metered bytes of accepted, unacknowledged batches allowed before
+	 * `submit()` waits (default: 5 MiB, minimum: 1 MiB).
+	 */
+	readonly maxUnackedBytes?: number;
 	/**
 	 * Stream configuration to apply if the stream is created by the session.
 	 * Unset fields inherit the basin's default stream configuration.
