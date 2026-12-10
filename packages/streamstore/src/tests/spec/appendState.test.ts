@@ -199,7 +199,7 @@ function s2sRequest(
 				),
 			);
 		},
-		disconnect: () => stream.session?.socket?.destroy(),
+		disconnect: () => stream.session?.destroy(),
 	};
 	stream.on("data", (chunk: Buffer) => {
 		parser.push(chunk);
