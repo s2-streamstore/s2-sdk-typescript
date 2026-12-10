@@ -14,6 +14,11 @@ export function markReadOnly<E>(error: E): E {
 	return error;
 }
 
+/** Whether `error` was raised by a call that only reads. */
+export function isReadOnly(error: S2Error): boolean {
+	return readOnlyErrors.has(error);
+}
+
 /**
  * Base class of every error thrown by the SDK.
  *

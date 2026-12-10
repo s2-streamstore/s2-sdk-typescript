@@ -62,10 +62,11 @@ describe("network error classification (#117)", () => {
 				}
 				return "ok";
 			},
-			undefined,
-			(config, error) =>
-				config.appendRetryPolicy !== "noSideEffects" ||
-				error.hasNoSideEffects(),
+			{
+				safeToRepeat: (config, error) =>
+					config.appendRetryPolicy !== "noSideEffects" ||
+					error.hasNoSideEffects(),
+			},
 		);
 
 		expect(result).toBe("ok");

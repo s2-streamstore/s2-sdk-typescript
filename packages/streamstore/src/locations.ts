@@ -7,6 +7,7 @@ import {
 	setDefaultLocation,
 } from "./generated/index.js";
 import { toCamelCase } from "./internal/case-transform.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
@@ -23,7 +24,11 @@ export class S2Locations {
 	private readonly client: Client;
 	private readonly retryConfig: RetryConfig;
 
-	constructor(client: Client, retryConfig: RetryConfig) {
+	constructor(
+		client: Client,
+		retryConfig: RetryConfig,
+		private readonly lifecycle?: ClientLifecycle,
+	) {
 		this.client = client;
 		this.retryConfig = retryConfig;
 	}
@@ -36,15 +41,15 @@ export class S2Locations {
 	): Promise<Types.ListLocationsResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					listLocations({
 						client: this.client,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 		return response.map(transformLocationInfo);
 	}
@@ -57,15 +62,15 @@ export class S2Locations {
 	): Promise<Types.GetDefaultLocationResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					getDefaultLocation({
 						client: this.client,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 		return transformLocationInfo(response);
 	}
@@ -81,16 +86,16 @@ export class S2Locations {
 	): Promise<Types.SetDefaultLocationResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					setDefaultLocation({
 						client: this.client,
 						body: args.location,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 		return transformLocationInfo(response);
 	}

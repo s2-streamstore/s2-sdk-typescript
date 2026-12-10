@@ -71,7 +71,11 @@ export class S2Basin {
 			headers,
 		);
 
-		this.streams = new S2Streams(this.client, this.retryConfig);
+		this.streams = new S2Streams(
+			this.client,
+			this.retryConfig,
+			options.lifecycle,
+		);
 	}
 
 	/**

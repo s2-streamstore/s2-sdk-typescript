@@ -1,9 +1,14 @@
 import createDebug from "debug";
 import type { RetryConfig } from "../common.js";
 import {
+	type AbortedError,
 	abortedError,
+	isReadOnly,
+	markReadOnly,
 	retryAfterMillis,
 	S2Error,
+	ServerError,
+	TimeoutError,
 	ValidationError,
 	withPriorUncertainty,
 } from "../error.js";
@@ -126,75 +131,133 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	});
 }
 
+/** What one attempt of a unary call sends: its signal and the attempt header. */
+export type UnaryAttempt = {
+	signal: AbortSignal;
+	headers: { "s2-attempt": string };
+};
+
+export type UnaryCall = {
+	/** The caller's signal. Aborting it ends the call without a retry. */
+	signal?: AbortSignal;
+	/** Ends the call when the client closes. */
+	lifecycle?: ClientLifecycle;
+	/**
+	 * Whether repeating the call after `error` is safe. Reads and calls that
+	 * set state always are, which is the default.
+	 */
+	safeToRepeat?: (config: RetryConfig, error: S2Error) => boolean;
+	/**
+	 * Remember that a retried attempt may have appended, so a later definite
+	 * error is not reported as free of side effects.
+	 */
+	trackAppendUncertainty?: boolean;
+	/** Keep retrying retryable errors past `maxAttempts`. */
+	unbounded?: boolean;
+	/** Time the server may take on top of `requestTimeoutMillis`. */
+	extraTimeoutMillis?: number;
+};
+
+/** For a call that changes state and sends no request token. */
+export const onlyAfterDefiniteError = (_: RetryConfig, error: S2Error) =>
+	error.hasNoSideEffects();
+
 /**
- * Executes an async function with automatic retry logic for transient failures.
+ * Runs a unary call, retrying an attempt whose error is retryable while the
+ * retry budget lasts. Each attempt gets its own request timeout.
  *
- * @param retryConfig Retry configuration (max attempts, backoff duration)
- * @param fn The async function to execute
- * @param signal The caller's abort signal; aborting ends the wait before a retry
- * @param isPolicyCompliant Additional per-error retry gate (append retry policy)
- * @param trackAppendUncertainty When set, remember that a retried attempt may
- *   have taken effect so a later definite error is not reported as side-effect free
- * @returns The result of the function
- * @throws The last error if all retry attempts are exhausted
+ * @throws The last attempt's own error
  */
 export async function withRetries<T>(
 	retryConfig: RetryConfig | undefined,
-	fn: () => Promise<T>,
-	signal?: AbortSignal,
-	isPolicyCompliant: (config: RetryConfig, error: S2Error) => boolean = () =>
-		true,
-	trackAppendUncertainty: boolean = false,
+	fn: (attempt: UnaryAttempt) => Promise<T>,
+	call: UnaryCall = {},
 ): Promise<T> {
 	const config = {
 		...DEFAULT_RETRY_CONFIG,
 		...retryConfig,
 	};
+	const maxAttempts = Math.max(1, config.maxAttempts);
+	const timeoutMillis =
+		config.requestTimeoutMillis + (call.extraTimeoutMillis ?? 0);
+	const { signal, lifecycle } = call;
 
-	// Enforce minimum of 1 attempt (1 = no retries)
-	if (config.maxAttempts < 1) config.maxAttempts = 1;
+	lifecycle?.ensureOpen();
+	if (signal?.aborted) {
+		throw abortedError(undefined, signal.reason);
+	}
+	// Set once the caller cancels or the client closes.
+	let aborted: AbortedError | undefined;
+	const canceled = new AbortController();
+	const cancel = (error: AbortedError) => {
+		aborted ??= error;
+		canceled.abort(aborted);
+	};
+	const onSignal = () => cancel(abortedError(undefined, signal?.reason));
+	signal?.addEventListener("abort", onSignal);
+	const unregister = lifecycle?.register(cancel);
 
-	let lastError: S2Error | undefined = undefined;
 	let priorUncertainty = false;
+	try {
+		for (let retries = 0; ; retries++) {
+			const attempt = new AbortController();
+			const onCanceled = () => attempt.abort(aborted);
+			canceled.signal.addEventListener("abort", onCanceled);
+			let timedOut = false;
+			const timer = setTimeout(() => {
+				timedOut = true;
+				attempt.abort();
+			}, timeoutMillis);
 
-	// attemptNo is 1-based: 1..maxAttempts
-	for (let attemptNo = 1; attemptNo <= config.maxAttempts; attemptNo++) {
-		try {
-			const result = await fn();
-			if (attemptNo > 1) {
-				debugWith("succeeded after %d retries", attemptNo - 1);
+			let error: S2Error;
+			try {
+				const result = await fn({
+					signal: attempt.signal,
+					headers: { "s2-attempt": String(retries + 1) },
+				});
+				if (retries > 0) {
+					debugWith("succeeded after %d retries", retries);
+				}
+				return result;
+			} catch (thrown) {
+				if (aborted) {
+					throw withPriorUncertainty(aborted, priorUncertainty);
+				}
+				// A timeout while reading an error response's body still
+				// reports that response.
+				if (timedOut && !(thrown instanceof ServerError)) {
+					error = new TimeoutError(`no response within ${timeoutMillis} ms`);
+					if (thrown instanceof S2Error && isReadOnly(thrown)) {
+						markReadOnly(error);
+					}
+				} else if (thrown instanceof S2Error) {
+					error = thrown;
+				} else {
+					debugWith("non-S2Error thrown, rethrowing immediately: %s", thrown);
+					throw thrown;
+				}
+			} finally {
+				clearTimeout(timer);
+				canceled.signal.removeEventListener("abort", onCanceled);
 			}
-			return result;
-		} catch (error) {
-			// withRetry only handles S2Errors (withS2Error should be called first)
-			if (!(error instanceof S2Error)) {
-				debugWith("non-S2Error thrown, rethrowing immediately: %s", error);
-				throw error;
-			}
 
-			lastError = error;
-
-			// Don't retry if this is the last attempt
-			if (attemptNo === config.maxAttempts) {
-				debugWith("max attempts exhausted, throwing error");
-				break;
-			}
-
-			// Check if error is retryable
-			if (!isPolicyCompliant(config, lastError) || !isRetryable(lastError)) {
-				debugWith("error not retryable, throwing immediately");
+			const outOfBudget = !call.unbounded && retries + 1 >= maxAttempts;
+			if (
+				outOfBudget ||
+				!isRetryable(error) ||
+				!(call.safeToRepeat?.(config, error) ?? true)
+			) {
 				throw withPriorUncertainty(error, priorUncertainty);
 			}
-
-			if (trackAppendUncertainty && !error.hasNoSideEffects()) {
+			if (call.trackAppendUncertainty && !error.hasNoSideEffects()) {
 				priorUncertainty = true;
 			}
 
-			// Calculate delay and wait before retrying. A server retry-after-ms
-			// hint raises it, and is not capped by maxBaseDelayMillis.
+			// A server retry-after-ms hint raises the delay, and is not capped
+			// by maxBaseDelayMillis.
 			const delay = Math.max(
 				calculateDelay(
-					attemptNo - 1,
+					retries,
 					config.minBaseDelayMillis,
 					config.maxBaseDelayMillis,
 				),
@@ -205,17 +268,15 @@ export async function withRetries<T>(
 				delay,
 				error.name,
 			);
-			await sleep(delay, signal);
-			if (signal?.aborted) {
-				throw withPriorUncertainty(abortedError(), priorUncertainty);
+			await sleep(delay, canceled.signal);
+			if (aborted) {
+				throw withPriorUncertainty(aborted, priorUncertainty);
 			}
 		}
+	} finally {
+		signal?.removeEventListener("abort", onSignal);
+		unregister?.();
 	}
-
-	if (lastError !== undefined) {
-		throw withPriorUncertainty(lastError, priorUncertainty);
-	}
-	throw lastError;
 }
 
 /** What ends a session early: its caller's signal, or its transport closing. */

@@ -58,10 +58,11 @@ export type RetryConfig = {
 	appendRetryPolicy?: AppendRetryPolicy;
 
 	/**
-	 * Maximum time in milliseconds to wait for an append ack before considering
-	 * the attempt timed out and applying retry logic.
+	 * Maximum time in milliseconds the server may take to respond to one
+	 * attempt of a unary call, or to acknowledge a batch on an append session,
+	 * before the attempt fails with `TimeoutError`.
 	 *
-	 * Used by retrying append sessions. When unset, defaults to 5000ms.
+	 * When unset, defaults to 5000ms.
 	 *
 	 * @deprecated Use `requestTimeoutMillis` on {@link S2ClientOptions} instead.
 	 */
@@ -128,10 +129,11 @@ export type S2ClientOptions = {
 	 */
 	endpoints?: S2Endpoints | S2EndpointsInit;
 	/**
-	 * Maximum time in milliseconds to wait for an append ack before considering
-	 * the attempt timed out and applying retry logic.
+	 * Maximum time in milliseconds the server may take to respond to one
+	 * attempt of a unary call, or to acknowledge a batch on an append session,
+	 * before the attempt fails with `TimeoutError`.
 	 *
-	 * Used by retrying append sessions. When unset, defaults to 5000ms.
+	 * When unset, defaults to 5000ms.
 	 */
 	requestTimeoutMillis?: number;
 	/**

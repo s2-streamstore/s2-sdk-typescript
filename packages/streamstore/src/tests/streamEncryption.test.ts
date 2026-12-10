@@ -51,12 +51,14 @@ describe("Stream encryption", () => {
 			(vi.mocked(SharedTransport.streamAppend).mock.calls[0]?.[3] as any)
 				?.headers,
 		).toEqual({
+			"s2-attempt": "1",
 			"s2-encryption-key": KEY_B64,
 		});
 		expect(
 			(vi.mocked(SharedTransport.streamRead).mock.calls[0]?.[3] as any)
 				?.headers,
 		).toEqual({
+			"s2-attempt": "1",
 			"s2-encryption-key": KEY_B64,
 		});
 	});

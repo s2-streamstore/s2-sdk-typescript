@@ -103,11 +103,23 @@ export class S2 {
 			headers,
 		);
 
-		this.basins = new S2Basins(this.client, this.retryConfig);
-		this.accessTokens = new S2AccessTokens(this.client, this.retryConfig);
-		this.networkPolicies = new S2NetworkPolicies(this.client, this.retryConfig);
-		this.locations = new S2Locations(this.client, this.retryConfig);
-		this.metrics = new S2Metrics(this.client, this.retryConfig);
+		this.basins = new S2Basins(this.client, this.retryConfig, this.lifecycle);
+		this.accessTokens = new S2AccessTokens(
+			this.client,
+			this.retryConfig,
+			this.lifecycle,
+		);
+		this.networkPolicies = new S2NetworkPolicies(
+			this.client,
+			this.retryConfig,
+			this.lifecycle,
+		);
+		this.locations = new S2Locations(
+			this.client,
+			this.retryConfig,
+			this.lifecycle,
+		);
+		this.metrics = new S2Metrics(this.client, this.retryConfig, this.lifecycle);
 	}
 
 	/**

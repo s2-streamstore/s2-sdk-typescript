@@ -19,7 +19,7 @@ import {
 	S2_ENCRYPTION_KEY_HEADER,
 } from "./lib/encryption.js";
 import * as Redacted from "./lib/redacted.js";
-import { withRetries } from "./lib/retry.js";
+import { type UnaryAttempt, withRetries } from "./lib/retry.js";
 import { createSessionTransport } from "./lib/stream/factory.js";
 import {
 	streamAppend,
@@ -132,6 +132,18 @@ export class S2Stream {
 		);
 	}
 
+	/** Adds one attempt's signal and `s2-attempt` header to a call's options. */
+	private forAttempt(
+		options: RequestOptionsWithHeaders | undefined,
+		attempt: UnaryAttempt,
+	): RequestOptionsWithHeaders {
+		return {
+			...options,
+			signal: attempt.signal,
+			headers: { ...(options?.headers ?? {}), ...attempt.headers },
+		};
+	}
+
 	/**
 	 * Check the tail of the stream.
 	 *
@@ -143,19 +155,19 @@ export class S2Stream {
 		this.ensureOpen();
 		return await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				const response = await withS2Data(() =>
 					checkTail({
 						client: this.client,
 						path: {
 							stream: this.name,
 						},
-						...options,
+						...attempt,
 					}),
 				);
 				return fromAPITailResponse(response);
 			},
-			options?.signal,
+			{ signal: options?.signal, lifecycle: this.transportConfig.lifecycle },
 		);
 	}
 
@@ -177,6 +189,7 @@ export class S2Stream {
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
 		// Invalid input fails here, before any request is sent.
+		checkRetryPolicy(input);
 		const readArgs: ReadArgs<Format> = {
 			...toAPIReadQuery(input),
 			as,
@@ -188,12 +201,12 @@ export class S2Stream {
 		);
 		return await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				const genBatch = await streamRead(
 					this.name,
 					this.client,
 					readArgs,
-					callOptions,
+					this.forAttempt(callOptions, attempt),
 				);
 				// Convert from API to SDK ReadBatch
 				const batch = (
@@ -209,7 +222,13 @@ export class S2Stream {
 					records: batch.records.filter((r) => !isCommandRecord(r)),
 				};
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.transportConfig.lifecycle,
+				unbounded: input?.retryPolicy === "unbounded",
+				// The server may hold the response for `wait` seconds.
+				extraTimeoutMillis: (readArgs.wait ?? 0) * 1000,
+			},
 		);
 	}
 	/**
@@ -235,17 +254,22 @@ export class S2Stream {
 		const callOptions = this.withDataPlaneHeaders(options, input.streamConfig);
 		return await withRetries(
 			this.retryConfig,
-			async () => {
-				return await streamAppend(this.name, this.client, input, callOptions);
+			async (attempt) => {
+				return await streamAppend(
+					this.name,
+					this.client,
+					input,
+					this.forAttempt(callOptions, attempt),
+				);
 			},
-			options?.signal,
-			(config, error) => {
-				if ((config.appendRetryPolicy ?? "all") === "noSideEffects") {
-					return error.hasNoSideEffects();
-				}
-				return true;
+			{
+				signal: options?.signal,
+				lifecycle: this.transportConfig.lifecycle,
+				safeToRepeat: (config, error) =>
+					(config.appendRetryPolicy ?? "all") !== "noSideEffects" ||
+					error.hasNoSideEffects(),
+				trackAppendUncertainty: true,
 			},
-			true,
 		);
 	}
 	/**
@@ -268,15 +292,7 @@ export class S2Stream {
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
 		// Invalid input fails here, before a connection is made.
-		if (
-			input?.retryPolicy !== undefined &&
-			input.retryPolicy !== "budgeted" &&
-			input.retryPolicy !== "unbounded"
-		) {
-			throw new ValidationError(
-				'retryPolicy must be "budgeted" or "unbounded"',
-			);
-		}
+		checkRetryPolicy(input);
 		if (input?.streamConfig != null) {
 			toAPIStreamConfig(input.streamConfig);
 		}
@@ -405,5 +421,15 @@ export class S2Stream {
 
 	async [Symbol.asyncDispose](): Promise<void> {
 		await this.close();
+	}
+}
+
+function checkRetryPolicy(input: Types.ReadInput | undefined): void {
+	if (
+		input?.retryPolicy !== undefined &&
+		input.retryPolicy !== "budgeted" &&
+		input.retryPolicy !== "unbounded"
+	) {
+		throw new ValidationError('retryPolicy must be "budgeted" or "unbounded"');
 	}
 }

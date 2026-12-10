@@ -83,6 +83,7 @@ describe("s2-stream-config header", () => {
 		const appendOptions = vi.mocked(SharedTransport.streamAppend).mock
 			.calls[0]?.[3] as any;
 		expect(appendOptions?.headers).toEqual({
+			"s2-attempt": "1",
 			"s2-encryption-key": KEY_B64,
 			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
 		});
@@ -90,6 +91,7 @@ describe("s2-stream-config header", () => {
 		const [, , readArgs, readOptions] = vi.mocked(SharedTransport.streamRead)
 			.mock.calls[0] as any[];
 		expect(readOptions?.headers).toEqual({
+			"s2-attempt": "1",
 			"s2-encryption-key": KEY_B64,
 			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
 		});
@@ -109,11 +111,11 @@ describe("s2-stream-config header", () => {
 		expect(
 			(vi.mocked(SharedTransport.streamAppend).mock.calls[0]?.[3] as any)
 				?.headers,
-		).toBeUndefined();
+		).toEqual({ "s2-attempt": "1" });
 		expect(
 			(vi.mocked(SharedTransport.streamRead).mock.calls[0]?.[3] as any)
 				?.headers,
-		).toBeUndefined();
+		).toEqual({ "s2-attempt": "1" });
 	});
 
 	it("reaches the session transport for append and read sessions", async () => {

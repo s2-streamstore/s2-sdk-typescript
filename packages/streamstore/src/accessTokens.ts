@@ -7,8 +7,9 @@ import {
 	revokeAccessToken,
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { paginate } from "./lib/paginate.js";
-import { withRetries } from "./lib/retry.js";
+import { onlyAfterDefiniteError, withRetries } from "./lib/retry.js";
 import { toRfc3339 } from "./lib/validate.js";
 import type * as Types from "./types.js";
 import { utf8ByteLength } from "./utils.js";
@@ -57,7 +58,11 @@ export class S2AccessTokens {
 	readonly client: Client;
 	private readonly retryConfig?: RetryConfig;
 
-	constructor(client: Client, retryConfig?: RetryConfig) {
+	constructor(
+		client: Client,
+		retryConfig?: RetryConfig,
+		private readonly lifecycle?: ClientLifecycle,
+	) {
 		this.client = client;
 		this.retryConfig = retryConfig;
 	}
@@ -75,16 +80,16 @@ export class S2AccessTokens {
 	): Promise<Types.ListAccessTokensResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					listAccessTokens({
 						client: this.client,
 						query: toSnakeCase(args),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 		const camelCased = toCamelCase<any>(response);
 		return {
@@ -142,16 +147,20 @@ export class S2AccessTokens {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					issueAccessToken({
 						client: this.client,
 						body: toSnakeCase(apiArgs),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				safeToRepeat: onlyAfterDefiniteError,
+			},
 		);
 		return toCamelCase<Types.IssueAccessTokenResponse>(response);
 	}
@@ -167,16 +176,16 @@ export class S2AccessTokens {
 	): Promise<void> {
 		await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					revokeAccessToken({
 						client: this.client,
 						path: args,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 	}
 }

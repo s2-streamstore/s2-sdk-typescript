@@ -8,8 +8,9 @@ import {
 	listNetworkPolicies,
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { paginate } from "./lib/paginate.js";
-import { withRetries } from "./lib/retry.js";
+import { onlyAfterDefiniteError, withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
 /** Transform NetworkPolicyInfo response: camelCase keys and convert createdAt to Date. */
@@ -30,7 +31,11 @@ export class S2NetworkPolicies {
 	readonly client: Client;
 	private readonly retryConfig?: RetryConfig;
 
-	constructor(client: Client, retryConfig?: RetryConfig) {
+	constructor(
+		client: Client,
+		retryConfig?: RetryConfig,
+		private readonly lifecycle?: ClientLifecycle,
+	) {
 		this.client = client;
 		this.retryConfig = retryConfig;
 	}
@@ -48,16 +53,16 @@ export class S2NetworkPolicies {
 	): Promise<Types.ListNetworkPoliciesResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					listNetworkPolicies({
 						client: this.client,
 						query: toSnakeCase(args),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 		return {
 			networkPolicies: response.network_policies.map(transformPolicyInfo),
@@ -98,16 +103,20 @@ export class S2NetworkPolicies {
 	): Promise<Types.NetworkPolicyInfo> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					createNetworkPolicy({
 						client: this.client,
 						body: toSnakeCase(args),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				safeToRepeat: onlyAfterDefiniteError,
+			},
 		);
 		return transformPolicyInfo(response);
 	}
@@ -123,16 +132,16 @@ export class S2NetworkPolicies {
 	): Promise<Types.NetworkPolicyInfo> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					getNetworkPolicy({
 						client: this.client,
 						path: args,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 		return transformPolicyInfo(response);
 	}
@@ -148,16 +157,16 @@ export class S2NetworkPolicies {
 	): Promise<void> {
 		await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					deleteNetworkPolicy({
 						client: this.client,
 						path: args,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{ signal: options?.signal, lifecycle: this.lifecycle },
 		);
 	}
 }
