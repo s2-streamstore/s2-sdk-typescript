@@ -88,26 +88,20 @@ describeIf("ReadSession Integration Tests", () => {
 				stop: { limits: { count: 2 } },
 			});
 
-			// Initially streamPosition should be undefined
-			expect(session.nextReadPosition()).toBeUndefined();
+			expect(session.nextSeqNum).toBe(0);
 
 			const records: Array<{ seqNum: number }> = [];
 			for await (const record of session) {
 				records.push({ seqNum: record.seqNum });
 				// streamPosition should be updated after reading
-				if (session.nextReadPosition()) {
-					expect(session.nextReadPosition()?.seqNum).toBeGreaterThanOrEqual(
-						record.seqNum,
-					);
-				}
+				expect(session.nextSeqNum).toBe(record.seqNum + 1);
 				if (records.length >= 2) {
 					break;
 				}
 			}
 
 			// After reading, streamPosition should be set
-			expect(session.nextReadPosition()).toBeDefined();
-			expect(session.nextReadPosition()?.seqNum).toBeGreaterThan(0);
+			expect(session.nextSeqNum).toBeGreaterThan(0);
 		},
 	);
 

@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { ClientClosedError, withS2Data } from "./error.js";
+import { ClientClosedError, ValidationError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { checkTail } from "./generated/index.js";
 import {
@@ -268,6 +268,15 @@ export class S2Stream {
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
 		// Invalid input fails here, before a connection is made.
+		if (
+			input?.retryPolicy !== undefined &&
+			input.retryPolicy !== "budgeted" &&
+			input.retryPolicy !== "unbounded"
+		) {
+			throw new ValidationError(
+				'retryPolicy must be "budgeted" or "unbounded"',
+			);
+		}
 		if (input?.streamConfig != null) {
 			toAPIStreamConfig(input.streamConfig);
 		}
@@ -279,7 +288,10 @@ export class S2Stream {
 		} as ReadArgs<Format>;
 		const transport = await this.getTransport();
 		this.ensureOpen(); // Re-check after async gap
-		return await transport.makeReadSession(this.name, readArgs, requestOptions);
+		return await transport.makeReadSession(this.name, readArgs, {
+			...requestOptions,
+			retryPolicy: input?.retryPolicy,
+		});
 	}
 	/**
 	 * Create an append session that guarantees ordering of submissions.

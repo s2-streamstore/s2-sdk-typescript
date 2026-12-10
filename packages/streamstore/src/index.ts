@@ -215,11 +215,6 @@ export {
 export type { StreamOptions } from "./basin.js";
 export type { BatcherOptions, BatchingOptions } from "./batching.js";
 export type {
-	CaughtUpBatch,
-	CaughtUpBoundary,
-} from "./lib/stream/caught-up-tracker.js";
-export { CaughtUpTracker } from "./lib/stream/caught-up-tracker.js";
-export type {
 	AcksStream,
 	AppendHeaders,
 	AppendSession,

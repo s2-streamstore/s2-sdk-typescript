@@ -20,7 +20,6 @@ import {
 	ConnectionLostError,
 	isServerDraining,
 	ProtocolError,
-	reconnectAdvisedError,
 	S2Error,
 	ServerError,
 	s2Error,
@@ -39,10 +38,8 @@ import type {
 	OpenAppendAttempt,
 } from "../../../append-core.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
-
-import { AdvisedReconnects } from "../../../reconnect.js";
+import { ReadSessionImpl, readAttemptsOver } from "../../../read-session.js";
 import * as Redacted from "../../../redacted.js";
-import { RetryReadSession as ReadSessionImpl } from "../../../retry.js";
 import { streamConfigHeaders } from "../../../stream-config.js";
 import { OpenSessions } from "../../open-sessions.js";
 import { DEFAULT_USER_AGENT } from "../../runtime.js";
@@ -51,6 +48,7 @@ import type {
 	ReadArgs,
 	ReadRecord,
 	ReadSession,
+	ReadSessionRequestOptions,
 	SessionTransport,
 	TransportConfig,
 	TransportReadEvent,
@@ -176,12 +174,11 @@ export class S2STransport implements SessionTransport {
 	async makeReadSession<Format extends "string" | "bytes" = "string">(
 		stream: string,
 		args?: ReadArgs<Format>,
-		options?: S2RequestOptions,
+		options?: ReadSessionRequestOptions,
 	): Promise<ReadSession<Format>> {
 		await assertCompressionSupported(this.compression);
-		const advisedReconnects = new AdvisedReconnects();
-		return ReadSessionImpl.create(
-			(myArgs) => {
+		return new ReadSessionImpl(
+			readAttemptsOver((myArgs, _signal, attempt) => {
 				return S2SReadSession.create(
 					this.transportConfig.baseUrl,
 					this.transportConfig.accessToken,
@@ -191,12 +188,17 @@ export class S2STransport implements SessionTransport {
 					this.transportConfig.basinName,
 					this.transportConfig.encryptionKey,
 					this.compression,
-					advisedReconnects,
+					attempt,
 				);
-			},
-			args,
+			}),
+			args ?? ({} as ReadArgs<Format>),
 			this.transportConfig.retry,
-			{ signal: options?.signal, sessions: this.sessions },
+			{
+				signal: options?.signal,
+				sessions: this.sessions,
+				lifecycle: this.transportConfig.lifecycle,
+				retryPolicy: options?.retryPolicy,
+			},
 		);
 	}
 
@@ -255,7 +257,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		basinName?: string,
 		encryptionKey?: Redacted.Redacted<string>,
 		compression: CompressionType = "none",
-		advisedReconnects: AdvisedReconnects = new AdvisedReconnects(),
+		attempt = 1,
 	): Promise<S2SReadSession<Format>> {
 		const url = new URL(baseUrl);
 		return new S2SReadSession(
@@ -267,7 +269,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 			basinName,
 			encryptionKey,
 			compression,
-			advisedReconnects,
+			attempt,
 		);
 	}
 
@@ -280,7 +282,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		private basinName?: string,
 		private encryptionKey?: Redacted.Redacted<string>,
 		private compression: CompressionType = "none",
-		private advisedReconnects: AdvisedReconnects = new AdvisedReconnects(),
+		attempt = 1,
 	) {
 		const decoder = new S2SDecoder();
 		const textDecoder = new TextDecoder();
@@ -359,6 +361,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						authorization: `Bearer ${Redacted.value(authToken)}`,
 						accept: "application/protobuf",
 						"content-type": "s2s/proto",
+						"s2-attempt": String(attempt),
 						...(acceptEncoding ? { "accept-encoding": acceptEncoding } : {}),
 						...(basinName ? { "s2-basin": basinName } : {}),
 						...(encryptionKey
@@ -370,11 +373,10 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					});
 
 					http2Stream = stream;
-					let declinedAdvice = false;
+					let poisoned = false;
 					const handleServerError = (error: S2Error) => {
 						if (isServerDraining(error)) {
 							poison();
-							this.advisedReconnects.record();
 						}
 						safeError(error);
 					};
@@ -447,25 +449,22 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 									),
 								);
 
+								// The connection takes no new requests, whether or not
+								// the session acts on the advice.
+								if (message.reconnectAdvised && !poisoned) {
+									poisoned = true;
+									poison();
+								}
 								controller.enqueue({
 									ok: true,
-									batch: { records, ...(tail ? { tail } : {}) },
+									batch: {
+										records,
+										...(tail ? { tail } : {}),
+										...(message.reconnectAdvised
+											? { reconnectAdvised: true }
+											: {}),
+									},
 								});
-
-								// Checked after delivery so the resume position already
-								// accounts for this batch. Poisoning here rather than on
-								// reconnect keeps the pool clean whatever the retry layer
-								// goes on to do.
-								if (message.reconnectAdvised && !declinedAdvice) {
-									poison();
-									if (this.advisedReconnects.shouldReconnect()) {
-										this.advisedReconnects.record();
-										debug("reconnect advised, ending read session");
-										safeError(reconnectAdvisedError());
-										return;
-									}
-									declinedAdvice = true;
-								}
 							}
 						} catch (error) {
 							handleServerError(s2Error(error));

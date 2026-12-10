@@ -657,25 +657,6 @@ export function abortedFromReason(
 	return abortedError(detail ? `${prefix}: ${detail}` : prefix, reason);
 }
 
-/**
- * A draining server flagged session frames with reconnect advice. The session
- * ended at a frame boundary, so retrying on a fresh connection cannot
- * duplicate a mutation.
- */
-class ReconnectAdvisedError extends ConnectionLostError {
-	constructor() {
-		super("server advised the session to reconnect", { unprocessed: true });
-	}
-}
-
-export function reconnectAdvisedError(): S2Error {
-	return new ReconnectAdvisedError();
-}
-
-export function isReconnectAdvised(error: unknown): boolean {
-	return error instanceof ReconnectAdvisedError;
-}
-
 export function isServerDraining(error: unknown): boolean {
 	return (
 		error instanceof ServerError &&

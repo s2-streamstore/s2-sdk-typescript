@@ -290,15 +290,17 @@ describe.each(TRANSPORTS)(
 					signal: controller.signal,
 				});
 				if (when === "right after readSession() is called") controller.abort();
-				if (when === "while the server holds the response") {
-					await waitFor(() => server.requests() === 1);
-					controller.abort();
-				}
+				// The request opens on the first read, not when the session opens.
 				const reading = opening.then(async (session) => {
 					for await (const _ of session) {
 						setTimeout(() => controller.abort(), 10);
 					}
 				});
+				reading.catch(() => {});
+				if (when === "while the server holds the response") {
+					await waitFor(() => server.requests() === 1);
+					controller.abort();
+				}
 
 				await expect(withinDeadline(reading)).rejects.toMatchObject(ABORTED);
 				expect(server.requests()).toBe(requests);
@@ -346,7 +348,10 @@ describe.each(TRANSPORTS)("disposing a %s read session", (transport) => {
 			const pending = reader.read();
 
 			await session[Symbol.asyncDispose]();
-			await expect(withinDeadline(pending)).rejects.toMatchObject(ABORTED);
+			// Disposing is a caller close, so the pending read resolves as done.
+			await expect(withinDeadline(pending)).resolves.toMatchObject({
+				done: true,
+			});
 			await waitFor(() => server.open() === 0);
 		},
 		TEST_TIMEOUT_MS,

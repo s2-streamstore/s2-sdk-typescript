@@ -119,6 +119,9 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 		seq_num: 0,
 		stream_config: streamConfig,
 	});
+	// A read session sends requests only while a read is pending.
+	const reader = readSession.getReader();
+	const pending = reader.read();
 	const appendSession = await makeAppendSession(transport, "events", {
 		streamConfig,
 	});
@@ -130,7 +133,8 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 	await waitFor(
 		() => server.requests.filter((r) => r.method === "GET").length >= 2,
 	);
-	await readSession.cancel();
+	await reader.cancel();
+	await pending;
 
 	const reads = server.requests.filter((r) => r.method === "GET");
 	const appends = server.requests.filter((r) => r.method === "POST");

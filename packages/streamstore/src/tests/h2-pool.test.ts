@@ -473,7 +473,10 @@ describe("S2STransport http2 settings", () => {
 					},
 				});
 
-				const session = await transport.makeReadSession("test-stream");
+				// With a stop condition set, a clean response end finishes the read.
+				const session = await transport.makeReadSession("test-stream", {
+					count: 1,
+				});
 				for await (const _record of session) {
 					// terminal frame carries no records
 				}
@@ -520,10 +523,13 @@ describe("S2STransport read cancellation", () => {
 					accessToken: Redacted.make("test-token"),
 				});
 				const session = await transport.makeReadSession("test-stream");
+				const reader = session.getReader();
+				const pending = reader.read();
 				await streamStarted;
 				await sleep(50);
 
-				await session.cancel();
+				await reader.cancel();
+				expect((await pending).done).toBe(true);
 				await sleep(50);
 				await transport.close();
 			} finally {
@@ -553,7 +559,10 @@ describe("S2STransport connection sharing", () => {
 				const transport2 = makeTransport();
 
 				const drain = async (transport: S2STransport) => {
-					const session = await transport.makeReadSession("test-stream");
+					// With a stop condition set, a clean response end finishes the read.
+					const session = await transport.makeReadSession("test-stream", {
+						count: 1,
+					});
 					for await (const _record of session) {
 						// terminal frame carries no records
 					}

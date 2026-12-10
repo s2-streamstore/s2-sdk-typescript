@@ -146,7 +146,7 @@ export interface AppendSession extends AsyncDisposable {
 
 /** Result from a transport read session. */
 export type TransportReadEvent<Format extends "string" | "bytes" = "string"> =
-	| { ok: true; batch: ReadBatch<Format> }
+	| { ok: true; batch: ReadBatch<Format> & { reconnectAdvised?: boolean } }
 	| { ok: false; error: S2Error };
 
 /**
@@ -184,38 +184,31 @@ export interface ReadSession<Format extends "string" | "bytes" = "string">
 	extends ReadableStream<Types.ReadRecord<Format>>,
 		AsyncIterable<Types.ReadRecord<Format>>,
 		AsyncDisposable {
+	/** Whether the session is open: false once it ends, fails or is canceled. */
+	readonly isOpen: boolean;
 	/**
-	 * Get the next read position, if known.
-	 *
-	 * This is the position of the next record the session expects: one past the
-	 * last record delivered, or the reported tail once an empty batch shows the
-	 * session is caught up. A reconnect resumes from here.
+	 * The sequence number after the last record read, once known. A new session
+	 * started here continues where this one is.
 	 */
-	nextReadPosition(): Types.StreamPosition | undefined;
+	readonly nextSeqNum: number | undefined;
 	/**
-	 * Returns the latest tail reported for this session. This does not mean the
-	 * session has read through that tail.
+	 * The latest tail the server reported on this session. It does not mean
+	 * the session has read through that tail.
 	 */
-	lastObservedTail(): Types.StreamPosition | undefined;
+	readonly lastObservedTail: Types.StreamPosition | undefined;
 	/**
-	 * Reports whether the session has read through its latest reported tail.
-	 * Returns false while records remain before the reported tail, after a batch
-	 * without a tail, or after a reconnect.
-	 * Ignored command records count toward progress.
-	 * Use {@link S2Stream.checkTail} for the current stream tail.
+	 * Whether the session has read through the tail the server last reported.
+	 * Ignored command records count toward progress. Use
+	 * {@link S2Stream.checkTail} for the current stream tail.
 	 */
-	isCaughtUp(): boolean;
+	readonly isCaughtUp: boolean;
 	/**
-	 * Returns a promise for the next caught-up state.
-	 * Resolves immediately if the session is already caught up.
-	 * Remains pending across reconnects.
-	 * Call again after the session falls behind.
-	 * Continue reading records while the promise is pending.
-	 *
-	 * Resolves with the tail captured for that state.
-	 * Rejects with the read error or a `SessionClosedError` if the session ends first.
+	 * Iterates the session's records until it is caught up, then ends without
+	 * closing the session, so reading can continue. Ends at once, without a
+	 * request, if the session is already caught up. Throws `TypeError` while a
+	 * reader holds the session.
 	 */
-	caughtUp(): Promise<Types.StreamPosition>;
+	untilCaughtUp(): AsyncIterableIterator<Types.ReadRecord<Format>>;
 }
 
 /**
@@ -237,6 +230,10 @@ export interface AppendSessionOptions {
 	streamConfig?: Types.StreamConfig;
 }
 
+export type ReadSessionRequestOptions = S2RequestOptions & {
+	retryPolicy?: Types.ReadRetryPolicy;
+};
+
 export interface SessionTransport {
 	/** The sessions opened from this transport, ended when it closes. */
 	readonly sessions: OpenSessions;
@@ -248,7 +245,7 @@ export interface SessionTransport {
 	makeReadSession<Format extends "string" | "bytes" = "string">(
 		stream: string,
 		args?: ReadArgs<Format>,
-		options?: S2RequestOptions,
+		options?: ReadSessionRequestOptions,
 	): Promise<ReadSession<Format>>;
 	close(): Promise<void>;
 }

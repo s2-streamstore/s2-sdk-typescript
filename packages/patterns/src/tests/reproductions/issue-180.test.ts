@@ -55,8 +55,8 @@ function createMockReadSession(
 	// overriding cancel on a ReadableStream instance breaks the internal slot
 	// linkage).
 	const extras = {
-		nextReadPosition: () => undefined,
-		lastObservedTail: () => undefined,
+		nextSeqNum: undefined,
+		lastObservedTail: undefined,
 		[Symbol.asyncDispose]: async () => {},
 	};
 

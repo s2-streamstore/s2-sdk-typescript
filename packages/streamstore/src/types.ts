@@ -407,6 +407,9 @@ export interface ReadStop {
 	readonly waitSecs?: number;
 }
 
+/** How long a read keeps retrying retryable errors. */
+export type ReadRetryPolicy = "budgeted" | "unbounded";
+
 /**
  * Input for read operations.
  */
@@ -414,6 +417,12 @@ export interface ReadInput {
 	readonly start?: ReadStart;
 	readonly stop?: ReadStop;
 	readonly ignoreCommandRecords?: boolean;
+	/**
+	 * How long a read session keeps retrying. `"budgeted"`, the default, gives
+	 * up after the client's `maxAttempts` without progress; `"unbounded"`
+	 * retries every retryable error. Unary `read()` does not use it yet.
+	 */
+	readonly retryPolicy?: ReadRetryPolicy;
 	/**
 	 * Stream configuration to apply if the stream is created on read.
 	 * Unset fields inherit the basin's default stream configuration.

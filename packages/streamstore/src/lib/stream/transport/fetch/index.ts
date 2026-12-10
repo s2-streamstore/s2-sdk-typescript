@@ -27,9 +27,8 @@ import { decodeFromBase64 } from "../../../base64.js";
 import { createApiClient } from "../../../client.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
 import { EventStream } from "../../../event-stream.js";
-
+import { ReadSessionImpl, readAttemptsOver } from "../../../read-session.js";
 import * as Redacted from "../../../redacted.js";
-import { RetryReadSession as ReadSessionImpl } from "../../../retry.js";
 import { streamConfigHeaders } from "../../../stream-config.js";
 import { OpenSessions } from "../../open-sessions.js";
 import { canSetUserAgentHeader, DEFAULT_USER_AGENT } from "../../runtime.js";
@@ -38,6 +37,7 @@ import type {
 	ReadArgs,
 	ReadBatch,
 	ReadSession,
+	ReadSessionRequestOptions,
 	SessionTransport,
 	TransportConfig,
 	TransportReadEvent,
@@ -78,6 +78,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 		name: string,
 		args?: ReadArgs<Format>,
 		options?: S2RequestOptions,
+		attempt = 1,
 	) {
 		debug("FetchReadSession.create stream=%s args=%o", name, args);
 		const { as, ignore_command_records, stream_config, ...queryParams } =
@@ -92,6 +93,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 				accept: "text/event-stream",
 				...(as === "bytes" ? { "s2-format": "base64" } : {}),
 				...streamConfigHeaders(stream_config),
+				"s2-attempt": String(attempt),
 			},
 			query: queryParams,
 			parseAs: "stream",
@@ -465,18 +467,27 @@ export class FetchTransport implements SessionTransport {
 	async makeReadSession<Format extends "string" | "bytes" = "string">(
 		stream: string,
 		args?: ReadArgs<Format>,
-		options?: S2RequestOptions,
+		options?: ReadSessionRequestOptions,
 	): Promise<ReadSession<Format>> {
-		return ReadSessionImpl.create(
-			(myArgs, signal) => {
-				return FetchReadSession.create(this.client, stream, myArgs, {
-					...options,
-					signal,
-				});
-			},
-			args,
+		const { retryPolicy, ...requestOptions } = options ?? {};
+		return new ReadSessionImpl(
+			readAttemptsOver((myArgs, signal, attempt) => {
+				return FetchReadSession.create(
+					this.client,
+					stream,
+					myArgs,
+					{ ...requestOptions, signal },
+					attempt,
+				);
+			}),
+			args ?? ({} as ReadArgs<Format>),
 			this.transportConfig.retry,
-			{ signal: options?.signal, sessions: this.sessions },
+			{
+				signal: options?.signal,
+				sessions: this.sessions,
+				lifecycle: this.transportConfig.lifecycle,
+				retryPolicy,
+			},
 		);
 	}
 
