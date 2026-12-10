@@ -18,8 +18,8 @@ import type { S2RequestOptions } from "../../../../common.js";
 import {
 	ClientClosedError,
 	ConnectionLostError,
-	isServerDraining,
 	ProtocolError,
+	retiresConnection,
 	S2Error,
 	ServerError,
 	s2Error,
@@ -316,7 +316,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		const end = (error?: unknown) => {
 			if (closed || ending) return;
 			ending = error === undefined ? {} : { error: s2Error(error) };
-			if (ending.error && isServerDraining(ending.error)) {
+			if (ending.error && retiresConnection(ending.error)) {
 				poison?.();
 			}
 			releaseStream();
@@ -683,10 +683,7 @@ class S2SAppendAttempt implements AppendAttempt {
 		this.http2Stream = stream;
 
 		const failServer = (error: S2Error) => {
-			if (
-				error instanceof ServerError &&
-				(error.code === "server_draining" || error.code === "hot_server")
-			) {
+			if (retiresConnection(error)) {
 				// No new request goes to a server that asked to be left.
 				poison();
 			}

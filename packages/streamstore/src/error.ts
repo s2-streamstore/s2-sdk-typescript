@@ -670,6 +670,14 @@ export function isServerDraining(error: unknown): boolean {
 	);
 }
 
+/** Whether the server asked to be left, so its connection takes no new request. */
+export function retiresConnection(error: unknown): boolean {
+	return (
+		error instanceof ServerError &&
+		(error.code === "server_draining" || error.code === "hot_server")
+	);
+}
+
 /**
  * Runs one attempt of a delete. The resource already being gone, reported
  * with its own not-found `code`, is what the delete asked for.

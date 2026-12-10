@@ -276,7 +276,7 @@ export interface Http2Settings {
 	 * Flow-control receive window for each HTTP/2 connection, in bytes.
 	 *
 	 * Bounds in-flight data summed across all sessions multiplexed on one
-	 * connection (up to 100 streams per connection).
+	 * connection (up to 50 streams per connection).
 	 *
 	 * Must be an integer between 65,535 and 2^31 - 1.
 	 * @default 10_485_760 (10 MiB)
