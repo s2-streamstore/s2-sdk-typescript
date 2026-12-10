@@ -264,8 +264,7 @@ describe("uint64 precision in proto decode path (issue #114)", () => {
 		expect(result.start.seqNum).toBe(100);
 		expect(result.end.seqNum).toBe(105);
 		expect(result.tail.seqNum).toBe(106);
-		expect(result.start.timestamp).toBeInstanceOf(Date);
-		expect(result.start.timestamp.getTime()).toBe(1700000000000);
+		expect(result.start.timestamp).toBe(1700000000000);
 	});
 
 	it("decodeProtoReadBatch converts MAX_SAFE_INTEGER seq_num exactly", () => {

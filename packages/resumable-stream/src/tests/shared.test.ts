@@ -77,9 +77,9 @@ class MockStreamHandle {
 		const start = this.records.length;
 		const end = start + input.records.length;
 		return {
-			start: { seqNum: start, timestamp: new Date(0) },
-			end: { seqNum: end, timestamp: new Date(0) },
-			tail: { seqNum: end, timestamp: new Date(0) },
+			start: { seqNum: start, timestamp: 0 },
+			end: { seqNum: end, timestamp: 0 },
+			tail: { seqNum: end, timestamp: 0 },
 		};
 	}
 
@@ -108,12 +108,12 @@ describe("claimSharedGeneration lease takeover", () => {
 				seqNum: 0,
 				body: "holder-1",
 				headers: [["", "fence"]],
-				timestamp: new Date(now - 120_000), // fence 2 min old
+				timestamp: now - 120_000, // fence 2 min old
 			}),
 			readRecord({
 				seqNum: 1,
 				body: "data-0",
-				timestamp: new Date(now - 1_000), // but last record only 1s old
+				timestamp: now - 1_000, // but last record only 1s old
 			}),
 		]);
 
@@ -135,12 +135,12 @@ describe("claimSharedGeneration lease takeover", () => {
 				seqNum: 0,
 				body: "holder-1",
 				headers: [["", "fence"]],
-				timestamp: new Date(now - 300_000),
+				timestamp: now - 300_000,
 			}),
 			readRecord({
 				seqNum: 1,
 				body: "data-0",
-				timestamp: new Date(now - 120_000), // last write 2 min ago
+				timestamp: now - 120_000, // last write 2 min ago
 			}),
 		]);
 
@@ -164,7 +164,7 @@ describe("claimSharedGeneration lease takeover", () => {
 				seqNum: 0,
 				body: "holder-1",
 				headers: [["", "fence"]],
-				timestamp: new Date(now - 120_000), // fence 2 min ago, no data
+				timestamp: now - 120_000, // fence 2 min ago, no data
 			}),
 		]);
 
@@ -186,7 +186,7 @@ describe("claimSharedGeneration lease takeover", () => {
 				seqNum: 0,
 				body: "end-AAAA",
 				headers: [["", "fence"]],
-				timestamp: new Date(now - 1_000),
+				timestamp: now - 1_000,
 			}),
 		]);
 

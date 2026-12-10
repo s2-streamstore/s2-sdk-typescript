@@ -133,9 +133,9 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 					return {
 						ok: true,
 						value: {
-							start: { seqNum: start, timestamp: new Date() },
-							end: { seqNum, timestamp: new Date() },
-							tail: { seqNum, timestamp: new Date() },
+							start: { seqNum: start, timestamp: Date.now() },
+							end: { seqNum, timestamp: Date.now() },
+							tail: { seqNum, timestamp: Date.now() },
 						},
 					};
 				},
@@ -251,9 +251,9 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 						return {
 							ok: true,
 							value: {
-								start: { seqNum: start, timestamp: new Date() },
-								end: { seqNum, timestamp: new Date() },
-								tail: { seqNum, timestamp: new Date() },
+								start: { seqNum: start, timestamp: Date.now() },
+								end: { seqNum, timestamp: Date.now() },
+								tail: { seqNum, timestamp: Date.now() },
 							},
 						};
 					},

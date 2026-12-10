@@ -994,7 +994,7 @@ function convertStreamPosition(
 function toSDKStreamPosition(pos: API.StreamPosition): Types.StreamPosition {
 	return {
 		seqNum: pos.seq_num,
-		timestamp: new Date(pos.timestamp),
+		timestamp: pos.timestamp,
 	};
 }
 function convertAppendAck(proto: Proto.AppendAck): Types.AppendAck {

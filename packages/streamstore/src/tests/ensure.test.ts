@@ -129,7 +129,7 @@ describe("ensure provisioning", () => {
 		const response = await streams.ensure({
 			stream: "events",
 			config: {
-				deleteOnEmpty: { minAgeSecs: 1.7 },
+				deleteOnEmpty: { minAgeSecs: 1 },
 				retentionPolicy: { ageSecs: 3600 },
 			},
 		});

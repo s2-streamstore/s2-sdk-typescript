@@ -16,9 +16,9 @@ interface SubmitTicket {
 
 function makeAck(startSeqNum: number, endSeqNum: number): AppendAck {
 	return {
-		start: { seqNum: startSeqNum, timestamp: new Date(0) },
-		end: { seqNum: endSeqNum, timestamp: new Date(0) },
-		tail: { seqNum: endSeqNum, timestamp: new Date(0) },
+		start: { seqNum: startSeqNum, timestamp: 0 },
+		end: { seqNum: endSeqNum, timestamp: 0 },
+		tail: { seqNum: endSeqNum, timestamp: 0 },
 	};
 }
 

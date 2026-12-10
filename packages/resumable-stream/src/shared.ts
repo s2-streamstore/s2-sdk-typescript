@@ -202,7 +202,7 @@ async function readSharedStreamState(
 	try {
 		for await (const record of session) {
 			state.nextSeqNum = record.seqNum + 1;
-			state.lastRecordTimestamp = record.timestamp.getTime();
+			state.lastRecordTimestamp = record.timestamp;
 			if (!isFenceRecord(record)) {
 				continue;
 			}

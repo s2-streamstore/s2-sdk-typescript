@@ -46,7 +46,7 @@ function typedPayload(error: ServerError) {
 		return {
 			tail: {
 				seq_num: String(error.tail.seqNum),
-				timestamp: String(error.tail.timestamp.getTime()),
+				timestamp: String(error.tail.timestamp),
 			},
 		};
 	}

@@ -9,18 +9,14 @@ import {
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { paginate } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
+import { toRfc3339 } from "./lib/validate.js";
 import type * as Types from "./types.js";
 import { utf8ByteLength } from "./utils.js";
 
-/** Convert expiresAt input (Date, milliseconds, or string) to RFC 3339 string for API. */
 function toISOString(
-	value: Date | number | string | null | undefined,
+	value: Date | string | null | undefined,
 ): string | null | undefined {
-	if (value === null) return null;
-	if (value === undefined) return undefined;
-	if (value instanceof Date) return value.toISOString();
-	if (typeof value === "number") return new Date(value).toISOString();
-	return value;
+	return value == null ? value : toRfc3339("expiresAt", value);
 }
 
 /** Convert expiresAt from API (ISO string) to Date. */

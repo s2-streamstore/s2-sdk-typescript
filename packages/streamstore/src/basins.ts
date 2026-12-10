@@ -11,6 +11,7 @@ import {
 } from "./generated/index.js";
 import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { toAPIStreamConfig } from "./internal/mappers.js";
 import {
 	provisionResultFromResponse,
 	withS2DataAndResponse,
@@ -35,18 +36,6 @@ function transformBasinInfo(basin: any): Types.BasinInfo {
 	};
 }
 
-/** Convert SDK RetentionPolicy (ageSecs) to API RetentionPolicy (age). */
-function toAPIRetentionPolicy(
-	policy: Types.RetentionPolicy | null | undefined,
-): API.RetentionPolicy | null | undefined {
-	if (policy === null) return null;
-	if (policy === undefined) return undefined;
-	if ("ageSecs" in policy) {
-		return { age: Math.floor(policy.ageSecs) };
-	}
-	return policy; // { infinite: ... } passes through
-}
-
 /** Convert API RetentionPolicy (age) to SDK RetentionPolicy (ageSecs). */
 function toSDKRetentionPolicy(
 	policy: API.RetentionPolicy | null | undefined,
@@ -57,24 +46,6 @@ function toSDKRetentionPolicy(
 		return { ageSecs: policy.age };
 	}
 	return policy; // { infinite: ... } passes through
-}
-
-/** Convert SDK StreamConfig to API format (handles retentionPolicy.ageSecs → age). */
-function toAPIStreamConfig(config: Types.StreamConfig | null | undefined): any {
-	if (config === null || config === undefined) return config;
-	return {
-		...config,
-		deleteOnEmpty: config.deleteOnEmpty
-			? {
-					...config.deleteOnEmpty,
-					minAgeSecs:
-						config.deleteOnEmpty.minAgeSecs === undefined
-							? undefined
-							: Math.max(0, Math.floor(config.deleteOnEmpty.minAgeSecs)),
-				}
-			: config.deleteOnEmpty,
-		retentionPolicy: toAPIRetentionPolicy(config.retentionPolicy),
-	};
 }
 
 /** Convert API StreamConfig to SDK format (handles retentionPolicy.age → ageSecs). */

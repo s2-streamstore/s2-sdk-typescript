@@ -17,6 +17,7 @@ import {
 	withS2Error,
 } from "../error.js";
 import type * as API from "../generated/index.js";
+import { toAPIStreamConfig } from "../internal/mappers.js";
 import * as Types from "../types.js";
 import { isCommandRecord, meteredBytes } from "../utils.js";
 import { FifoQueue } from "./queue.js";
@@ -40,6 +41,7 @@ import type {
 	TransportReadSession,
 } from "./stream/types.js";
 import { BatchSubmitTicket } from "./stream/types.js";
+import { checkInteger, checkMillis } from "./validate.js";
 
 const debugWith = createDebug("s2:retry:with");
 const debugRead = createDebug("s2:retry:read");
@@ -66,7 +68,7 @@ type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 function toSDKStreamPosition(pos: API.StreamPosition): Types.StreamPosition {
 	return {
 		seqNum: pos.seq_num,
-		timestamp: new Date(pos.timestamp),
+		timestamp: pos.timestamp,
 	};
 }
 
@@ -80,7 +82,7 @@ function toSDKReadRecord<Format extends "string" | "bytes">(
 ): Types.ReadRecord<Format> {
 	return {
 		seqNum: record.seq_num,
-		timestamp: new Date(record.timestamp),
+		timestamp: record.timestamp,
 		body: (record.body ??
 			(format === "string"
 				? ""
@@ -100,6 +102,38 @@ export const DEFAULT_RETRY_CONFIG: Required<RetryConfig> = {
 	requestTimeoutMillis: 5000, // 5 seconds
 	connectionTimeoutMillis: 3000, // 3 seconds
 };
+
+/** Checks client timeout and retry settings, with defaults applied. */
+export function validateRetryConfig(config: RetryConfig): void {
+	const merged = { ...DEFAULT_RETRY_CONFIG };
+	for (const [key, value] of Object.entries(config)) {
+		if (value !== undefined) {
+			(merged as Record<string, unknown>)[key] = value;
+		}
+	}
+	checkInteger("maxAttempts", merged.maxAttempts, { min: 1 });
+	checkMillis("minBaseDelayMillis", merged.minBaseDelayMillis);
+	checkMillis("maxBaseDelayMillis", merged.maxBaseDelayMillis);
+	if (merged.maxBaseDelayMillis < merged.minBaseDelayMillis) {
+		throw new ValidationError(
+			"maxBaseDelayMillis must be at least minBaseDelayMillis",
+		);
+	}
+	checkMillis("requestTimeoutMillis", merged.requestTimeoutMillis, {
+		positive: true,
+	});
+	checkMillis("connectionTimeoutMillis", merged.connectionTimeoutMillis, {
+		positive: true,
+	});
+	if (
+		merged.appendRetryPolicy !== "all" &&
+		merged.appendRetryPolicy !== "noSideEffects"
+	) {
+		throw new ValidationError(
+			'appendRetryPolicy must be "all" or "noSideEffects"',
+		);
+	}
+}
 
 /** Whether repeating the failed call might succeed. */
 export function isRetryable(error: S2Error): boolean {
@@ -935,6 +969,23 @@ type InflightEntry = {
 const MIN_MAX_INFLIGHT_BYTES = 1 * 1024 * 1024; // 1 MiB minimum
 const DEFAULT_MAX_INFLIGHT_BYTES = 3 * 1024 * 1024; // 3 MiB default
 
+/** Checks append session options, so opening a session fails before any I/O. */
+export function validateAppendSessionOptions(
+	options: AppendSessionOptions | undefined,
+): void {
+	if (options?.maxInflightBytes !== undefined) {
+		checkInteger("maxInflightBytes", options.maxInflightBytes, {
+			min: MIN_MAX_INFLIGHT_BYTES,
+		});
+	}
+	if (options?.maxInflightBatches !== undefined) {
+		checkInteger("maxInflightBatches", options.maxInflightBatches, { min: 1 });
+	}
+	if (options?.streamConfig != null) {
+		toAPIStreamConfig(options.streamConfig);
+	}
+}
+
 /** How waiting for the head entry ends. */
 type HeadResult =
 	| { kind: "settled"; value: AppendResult }
@@ -1017,22 +1068,10 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		};
 		this.requestTimeoutMillis = this.retryConfig.requestTimeoutMillis;
 		// Validate maxInflightBytes is finite and at least 1 MiB.
-		const configuredBytes =
+		validateAppendSessionOptions(this.sessionOptions);
+		this.maxQueuedBytes =
 			this.sessionOptions?.maxInflightBytes ?? DEFAULT_MAX_INFLIGHT_BYTES;
-		if (
-			!Number.isFinite(configuredBytes) ||
-			configuredBytes < MIN_MAX_INFLIGHT_BYTES
-		) {
-			throw new ValidationError(
-				`maxInflightBytes must be a finite number at least 1 MiB (${MIN_MAX_INFLIGHT_BYTES} bytes), got ${configuredBytes}`,
-			);
-		}
-		this.maxQueuedBytes = configuredBytes;
-		// Clamp maxInflightBatches to at least 1 if set
-		this.maxInflightBatches =
-			this.sessionOptions?.maxInflightBatches !== undefined
-				? Math.max(1, this.sessionOptions.maxInflightBatches)
-				: undefined;
+		this.maxInflightBatches = this.sessionOptions?.maxInflightBatches;
 
 		this.readable = new ReadableStream<Types.AppendAck>({
 			start: (controller) => {

@@ -1,4 +1,5 @@
 import { ValidationError } from "./error.js";
+import { checkInteger, checkMillis } from "./lib/validate.js";
 import {
 	AppendInput,
 	type AppendRecord,
@@ -87,39 +88,24 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 		// Set controller reference captured during start
 		this.controller = controller;
 
-		// Validate configuration
 		if (args?.maxBatchRecords !== undefined) {
-			if (
-				!Number.isFinite(args.maxBatchRecords) ||
-				args.maxBatchRecords < 1 ||
-				args.maxBatchRecords > 1000
-			) {
-				throw new ValidationError(
-					`maxBatchRecords must be a finite number between 1 and 1000 (inclusive); got ${args.maxBatchRecords}`,
-				);
-			}
+			checkInteger("maxBatchRecords", args.maxBatchRecords, {
+				min: 1,
+				max: 1000,
+			});
 		}
 		if (args?.maxBatchBytes !== undefined) {
-			const max = 1024 * 1024;
-			if (
-				!Number.isFinite(args.maxBatchBytes) ||
-				args.maxBatchBytes < 1 ||
-				args.maxBatchBytes > max
-			) {
-				throw new ValidationError(
-					`maxBatchBytes must be a finite number between 1 and ${max} (1 MiB) bytes (inclusive); got ${args.maxBatchBytes}`,
-				);
-			}
+			// A record meters at least 8 bytes, so a smaller batch could hold none.
+			checkInteger("maxBatchBytes", args.maxBatchBytes, {
+				min: 8,
+				max: 1024 * 1024,
+			});
 		}
 		if (args?.lingerDurationMillis !== undefined) {
-			if (
-				!Number.isFinite(args.lingerDurationMillis) ||
-				args.lingerDurationMillis < 0
-			) {
-				throw new ValidationError(
-					`lingerDurationMillis must be a finite number >= 0; got ${args.lingerDurationMillis}`,
-				);
-			}
+			checkMillis("lingerDurationMillis", args.lingerDurationMillis);
+		}
+		if (args?.matchSeqNum !== undefined) {
+			checkInteger("matchSeqNum", args.matchSeqNum);
 		}
 
 		// Apply defaults

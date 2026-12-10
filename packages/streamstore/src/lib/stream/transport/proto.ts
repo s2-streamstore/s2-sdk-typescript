@@ -2,7 +2,6 @@ import { ProtocolError } from "../../../error.js";
 import type * as API from "../../../generated/index.js";
 import * as Proto from "../../../generated/proto/s2.js";
 import type * as Types from "../../../types.js";
-import { epochMillis } from "../../../utils.js";
 import type { AppendRecord, ReadBatch, ReadRecord } from "../types.js";
 
 const textEncoder = new TextEncoder();
@@ -41,10 +40,7 @@ const toProtoHeaders = (
 
 const toProtoAppendRecord = (record: AppendRecord): Proto.AppendRecord => {
 	return {
-		timestamp:
-			record.timestamp == null
-				? undefined
-				: BigInt(epochMillis(record.timestamp)),
+		timestamp: record.timestamp == null ? undefined : BigInt(record.timestamp),
 		headers: toProtoHeaders(record.headers),
 		body: toBytes(record.body),
 	};
@@ -58,14 +54,17 @@ const fromProtoPosition = (
 	}
 	return {
 		seq_num: bigintToSafeNumber(position.seqNum, "StreamPosition.seqNum"),
-		timestamp: Number(position.timestamp),
+		timestamp: bigintToSafeNumber(
+			position.timestamp,
+			"StreamPosition.timestamp",
+		),
 	};
 };
 
 const toSDKStreamPosition = (pos: API.StreamPosition): Types.StreamPosition => {
 	return {
 		seqNum: pos.seq_num,
-		timestamp: new Date(pos.timestamp),
+		timestamp: pos.timestamp,
 	};
 };
 
@@ -74,7 +73,10 @@ const fromProtoSequencedRecord = (
 ): ReadBatch<"bytes">["records"][number] => {
 	return {
 		seq_num: bigintToSafeNumber(record.seqNum, "SequencedRecord.seqNum"),
-		timestamp: Number(record.timestamp),
+		timestamp: bigintToSafeNumber(
+			record.timestamp,
+			"SequencedRecord.timestamp",
+		),
 		headers:
 			record.headers?.map(
 				(header) => [header.name, header.value] as [Uint8Array, Uint8Array],

@@ -7,6 +7,7 @@ import {
 	fromAPIReadBatchString,
 	fromAPITailResponse,
 	toAPIReadQuery,
+	toAPIStreamConfig,
 } from "./internal/mappers.js";
 import {
 	type EncryptionKeyInput,
@@ -14,7 +15,7 @@ import {
 	S2_ENCRYPTION_KEY_HEADER,
 } from "./lib/encryption.js";
 import * as Redacted from "./lib/redacted.js";
-import { withRetries } from "./lib/retry.js";
+import { validateAppendSessionOptions, withRetries } from "./lib/retry.js";
 import { createSessionTransport } from "./lib/stream/factory.js";
 import {
 	streamAppend,
@@ -165,20 +166,24 @@ export class S2Stream {
 	): Promise<Types.ReadBatch<Format>> {
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
+		// Invalid input fails here, before any request is sent.
+		const readArgs: ReadArgs<Format> = {
+			...toAPIReadQuery(input),
+			as,
+			ignore_command_records: input?.ignoreCommandRecords,
+		} as ReadArgs<Format>;
+		const callOptions = this.withDataPlaneHeaders(
+			requestOptions,
+			input?.streamConfig,
+		);
 		return await withRetries(
 			this.retryConfig,
 			async () => {
-				// Convert ReadInput to ReadArgs using mapper
-				const readArgs: ReadArgs<Format> = {
-					...toAPIReadQuery(input),
-					as,
-					ignore_command_records: input?.ignoreCommandRecords,
-				} as ReadArgs<Format>;
 				const genBatch = await streamRead(
 					this.name,
 					this.client,
 					readArgs,
-					this.withDataPlaneHeaders(requestOptions, input?.streamConfig),
+					callOptions,
 				);
 				// Convert from API to SDK ReadBatch
 				const batch = (
@@ -217,15 +222,11 @@ export class S2Stream {
 	): Promise<Types.AppendAck> {
 		this.ensureOpen();
 		Types.validateAppendInput(input);
+		const callOptions = this.withDataPlaneHeaders(options, input.streamConfig);
 		return await withRetries(
 			this.retryConfig,
 			async () => {
-				return await streamAppend(
-					this.name,
-					this.client,
-					input,
-					this.withDataPlaneHeaders(options, input.streamConfig),
-				);
+				return await streamAppend(this.name, this.client, input, callOptions);
 			},
 			options?.signal,
 			(config, error) => {
@@ -256,15 +257,18 @@ export class S2Stream {
 	): Promise<ReadSession<Format>> {
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
-		const transport = await this.getTransport();
-		this.ensureOpen(); // Re-check after async gap
-		// Convert ReadInput to ReadArgs using mapper
+		// Invalid input fails here, before a connection is made.
+		if (input?.streamConfig != null) {
+			toAPIStreamConfig(input.streamConfig);
+		}
 		const readArgs: ReadArgs<Format> = {
 			...toAPIReadQuery(input),
 			as,
 			ignore_command_records: input?.ignoreCommandRecords,
 			stream_config: input?.streamConfig,
 		} as ReadArgs<Format>;
+		const transport = await this.getTransport();
+		this.ensureOpen(); // Re-check after async gap
 		return await transport.makeReadSession(this.name, readArgs, requestOptions);
 	}
 	/**
@@ -288,6 +292,7 @@ export class S2Stream {
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
 		this.ensureOpen();
+		validateAppendSessionOptions(sessionOptions);
 		const transport = await this.getTransport();
 		this.ensureOpen(); // Re-check after async gap
 		return await transport.makeAppendSession(

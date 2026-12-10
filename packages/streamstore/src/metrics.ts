@@ -9,14 +9,14 @@ import {
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { withRetries } from "./lib/retry.js";
+import { toUnixSeconds } from "./lib/validate.js";
 import type * as Types from "./types.js";
-import { epochMillis } from "./utils.js";
 
-/** Convert timestamp (Date or milliseconds) to Unix seconds (floored). */
-function toEpochSeconds(value: number | Date | undefined): number | undefined {
-	return value === undefined
-		? undefined
-		: Math.floor(epochMillis(value) / 1000);
+function toEpochSeconds(
+	name: string,
+	value: Date | undefined,
+): number | undefined {
+	return value === undefined ? undefined : toUnixSeconds(name, value);
 }
 
 /** Convert API metric response to SDK types with Date conversions. */
@@ -110,8 +110,8 @@ export class S2Metrics {
 						client: this.client,
 						query: {
 							set: args.set,
-							start: toEpochSeconds(args.start),
-							end: toEpochSeconds(args.end),
+							start: toEpochSeconds("start", args.start),
+							end: toEpochSeconds("end", args.end),
 							interval: args.interval,
 							token_id: args.tokenIds,
 						},
@@ -148,8 +148,8 @@ export class S2Metrics {
 						path: { basin },
 						query: toSnakeCase({
 							set: args.set,
-							start: toEpochSeconds(args.start),
-							end: toEpochSeconds(args.end),
+							start: toEpochSeconds("start", args.start),
+							end: toEpochSeconds("end", args.end),
 							interval: args.interval,
 						}),
 						...options,
@@ -186,8 +186,8 @@ export class S2Metrics {
 						path: { basin, stream: args.stream },
 						query: toSnakeCase({
 							set: args.set,
-							start: toEpochSeconds(args.start),
-							end: toEpochSeconds(args.end),
+							start: toEpochSeconds("start", args.start),
+							end: toEpochSeconds("end", args.end),
 							interval: args.interval,
 						}),
 						...options,

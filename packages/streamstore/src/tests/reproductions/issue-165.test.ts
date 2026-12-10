@@ -29,8 +29,8 @@ function makeMockAppendSession(opts: {
 							}),
 						)
 					: Promise.resolve({
-							start: { seqNum: 0, timestamp: new Date() },
-							end: { seqNum: input.records.length, timestamp: new Date() },
+							start: { seqNum: 0, timestamp: Date.now() },
+							end: { seqNum: input.records.length, timestamp: Date.now() },
 						} as AppendAck);
 
 			return new BatchSubmitTicket(ackPromise, 100, input.records.length);

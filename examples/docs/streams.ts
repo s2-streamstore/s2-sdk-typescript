@@ -132,7 +132,7 @@ async function readSessionTailOffset() {
 async function readSessionTimestamp() {
 	// ANCHOR: read-session-timestamp
 	// Start reading from a specific timestamp
-	const oneHourAgo = new Date(Date.now() - 3600 * 1000);
+	const oneHourAgo = Date.now() - 3600 * 1000;
 	const session = await stream.readSession({
 		start: { from: { timestamp: oneHourAgo } },
 	});
@@ -146,7 +146,7 @@ async function readSessionTimestamp() {
 async function readSessionUntil() {
 	// ANCHOR: read-session-until
 	// Read records until a specific timestamp
-	const oneHourAgo = new Date(Date.now() - 3600 * 1000);
+	const oneHourAgo = Date.now() - 3600 * 1000;
 	const session = await stream.readSession({
 		start: { from: { seqNum: 0 } },
 		stop: { untilTimestamp: oneHourAgo },

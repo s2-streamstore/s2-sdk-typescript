@@ -12,6 +12,7 @@ import { ValidationError } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { createApiClient } from "./lib/client.js";
 import * as Redacted from "./lib/redacted.js";
+import { validateRetryConfig } from "./lib/retry.js";
 import {
 	canSetUserAgentHeader,
 	DEFAULT_USER_AGENT,
@@ -82,6 +83,7 @@ export class S2 {
 				connectionTimeoutMillis: options.connectionTimeoutMillis,
 			}),
 		};
+		validateRetryConfig(this.retryConfig);
 		this.endpoints =
 			options.endpoints instanceof S2Endpoints
 				? options.endpoints

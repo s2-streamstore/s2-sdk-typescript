@@ -34,7 +34,7 @@ describe("estimated billable usage metrics", () => {
 			const result = await s2.metrics.account({
 				set: "estimated-billable-usage",
 				start,
-				end: end.getTime(),
+				end,
 				interval,
 			});
 

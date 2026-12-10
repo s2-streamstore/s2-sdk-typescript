@@ -17,8 +17,8 @@ describeIf("Metrics spec parity", () => {
 	let streamName = "";
 
 	const nowRange = (hours: number) => {
-		const end = Date.now();
-		const start = end - hours * 60 * 60 * 1000;
+		const end = new Date();
+		const start = new Date(end.getTime() - hours * 60 * 60 * 1000);
 		return { start, end };
 	};
 
@@ -91,7 +91,7 @@ describeIf("Metrics spec parity", () => {
 		it(
 			"rejects missing start",
 			async () => {
-				const end = Date.now();
+				const end = new Date();
 				await expect(
 					s2.metrics.account({ set: "active-basins", end }),
 				).rejects.toMatchObject({ status: 422 });
@@ -102,7 +102,7 @@ describeIf("Metrics spec parity", () => {
 		it(
 			"rejects missing end",
 			async () => {
-				const start = Date.now() - 3600 * 1000;
+				const start = new Date(Date.now() - 3600 * 1000);
 				await expect(
 					s2.metrics.account({ set: "active-basins", start }),
 				).rejects.toMatchObject({ status: 422 });
@@ -123,20 +123,23 @@ describeIf("Metrics spec parity", () => {
 		it.each([
 			{
 				name: "start-after-end",
-				build: () => ({ start: Date.now(), end: Date.now() - 3600_000 }),
+				build: () => ({
+					start: new Date(),
+					end: new Date(Date.now() - 3600_000),
+				}),
 			},
 			{
 				name: "end-too-far-future",
 				build: () => ({
-					start: Date.now() - 3600_000,
-					end: Date.now() + 600_000,
+					start: new Date(Date.now() - 3600_000),
+					end: new Date(Date.now() + 600_000),
 				}),
 			},
 			{
 				name: "range-too-large",
 				build: () => ({
-					start: Date.now() - 91 * 24 * 3600_000,
-					end: Date.now(),
+					start: new Date(Date.now() - 91 * 24 * 3600_000),
+					end: new Date(),
 				}),
 			},
 		])(
@@ -163,8 +166,8 @@ describeIf("Metrics spec parity", () => {
 			async () => {
 				const resp = await s2.metrics.account({
 					set: "active-basins",
-					start: 0,
-					end: 3600 * 1000,
+					start: new Date(0),
+					end: new Date(3600 * 1000),
 				});
 				expect(resp.values.length).toBeGreaterThanOrEqual(0);
 			},
@@ -243,7 +246,7 @@ describeIf("Metrics spec parity", () => {
 		it(
 			"rejects missing start",
 			async () => {
-				const end = Date.now();
+				const end = new Date();
 				await expect(
 					s2.metrics.basin({ basin: basinName, set: "storage", end }),
 				).rejects.toMatchObject({ status: 422 });
@@ -254,7 +257,7 @@ describeIf("Metrics spec parity", () => {
 		it(
 			"rejects missing end",
 			async () => {
-				const start = Date.now() - 3600 * 1000;
+				const start = new Date(Date.now() - 3600 * 1000);
 				await expect(
 					s2.metrics.basin({ basin: basinName, set: "storage", start }),
 				).rejects.toMatchObject({ status: 422 });
@@ -275,8 +278,8 @@ describeIf("Metrics spec parity", () => {
 		it(
 			"rejects invalid time range",
 			async () => {
-				const start = Date.now();
-				const end = start - 3600_000;
+				const start = new Date();
+				const end = new Date(start.getTime() - 3600_000);
 				await expect(
 					s2.metrics.basin({ basin: basinName, set: "storage", start, end }),
 				).rejects.toMatchObject({ status: 422 });
@@ -309,8 +312,8 @@ describeIf("Metrics spec parity", () => {
 				const resp = await s2.metrics.basin({
 					basin: basinName,
 					set: "storage",
-					start: 0,
-					end: 3600 * 1000,
+					start: new Date(0),
+					end: new Date(3600 * 1000),
 				});
 				expect(resp.values.length).toBeGreaterThanOrEqual(0);
 			},
@@ -397,7 +400,7 @@ describeIf("Metrics spec parity", () => {
 		it(
 			"rejects missing start",
 			async () => {
-				const end = Date.now();
+				const end = new Date();
 				await expect(
 					s2.metrics.stream({
 						basin: basinName,
@@ -413,7 +416,7 @@ describeIf("Metrics spec parity", () => {
 		it(
 			"rejects missing end",
 			async () => {
-				const start = Date.now() - 3600 * 1000;
+				const start = new Date(Date.now() - 3600 * 1000);
 				await expect(
 					s2.metrics.stream({
 						basin: basinName,
@@ -485,8 +488,8 @@ describeIf("Metrics spec parity", () => {
 		it(
 			"rejects invalid time range",
 			async () => {
-				const start = Date.now();
-				const end = start - 3600_000;
+				const start = new Date();
+				const end = new Date(start.getTime() - 3600_000);
 				await expect(
 					s2.metrics.stream({
 						basin: basinName,
@@ -507,8 +510,8 @@ describeIf("Metrics spec parity", () => {
 					basin: basinName,
 					stream: streamName,
 					set: "storage",
-					start: 0,
-					end: 3600 * 1000,
+					start: new Date(0),
+					end: new Date(3600 * 1000),
 				});
 				expect(resp.values.length).toBeGreaterThanOrEqual(0);
 			},

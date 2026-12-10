@@ -31,7 +31,7 @@ describe("ReadUnwrittenError.tail", () => {
 		).rejects.toMatchObject({
 			name: "ReadUnwrittenError",
 			status: 416,
-			tail: { seqNum: 3, timestamp: new Date(1234) },
+			tail: { seqNum: 3, timestamp: 1234 },
 		});
 	});
 });

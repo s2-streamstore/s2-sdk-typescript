@@ -25,9 +25,9 @@ class MockAppendSession implements AppendSession {
 			? input.records
 			: [input.records];
 		const ack: AppendAck = {
-			start: { seqNum: this.seq, timestamp: new Date(0) },
-			end: { seqNum: this.seq + batch.length, timestamp: new Date(0) },
-			tail: { seqNum: this.seq + batch.length, timestamp: new Date(0) },
+			start: { seqNum: this.seq, timestamp: 0 },
+			end: { seqNum: this.seq + batch.length, timestamp: 0 },
+			tail: { seqNum: this.seq + batch.length, timestamp: 0 },
 		};
 		this.seq += batch.length;
 		return new BatchSubmitTicket(Promise.resolve(ack), 0, batch.length);
@@ -180,16 +180,16 @@ describe("issue-187: Oversized record with pending linger timer crashes process"
 	// This test verifies that such errors propagate to the readable side via
 	// controller.error() instead of being silently discarded.
 	it("validation error from timer flush propagates to readable, not silently lost (issue-181)", async () => {
-		// Set matchSeqNum to MAX_SAFE_INTEGER so the SECOND batch overflows.
+		// The first batch ends exactly at MAX_SAFE_INTEGER, so the second overflows.
 		const batcher = new BatchTransform({
 			lingerDurationMillis: 20,
-			matchSeqNum: Number.MAX_SAFE_INTEGER,
+			matchSeqNum: Number.MAX_SAFE_INTEGER - 1,
 		});
 
 		const writer = batcher.writable.getWriter();
 		const reader = batcher.readable.getReader();
 
-		// First batch: matchSeqNum = MAX_SAFE_INTEGER (valid).
+		// First batch: matchSeqNum = MAX_SAFE_INTEGER - 1 (valid).
 		// Start reading first to avoid backpressure.
 		const read1 = reader.read();
 		await writer.write(AppendRecord.string({ body: "first" }));
@@ -199,9 +199,9 @@ describe("issue-187: Oversized record with pending linger timer crashes process"
 
 		const result1 = await read1;
 		expect(result1.done).toBe(false);
-		expect(result1.value!.matchSeqNum).toBe(Number.MAX_SAFE_INTEGER);
+		expect(result1.value!.matchSeqNum).toBe(Number.MAX_SAFE_INTEGER - 1);
 
-		// Second record: nextMatchSeqNum is now MAX_SAFE_INTEGER + 1.
+		// Second record: nextMatchSeqNum is now MAX_SAFE_INTEGER.
 		// The timer flush will call AppendInput.create() with an unsafe
 		// matchSeqNum, throwing S2Error. With the fix, this error
 		// propagates via controller.error() instead of being swallowed.

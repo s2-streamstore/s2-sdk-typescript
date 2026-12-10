@@ -12,9 +12,9 @@ import { ValidationError } from "./error.js";
 import type * as API from "./generated/types.gen.js";
 import type { EncryptionAlgorithm } from "./lib/encryption.js";
 import type { ListAllArgs } from "./lib/paginate.js";
+import { checkInteger } from "./lib/validate.js";
 import {
 	meteredBytes as calculateMeteredBytes,
-	epochMillis,
 	utf8ByteLength,
 } from "./utils.js";
 
@@ -38,8 +38,8 @@ export {
 export interface StreamPosition {
 	/** Sequence number assigned by the service. */
 	readonly seqNum: number;
-	/** Timestamp of the record. */
-	readonly timestamp: Date;
+	/** Timestamp of the record, in milliseconds since the Unix epoch. */
+	readonly timestamp: number;
 }
 
 // =============================================================================
@@ -53,8 +53,8 @@ export interface StreamPosition {
 export interface StringAppendRecord {
 	readonly body: string;
 	readonly headers?: ReadonlyArray<readonly [string, string]>;
-	/** Optional timestamp (Date or milliseconds since Unix epoch). */
-	readonly timestamp?: number | Date;
+	/** Optional timestamp, in milliseconds since the Unix epoch. */
+	readonly timestamp?: number;
 	/** Pre-calculated metered size in bytes. */
 	readonly meteredBytes: number;
 }
@@ -66,8 +66,8 @@ export interface StringAppendRecord {
 export interface BytesAppendRecord {
 	readonly body: Uint8Array;
 	readonly headers?: ReadonlyArray<readonly [Uint8Array, Uint8Array]>;
-	/** Optional timestamp (Date or milliseconds since Unix epoch). */
-	readonly timestamp?: number | Date;
+	/** Optional timestamp, in milliseconds since the Unix epoch. */
+	readonly timestamp?: number;
 	/** Pre-calculated metered size in bytes. */
 	readonly meteredBytes: number;
 }
@@ -80,20 +80,9 @@ export type AppendRecord = StringAppendRecord | BytesAppendRecord;
 
 const textEncoder = new TextEncoder();
 
-function isValidTimestamp(timestamp: number | Date): boolean {
-	try {
-		const ms = epochMillis(timestamp);
-		return ms >= 0 && ms <= Number.MAX_SAFE_INTEGER;
-	} catch {
-		return false;
-	}
-}
-
-function validateTimestamp(timestamp: number | Date | null | undefined): void {
-	if (timestamp != null && !isValidTimestamp(timestamp)) {
-		throw new ValidationError(
-			"timestamp must be a valid Date or a non-negative number of milliseconds, at most Number.MAX_SAFE_INTEGER",
-		);
+function validateTimestamp(timestamp: number | null | undefined): void {
+	if (timestamp != null) {
+		checkInteger("record timestamp", timestamp);
 	}
 }
 
@@ -154,13 +143,14 @@ export function validateAppendInput(input: {
 		);
 	}
 
-	if (
-		input.matchSeqNum !== undefined &&
-		(!Number.isSafeInteger(input.matchSeqNum) || input.matchSeqNum < 0)
-	) {
-		throw new ValidationError(
-			"matchSeqNum must be a non-negative safe integer",
-		);
+	if (input.matchSeqNum !== undefined) {
+		checkInteger("matchSeqNum", input.matchSeqNum);
+		// The ack's end, matchSeqNum plus the record count, must be exact too.
+		if (input.matchSeqNum > Number.MAX_SAFE_INTEGER - records.length) {
+			throw new ValidationError(
+				"matchSeqNum plus the number of records exceeds Number.MAX_SAFE_INTEGER",
+			);
+		}
 	}
 
 	return totalBytes;
@@ -176,7 +166,7 @@ export namespace AppendRecord {
 	export function string(params: {
 		readonly body: string;
 		readonly headers?: ReadonlyArray<readonly [string, string]>;
-		readonly timestamp?: number | Date;
+		readonly timestamp?: number;
 	}): StringAppendRecord {
 		validateTimestamp(params.timestamp);
 		// Create record with placeholder, then calculate actual size
@@ -201,7 +191,7 @@ export namespace AppendRecord {
 		readonly headers?: ReadonlyArray<
 			readonly [string | Uint8Array, string | Uint8Array]
 		>;
-		readonly timestamp?: number | Date;
+		readonly timestamp?: number;
 	}): BytesAppendRecord {
 		validateTimestamp(params.timestamp);
 		const headers = params.headers?.map(
@@ -230,7 +220,7 @@ export namespace AppendRecord {
 	 */
 	export function fence(
 		fencingToken: string,
-		timestamp?: number | Date,
+		timestamp?: number,
 	): StringAppendRecord {
 		const tokenBytes = utf8ByteLength(fencingToken);
 		if (tokenBytes > 36) {
@@ -249,13 +239,8 @@ export namespace AppendRecord {
 	 * Create a trim command record.
 	 * Bytes-format, but can be batched freely alongside string records.
 	 */
-	export function trim(
-		seqNum: number,
-		timestamp?: number | Date,
-	): BytesAppendRecord {
-		if (!Number.isSafeInteger(seqNum) || seqNum < 0) {
-			throw new ValidationError("seqNum must be a non-negative safe integer");
-		}
+	export function trim(seqNum: number, timestamp?: number): BytesAppendRecord {
+		checkInteger("seqNum", seqNum);
 		const buffer = new Uint8Array(8);
 		const view = new DataView(buffer.buffer);
 		view.setBigUint64(0, BigInt(seqNum), false);
@@ -297,8 +282,8 @@ export interface ReadRecord<Format extends "string" | "bytes" = "string"> {
 	readonly headers: Format extends "string"
 		? ReadonlyArray<readonly [string, string]>
 		: ReadonlyArray<readonly [Uint8Array, Uint8Array]>;
-	/** Timestamp of the record. */
-	readonly timestamp: Date;
+	/** Timestamp of the record, in milliseconds since the Unix epoch. */
+	readonly timestamp: number;
 }
 
 // =============================================================================
@@ -375,7 +360,7 @@ export namespace AppendInput {
  */
 export type ReadFrom =
 	| { readonly seqNum: number }
-	| { readonly timestamp: number | Date }
+	| { readonly timestamp: number }
 	| { readonly tailOffset: number };
 
 /**
@@ -401,13 +386,11 @@ export interface ReadLimits {
 export interface ReadStop {
 	readonly limits?: ReadLimits;
 	/**
-	 * Timestamp at which to stop (exclusive).
-	 * Accepts a `Date` or milliseconds since Unix epoch.
+	 * Timestamp at which to stop (exclusive), in milliseconds since the Unix epoch.
 	 */
-	readonly untilTimestamp?: number | Date;
+	readonly untilTimestamp?: number;
 	/**
-	 * Duration in seconds to wait for new records before stopping.
-	 * Non-integer values are floored when sent to the API.
+	 * Whole number of seconds to wait for new records before stopping.
 	 */
 	readonly waitSecs?: number;
 }
@@ -945,10 +928,10 @@ export interface IssueAccessTokenInput {
 	 */
 	autoPrefixStreams?: boolean;
 	/**
-	 * Expiration time (Date, milliseconds since Unix epoch, or RFC 3339 string).
+	 * Expiration time (Date or RFC 3339 string).
 	 * If not set, the expiration will be set to that of the requestor's token.
 	 */
-	expiresAt?: Date | number | string | null;
+	expiresAt?: Date | string | null;
 	/**
 	 * Slug or full `<slug>.<nonce>` reference of a network policy to restrict the token by.
 	 * A slug binds the token to the policy that currently holds it.
@@ -1131,10 +1114,10 @@ export interface AccountMetricsInput {
 	 * the most recent such use. It requires `tokenIds`, and may lag by a couple of minutes.
 	 */
 	set: API.AccountMetricSet;
-	/** Start timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	start?: number | Date;
-	/** End timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	end?: number | Date;
+	/** Start time, floored to the second, if applicable for the metric set. */
+	start?: Date;
+	/** End time, floored to the second, if applicable for the metric set. */
+	end?: Date;
 	/** Interval to aggregate over for timeseries metric sets. */
 	interval?: API.TimeseriesInterval;
 	/**
@@ -1152,10 +1135,10 @@ export interface BasinMetricsInput {
 	basin: string;
 	/** Metric set to return. */
 	set: API.BasinMetricSet;
-	/** Start timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	start?: number | Date;
-	/** End timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	end?: number | Date;
+	/** Start time, floored to the second, if applicable for the metric set. */
+	start?: Date;
+	/** End time, floored to the second, if applicable for the metric set. */
+	end?: Date;
 	/** Interval to aggregate over for timeseries metric sets. */
 	interval?: API.TimeseriesInterval;
 }
@@ -1170,10 +1153,10 @@ export interface StreamMetricsInput {
 	stream: string;
 	/** Metric set to return. */
 	set: API.StreamMetricSet;
-	/** Start timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	start?: number | Date;
-	/** End timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	end?: number | Date;
+	/** Start time, floored to the second, if applicable for the metric set. */
+	start?: Date;
+	/** End time, floored to the second, if applicable for the metric set. */
+	end?: Date;
 	/** Interval to aggregate over for timeseries metric sets. */
 	interval?: API.TimeseriesInterval;
 }

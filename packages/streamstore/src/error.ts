@@ -414,7 +414,7 @@ export function serverError(
 		if (isRepresentableInteger(seqNum) && isRepresentableInteger(timestamp)) {
 			return new ReadUnwrittenError({
 				message: text,
-				tail: { seqNum, timestamp: new Date(timestamp) },
+				tail: { seqNum, timestamp },
 			});
 		}
 	}

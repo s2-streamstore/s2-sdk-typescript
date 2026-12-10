@@ -33,9 +33,9 @@ describe("Unary append retry policy", () => {
 				}),
 			)
 			.mockResolvedValue({
-				start: { seqNum: 0, timestamp: new Date(0) },
-				end: { seqNum: 1, timestamp: new Date(0) },
-				tail: { seqNum: 1, timestamp: new Date(0) },
+				start: { seqNum: 0, timestamp: 0 },
+				end: { seqNum: 1, timestamp: 0 },
+				tail: { seqNum: 1, timestamp: 0 },
 			});
 
 		const stream = new S2Stream("test", {} as any, {} as any, {
@@ -60,9 +60,9 @@ describe("Unary append retry policy", () => {
 				new ConnectError("Connection failed: ECONNREFUSED"),
 			)
 			.mockResolvedValue({
-				start: { seqNum: 0, timestamp: new Date(0) },
-				end: { seqNum: 1, timestamp: new Date(0) },
-				tail: { seqNum: 1, timestamp: new Date(0) },
+				start: { seqNum: 0, timestamp: 0 },
+				end: { seqNum: 1, timestamp: 0 },
+				tail: { seqNum: 1, timestamp: 0 },
 			});
 
 		const stream = new S2Stream("test", {} as any, {} as any, {
@@ -91,9 +91,9 @@ describe("Unary append retry policy", () => {
 				}),
 			)
 			.mockResolvedValue({
-				start: { seqNum: 0, timestamp: new Date(0) },
-				end: { seqNum: 1, timestamp: new Date(0) },
-				tail: { seqNum: 1, timestamp: new Date(0) },
+				start: { seqNum: 0, timestamp: 0 },
+				end: { seqNum: 1, timestamp: 0 },
+				tail: { seqNum: 1, timestamp: 0 },
 			});
 
 		const stream = new S2Stream("test", {} as any, {} as any, {
@@ -162,9 +162,9 @@ describe("Unary append retry policy", () => {
 				new ServerError({ message: "transient", status: 503 }),
 			)
 			.mockResolvedValue({
-				start: { seqNum: 0, timestamp: new Date(0) },
-				end: { seqNum: 1, timestamp: new Date(0) },
-				tail: { seqNum: 1, timestamp: new Date(0) },
+				start: { seqNum: 0, timestamp: 0 },
+				end: { seqNum: 1, timestamp: 0 },
+				tail: { seqNum: 1, timestamp: 0 },
 			});
 
 		const stream = new S2Stream("test", {} as any, {} as any, {
@@ -227,9 +227,9 @@ describe("Unary append uncertainty across retries", () => {
 	});
 
 	const ack = {
-		start: { seqNum: 0, timestamp: new Date(0) },
-		end: { seqNum: 1, timestamp: new Date(0) },
-		tail: { seqNum: 1, timestamp: new Date(0) },
+		start: { seqNum: 0, timestamp: 0 },
+		end: { seqNum: 1, timestamp: 0 },
+		tail: { seqNum: 1, timestamp: 0 },
 	};
 
 	function makeStream(maxAttempts: number) {

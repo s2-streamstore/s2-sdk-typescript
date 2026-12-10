@@ -23,9 +23,9 @@ function createMockTransport(): TransportAppendSession {
 			return {
 				ok: true,
 				value: {
-					start: { seqNum: start, timestamp: new Date() },
-					end: { seqNum, timestamp: new Date() },
-					tail: { seqNum, timestamp: new Date() },
+					start: { seqNum: start, timestamp: Date.now() },
+					end: { seqNum, timestamp: Date.now() },
+					tail: { seqNum, timestamp: Date.now() },
 				},
 			};
 		},
@@ -71,7 +71,6 @@ describe("Issue #129: maxInflightBytes below 1 MiB should throw S2Error", () => 
 			const s2err = err as S2Error;
 			expect(s2err).toBeInstanceOf(ValidationError);
 			expect(s2err.message).toMatch(/maxInflightBytes/i);
-			expect(s2err.message).toMatch(/1 MiB/i);
 		}
 	});
 

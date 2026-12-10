@@ -36,9 +36,9 @@ describe("Issue #327: UND_ERR_CONNECT_TIMEOUT is retryable under noSideEffects",
 		appendMock
 			.mockRejectedValueOnce(new ConnectError("connect timeout"))
 			.mockResolvedValue({
-				start: { seqNum: 0, timestamp: new Date(0) },
-				end: { seqNum: 1, timestamp: new Date(0) },
-				tail: { seqNum: 1, timestamp: new Date(0) },
+				start: { seqNum: 0, timestamp: 0 },
+				end: { seqNum: 1, timestamp: 0 },
+				tail: { seqNum: 1, timestamp: 0 },
 			});
 
 		const stream = new S2Stream("test", {} as any, {} as any, {

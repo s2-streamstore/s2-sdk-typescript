@@ -108,7 +108,7 @@ describe("Issue #237: no stream is created when validation fails", () => {
 				Promise.reject(
 					new ReadUnwrittenError({
 						message: "unwritten",
-						tail: { seqNum: 0, timestamp: new Date(0) },
+						tail: { seqNum: 0, timestamp: 0 },
 					}),
 				),
 			append: () =>
@@ -136,7 +136,7 @@ describe("Issue #237: no stream is created when validation fails", () => {
 				Promise.reject(
 					new ReadUnwrittenError({
 						message: "unwritten",
-						tail: { seqNum: 0, timestamp: new Date(0) },
+						tail: { seqNum: 0, timestamp: 0 },
 					}),
 				),
 			append: () => Promise.reject(new Error("append failed")),
@@ -156,14 +156,14 @@ describe("Issue #237: no stream is created when validation fails", () => {
 				Promise.reject(
 					new ReadUnwrittenError({
 						message: "unwritten",
-						tail: { seqNum: 0, timestamp: new Date(0) },
+						tail: { seqNum: 0, timestamp: 0 },
 					}),
 				),
 			append: () =>
 				Promise.resolve({
-					start: { seqNum: 0, timestamp: new Date(0) },
-					end: { seqNum: 1, timestamp: new Date(0) },
-					tail: { seqNum: 1, timestamp: new Date(0) },
+					start: { seqNum: 0, timestamp: 0 },
+					end: { seqNum: 1, timestamp: 0 },
+					tail: { seqNum: 1, timestamp: 0 },
 				}),
 			// Fail persistence; the background persist swallows the error.
 			appendSession: () => Promise.reject(new Error("no session in test")),
