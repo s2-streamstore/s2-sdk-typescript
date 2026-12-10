@@ -135,6 +135,9 @@ export {
 	EncryptionKeyLengthError,
 	MAX_APPEND_BYTES,
 	MAX_APPEND_RECORDS,
+	MAX_FENCING_TOKEN_BYTES,
+	MAX_RECORD_BYTES,
+	MIN_RECORD_BYTES,
 } from "./types.js";
 
 // =============================================================================
@@ -232,4 +235,4 @@ export { randomToken } from "./lib/base64.js";
 export type { ListAllArgs, Page, PageFetcher } from "./lib/paginate.js";
 export { paginate } from "./lib/paginate.js";
 export type { Redacted } from "./lib/redacted.js";
-export { meteredBytes, utf8ByteLength } from "./utils.js";
+export { isCommandRecord, meteredBytes, utf8ByteLength } from "./utils.js";

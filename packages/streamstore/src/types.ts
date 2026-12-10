@@ -137,7 +137,10 @@ export function validateAppendInput(input: {
 		);
 	}
 
-	if (input.fencingToken != null && utf8ByteLength(input.fencingToken) > 36) {
+	if (
+		input.fencingToken != null &&
+		utf8ByteLength(input.fencingToken) > MAX_FENCING_TOKEN_BYTES
+	) {
 		throw new ValidationError(
 			"fencing token must not exceed 36 bytes in length",
 		);
@@ -223,7 +226,7 @@ export namespace AppendRecord {
 		timestamp?: number,
 	): StringAppendRecord {
 		const tokenBytes = utf8ByteLength(fencingToken);
-		if (tokenBytes > 36) {
+		if (tokenBytes > MAX_FENCING_TOKEN_BYTES) {
 			throw new ValidationError(
 				"fencing token must not exceed 36 bytes in length",
 			);
@@ -295,6 +298,15 @@ export const MAX_APPEND_RECORDS = 1000;
 
 /** Maximum total metered bytes for records in a single append batch (1 MiB). */
 export const MAX_APPEND_BYTES = 1024 * 1024;
+
+/** Metered bytes of a record with no headers and an empty body. */
+export const MIN_RECORD_BYTES = 8;
+
+/** Maximum metered bytes of a single record (1 MiB). */
+export const MAX_RECORD_BYTES = MAX_APPEND_BYTES;
+
+/** Maximum length of a fencing token, in UTF-8 bytes. */
+export const MAX_FENCING_TOKEN_BYTES = 36;
 
 /**
  * Input for append operations.
