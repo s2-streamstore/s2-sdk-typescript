@@ -63,6 +63,11 @@ fails when such a fixture starts passing, so the entry gets removed.
   at once. The other three are not diagnosed: canceling an unacked `fetch`
   append, disposing a `fetch` read session while a reader holds it, and
   closing a connection whose keep-alive pings go unanswered.
+- **Bun 1.3.10 and 1.3.11, duplicate records:** the fault test fails for
+  `fetch` append sessions. With `appendRetryPolicy: "noSideEffects"` a batch
+  is stored twice although the SDK saw no error and sent it once, so the
+  runtime's `fetch` resent the `POST` after the connection failed. Bun 1.3.14
+  and 1.4.0 pass.
 
 ## Not covered
 
