@@ -1,6 +1,7 @@
 import type { ServerHttp2Session, ServerHttp2Stream } from "node:http2";
 import net, { type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
+import * as Proto from "../generated/proto/s2.js";
 import * as Redacted from "../lib/redacted.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
@@ -587,6 +588,79 @@ describe("S2STransport connection sharing", () => {
 				await expect(drain(transport2)).rejects.toThrow(/closed/);
 				await sleep(50);
 				expect(server.openSessions().size).toBe(0);
+			} finally {
+				await server.close().catch(() => {});
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+});
+
+describe("S2STransport read backpressure", () => {
+	// spec: r1 R6b
+	it(
+		"stops taking the response while the reader is not pulling",
+		async () => {
+			const TOTAL = 200;
+			const body = new Uint8Array(256 * 1024);
+			let sent = 0;
+			const server = await startServer((stream) => {
+				const send = () => {
+					while (sent < TOTAL) {
+						const frame = frameMessage({
+							terminal: false,
+							body: Proto.ReadBatch.toBinary({
+								records: [
+									{
+										seqNum: BigInt(sent),
+										timestamp: 1n,
+										headers: [],
+										body,
+									},
+								],
+								tail: { seqNum: BigInt(TOTAL), timestamp: 1n },
+							}),
+						});
+						sent++;
+						if (!stream.write(Buffer.from(frame))) {
+							stream.once("drain", send);
+							return;
+						}
+					}
+					stream.end();
+				};
+				send();
+			});
+
+			try {
+				const transport = new S2STransport({
+					baseUrl: `${server.origin}/v1`,
+					accessToken: Redacted.make("test-token"),
+				});
+				const session = await transport.makeReadSession("test-stream", {
+					seq_num: 0,
+					count: TOTAL,
+					as: "bytes",
+				});
+				const reader = session.getReader();
+				expect((await reader.read()).value?.seqNum).toBe(0);
+
+				// The reader is parked, so the server must stall well short of
+				// the whole response.
+				await sleep(300);
+				const stalledAt = sent;
+				expect(stalledAt).toBeLessThan(TOTAL);
+				await sleep(200);
+				expect(sent).toBe(stalledAt);
+
+				const seen: number[] = [0];
+				for (;;) {
+					const next = await reader.read();
+					if (next.done) break;
+					seen.push(next.value.seqNum);
+				}
+				expect(seen).toEqual(Array.from({ length: TOTAL }, (_, i) => i));
+				await transport.close();
 			} finally {
 				await server.close().catch(() => {});
 			}

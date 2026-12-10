@@ -287,226 +287,243 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		const decoder = new S2SDecoder();
 		const textDecoder = new TextDecoder();
 		let http2Stream: ClientHttp2Stream | undefined;
-		let controllerClosed = false;
-		// Track timeout for detecting when server stops sending data
-		const TAIL_TIMEOUT_MS = 20000; // 20 seconds
-		let timeoutTimer: NodeJS.Timeout | undefined;
-		const markControllerClosed = () => {
-			if (controllerClosed) return false;
-			controllerClosed = true;
-			if (timeoutTimer) {
-				clearTimeout(timeoutTimer);
-				timeoutTimer = undefined;
+		let closed = false;
+		// How the response ended. Reported only after every message already
+		// received has been read.
+		let ending: { error?: S2Error } | undefined;
+		// Set while a pull waits on the transport.
+		let wake: (() => void) | undefined;
+		let poison: (() => void) | undefined;
+		let poisoned = false;
+		const HEARTBEAT_TIMEOUT_MS = 20000;
+		let heartbeatTimer: NodeJS.Timeout | undefined;
+		const stopHeartbeatTimer = () => {
+			if (heartbeatTimer) {
+				clearTimeout(heartbeatTimer);
+				heartbeatTimer = undefined;
 			}
+		};
+		const releaseStream = () => {
+			stopHeartbeatTimer();
 			// An ended session can't be cancelled later, so release the stream
 			// now: a graceful close of its connection waits for it.
 			if (http2Stream && !http2Stream.closed) {
 				http2Stream.close();
 			}
-			return true;
+		};
+		const end = (error?: unknown) => {
+			if (closed || ending) return;
+			ending = error === undefined ? {} : { error: s2Error(error) };
+			if (ending.error && isServerDraining(ending.error)) {
+				poison?.();
+			}
+			releaseStream();
+			wake?.();
+		};
+		// The timer runs only while a pull waits on the transport, so a reader
+		// that is slow to pull does not time the response out.
+		const startHeartbeatTimer = () => {
+			heartbeatTimer ??= setTimeout(() => {
+				debug("heartbeat timeout");
+				end(
+					new TimeoutError(
+						`no message received for ${HEARTBEAT_TIMEOUT_MS / 1000}s`,
+					),
+				);
+			}, HEARTBEAT_TIMEOUT_MS);
+		};
+		/** Decodes the next message already received, if there is a whole one. */
+		const nextEvent = (): TransportReadEvent<Format> | undefined => {
+			const message = decoder.next();
+			if (!message) return undefined;
+			let protoBatch: Proto.ReadBatch;
+			try {
+				protoBatch = Proto.ReadBatch.fromBinary(message.payload);
+			} catch (cause) {
+				throw new ProtocolError(`failed to parse ReadBatch: ${cause}`, {
+					cause,
+				});
+			}
+			let tail: API.StreamPosition | undefined;
+			if (protoBatch.tail) {
+				tail = convertStreamPosition(protoBatch.tail);
+				this._lastObservedTail = tail;
+			}
+			const records = protoBatch.records.map((record) =>
+				this.convertRecord(
+					record,
+					args?.as ?? ("string" as Format),
+					textDecoder,
+				),
+			);
+			// The connection takes no new requests, whether or not the session
+			// acts on the advice.
+			if (message.reconnectAdvised && !poisoned) {
+				poisoned = true;
+				poison?.();
+			}
+			return {
+				ok: true,
+				batch: {
+					records,
+					...(tail ? { tail } : {}),
+					...(message.reconnectAdvised ? { reconnectAdvised: true } : {}),
+				},
+			};
 		};
 
-		super({
-			start: async (controller) => {
-				const safeClose = () => {
-					if (markControllerClosed()) {
-						try {
-							controller.close();
-						} catch {
-							// Controller may already be closed, ignore
-						}
-					}
-				};
-				const safeError = (err: unknown) => {
-					if (markControllerClosed()) {
-						// Convert error to S2Error and enqueue as error result
-						controller.enqueue({ ok: false, error: s2Error(err) });
-						controller.close();
-					}
-				};
+		super(
+			{
+				start: async () => {
+					try {
+						const queryString = readQueryString(args);
+						const path = `${recordsPath(url, streamName)}${queryString ? `?${queryString}` : ""}`;
 
-				// Helper to start/reset the timeout timer
-				// Resets on every tail received, fires only if no tail for 20s
-				const resetTimeoutTimer = () => {
-					if (timeoutTimer) {
-						clearTimeout(timeoutTimer);
-					}
-					timeoutTimer = setTimeout(() => {
-						const timeoutError = new TimeoutError(
-							`no tail received for ${TAIL_TIMEOUT_MS / 1000}s`,
-						);
-						debug("tail timeout detected");
-						safeError(timeoutError);
-					}, TAIL_TIMEOUT_MS);
-				};
-
-				try {
-					// Start the timeout timer - will fire in 20s if no tail received
-					resetTimeoutTimer();
-
-					const { as } = args ?? {};
-					const queryString = readQueryString(args);
-					const path = `${recordsPath(url, streamName)}${queryString ? `?${queryString}` : ""}`;
-
-					const acceptEncoding = await acceptEncodingHeader(compression);
-					if (controllerClosed) {
-						return;
-					}
-					const { stream, poison } = await openH2Stream({
-						":method": "GET",
-						":path": path,
-						":scheme": url.protocol.slice(0, -1),
-						":authority": url.host,
-						"user-agent": DEFAULT_USER_AGENT,
-						authorization: `Bearer ${Redacted.value(authToken)}`,
-						accept: "application/protobuf",
-						"content-type": "s2s/proto",
-						"s2-attempt": String(attempt),
-						...(acceptEncoding ? { "accept-encoding": acceptEncoding } : {}),
-						...(basinName ? { "s2-basin": basinName } : {}),
-						...(encryptionKey
-							? {
-									[S2_ENCRYPTION_KEY_HEADER]: Redacted.value(encryptionKey),
-								}
-							: {}),
-						...streamConfigHeaders(args?.stream_config),
-					});
-
-					http2Stream = stream;
-					let poisoned = false;
-					const handleServerError = (error: S2Error) => {
-						if (isServerDraining(error)) {
-							poison();
-						}
-						safeError(error);
-					};
-					let httpError: HttpErrorResponse | undefined;
-					const failWithHttpError = () => {
-						if (httpError) {
-							handleServerError(httpErrorFrom(httpError));
-						}
-					};
-					if (controllerClosed) {
-						stream.close();
-						return;
-					}
-
-					stream.on("response", (headers) => {
-						const status = headers[":status"] ?? 0;
-						if (status >= 200 && status < 300) {
+						const acceptEncoding = await acceptEncodingHeader(compression);
+						if (closed) {
 							return;
 						}
-						httpError = { status, headers, chunks: [] };
-						if (status >= 300 && status < 400) {
-							// S2 never redirects; don't wait for a body.
-							failWithHttpError();
-							stream.close(NGHTTP2_CANCEL);
-						}
-					});
-
-					stream.on("error", (err) => {
-						safeError(transportError(err));
-					});
-
-					const processChunk = (chunk: Buffer) => {
-						if (controllerClosed) return;
-						if (httpError) {
-							httpError.chunks.push(chunk);
-							if (hasWholeBody(httpError)) failWithHttpError();
+						const opened = await openH2Stream({
+							":method": "GET",
+							":path": path,
+							":scheme": url.protocol.slice(0, -1),
+							":authority": url.host,
+							"user-agent": DEFAULT_USER_AGENT,
+							authorization: `Bearer ${Redacted.value(authToken)}`,
+							accept: "application/protobuf",
+							"content-type": "s2s/proto",
+							"s2-attempt": String(attempt),
+							...(acceptEncoding ? { "accept-encoding": acceptEncoding } : {}),
+							...(basinName ? { "s2-basin": basinName } : {}),
+							...(encryptionKey
+								? {
+										[S2_ENCRYPTION_KEY_HEADER]: Redacted.value(encryptionKey),
+									}
+								: {}),
+							...streamConfigHeaders(args?.stream_config),
+						});
+						const stream = opened.stream;
+						http2Stream = stream;
+						poison = opened.poison;
+						if (closed) {
+							stream.close();
 							return;
 						}
-						try {
+
+						let httpError: HttpErrorResponse | undefined;
+						const failWithHttpError = () => {
+							if (httpError) {
+								end(httpErrorFrom(httpError));
+							}
+						};
+
+						stream.on("response", (headers) => {
+							const status = headers[":status"] ?? 0;
+							if (status >= 200 && status < 300) {
+								return;
+							}
+							httpError = { status, headers, chunks: [] };
+							// An error body is read in full, without waiting for pulls.
+							stream.resume();
+							if (status >= 300 && status < 400) {
+								// S2 never redirects; don't wait for a body.
+								failWithHttpError();
+								stream.close(NGHTTP2_CANCEL);
+							}
+						});
+
+						stream.on("error", (err) => {
+							end(transportError(err));
+						});
+
+						stream.on("data", (chunk: Buffer) => {
+							if (closed || ending) return;
+							if (httpError) {
+								httpError.chunks.push(chunk);
+								if (hasWholeBody(httpError)) failWithHttpError();
+								return;
+							}
 							decoder.push(chunk);
-							for (
-								let message = decoder.next();
-								message;
-								message = decoder.next()
-							) {
-								let protoBatch: Proto.ReadBatch;
-								try {
-									protoBatch = Proto.ReadBatch.fromBinary(message.payload);
-								} catch (cause) {
-									throw new ProtocolError(
-										`failed to parse ReadBatch: ${cause}`,
-										{ cause },
-									);
-								}
+							// Take no more of the response until a pull asks for it, so
+							// the server sees backpressure from a slow reader.
+							stream.pause();
+							wake?.();
+						});
 
-								resetTimeoutTimer();
-
-								let tail: API.StreamPosition | undefined;
-								if (protoBatch.tail) {
-									tail = convertStreamPosition(protoBatch.tail);
-									this._lastObservedTail = tail;
-									debug("received tail");
-								}
-
-								const records = protoBatch.records.map((record) =>
-									this.convertRecord(
-										record,
-										as ?? ("string" as Format),
-										textDecoder,
+						stream.on("end", () => {
+							if (httpError) {
+								failWithHttpError();
+							} else if (stream.rstCode != 0) {
+								debug("stream reset code=%d", stream.rstCode);
+								end(
+									new ConnectionLostError(
+										`HTTP/2 stream reset with code ${stream.rstCode}`,
 									),
 								);
-
-								// The connection takes no new requests, whether or not
-								// the session acts on the advice.
-								if (message.reconnectAdvised && !poisoned) {
-									poisoned = true;
-									poison();
-								}
-								controller.enqueue({
-									ok: true,
-									batch: {
-										records,
-										...(tail ? { tail } : {}),
-										...(message.reconnectAdvised
-											? { reconnectAdvised: true }
-											: {}),
-									},
-								});
 							}
-						} catch (error) {
-							handleServerError(s2Error(error));
-						}
-					};
+						});
 
-					stream.on("data", processChunk);
-
-					stream.on("end", () => {
-						if (httpError) {
-							failWithHttpError();
-						} else if (stream.rstCode != 0) {
-							debug("stream reset code=%d", stream.rstCode);
-							safeError(
-								new ConnectionLostError(
-									`HTTP/2 stream reset with code ${stream.rstCode}`,
-								),
-							);
-						}
-					});
-
-					stream.on("close", () => {
-						if (httpError) {
-							failWithHttpError();
-							return;
-						}
-						try {
-							decoder.finish();
-						} catch (error) {
-							safeError(error);
-							return;
-						}
-						safeClose();
-					});
-				} catch (err) {
-					safeError(err);
-				}
+						stream.on("close", () => {
+							if (httpError) {
+								failWithHttpError();
+								return;
+							}
+							end();
+						});
+					} catch (err) {
+						end(err);
+					}
+				},
+				pull: (controller) =>
+					new Promise<void>((resolve) => {
+						const step = () => {
+							wake = undefined;
+							if (closed) {
+								resolve();
+								return;
+							}
+							let event: TransportReadEvent<Format> | undefined;
+							try {
+								event = nextEvent();
+								if (!event && ending && !ending.error) {
+									decoder.finish();
+								}
+							} catch (error) {
+								ending = undefined;
+								end(error);
+							}
+							if (event) {
+								stopHeartbeatTimer();
+								controller.enqueue(event);
+								resolve();
+								return;
+							}
+							if (ending) {
+								closed = true;
+								if (ending.error) {
+									controller.enqueue({ ok: false, error: ending.error });
+								}
+								controller.close();
+								resolve();
+								return;
+							}
+							wake = step;
+							startHeartbeatTimer();
+							if (http2Stream?.isPaused()) {
+								http2Stream.resume();
+							}
+						};
+						step();
+					}),
+				cancel: async () => {
+					closed = true;
+					releaseStream();
+					wake?.();
+				},
 			},
-			cancel: async () => {
-				markControllerClosed();
-			},
-		});
+			// One message per pull, none read ahead.
+			{ highWaterMark: 0 },
+		);
 	}
 
 	/**

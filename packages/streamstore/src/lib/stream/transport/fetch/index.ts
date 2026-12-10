@@ -119,9 +119,10 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 	private constructor(stream: ReadableStream<Uint8Array>, format: Format) {
 		let parserError: S2Error | null = null;
 
-		// Heartbeats can be 15 seconds apart. Allow 10 seconds for delays.
+		// Restarts when a pull begins waiting on the response and on every
+		// event, so a reader that is slow to pull does not time the response out.
 		let lastPingTimeMs = performance.now();
-		const PING_TIMEOUT_MS = 25000;
+		const PING_TIMEOUT_MS = 20000;
 
 		const eventStream = new EventStream<TransportReadEvent<Format>>(
 			stream,
@@ -205,105 +206,112 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			| { type: "timeout" }
 			| { type: "stale" };
 
-		super({
-			pull: async (controller) => {
-				// Loop to retry when stale timeouts fire
-				while (true) {
-					if (done) {
-						controller.close();
-						return;
-					}
-
-					// Capture current ping time to detect if activity happens during timeout
-					const capturedLastPingTime = lastPingTimeMs;
-					const remainingTimeMs =
-						PING_TIMEOUT_MS - (performance.now() - lastPingTimeMs);
-
-					// Reuse pending read if it exists (from previous stale timeout iteration)
+		super(
+			{
+				pull: async (controller) => {
 					if (!pendingRead) {
-						pendingRead = reader.read();
+						lastPingTimeMs = performance.now();
 					}
-					const currentRead = pendingRead;
-
-					let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-					try {
-						// Race reader.read() against timeout
-						// If timeout fires but activity happened since scheduling, it's "stale" and we retry
-						const result: RaceResult = await Promise.race([
-							currentRead.then((r) => {
-								pendingRead = null;
-								return { type: "data" as const, value: r };
-							}),
-							new Promise<RaceResult>((resolve) => {
-								timeoutHandle = setTimeout(() => {
-									if (lastPingTimeMs === capturedLastPingTime) {
-										// No activity since timeout was scheduled - actually timed out
-										debug("read session ping timeout");
-										resolve({ type: "timeout" });
-									} else {
-										// Activity happened - this timeout is stale, retry with new timeout.
-										resolve({ type: "stale" });
-									}
-								}, remainingTimeMs);
-							}),
-						]);
-
-						if (result.type === "stale") {
-							// Loop to create new timeout, reusing pendingRead
-							continue;
-						}
-
-						if (result.type === "timeout") {
-							const elapsed = performance.now() - lastPingTimeMs;
-							const timeoutError = new TimeoutError(
-								`no ping received for ${Math.floor(elapsed / 1000)}s (timeout: ${PING_TIMEOUT_MS / 1000}s)`,
-							);
-							debug(
-								"read session timeout elapsed_ms=%d timeout_ms=%d",
-								Math.floor(elapsed),
-								PING_TIMEOUT_MS,
-							);
-							controller.enqueue({ ok: false, error: timeoutError });
-							done = true;
-							await cancelReader(timeoutError);
+					// Loop to retry when stale timeouts fire
+					while (true) {
+						if (done) {
 							controller.close();
 							return;
 						}
 
-						// Got data
-						if (result.value.done) {
-							done = true;
-							// Check if stream ended due to error
-							if (parserError) {
-								controller.enqueue({ ok: false, error: parserError });
-							}
-							controller.close();
-						} else {
-							controller.enqueue(result.value.value);
+						// Capture current ping time to detect if activity happens during timeout
+						const capturedLastPingTime = lastPingTimeMs;
+						const remainingTimeMs =
+							PING_TIMEOUT_MS - (performance.now() - lastPingTimeMs);
+
+						// Reuse pending read if it exists (from previous stale timeout iteration)
+						if (!pendingRead) {
+							pendingRead = reader.read();
 						}
-						return;
-					} catch (error) {
-						// Convert unexpected errors to S2Error and emit as error result
-						const readError = s2Error(error);
-						debug(
-							"read session body error %s message=%s",
-							readError.name,
-							readError.message,
-						);
-						controller.enqueue({ ok: false, error: readError });
-						done = true;
-						await cancelReader(error);
-						controller.close();
-						return;
-					} finally {
-						if (timeoutHandle) clearTimeout(timeoutHandle);
+						const currentRead = pendingRead;
+
+						let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+						try {
+							// Race reader.read() against timeout
+							// If timeout fires but activity happened since scheduling, it's "stale" and we retry
+							const result: RaceResult = await Promise.race([
+								currentRead.then((r) => {
+									pendingRead = null;
+									return { type: "data" as const, value: r };
+								}),
+								new Promise<RaceResult>((resolve) => {
+									timeoutHandle = setTimeout(() => {
+										if (lastPingTimeMs === capturedLastPingTime) {
+											// No activity since timeout was scheduled - actually timed out
+											debug("read session ping timeout");
+											resolve({ type: "timeout" });
+										} else {
+											// Activity happened - this timeout is stale, retry with new timeout.
+											resolve({ type: "stale" });
+										}
+									}, remainingTimeMs);
+								}),
+							]);
+
+							if (result.type === "stale") {
+								// Loop to create new timeout, reusing pendingRead
+								continue;
+							}
+
+							if (result.type === "timeout") {
+								const elapsed = performance.now() - lastPingTimeMs;
+								const timeoutError = new TimeoutError(
+									`no ping received for ${Math.floor(elapsed / 1000)}s (timeout: ${PING_TIMEOUT_MS / 1000}s)`,
+								);
+								debug(
+									"read session timeout elapsed_ms=%d timeout_ms=%d",
+									Math.floor(elapsed),
+									PING_TIMEOUT_MS,
+								);
+								controller.enqueue({ ok: false, error: timeoutError });
+								done = true;
+								await cancelReader(timeoutError);
+								controller.close();
+								return;
+							}
+
+							// Got data
+							if (result.value.done) {
+								done = true;
+								// Check if stream ended due to error
+								if (parserError) {
+									controller.enqueue({ ok: false, error: parserError });
+								}
+								controller.close();
+							} else {
+								controller.enqueue(result.value.value);
+							}
+							return;
+						} catch (error) {
+							// Convert unexpected errors to S2Error and emit as error result
+							const readError = s2Error(error);
+							debug(
+								"read session body error %s message=%s",
+								readError.name,
+								readError.message,
+							);
+							controller.enqueue({ ok: false, error: readError });
+							done = true;
+							await cancelReader(error);
+							controller.close();
+							return;
+						} finally {
+							if (timeoutHandle) clearTimeout(timeoutHandle);
+						}
 					}
-				}
+				},
+				cancel: async () => {
+					await cancelReader("cancelled");
+				},
 			},
-			cancel: async () => {
-				await cancelReader("cancelled");
-			},
-		});
+			// One event per pull, none read ahead.
+			{ highWaterMark: 0 },
+		);
 	}
 
 	public lastObservedTail(): API.StreamPosition | undefined {
