@@ -971,7 +971,7 @@ describeIf("Streams spec parity", () => {
 					} catch (caught) {
 						err = caught;
 					}
-					expect(err).toMatchObject({ status: 422 });
+					expect(err).toMatchObject({ name: "ValidationError" });
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}

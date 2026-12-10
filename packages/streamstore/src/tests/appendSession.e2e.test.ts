@@ -246,7 +246,7 @@ describeIf("AppendSession Integration Tests", () => {
 			});
 
 			await expect(readable.pipeTo(session.writable)).rejects.toMatchObject({
-				message: expect.stringContaining("sequence number mismatch"),
+				name: "SeqNumMismatchError",
 			});
 
 			await session.close().catch(() => {});
@@ -291,11 +291,11 @@ describeIf("AppendSession Integration Tests", () => {
 			});
 
 			await expect(readable.pipeTo(session.writable)).rejects.toMatchObject({
-				message: expect.stringContaining("sequence number mismatch"),
+				name: "SeqNumMismatchError",
 			});
 
 			await expect(acksPromise).rejects.toMatchObject({
-				message: expect.stringContaining("sequence number mismatch"),
+				name: "SeqNumMismatchError",
 			});
 
 			expect(ackSeqs).toHaveLength(4);
