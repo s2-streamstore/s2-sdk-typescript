@@ -6,17 +6,18 @@ import net, { type AddressInfo, type Socket } from "node:net";
  */
 export interface FaultProxy {
 	origin: string;
+	// Each fault returns how many open connections it applied to.
 	/** Resets every open connection. */
-	reset(): void;
+	reset(): number;
 	/** Stops forwarding in both directions for `ms`; nothing is dropped. */
-	stall(ms: number): void;
+	stall(ms: number): number;
 	/** Cuts each connection partway through the next chunk the server sends. */
-	truncate(): void;
+	truncate(): number;
 	/**
 	 * Sends each HTTP/2 connection a GOAWAY that accepts no new streams, then
 	 * closes the connection after `graceMs`, as a draining server does.
 	 */
-	goAway(graceMs: number): void;
+	goAway(graceMs: number): number;
 	close(): Promise<void>;
 }
 
@@ -31,6 +32,8 @@ interface Connection {
 	client: Socket;
 	upstream: Socket;
 	http2: boolean | undefined;
+	/** What the client sent first, kept until `http2` is known. */
+	first: Buffer;
 	truncateNext: boolean;
 	goAwayGraceMs: number | undefined;
 	/** Position in the server's HTTP/2 frame stream. */
@@ -105,6 +108,7 @@ export async function startFaultProxy(target: {
 			client,
 			upstream,
 			http2: undefined,
+			first: Buffer.alloc(0),
 			truncateNext: false,
 			goAwayGraceMs: undefined,
 			headerBytes: 0,
@@ -117,7 +121,15 @@ export async function startFaultProxy(target: {
 			upstream.pause();
 		}
 		client.on("data", (chunk) => {
-			conn.http2 ??= chunk.subarray(0, H2_PREFACE.length).equals(H2_PREFACE);
+			// The preface may arrive split over several chunks.
+			if (conn.http2 === undefined) {
+				conn.first = Buffer.concat([conn.first, chunk]);
+				if (conn.first.length >= H2_PREFACE.length) {
+					conn.http2 = conn.first
+						.subarray(0, H2_PREFACE.length)
+						.equals(H2_PREFACE);
+				}
+			}
 			upstream.write(chunk);
 		});
 		upstream.on("data", (chunk) => forwardFromServer(conn, chunk));
@@ -134,10 +146,12 @@ export async function startFaultProxy(target: {
 	return {
 		origin: `http://127.0.0.1:${port}`,
 		reset() {
-			for (const conn of [...connections]) {
+			const open = [...connections];
+			for (const conn of open) {
 				conn.client.resetAndDestroy();
 				destroy(conn);
 			}
+			return open.length;
 		},
 		stall(ms) {
 			stalledUntil = Math.max(stalledUntil, Date.now() + ms);
@@ -153,16 +167,21 @@ export async function startFaultProxy(target: {
 					conn.upstream.resume();
 				}
 			}, stalledUntil - Date.now());
+			return connections.size;
 		},
 		truncate() {
 			for (const conn of connections) conn.truncateNext = true;
+			return connections.size;
 		},
 		goAway(graceMs) {
+			let sent = 0;
 			for (const conn of connections) {
 				if (!conn.http2) continue;
+				sent++;
 				conn.goAwayGraceMs = graceMs;
 				if (conn.payloadLeft === 0 && conn.headerBytes === 0) sendGoAway(conn);
 			}
+			return sent;
 		},
 		async close() {
 			clearTimeout(resumeTimer);

@@ -13,11 +13,13 @@ const describeIf = enabled ? describe : describe.skip;
 
 const TOTAL_RECORDS = 400;
 const FAULT_WINDOW_MS = 8_000;
+const END = "end";
 const FAULTS = ["reset", "stall", "truncate", "goAway"] as const;
 
-// Each run uses a new seed. To repeat a failed run, set S2_FAULT_SEED to the
-// seed in the failed test's name.
-const SEED = Number(process.env.S2_FAULT_SEED ?? Date.now() % 2 ** 31);
+// Without S2_FAULT_SEED each run uses a new seed. A seed fixes which faults
+// are injected and how the writer batches, not when they land relative to
+// each other, so a failed run may need the same seed more than once to repeat.
+const SEED = Number(process.env.S2_FAULT_SEED || Date.now() % 2 ** 31);
 
 function mulberry32(seed: number): () => number {
 	let a = seed >>> 0;
@@ -64,7 +66,9 @@ describeIf(`appends and reads under network faults (seed ${SEED})`, () => {
 	it.each(cases)(
 		"%s, append retry policy %s: acked records are stored once at their acked position, and readers see no gap or repeat",
 		async (transport, appendRetryPolicy) => {
-			const random = mulberry32(SEED);
+			// One generator each, so the writer's pace does not change the faults.
+			const faultRandom = mulberry32(SEED);
+			const random = mulberry32(SEED ^ 0x9e3779b9);
 			const streamName = makeStreamName("faults");
 			await direct.basin(basinName).streams.create({ stream: streamName });
 
@@ -88,13 +92,19 @@ describeIf(`appends and reads under network faults (seed ${SEED})`, () => {
 			const injectFaults = (async () => {
 				const deadline = Date.now() + FAULT_WINDOW_MS;
 				while (faultsOn && Date.now() < deadline) {
-					await sleep(200 + random() * 600);
-					const fault = FAULTS[Math.floor(random() * FAULTS.length)]!;
-					injected.push(fault);
-					if (fault === "reset") proxy.reset();
-					else if (fault === "stall") proxy.stall(300 + random() * 1_500);
-					else if (fault === "truncate") proxy.truncate();
-					else proxy.goAway(random() * 300);
+					await sleep(200 + faultRandom() * 600);
+					const fault = FAULTS[Math.floor(faultRandom() * FAULTS.length)]!;
+					const duration = faultRandom();
+					const hit =
+						fault === "reset"
+							? proxy.reset()
+							: fault === "stall"
+								? proxy.stall(300 + duration * 1_500)
+								: fault === "truncate"
+									? proxy.truncate()
+									: proxy.goAway(duration * 300);
+					// A fault with no connection to break did nothing.
+					if (hit > 0) injected.push(fault);
 				}
 				faultsOn = false;
 			})();
@@ -150,19 +160,20 @@ describeIf(`appends and reads under network faults (seed ${SEED})`, () => {
 				await Promise.all(acks);
 			})();
 
-			// Reader: follows the stream through the proxy. A failed session is
-			// replaced by one that starts where the failed one stopped.
+			// Reader: follows the stream through the proxy until the end marker.
+			// A failed session is replaced by one that starts after the last
+			// record seen, so one repeat or gap does not shift what follows it.
 			const seen: Array<{ seqNum: number; body: string }> = [];
-			let readerDone = false;
+			let giveUp = false;
 			const read = (async () => {
-				while (!readerDone) {
+				while (!giveUp && seen.at(-1)?.body !== END) {
 					try {
 						const session = await stream.readSession({
-							start: { from: { seqNum: seen.length } },
+							start: { from: { seqNum: (seen.at(-1)?.seqNum ?? -1) + 1 } },
 						});
 						for await (const record of session) {
 							seen.push({ seqNum: record.seqNum, body: record.body });
-							if (readerDone) break;
+							if (giveUp || record.body === END) break;
 						}
 					} catch {
 						await sleep(50);
@@ -185,17 +196,14 @@ describeIf(`appends and reads under network faults (seed ${SEED})`, () => {
 				for (const record of batch.records) stored.push(record.body);
 			}
 
-			const deadline = Date.now() + 30_000;
-			while (seen.length < stored.length && Date.now() < deadline) {
-				await sleep(50);
-			}
-			readerDone = true;
-			// One more record ends the reader's wait for data.
 			await directStream.append(
-				AppendInput.create([AppendRecord.string({ body: "end" })]),
+				AppendInput.create([AppendRecord.string({ body: END })]),
 			);
-			await read;
+			await Promise.race([read, sleep(30_000)]);
+			// Closing the stream ends a reader that never saw the marker.
+			giveUp = true;
 			await stream.close();
+			await read;
 			await directStream.close();
 
 			const context = `seed ${SEED}, faults: ${injected.join(",")}`;
@@ -220,15 +228,11 @@ describeIf(`appends and reads under network faults (seed ${SEED})`, () => {
 				expect(stored.length, context).toBe(new Set(stored).size);
 			}
 
-			// The reader saw exactly what is stored: no gap, repeat or reorder.
-			expect(
-				seen.slice(0, stored.length).map((record) => record.seqNum),
-				context,
-			).toEqual(stored.map((_, seqNum) => seqNum));
-			expect(
-				seen.slice(0, stored.length).map((record) => record.body),
-				context,
-			).toEqual(stored);
+			// The reader saw exactly what is stored, then the marker, and nothing
+			// else: no gap, repeat or reorder.
+			expect(seen, context).toEqual(
+				[...stored, END].map((body, seqNum) => ({ seqNum, body })),
+			);
 
 			// The run must have made progress and met real faults.
 			expect(acked.size, context).toBeGreaterThan(0);
