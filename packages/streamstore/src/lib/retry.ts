@@ -1,5 +1,5 @@
 import createDebug from "debug";
-import type { RetryConfig } from "../common.js";
+import type { RetryConfig, RetryEvent } from "../common.js";
 import {
 	type AbortedError,
 	abortedError,
@@ -23,7 +23,11 @@ const debugWith = createDebug("s2:retry:with");
 /**
  * Default retry configuration.
  */
-export const DEFAULT_RETRY_CONFIG: Required<RetryConfig> = {
+/** Retry settings with every default filled in. */
+export type ResolvedRetryConfig = Required<Omit<RetryConfig, "onRetry">> &
+	Pick<RetryConfig, "onRetry">;
+
+export const DEFAULT_RETRY_CONFIG: ResolvedRetryConfig = {
 	maxAttempts: 3,
 	minBaseDelayMillis: 100,
 	maxBaseDelayMillis: 1000,
@@ -54,6 +58,9 @@ export function validateRetryConfig(config: RetryConfig): void {
 	checkMillis("connectionTimeoutMillis", merged.connectionTimeoutMillis, {
 		positive: true,
 	});
+	if (merged.onRetry !== undefined && typeof merged.onRetry !== "function") {
+		throw new ValidationError("onRetry must be a function");
+	}
 	if (
 		merged.appendRetryPolicy !== "all" &&
 		merged.appendRetryPolicy !== "noSideEffects"
@@ -61,6 +68,37 @@ export function validateRetryConfig(config: RetryConfig): void {
 		throw new ValidationError(
 			'appendRetryPolicy must be "all" or "noSideEffects"',
 		);
+	}
+}
+
+/**
+ * Tells `onRetry` about a failed attempt that is about to be retried. The
+ * callback only observes: what it throws or returns never reaches the call
+ * or session.
+ */
+export function notifyRetry(
+	config: Pick<RetryConfig, "onRetry">,
+	context: FailureContext | undefined,
+	event: Pick<RetryEvent, "error" | "attempt" | "maxAttempts" | "delayMillis">,
+): void {
+	const onRetry = config.onRetry;
+	if (!onRetry) {
+		return;
+	}
+	try {
+		const returned: unknown = onRetry({
+			...event,
+			operation: context?.operation ?? "unknown",
+			...(context?.basin === undefined ? {} : { basin: context.basin }),
+			...(context?.stream === undefined ? {} : { stream: context.stream }),
+		});
+		// An async callback must not cause an unhandled rejection.
+		const then = (returned as { then?: unknown } | null | undefined)?.then;
+		if (typeof then === "function") {
+			then.call(returned, undefined, () => {});
+		}
+	} catch (thrown) {
+		debugWith("onRetry threw, ignoring: %s", thrown);
 	}
 }
 
@@ -284,6 +322,15 @@ export async function withRetries<T>(
 					delay,
 					error.name,
 				);
+				notifyRetry(config, call.context, {
+					error,
+					attempt: retries + 1,
+					maxAttempts: call.unbounded ? undefined : maxAttempts,
+					delayMillis: delay,
+				});
+				if (aborted) {
+					throw withPriorUncertainty(aborted, priorUncertainty);
+				}
 				await sleep(delay, canceled.signal);
 				if (aborted) {
 					throw withPriorUncertainty(aborted, priorUncertainty);

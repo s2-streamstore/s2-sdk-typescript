@@ -13,7 +13,12 @@ import {
 } from "../error.js";
 import type * as API from "../generated/index.js";
 import { isCommandRecord, meteredBytes } from "../utils.js";
-import { calculateDelay, DEFAULT_RETRY_CONFIG } from "./retry.js";
+import {
+	calculateDelay,
+	DEFAULT_RETRY_CONFIG,
+	notifyRetry,
+	type ResolvedRetryConfig,
+} from "./retry.js";
 import type { ReadArgs, ReadRecord } from "./stream/types.js";
 
 const debug = createDebug("s2:read");
@@ -68,7 +73,7 @@ const DONE = { done: true } as const;
  * retryable failure, resuming where the caller left off.
  */
 export class ReadCore<Format extends "string" | "bytes"> {
-	private readonly retry: Required<RetryConfig>;
+	private readonly retry: ResolvedRetryConfig;
 	private readonly unbounded: boolean;
 	private readonly hasStop: boolean;
 	private readonly wait?: number;
@@ -382,7 +387,19 @@ export class ReadCore<Format extends "string" | "bytes"> {
 		);
 		this.retries++;
 		debug("retrying read in %dms after %s", delay, error.message);
-		if (delay > 0) {
+		if (!this.open) {
+			return;
+		}
+		notifyRetry(this.retry, this.config.context, {
+			error,
+			attempt: this.retries,
+			maxAttempts: this.unbounded
+				? undefined
+				: Math.max(1, this.retry.maxAttempts),
+			delayMillis: delay,
+		});
+		// The callback may have closed or aborted the session.
+		if (delay > 0 && this.open) {
 			await this.interruptible(
 				new Promise<void>((resolve) => {
 					const timer = setTimeout(resolve, delay);

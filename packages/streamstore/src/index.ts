@@ -181,6 +181,7 @@ export * as API from "./generated/types.gen.js";
 export type {
 	AppendRetryPolicy,
 	RetryConfig,
+	RetryEvent,
 	S2ClientOptions,
 	S2Compression,
 	S2RequestOptions,

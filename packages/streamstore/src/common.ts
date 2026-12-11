@@ -1,5 +1,5 @@
 import { S2Endpoints, type S2EndpointsInit } from "./endpoints.js";
-import { ValidationError } from "./error.js";
+import { type S2Error, ValidationError } from "./error.js";
 import type { CompressionType } from "./lib/stream/transport/s2s/framing.js";
 import type { Http2Settings } from "./lib/stream/types.js";
 
@@ -23,6 +23,25 @@ export type S2Compression = CompressionType;
  *   mutation occurred.
  */
 export type AppendRetryPolicy = "all" | "noSideEffects";
+
+/** A failed attempt that is about to be retried. See {@link RetryConfig.onRetry}. */
+export type RetryEvent = {
+	/** The error the attempt failed with. */
+	error: S2Error;
+	/**
+	 * Number of the attempt that failed, starting at 1. A session starts again
+	 * at 1 once an attempt makes progress.
+	 */
+	attempt: number;
+	/** Attempts allowed, or undefined when retries are unbounded. */
+	maxAttempts: number | undefined;
+	/** Time in milliseconds the SDK waits before the next attempt. */
+	delayMillis: number;
+	/** What is being retried, as named in error messages, e.g. `"checkTail"`. */
+	operation: string;
+	basin?: string;
+	stream?: string;
+};
 
 /**
  * Retry configuration for handling transient failures.
@@ -80,6 +99,17 @@ export type RetryConfig = {
 	 * @deprecated Use `connectionTimeoutMillis` on {@link S2ClientOptions} instead.
 	 */
 	connectionTimeoutMillis?: number;
+
+	/**
+	 * Called each time a failed attempt is about to wait and then retry, on
+	 * unary calls, read sessions, append sessions and producers. It is not
+	 * called for the error a call or session finally fails with, nor when a
+	 * session moves to another server without using its retry budget.
+	 *
+	 * The callback runs inline before the wait, so keep it fast. Anything it
+	 * returns or throws is ignored.
+	 */
+	onRetry?: (event: RetryEvent) => void;
 };
 
 export type S2EnvironmentConfig = Partial<S2ClientOptions>;

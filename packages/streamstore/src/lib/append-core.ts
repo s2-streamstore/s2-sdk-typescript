@@ -16,7 +16,12 @@ import {
 import type { AppendAck, AppendInput } from "../types.js";
 import { validateAppendAck } from "./ack.js";
 import { FifoQueue } from "./queue.js";
-import { calculateDelay, DEFAULT_RETRY_CONFIG } from "./retry.js";
+import {
+	calculateDelay,
+	DEFAULT_RETRY_CONFIG,
+	notifyRetry,
+	type ResolvedRetryConfig,
+} from "./retry.js";
 import type { AppendSessionState } from "./stream/types.js";
 
 const debug = createDebug("s2:append");
@@ -134,7 +139,7 @@ export class AppendCore {
 	/** What the ack timer is timing: a batch, or the response's start. */
 	private ackTimerFor?: Batch | "open";
 
-	private readonly retry: Required<RetryConfig>;
+	private readonly retry: ResolvedRetryConfig;
 	private closeSettle!: {
 		resolve: () => void;
 		reject: (error: S2Error) => void;
@@ -532,6 +537,7 @@ export class AppendCore {
 			),
 			retryAfterMillis(error) ?? 0,
 		);
+		const failedAttempt = this.attemptNumber;
 		this.attemptNumber++;
 		this.endAttempt();
 		debug("retrying in %dms, s2-attempt=%d", delay, this.attemptNumber);
@@ -540,6 +546,14 @@ export class AppendCore {
 			this.drive();
 		}, delay);
 		this.updateTimers();
+		// Last, so that a callback that closes or aborts the session finds the
+		// retry already scheduled.
+		notifyRetry(this.retry, this.config.context, {
+			error,
+			attempt: failedAttempt,
+			maxAttempts: Math.max(1, this.retry.maxAttempts),
+			delayMillis: delay,
+		});
 	}
 
 	/**
