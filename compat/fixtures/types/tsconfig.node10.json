@@ -1,1 +1,1 @@
-{ "compilerOptions": { "strict": true, "noEmit": true, "skipLibCheck": false, "target": "es2022", "lib": ["es2022", "dom", "dom.iterable"], "types": ["node"], "module": "commonjs", "moduleResolution": "node10", "ignoreDeprecations": "5.0" }, "files": ["usage.ts"] }
+{ "compilerOptions": { "strict": true, "noEmit": true, "skipLibCheck": false, "target": "es2022", "lib": ["es2022", "dom", "dom.iterable"], "types": ["node"], "module": "commonjs", "moduleResolution": "node10", "ignoreDeprecations": "5.0" }, "files": ["usage.cts"] }

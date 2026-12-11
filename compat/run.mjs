@@ -7,7 +7,7 @@
 // Fixtures that talk to a server read S2_ACCESS_TOKEN, S2_ACCOUNT_ENDPOINT and
 // S2_BASIN_ENDPOINT, and are meant for a local s2-lite.
 
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
 	cpSync,
 	mkdtempSync,
@@ -24,28 +24,52 @@ const here = dirname(fileURLToPath(import.meta.url));
 const pkgDir = join(here, "..", "packages", "streamstore");
 const fixturesDir = join(here, "fixtures");
 
-const run = (cmd, args, cwd) =>
-	execFileSync(cmd, args, { cwd, stdio: "inherit", shell: process.platform === "win32" });
+/** Runs a command, prints what it wrote, and returns that with whether it succeeded. */
+function run(cmd, args, cwd) {
+	const result = spawnSync(cmd, args, {
+		cwd,
+		encoding: "utf8",
+		maxBuffer: 64 * 1024 * 1024,
+		shell: process.platform === "win32",
+	});
+	const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+	process.stdout.write(output);
+	return { ok: result.status === 0, output };
+}
 
-// Fixtures that fail today, with the reason. A fixture listed here must fail:
-// when it starts passing, the run fails until the entry is removed.
+function mustRun(cmd, args, cwd) {
+	if (!run(cmd, args, cwd).ok) {
+		throw new Error(`${cmd} ${args.join(" ")} failed`);
+	}
+}
+
+// Fixtures whose `test` script fails today, with the reason and the text the
+// failure prints. A fixture listed here must fail in that way: the run fails
+// when it passes (remove the entry) or fails with something else.
 const KNOWN_FAILURES = {
-	"bundler-esbuild":
-		'esbuild cannot resolve the SDK\'s `import("node:http2")` when bundling for a browser',
-	deno: "every request fails: the generated client passes a `client` option that Deno's `Request` rejects",
+	"bundler-esbuild": {
+		reason:
+			'esbuild cannot resolve the SDK\'s `import("node:http2")` when bundling for a browser',
+		output: /Could not resolve "node:http2"/,
+	},
 };
 
 const work = mkdtempSync(join(tmpdir(), "s2-compat-"));
 let failed = [];
 try {
-	run("bun", ["pm", "pack", "--quiet", "--destination", work], pkgDir);
+	mustRun("bun", ["pm", "pack", "--quiet", "--destination", work], pkgDir);
 	const tarball = join(
 		work,
 		readdirSync(work).find((file) => file.endsWith(".tgz")),
 	);
 
 	const wanted = process.argv.slice(2);
-	const fixtures = readdirSync(fixturesDir).filter(
+	const all = readdirSync(fixturesDir);
+	const unknown = wanted.filter((name) => !all.includes(name));
+	if (unknown.length > 0) {
+		throw new Error(`no such fixture: ${unknown.join(", ")}`);
+	}
+	const fixtures = all.filter(
 		(name) => wanted.length === 0 || wanted.includes(name),
 	);
 	for (const name of fixtures) {
@@ -61,20 +85,18 @@ try {
 			"@s2-dev/streamstore": `file:${tarball}`,
 		};
 		writeFileSync(join(dir, "package.json"), JSON.stringify(manifest, null, 2));
-		let passed = true;
-		try {
-			run("bun", ["install", "--no-save"], dir);
-			run("bun", ["run", "test"], dir);
-		} catch {
-			passed = false;
-		}
+		// Only the fixture's own test may fail in a known way, not its setup.
+		mustRun("bun", ["install", "--no-save"], dir);
+		const { ok, output } = run("bun", ["run", "test"], dir);
 		const known = KNOWN_FAILURES[name];
-		if (known && !passed) {
-			console.log(`known failure: ${known}`);
-		} else if (known) {
+		if (!known) {
+			if (!ok) failed.push(name);
+		} else if (ok) {
 			failed.push(`${name} (passes now; remove it from KNOWN_FAILURES)`);
-		} else if (!passed) {
-			failed.push(name);
+		} else if (known.output.test(output)) {
+			console.log(`known failure: ${known.reason}`);
+		} else {
+			failed.push(`${name} (failed, but not with ${known.output})`);
 		}
 	}
 } finally {

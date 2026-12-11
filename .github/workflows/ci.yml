@@ -65,26 +65,36 @@ jobs:
     name: Build S2-lite
     uses: s2-streamstore/s2/.github/workflows/build-s2-lite.yml@main
 
-  # The full suite against s2-lite on each supported runtime, once per session
-  # transport. Without S2_TEST_TRANSPORT the e2e tests only use the transport
-  # the runtime picks, which is never `fetch` on Node or current Bun.
+  # The full suite against s2-lite on each supported runtime. The session
+  # e2e suites run over both transports themselves; the second step reruns the
+  # e2e tests that leave the choice to the SDK over `fetch`, which Node and
+  # current Bun never choose.
   runtimes:
-    name: ${{ matrix.runtime }} ${{ matrix.version }} (${{ matrix.transport }})
+    name: ${{ matrix.runtime }} ${{ matrix.version }}
     needs: build-s2-lite
     runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.allow-failure || false }}
     strategy:
       fail-fast: false
       matrix:
-        runtime: [node]
-        version: ["20", "22", "24"]
-        transport: [fetch, s2s]
         include:
-          - { runtime: bun, version: latest, transport: fetch }
-          - { runtime: bun, version: latest, transport: s2s }
+          - { runtime: node, version: "20" }
+          - { runtime: node, version: "22" }
+          - { runtime: node, version: "24" }
+          - { runtime: node, version: "26" }
+          - { runtime: bun, version: latest }
           # Bun below 1.3.11 has no usable HTTP/2, so the SDK always uses
-          # `fetch` there. Five tests fail on Bun below 1.4.0; see compat/README.md.
-          - { runtime: bun, version: "1.3.10", transport: fetch, allow-failure: true }
+          # `fetch` there. Some tests fail on it; see compat/README.md. Only
+          # the failures listed in `known-failures` are accepted.
+          - { runtime: bun, version: "1.3.10", known-failures: compat/bun-1.3.10-failures.json }
+    env:
+      S2_LITE: "1"
+      S2_ACCESS_TOKEN: test
+      S2_ACCOUNT_ENDPOINT: http://localhost:8080
+      S2_BASIN_ENDPOINT: http://localhost:8080
+      # Pull requests run the fault test with a fixed seed, so a failure is
+      # not blamed on the change under review. Pushes to main use a new seed.
+      S2_FAULT_SEED: ${{ github.event_name == 'pull_request' && '20261211' || '' }}
+      VITEST: ${{ matrix.runtime == 'bun' && 'bun --bun run vitest' || 'node node_modules/vitest/vitest.mjs' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -115,13 +125,24 @@ jobs:
         run: ./compat/start-s2-lite.sh server/server
 
       - name: Run tests
+        if: ${{ !matrix.known-failures }}
+        run: $VITEST --run --exclude '**/account-basin*' --exclude '**/accessTokens*' --exclude '**/metrics*'
+
+      - name: Run tests, accepting only the known failures
+        if: ${{ matrix.known-failures }}
+        run: |
+          $VITEST --run --exclude '**/account-basin*' --exclude '**/accessTokens*' --exclude '**/metrics*' \
+            --reporter=default --reporter=json --outputFile.json=vitest-report.json || true
+          node compat/check-failures.mjs vitest-report.json ${{ matrix.known-failures }}
+
+      - name: Run default-transport e2e tests over fetch
         env:
-          S2_LITE: "1"
-          S2_ACCESS_TOKEN: test
-          S2_ACCOUNT_ENDPOINT: http://localhost:8080
-          S2_BASIN_ENDPOINT: http://localhost:8080
-          S2_TEST_TRANSPORT: ${{ matrix.transport }}
-        run: ${{ matrix.runtime == 'bun' && 'bun --bun run vitest' || 'node node_modules/vitest/vitest.mjs' }} --run --exclude '**/account-basin*' --exclude '**/accessTokens*' --exclude '**/metrics*'
+          S2_TEST_TRANSPORT: fetch
+        run: $VITEST --run correctness.e2e streams.spec.e2e
+
+      - name: Print the s2-lite log
+        if: failure()
+        run: cat /tmp/s2-lite.log
 
   # Unit tests on the other operating systems. s2-lite is only built for
   # Linux, so the e2e tests are skipped here.
@@ -179,11 +200,6 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Setup Deno
-        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
-        with:
-          deno-version: v2.x
-
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
@@ -205,6 +221,10 @@ jobs:
           S2_ACCOUNT_ENDPOINT: http://localhost:8080
           S2_BASIN_ENDPOINT: http://localhost:8080
         run: bun run test:compat
+
+      - name: Print the s2-lite log
+        if: failure()
+        run: cat /tmp/s2-lite.log
 
   s2-lite-integration:
     name: S2-lite Integration

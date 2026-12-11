@@ -1,5 +1,6 @@
 // Runs the smoke test inside real browser engines, against the same server the
-// other fixtures use. Browsers only have `fetch`, so only that transport runs.
+// other fixtures use. Browsers only have `fetch`, so the smoke test runs over
+// it once by name and once as the SDK's own choice.
 //
 // S2_COMPAT_BROWSERS picks the engines (default: chromium,firefox,webkit).
 import { readFileSync } from "node:fs";
@@ -24,7 +25,7 @@ const server = createServer((req, res) => {
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
 
-const options = { ...optionsFromEnv(process.env), transports: ["fetch"] };
+const options = { ...optionsFromEnv(process.env), transports: ["fetch", "auto"] };
 const engines = (process.env.S2_COMPAT_BROWSERS ?? "chromium,firefox,webkit").split(",");
 let failed = false;
 for (const engine of engines) {

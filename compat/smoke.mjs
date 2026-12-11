@@ -1,5 +1,5 @@
 // A short end-to-end run of the SDK that uses only web-standard globals, so
-// the same file runs in Node, Bun, Deno, Workers and browsers.
+// the same file runs in Node, Bun, Workers and browsers.
 //
 // `sdk` is the module under test, however the environment loaded it.
 
@@ -101,6 +101,14 @@ async function smokeTransport(sdk, basin, transport) {
 		`read session yields ${BATCHES * 2} records in order, got ${seqNums.join(",")}`,
 	);
 
+	// Canceling a tailing read session partway ends it, and the stream handle
+	// can then close.
+	const tailing = await stream.readSession({ start: { from: { seqNum: 0 } } });
+	const tailReader = tailing.getReader();
+	const first = await withTimeout(tailReader.read(), "tailing read");
+	check(first.value?.seqNum === 0, "tailing read session starts at 0");
+	await withTimeout(tailReader.cancel(), "read session cancel");
+
 	const tail = await stream.checkTail();
 	check(tail.tail.seqNum === 2 + BATCHES * 2, `tail is ${tail.tail.seqNum}`);
 
@@ -115,8 +123,8 @@ async function smokeTransport(sdk, basin, transport) {
 	);
 	check(failure instanceof S2Error, `missing stream fails with S2Error, got ${failure}`);
 
-	await missing.close();
-	await stream.close();
+	await withTimeout(missing.close(), "stream close");
+	await withTimeout(stream.close(), "stream close");
 	await basin.streams.delete({ stream: name });
 }
 
@@ -125,7 +133,7 @@ async function smokeTransport(sdk, basin, transport) {
  * @param options.accessToken
  * @param options.account account endpoint
  * @param options.basin basin endpoint
- * @param options.transports transports to force; `undefined` in the list means the SDK's own choice
+ * @param options.transports transports to run over; `"auto"` leaves the choice to the SDK
  */
 export async function smoke(sdk, options) {
 	const s2 = new sdk.S2({
@@ -136,18 +144,31 @@ export async function smoke(sdk, options) {
 	await s2.basins.create({ basin: basinName });
 	try {
 		const basin = s2.basin(basinName);
-		for (const transport of options.transports ?? [undefined]) {
-			await smokeTransport(sdk, basin, transport);
+		for (const transport of options.transports ?? ["auto"]) {
+			try {
+				await smokeTransport(
+					sdk,
+					basin,
+					transport === "auto" ? undefined : transport,
+				);
+			} catch (error) {
+				throw new Error(`transport ${transport}: ${error?.message}`, {
+					cause: error,
+				});
+			}
 		}
-	} finally {
-		await s2.basins.delete({ basin: basinName });
+	} catch (error) {
+		// Report the failure itself, not a cleanup error that follows from it.
+		await s2.basins.delete({ basin: basinName }).catch(() => {});
+		throw error;
 	}
+	await s2.basins.delete({ basin: basinName });
 	return "ok";
 }
 
 /** Options from the same environment variables the SDK's e2e tests use. */
 export function optionsFromEnv(env) {
-	const transports = (env.S2_TEST_TRANSPORTS ?? "fetch,s2s").split(",");
+	const transports = (env.S2_TEST_TRANSPORTS ?? "fetch,s2s,auto").split(",");
 	// Without endpoints the SDK would use production.
 	if (!env.S2_ACCOUNT_ENDPOINT || !env.S2_BASIN_ENDPOINT) {
 		throw new Error("set S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT");

@@ -6,8 +6,10 @@ import { optionsFromEnv } from "./smoke.mjs";
 /**
  * @param command the server's command line; it must listen on `port`
  * @param paths request paths that each run the smoke test
- * @param knownFailures paths that fail today, with the reason; such a path
- *   must fail, so the entry is removed once it passes
+ * @param transports per path, the transports to run the smoke test over
+ * @param knownFailures paths that fail today, as `{ reason, output }`. Such a
+ *   path must answer with text matching `output`: passing means the entry
+ *   should be removed, and any other answer is a new failure.
  */
 export async function serveAndSmoke({
 	command,
@@ -30,17 +32,23 @@ export async function serveAndSmoke({
 			} catch {}
 		}
 	};
-	const options = { ...optionsFromEnv(process.env), transports };
+	const base = optionsFromEnv(process.env);
 	let failed = false;
 	try {
 		for (const path of paths) {
 			const url = `http://127.0.0.1:${port}${path}`;
-			const text = await post(url, options);
+			const text = await post(url, {
+				...base,
+				transports: transports[path],
+			});
 			const known = knownFailures[path];
-			if (known && text !== "ok") {
-				console.log(`known failure ${path}: ${known}`);
-			} else if (known) {
+			if (known && text === "ok") {
 				console.error(`FAILED ${path}: passes now; remove it from knownFailures`);
+				failed = true;
+			} else if (known && known.output.test(text)) {
+				console.log(`known failure ${path}: ${known.reason}\n  got: ${text}`);
+			} else if (known) {
+				console.error(`FAILED ${path}, but not with ${known.output}: ${text}`);
 				failed = true;
 			} else if (text === "ok") {
 				console.log(`ok ${path}`);
@@ -52,7 +60,7 @@ export async function serveAndSmoke({
 	} finally {
 		stop();
 	}
-	process.exit(failed ? 1 : 0);
+	return !failed;
 }
 
 // The server may still be starting, so connection failures are retried.

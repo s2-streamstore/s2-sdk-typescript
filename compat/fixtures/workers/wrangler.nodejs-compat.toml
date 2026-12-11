@@ -1,0 +1,4 @@
+name = "s2-compat"
+main = "worker.mjs"
+compatibility_date = "2025-10-01"
+compatibility_flags = ["nodejs_compat"]
