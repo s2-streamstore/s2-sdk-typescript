@@ -102,10 +102,10 @@ console.log(ack.seqNum);
 |---|---|
 | `maxInflightBytes` | `maxUnackedBytes` |
 | `maxInflightBatches` | removed |
-| `session.lastAckedPosition()` | `session.lastAck` |
-| `session.failureCause()` | catch the `SessionClosedError` and read `failure` |
+| `session.lastAckedPosition()` | `session.state().lastAck` |
+| `session.failureCause()` | `session.state().failure` |
 
-New properties: `isOpen`, `unackedBytes`, `unackedBatches`, `ackedBatches`. `session.flush()` waits for everything submitted so far.
+`session.state()` returns one snapshot with `status` (`"open"`, `"closing"`, `"closed"` or `"failed"`), `failure` (set when `status` is `"failed"`), `unackedBytes`, `unackedBatches`, `ackedBatches` and `lastAck`. `producer.state()` is the same with `unackedRecords` and `ackedRecords`. `session.flush()` waits for everything submitted so far.
 
 ## Batching
 

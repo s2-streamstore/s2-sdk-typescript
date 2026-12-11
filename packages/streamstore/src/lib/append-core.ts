@@ -17,6 +17,7 @@ import type { AppendAck, AppendInput } from "../types.js";
 import { validateAppendAck } from "./ack.js";
 import { FifoQueue } from "./queue.js";
 import { calculateDelay, DEFAULT_RETRY_CONFIG } from "./retry.js";
+import type { AppendSessionState } from "./stream/types.js";
 
 const debug = createDebug("s2:append");
 
@@ -157,24 +158,18 @@ export class AppendCore {
 		this.closePromise.catch(() => {});
 	}
 
-	get isOpen(): boolean {
-		return this.state === "open";
-	}
-
-	get unackedBytes(): number {
-		return this._unackedBytes;
-	}
-
-	get unackedBatches(): number {
-		return this.pending.length;
-	}
-
-	get ackedBatches(): number {
-		return this._ackedBatches;
-	}
-
-	get lastAck(): AppendAck | undefined {
-		return this._lastAck;
+	/** One consistent view of the session, per A9. */
+	snapshot(): AppendSessionState {
+		const counters = {
+			unackedBytes: this._unackedBytes,
+			unackedBatches: this.pending.length,
+			ackedBatches: this._ackedBatches,
+			lastAck: this._lastAck,
+		};
+		if (this.state === "closed" && this.failure) {
+			return { ...counters, status: "failed", failure: this.failure };
+		}
+		return { ...counters, status: this.state, failure: undefined };
 	}
 
 	/** The error for a call the session will not handle. */

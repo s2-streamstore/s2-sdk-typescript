@@ -202,7 +202,7 @@ describe("AppendSession", () => {
 			AppendInput.create([AppendRecord.string({ body: "z" })]),
 		);
 		await ticket.ack();
-		expect(session.lastAck?.end.seqNum).toBe(42);
+		expect(session.state().lastAck?.end.seqNum).toBe(42);
 	});
 
 	it("applies backpressure when queue exceeds maxQueuedBytes", async () => {

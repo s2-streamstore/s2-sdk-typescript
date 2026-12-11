@@ -46,7 +46,8 @@ type ExpectedError = {
 	final_attempt_error?: ExpectedError;
 };
 type State = {
-	is_open?: boolean;
+	status?: string;
+	failure?: ExpectedError | null;
 	unacked_bytes?: number;
 	unacked_batches?: number;
 	unacked_records?: number;
@@ -491,26 +492,29 @@ async function runCase(
 		return current;
 	};
 
-	const state = (): State => {
-		const lastAck = target.lastAck;
+	const state = (expected: State): State => {
+		const now = target.state();
 		return {
-			is_open: target.isOpen,
-			unacked_bytes: target.unackedBytes,
-			...(session
+			status: now.status,
+			failure: now.failure
+				? errorJson(now.failure, expected.failure ?? { type: "" })
+				: null,
+			unacked_bytes: now.unackedBytes,
+			...("unackedBatches" in now
 				? {
-						unacked_batches: session.unackedBatches,
-						acked_batches: session.ackedBatches,
+						unacked_batches: now.unackedBatches,
+						acked_batches: now.ackedBatches,
 					}
 				: {
-						unacked_records: producer!.unackedRecords,
-						acked_records: producer!.ackedRecords,
+						unacked_records: now.unackedRecords,
+						acked_records: now.ackedRecords,
 					}),
-			last_ack: lastAck ? ackJson(lastAck) : null,
+			last_ack: now.lastAck ? ackJson(now.lastAck) : null,
 		};
 	};
 	const checkState = (expected: State | undefined, step: Step) => {
 		if (expected) {
-			expect(state(), JSON.stringify(step)).toMatchObject(expected);
+			expect(state(expected), JSON.stringify(step)).toMatchObject(expected);
 		}
 	};
 

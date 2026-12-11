@@ -132,17 +132,51 @@ export interface AppendSession extends AsyncDisposable {
 	 * Get a stream of acknowledgements for appends.
 	 */
 	acks(): AcksStream;
-	/** Whether the session accepts new batches: false once closing or closed. */
-	readonly isOpen: boolean;
-	/** Metered bytes of the batches accepted and not yet settled. */
-	readonly unackedBytes: number;
-	/** Number of batches accepted and not yet settled. */
-	readonly unackedBatches: number;
-	/** Number of batches acknowledged so far. */
-	readonly ackedBatches: number;
-	/** The latest acknowledgement, if any. */
-	readonly lastAck: Types.AppendAck | undefined;
+	/**
+	 * The session's status, failure, counters and latest acknowledgement, all
+	 * taken at one moment.
+	 */
+	state(): AppendSessionState;
 }
+
+/**
+ * Where an append session or producer is in its life. `failure` is set only
+ * when `status` is `"failed"`, and is the error `close()` rejects with.
+ */
+export type AppendStatus =
+	| {
+			/**
+			 * `"open"` accepts new work. `"closing"` is waiting for accepted work
+			 * after `close()`. `"closed"` ended with nothing lost.
+			 */
+			status: "open" | "closing" | "closed";
+			failure: undefined;
+	  }
+	| { status: "failed"; failure: S2Error };
+
+/** A snapshot of an {@link AppendSession}, from `session.state()`. */
+export type AppendSessionState = AppendStatus & {
+	/** Metered bytes of the batches accepted and not yet settled. */
+	unackedBytes: number;
+	/** Number of batches accepted and not yet settled. */
+	unackedBatches: number;
+	/** Number of batches acknowledged so far. */
+	ackedBatches: number;
+	/** The latest acknowledgement, if any. */
+	lastAck: Types.AppendAck | undefined;
+};
+
+/** A snapshot of a `Producer`, from `producer.state()`. */
+export type ProducerState = AppendStatus & {
+	/** Metered bytes of the records accepted and not yet settled. */
+	unackedBytes: number;
+	/** Number of records accepted and not yet settled. */
+	unackedRecords: number;
+	/** Number of records acknowledged so far. */
+	ackedRecords: number;
+	/** The latest batch acknowledgement, if any. */
+	lastAck: Types.AppendAck | undefined;
+};
 
 /** Result from a transport read session. */
 export type TransportReadEvent<Format extends "string" | "bytes" = "string"> =

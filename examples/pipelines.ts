@@ -84,9 +84,10 @@ const toAppendRecord = new TransformStream<SensorReading, AppendRecord>({
 // The amount of backpressure can be configured via the producer's `maxUnackedBytes` option.
 await sensorStream.pipeThrough(toAppendRecord).pipeTo(producer.writable);
 
-const producedCount = producer.lastAck!.end.seqNum - startTail.tail.seqNum;
+const producedCount =
+	producer.state().lastAck!.end.seqNum - startTail.tail.seqNum;
 console.log("Appended %d sensor readings.", producedCount);
-const lastAckedPosition = producer.lastAck;
+const lastAckedPosition = producer.state().lastAck;
 console.log("Last acknowledged append:");
 console.dir(lastAckedPosition, { depth: null });
 
@@ -95,7 +96,7 @@ const readSession = await stream.readSession({
 	start: { from: { seqNum: startTail.tail.seqNum } },
 	stop: {
 		limits: {
-			count: producer.lastAck!.end.seqNum - startTail.tail.seqNum,
+			count: producer.state().lastAck!.end.seqNum - startTail.tail.seqNum,
 		},
 	},
 });

@@ -12,6 +12,7 @@ import { attachSession, type SessionOptions } from "./retry.js";
 import type {
 	AcksStream,
 	AppendSessionOptions,
+	AppendSessionState,
 	AppendSession as AppendSessionType,
 } from "./stream/types.js";
 import { BatchSubmitTicket } from "./stream/types.js";
@@ -156,24 +157,8 @@ export class AppendSessionImpl implements AppendSessionType {
 		return this.streams.writable;
 	}
 
-	get isOpen(): boolean {
-		return this.core.isOpen;
-	}
-
-	get unackedBytes(): number {
-		return this.core.unackedBytes;
-	}
-
-	get unackedBatches(): number {
-		return this.core.unackedBatches;
-	}
-
-	get ackedBatches(): number {
-		return this.core.ackedBatches;
-	}
-
-	get lastAck(): Types.AppendAck | undefined {
-		return this.core.lastAck;
+	state(): AppendSessionState {
+		return this.core.snapshot();
 	}
 
 	submit(

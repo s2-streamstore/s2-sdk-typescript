@@ -14,6 +14,7 @@ import {
 } from "./lib/append-session.js";
 import { FifoQueue } from "./lib/queue.js";
 import { attachSession, type SessionOptions } from "./lib/retry.js";
+import type { ProducerState } from "./lib/stream/types.js";
 import { checkMillis } from "./lib/validate.js";
 import {
 	type AppendAck,
@@ -169,29 +170,21 @@ export class Producer implements AsyncDisposable {
 		return this.streams.writable;
 	}
 
-	/** Whether the producer accepts new records: false once closing or closed. */
-	get isOpen(): boolean {
-		return this.core.isOpen;
-	}
-
-	/** Metered bytes of the records accepted and not yet settled. */
-	get unackedBytes(): number {
-		return this.core.unackedBytes;
-	}
-
-	/** Number of records accepted and not yet settled. */
-	get unackedRecords(): number {
-		return this._unackedRecords;
-	}
-
-	/** Number of records acknowledged so far. */
-	get ackedRecords(): number {
-		return this._ackedRecords;
-	}
-
-	/** The latest batch acknowledgement, if any. */
-	get lastAck(): AppendAck | undefined {
-		return this.core.lastAck;
+	/**
+	 * The producer's status, failure, counters and latest acknowledgement, all
+	 * taken at one moment.
+	 */
+	state(): ProducerState {
+		const {
+			unackedBatches: _u,
+			ackedBatches: _a,
+			...rest
+		} = this.core.snapshot();
+		return {
+			...rest,
+			unackedRecords: this._unackedRecords,
+			ackedRecords: this._ackedRecords,
+		};
 	}
 
 	/**
