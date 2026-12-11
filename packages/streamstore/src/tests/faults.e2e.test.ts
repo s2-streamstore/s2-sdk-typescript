@@ -185,17 +185,7 @@ describeIf(`appends and reads under network faults (seed ${SEED})`, () => {
 			faultsOn = false;
 			await injectFaults;
 
-			// The truth, read without the proxy.
 			const directStream = direct.basin(basinName).stream(streamName);
-			const stored: string[] = [];
-			const { tail } = await directStream.checkTail();
-			while (stored.length < tail.seqNum) {
-				const batch = await directStream.read({
-					start: { from: { seqNum: stored.length } },
-				});
-				for (const record of batch.records) stored.push(record.body);
-			}
-
 			await directStream.append(
 				AppendInput.create([AppendRecord.string({ body: END })]),
 			);
@@ -204,13 +194,28 @@ describeIf(`appends and reads under network faults (seed ${SEED})`, () => {
 			giveUp = true;
 			await stream.close();
 			await read;
+
+			// The truth, read without the proxy once it holds no connection. A
+			// batch on a stalled connection can land after the writer gave up
+			// on it, on either side of the marker.
+			proxy.reset();
+			await sleep(200);
+			const all: string[] = [];
+			const { tail } = await directStream.checkTail();
+			while (all.length < tail.seqNum) {
+				const batch = await directStream.read({
+					start: { from: { seqNum: all.length } },
+				});
+				for (const record of batch.records) all.push(record.body);
+			}
 			await directStream.close();
+			const stored = all.filter((body) => body !== END);
 
 			const context = `seed ${SEED}, faults: ${injected.join(",")}`;
 
 			// Every acked record is stored at the position its ack reported.
 			const misplaced = [...acked].filter(
-				([index, seqNum]) => stored[seqNum] !== String(index),
+				([index, seqNum]) => all[seqNum] !== String(index),
 			);
 			expect(misplaced, context).toEqual([]);
 
@@ -228,10 +233,12 @@ describeIf(`appends and reads under network faults (seed ${SEED})`, () => {
 				expect(stored.length, context).toBe(new Set(stored).size);
 			}
 
-			// The reader saw exactly what is stored, then the marker, and nothing
-			// else: no gap, repeat or reorder.
+			// The reader saw exactly what is stored up to the marker, and
+			// nothing else: no gap, repeat or reorder.
 			expect(seen, context).toEqual(
-				[...stored, END].map((body, seqNum) => ({ seqNum, body })),
+				all
+					.slice(0, all.indexOf(END) + 1)
+					.map((body, seqNum) => ({ seqNum, body })),
 			);
 
 			// The run must have made progress and met real faults.
