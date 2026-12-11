@@ -43,6 +43,38 @@ describeIf("ReadSession Integration Tests", () => {
 		);
 	});
 
+	// spec: r1 R6d
+	it.each(transports)(
+		"returns the server's heartbeat from nextEvent() after the records (%s)",
+		async (transport) => {
+			const stream = s2
+				.basin(basinName)
+				.stream(streamName, { forceTransport: transport });
+			const session = await stream.readSession({
+				start: { from: { seqNum: 0 } },
+			});
+			try {
+				const events = [];
+				while (events.at(-1)?.type !== "heartbeat") {
+					const event = await session.nextEvent();
+					if (!event) break;
+					events.push(event);
+				}
+				expect(
+					events.map((event) =>
+						event.type === "record"
+							? event.record.body
+							: `tail ${event.tail.seqNum}`,
+					),
+				).toEqual(["read-test-1", "read-test-2", "read-test-3", "tail 3"]);
+			} finally {
+				await session.cancel();
+				await stream.close();
+			}
+		},
+		60_000,
+	);
+
 	it.each(transports)(
 		"should read records from the beginning using readSession (%s)",
 		async (transport) => {
