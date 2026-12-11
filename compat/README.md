@@ -78,17 +78,21 @@ for the Bun 1.3.10 CI job.
 - **Bun below 1.4.0:** five tests fail. Two fail because Bun before 1.4.0 has no
   `WritableStreamDefaultController.signal`: aborting the `writable` of an
   append session or a producer waits for the blocked write instead of ending
-  at once. The other three are not diagnosed: canceling an unacked `fetch`
-  append, disposing a `fetch` read session while a reader holds it, and
-  closing a connection whose keep-alive pings go unanswered.
-- **Bun 1.3.10 and 1.3.11, duplicate records:** the fault test fails for
-  `fetch` append sessions. With `appendRetryPolicy: "noSideEffects"` a batch
-  is stored twice although the SDK saw no error and sent it once, so the
-  runtime's `fetch` resent the `POST` after the connection failed. Bun 1.3.14
-  and 1.4.0 pass.
-- **Bun 1.3.10, repeated reads:** in one CI run of the fault test, a `fetch`
-  read session delivered records 14 to 50 a second time after record 50. Not
-  diagnosed, and it does not fail on every run.
+  at once. Two (`sessionCancellation.test.ts`: aborting an unacked `fetch`
+  append and disposing a locked `fetch` read session) fail because Bun's
+  `node:http` `ServerResponse` in the local test server never emits `"close"`
+  when a client disconnects before `res.end()`; the SDK client closes the TCP
+  connection. One (`h2-pool.test.ts`: unanswered keep-alive pings) fails because
+  Bun's `ClientHttp2Session.destroy(error)` closes open streams with
+  `rstCode = 0` without emitting `"error"` on them, which also affects `s2s`
+  users on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as clean EOF
+  instead of retrying).
+- **Bun 1.3.10 to 1.3.13, duplicate appends and repeated reads:** `fetch`
+  silently resends requests sent on a reused keep-alive connection when the
+  socket drops before the response finishes, even for `POST` (duplicating
+  appends under `appendRetryPolicy: "noSideEffects"`) and mid-stream SSE `GET`s
+  (replaying records or splicing the retried response into the open
+  `ReadableStream`). Fixed in Bun 1.3.14.
 
 ## Not covered
 

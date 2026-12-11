@@ -2,12 +2,12 @@
 	{
 		"file": "sessionCancellation.test.ts",
 		"test": "ends it while a reader holds it",
-		"reason": "Bun below 1.4.0, cause not diagnosed"
+		"reason": "Bun below 1.4.0: node:http ServerResponse in the local test server does not emit 'close' on client disconnect before res.end()"
 	},
 	{
 		"file": "sessionCancellation.test.ts",
 		"test": "cancels an append the server has not acked",
-		"reason": "Bun below 1.4.0, cause not diagnosed"
+		"reason": "Bun below 1.4.0: node:http ServerResponse in the local test server does not emit 'close' on client disconnect before res.end()"
 	},
 	{
 		"file": "producer.test.ts",
@@ -22,16 +22,16 @@
 	{
 		"file": "h2-pool.test.ts",
 		"test": "destroys a connection whose keep-alive pings go unanswered",
-		"reason": "Bun below 1.4.0, cause not diagnosed"
+		"reason": "Bun below 1.4.0: ClientHttp2Session.destroy(err) closes open streams without emitting 'error' on them"
 	},
 	{
 		"file": "faults.e2e.test.ts",
 		"test": "fetch, append retry policy noSideEffects",
-		"reason": "Bun 1.3.10 and 1.3.11: an append over fetch can be stored twice after a connection failure. Does not fail on every run."
+		"reason": "Bun 1.3.10 to 1.3.13: fetch resends a POST on a reused keep-alive connection after a socket drop, duplicating appends"
 	},
 	{
 		"file": "faults.e2e.test.ts",
 		"test": "fetch, append retry policy all",
-		"reason": "Bun 1.3.10: a fetch read session delivered records 14 to 50 twice after a connection failure. Does not fail on every run."
+		"reason": "Bun 1.3.10 to 1.3.13: fetch resends a streaming SSE GET on a reused keep-alive connection after a mid-stream socket drop, replaying or splicing records"
 	}
 ]
