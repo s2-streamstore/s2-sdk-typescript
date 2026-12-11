@@ -5,7 +5,8 @@ unit tests run. CI runs all of them against a local s2-lite.
 
 ## What runs
 
-- **Runtimes.** The full test suite runs on Node 20, 22, 24 and 26 and on Bun.
+- **Runtimes.** The full test suite runs on Node 20, 22, 24 and 26 and on Bun (latest, and
+  the unsupported 1.3.10 with a list of expected failures).
   The session e2e suites run over both `fetch` and `s2s` themselves and create
   their own basin under `S2_LITE`. The e2e tests that leave the transport to
   the SDK run a second time over `fetch` (`S2_TEST_TRANSPORT=fetch`). Unit
@@ -75,14 +76,12 @@ for the Bun 1.3.10 CI job.
 - **TypeScript 5.0 without `@types/node`:** the declarations use
   `AsyncDisposable`, which needs the `esnext.disposable` lib added in
   TypeScript 5.2. This combination is not checked.
-- **Bun below 1.4.0:** five tests fail. Two fail because Bun before 1.4.0 has no
+- **Bun below 1.4.0:** unsupported; `engines` declares Bun 1.4.0 or newer.
+  The Bun 1.3.10 job stays to show what breaks there. Three unit tests fail.
+  Two fail because Bun before 1.4.0 has no
   `WritableStreamDefaultController.signal`: aborting the `writable` of an
   append session or a producer waits for the blocked write instead of ending
-  at once. Two (`sessionCancellation.test.ts`: aborting an unacked `fetch`
-  append and disposing a locked `fetch` read session) fail because Bun's
-  `node:http` `ServerResponse` in the local test server never emits `"close"`
-  when a client disconnects before `res.end()`; the SDK client closes the TCP
-  connection. One (`h2-pool.test.ts`: unanswered keep-alive pings) fails because
+  at once. One (`h2-pool.test.ts`: unanswered keep-alive pings) fails because
   Bun's `ClientHttp2Session.destroy(error)` closes open streams with
   `rstCode = 0` without emitting `"error"` on them, which also affects `s2s`
   users on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as clean EOF

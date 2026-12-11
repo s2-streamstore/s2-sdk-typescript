@@ -24,7 +24,8 @@
   "types": "./dist/esm/index.d.ts",
   "sideEffects": false,
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "bun": ">=1.4.0"
   },
   "exports": {
     ".": {
