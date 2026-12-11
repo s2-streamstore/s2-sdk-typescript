@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AbortedError, ValidationError } from "../error.js";
 import type { ReadMessage } from "../lib/read-core.js";
 import { ReadSessionImpl } from "../lib/read-session.js";
 import type { ReadArgs } from "../lib/stream/types.js";
@@ -92,5 +93,49 @@ describe("read session", () => {
 			TypeError,
 		);
 		await reader.cancel();
+	});
+
+	// spec: r1 R9c, R9d
+	it("fails every later pull with the same error once the session failed or was aborted", async () => {
+		const failed = () =>
+			new ReadSessionImpl<"string">(
+				() => ({
+					async next() {
+						throw new ValidationError("bad request");
+					},
+					end() {},
+				}),
+				{ seq_num: 0 },
+			);
+
+		const reader = failed().getReader();
+		const first = await reader.read().catch((e) => e);
+		expect(first).toBeInstanceOf(ValidationError);
+		expect(await reader.read().catch((e) => e)).toBe(first);
+
+		const catchUp = failed().untilCaughtUp();
+		const firstCatchUp = await catchUp.next().catch((e) => e);
+		expect(firstCatchUp).toBeInstanceOf(ValidationError);
+		expect(await catchUp.next().catch((e) => e)).toBe(firstCatchUp);
+
+		const abort = new AbortController();
+		const aborted = new ReadSessionImpl<"string">(
+			() => ({ next: () => new Promise(() => {}), end() {} }),
+			{ seq_num: 0 },
+			undefined,
+			{ signal: abort.signal },
+		);
+		const abortedPulls = aborted.untilCaughtUp();
+		const pending = abortedPulls.next().catch((e) => e);
+		abort.abort();
+		const abortError = await pending;
+		expect(abortError).toBeInstanceOf(AbortedError);
+		expect(await abortedPulls.next().catch((e) => e)).toBe(abortError);
+		expect(
+			await aborted
+				.getReader()
+				.read()
+				.catch((e) => e),
+		).toBe(abortError);
 	});
 });

@@ -178,6 +178,9 @@ export class ReadSessionImpl<Format extends "string" | "bytes" = "string">
 	untilCaughtUp(): AsyncIterableIterator<Types.ReadRecord<Format>> {
 		let active = false;
 		let finished = false;
+		// A failed session fails every later pull; ending cleanly would look
+		// like catching up.
+		let failure: { error: unknown } | undefined;
 		const release = () => {
 			finished = true;
 			if (active) {
@@ -188,6 +191,9 @@ export class ReadSessionImpl<Format extends "string" | "bytes" = "string">
 		const done = { done: true, value: undefined } as const;
 		const iterator: AsyncIterableIterator<Types.ReadRecord<Format>> = {
 			next: async () => {
+				if (failure) {
+					throw failure.error;
+				}
 				if (finished) {
 					return done;
 				}
@@ -217,6 +223,7 @@ export class ReadSessionImpl<Format extends "string" | "bytes" = "string">
 					};
 				} catch (error) {
 					release();
+					failure = { error };
 					throw error;
 				}
 			},
