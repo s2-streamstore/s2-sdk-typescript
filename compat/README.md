@@ -87,7 +87,7 @@ for the Bun 1.3.10 CI job.
   `rstCode = 0` without emitting `"error"` on them, which also affects `s2s`
   users on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as clean EOF
   instead of retrying).
-- **Bun 1.3.10 to 1.3.13, duplicate appends and repeated reads:** `fetch`
+- **Bun below 1.3.14, duplicate appends and repeated reads:** `fetch`
   silently resends requests sent on a reused keep-alive connection when the
   socket drops before the response finishes, even for `POST` (duplicating
   appends under `appendRetryPolicy: "noSideEffects"`) and mid-stream SSE `GET`s

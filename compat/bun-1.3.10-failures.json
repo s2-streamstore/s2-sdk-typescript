@@ -27,11 +27,11 @@
 	{
 		"file": "faults.e2e.test.ts",
 		"test": "fetch, append retry policy noSideEffects",
-		"reason": "Bun 1.3.10 to 1.3.13: fetch resends a POST on a reused keep-alive connection after a socket drop, duplicating appends"
+		"reason": "Bun below 1.3.14: fetch resends a POST on a reused keep-alive connection after a socket drop, duplicating appends"
 	},
 	{
 		"file": "faults.e2e.test.ts",
 		"test": "fetch, append retry policy all",
-		"reason": "Bun 1.3.10 to 1.3.13: fetch resends a streaming SSE GET on a reused keep-alive connection after a mid-stream socket drop, replaying or splicing records"
+		"reason": "Bun below 1.3.14: fetch resends a streaming SSE GET on a reused keep-alive connection after a mid-stream socket drop, replaying or splicing records"
 	}
 ]
