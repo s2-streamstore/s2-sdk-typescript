@@ -3,19 +3,20 @@ import { type S2ClientOptions, S2Environment } from "../common.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
 import { DEFAULT_RETRY_CONFIG } from "../lib/retry.js";
 import type { SessionTransports } from "../lib/stream/types.js";
+import { hasBasinEnv, useTestBasin } from "./e2eBasin.js";
 
 const transports: SessionTransports[] = ["fetch", "s2s"];
 const ILLEGAL_RECORD_BYTES = 1_100_000;
-const hasEnv = !!process.env.S2_ACCESS_TOKEN && !!process.env.S2_BASIN;
-const describeIf = hasEnv ? describe : describe.skip;
+const describeIf = hasBasinEnv ? describe : describe.skip;
 
 describeIf("AppendSession Integration Tests", () => {
+	const testBasin = useTestBasin();
 	let s2: S2;
 	let basinName: string;
 	let streamName: string;
 
 	beforeAll(() => {
-		const basin = process.env.S2_BASIN;
+		const basin = testBasin();
 		if (!basin) return;
 		const env = S2Environment.parse();
 		env.retry = DEFAULT_RETRY_CONFIG;
