@@ -280,6 +280,14 @@ export namespace AppendRecord {
 // =============================================================================
 
 /**
+ * What {@link ReadSession.nextEvent} returns: a record, or the tail carried by
+ * a heartbeat.
+ */
+export type ReadEvent<Format extends "string" | "bytes" = "string"> =
+	| { type: "record"; record: ReadRecord<Format> }
+	| { type: "heartbeat"; tail: StreamPosition };
+
+/**
  * Record read from a stream.
  * The Format type parameter controls whether body and headers are decoded as strings or kept as binary.
  */

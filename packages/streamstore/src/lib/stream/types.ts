@@ -243,6 +243,14 @@ export interface ReadSession<Format extends "string" | "bytes" = "string">
 	 * reader holds the session.
 	 */
 	untilCaughtUp(): AsyncIterableIterator<Types.ReadRecord<Format>>;
+	/**
+	 * The session's next record, or the heartbeat the server sends while the
+	 * session is caught up and waiting, which reading the session otherwise
+	 * hides. Resolves to `null` once the session ends. Can be mixed with
+	 * reading the session and with `untilCaughtUp()`, one at a time: it throws
+	 * `TypeError` while a reader holds the session or another call is reading.
+	 */
+	nextEvent(): Promise<Types.ReadEvent<Format> | null>;
 }
 
 /**

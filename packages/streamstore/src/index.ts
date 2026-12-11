@@ -102,6 +102,7 @@ export type {
 	ProvisionResult,
 	PublicNetPolicy,
 	ReadBatch,
+	ReadEvent,
 	ReadFrom,
 	ReadInput,
 	ReadLimits,

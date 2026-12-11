@@ -138,4 +138,84 @@ describe("read session", () => {
 				.catch((e) => e),
 		).toBe(abortError);
 	});
+
+	// spec: r1 R6d
+	it("returns heartbeats between records from nextEvent(), mixed with other ways of reading", async () => {
+		const { session } = scripted({ seq_num: 0, count: 3 }, [
+			[
+				{ records: [record(0)], tail: tail(1) },
+				{ records: [], tail: tail(1) },
+				{ records: [record(1)], tail: tail(3) },
+				{ records: [record(2)], tail: tail(3) },
+			],
+		]);
+		const events: unknown[] = [];
+		const next = async () => {
+			const event = await session.nextEvent();
+			events.push(
+				event?.type === "record"
+					? `record ${event.record.seqNum}`
+					: event && `heartbeat ${event.tail.seqNum}`,
+			);
+		};
+
+		// A batch that carries a tail gives its record and no heartbeat.
+		await next();
+		await next();
+		expect(session.lastObservedTail?.seqNum).toBe(1);
+		expect(session.isCaughtUp).toBe(true);
+
+		const reader = session.getReader();
+		await expect(session.nextEvent()).rejects.toBeInstanceOf(TypeError);
+		events.push(`read ${(await reader.read()).value?.seqNum}`);
+		reader.releaseLock();
+
+		const pending = session.nextEvent();
+		await expect(session.nextEvent()).rejects.toBeInstanceOf(TypeError);
+		await pending;
+		await next();
+		expect(events).toEqual(["record 0", "heartbeat 1", "read 1", null]);
+		expect((await pending)?.type).toBe("record");
+		expect(session.isOpen).toBe(false);
+	});
+
+	// spec: r1 R6d
+	it("keeps order in nextEvent() after a reader lets go of a read in flight", async () => {
+		// Each message is sent by hand, so a read can be left in flight.
+		const sends: ((message: Message) => void)[] = [];
+		const session = new ReadSessionImpl<"string">(
+			() => ({
+				next: () => new Promise((resolve) => sends.push(resolve)),
+				end() {},
+			}),
+			{ seq_num: 0 },
+		);
+		const abandon = async () => {
+			const reader = session.getReader();
+			const read = reader.read().catch(() => {});
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			reader.releaseLock();
+			await read;
+		};
+
+		// The abandoned read's heartbeat goes to the nextEvent() waiting on it.
+		await abandon();
+		const heartbeat = session.nextEvent();
+		sends.shift()!({ records: [], tail: tail(0) });
+		expect(await heartbeat).toEqual({
+			type: "heartbeat",
+			tail: { seqNum: 0, timestamp: 100 },
+		});
+
+		// The abandoned read's record comes before the one after it.
+		await abandon();
+		const first = session.nextEvent();
+		sends.shift()!({ records: [record(0)], tail: tail(2) });
+		expect(await first).toMatchObject({ record: { seqNum: 0 } });
+		const second = session.nextEvent();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		sends.shift()!({ records: [record(1)], tail: tail(2) });
+		expect(await second).toMatchObject({ record: { seqNum: 1 } });
+		await session.cancel();
+	});
 });

@@ -35,6 +35,8 @@ function toSDKReadRecord<Format extends "string" | "bytes">(
 	} as Types.ReadRecord<Format>;
 }
 
+type WireStreamPosition = { seq_num: number; timestamp: number };
+
 function toSDKStreamPosition(
 	position: { seq_num: number; timestamp: number } | undefined,
 ): Types.StreamPosition | undefined {
@@ -102,6 +104,12 @@ export class ReadSessionImpl<Format extends "string" | "bytes" = "string">
 	>;
 	/** An `untilCaughtUp()` iterator is in use. */
 	private catchingUp = false;
+	/** A `nextEvent()` call is in flight. */
+	private pullingEvent = false;
+	/** The stream's own pull, while one is in flight. */
+	private streamPull?: Promise<void>;
+	/** Set while `nextEvent()` waits on `streamPull`. */
+	private heartbeatWaiter?: (tail: WireStreamPosition) => void;
 
 	constructor(
 		openAttempt: OpenReadAttempt<Format>,
@@ -123,22 +131,43 @@ export class ReadSessionImpl<Format extends "string" | "bytes" = "string">
 				start: (c) => {
 					controller = c;
 				},
-				pull: async (c) => {
-					try {
-						const pulled = await core.pull();
-						if (pulled.done) {
-							c.close();
-							return;
+				pull: (c) => {
+					const pull = (async () => {
+						try {
+							while (true) {
+								const pulled = await core.pull("events");
+								if (pulled.done) {
+									c.close();
+									return;
+								}
+								if ("heartbeat" in pulled.value) {
+									// A reader that let go of this pull no longer waits on
+									// it, so the heartbeat goes to nextEvent() if it waits.
+									if (this.heartbeatWaiter) {
+										this.heartbeatWaiter(pulled.value.heartbeat);
+										return;
+									}
+									continue;
+								}
+								c.enqueue(toSDKReadRecord(pulled.value.record, format));
+								// The last record of a `count` or `bytes` limit ends the
+								// session.
+								if (!core.isOpen && !core.error) {
+									c.close();
+								}
+								return;
+							}
+						} catch (error) {
+							// After cancel(), the stream is already closed.
+							c.error(error);
 						}
-						c.enqueue(toSDKReadRecord(pulled.value, format));
-						// The last record of a `count` or `bytes` limit ends the session.
-						if (!core.isOpen && !core.error) {
-							c.close();
+					})();
+					this.streamPull = pull;
+					return pull.finally(() => {
+						if (this.streamPull === pull) {
+							this.streamPull = undefined;
 						}
-					} catch (error) {
-						// After cancel(), the stream is already closed.
-						c.error(error);
-					}
+					});
 				},
 				cancel: () => {
 					core.close();
@@ -212,14 +241,14 @@ export class ReadSessionImpl<Format extends "string" | "bytes" = "string">
 					this.catchingUp = true;
 				}
 				try {
-					const pulled = await this.core.pull(true);
-					if (pulled.done) {
+					const pulled = await this.core.pull("untilCaughtUp");
+					if (pulled.done || !("record" in pulled.value)) {
 						release();
 						return done;
 					}
 					return {
 						done: false,
-						value: toSDKReadRecord(pulled.value, this.format),
+						value: toSDKReadRecord(pulled.value.record, this.format),
 					};
 				} catch (error) {
 					release();
@@ -240,6 +269,58 @@ export class ReadSessionImpl<Format extends "string" | "bytes" = "string">
 			},
 		};
 		return iterator;
+	}
+
+	async nextEvent(): Promise<Types.ReadEvent<Format> | null> {
+		if (this.locked || this.catchingUp || this.pullingEvent) {
+			throw new TypeError(
+				"nextEvent() cannot be used while a reader, untilCaughtUp() or another nextEvent() call is reading the session",
+			);
+		}
+		this.pullingEvent = true;
+		try {
+			// A reader released in the middle of a pull leaves that pull running,
+			// and its record lands in the stream's queue. That record comes first.
+			if (this.streamPull) {
+				const heartbeat = await new Promise<WireStreamPosition | undefined>(
+					(resolve) => {
+						this.heartbeatWaiter = resolve;
+						void this.streamPull?.then(() => resolve(undefined));
+					},
+				).finally(() => {
+					this.heartbeatWaiter = undefined;
+				});
+				if (heartbeat) {
+					return { type: "heartbeat", tail: toSDKStreamPosition(heartbeat)! };
+				}
+			}
+			if ((this.controller.desiredSize ?? 0) < 0) {
+				const reader = this.getReader();
+				try {
+					const queued = await reader.read();
+					if (!queued.done) {
+						return { type: "record", record: queued.value };
+					}
+				} finally {
+					reader.releaseLock();
+				}
+			}
+			const pulled = await this.core.pull("events");
+			if (pulled.done) {
+				return null;
+			}
+			return "heartbeat" in pulled.value
+				? {
+						type: "heartbeat",
+						tail: toSDKStreamPosition(pulled.value.heartbeat)!,
+					}
+				: {
+						type: "record",
+						record: toSDKReadRecord(pulled.value.record, this.format),
+					};
+		} finally {
+			this.pullingEvent = false;
+		}
 	}
 
 	/** Closes the session whether or not a reader holds it. */

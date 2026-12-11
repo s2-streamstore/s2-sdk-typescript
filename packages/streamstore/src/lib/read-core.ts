@@ -65,6 +65,17 @@ export type ReadCoreConfig = {
 
 export type Pulled<T> = { done: false; value: T } | { done: true };
 
+/** A pulled record, or the tail of a heartbeat when the pull asked for them. */
+export type PulledEvent<Format extends "string" | "bytes"> =
+	| { record: ReadRecord<Format> }
+	| { heartbeat: API.StreamPosition };
+
+/**
+ * What a pull does with a heartbeat: keep pulling, end because the session
+ * is caught up, or return it.
+ */
+export type PullMode = "records" | "untilCaughtUp" | "events";
+
 const DONE = { done: true } as const;
 
 /**
@@ -89,6 +100,8 @@ export class ReadCore<Format extends "string" | "bytes"> {
 	private buffered: ReadRecord<Format>[] = [];
 	private bufferedNext = 0;
 	private bufferedTail?: API.StreamPosition;
+	/** Tail of a heartbeat the current pull received and has not handled. */
+	private heartbeat?: API.StreamPosition;
 	/** The buffered batch used up `count` or `bytes`. */
 	private exhausted = false;
 	private remainingCount?: number;
@@ -153,8 +166,8 @@ export class ReadCore<Format extends "string" | "bytes"> {
 	 * done as soon as the session is caught up, without fetching. Rejects with
 	 * the session's failure.
 	 */
-	pull(untilCaughtUp = false): Promise<Pulled<ReadRecord<Format>>> {
-		const result = this.pulling.then(() => this.pullOne(untilCaughtUp));
+	pull(mode: PullMode = "records"): Promise<Pulled<PulledEvent<Format>>> {
+		const result = this.pulling.then(() => this.pullOne(mode));
 		this.pulling = result.catch(() => {});
 		return result;
 	}
@@ -204,17 +217,21 @@ export class ReadCore<Format extends "string" | "bytes"> {
 		attempt?.end();
 	}
 
-	private async pullOne(
-		untilCaughtUp: boolean,
-	): Promise<Pulled<ReadRecord<Format>>> {
+	private async pullOne(mode: PullMode): Promise<Pulled<PulledEvent<Format>>> {
 		while (true) {
-			if (untilCaughtUp && this._isCaughtUp) {
+			// A heartbeat arrives only once every fetched record is handed out.
+			const heartbeat = this.heartbeat;
+			this.heartbeat = undefined;
+			if (heartbeat && mode === "events") {
+				return { done: false, value: { heartbeat } };
+			}
+			if (mode === "untilCaughtUp" && this._isCaughtUp) {
 				return DONE;
 			}
 			if (this.bufferedNext < this.buffered.length) {
 				const record = this.deliver();
 				if (record) {
-					return { done: false, value: record };
+					return { done: false, value: { record } };
 				}
 				continue;
 			}
@@ -298,6 +315,7 @@ export class ReadCore<Format extends "string" | "bytes"> {
 			this._nextSeqNum = tail!.seq_num;
 			this.lastTimestamp = tail!.timestamp;
 			this._isCaughtUp = true;
+			this.heartbeat = tail!;
 			this.idleSince ??= performance.now();
 		} else {
 			this.buffered = records;
