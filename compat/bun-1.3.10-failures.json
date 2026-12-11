@@ -1,15 +1,5 @@
 [
 	{
-		"file": "sessionCancellation.test.ts",
-		"test": "ends it while a reader holds it",
-		"reason": "Bun below 1.4.0: node:http ServerResponse in the local test server does not emit 'close' on client disconnect before res.end()"
-	},
-	{
-		"file": "sessionCancellation.test.ts",
-		"test": "cancels an append the server has not acked",
-		"reason": "Bun below 1.4.0: node:http ServerResponse in the local test server does not emit 'close' on client disconnect before res.end()"
-	},
-	{
 		"file": "producer.test.ts",
 		"test": "writer.abort() under backpressure",
 		"reason": "Bun below 1.4.0 has no WritableStreamDefaultController.signal, so abort waits for the blocked write"
