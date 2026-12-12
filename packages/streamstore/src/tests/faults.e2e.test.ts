@@ -247,4 +247,66 @@ describeIf(`appends and reads under network faults (seed ${SEED})`, () => {
 		},
 		120_000,
 	);
+
+	// The test above replaces a read session that ends, so this one checks
+	// that a single session retries by itself.
+	it.each<SessionTransports>(["fetch", "s2s"])(
+		"%s: one read session resumes after each dropped connection without a gap or repeat",
+		async (transport) => {
+			const streamName = makeStreamName("faults-read");
+			await direct.basin(basinName).streams.create({ stream: streamName });
+			const directStream = direct.basin(basinName).stream(streamName);
+			const faulty = new S2({
+				accessToken: process.env.S2_ACCESS_TOKEN ?? "test",
+				endpoints: { account: proxy.origin, basin: proxy.origin },
+				retry: {
+					maxAttempts: 8,
+					minBaseDelayMillis: 20,
+					maxBaseDelayMillis: 100,
+				},
+			});
+			const stream = faulty
+				.basin(basinName)
+				.stream(streamName, { forceTransport: transport });
+
+			const ROUNDS = 3;
+			const PER_ROUND = 20;
+			const appendRound = (round: number) =>
+				directStream.append(
+					AppendInput.create(
+						Array.from({ length: PER_ROUND }, (_, k) =>
+							AppendRecord.string({ body: String(round * PER_ROUND + k) }),
+						),
+					),
+				);
+
+			await appendRound(0);
+			const session = await stream.readSession({
+				start: { from: { seqNum: 0 } },
+			});
+			const seen: Array<{ seqNum: number; body: string }> = [];
+			let round = 0;
+			for await (const record of session) {
+				seen.push({ seqNum: record.seqNum, body: record.body });
+				if (seen.length === ROUNDS * PER_ROUND) break;
+				// The session is waiting at the tail: drop its connection, then
+				// append what it can only read by reconnecting.
+				if (seen.length === (round + 1) * PER_ROUND) {
+					round += 1;
+					expect(proxy.reset()).toBeGreaterThan(0);
+					await appendRound(round);
+				}
+			}
+			await stream.close();
+			await directStream.close();
+
+			expect(seen).toEqual(
+				Array.from({ length: ROUNDS * PER_ROUND }, (_, i) => ({
+					seqNum: i,
+					body: String(i),
+				})),
+			);
+		},
+		30_000,
+	);
 });

@@ -57,7 +57,8 @@ known failure starts passing, so its entry gets removed, and when it fails in
 any other way. Fixture installs are never allowed to fail. The entries are in
 `KNOWN_FAILURES` in `run.mjs`, `knownFailures` in `fixtures/nextjs/run.mjs`,
 `KNOWN_FAILURES` in `fixtures/types/check.mjs`, and `bun-1.3.10-failures.json`
-for the Bun 1.3.10 CI job.
+for the Bun 1.3.10 CI job, where the two fault-test entries may also pass because
+they depend on timing.
 
 - **esbuild for a browser:** the build fails because it cannot resolve
   `node:http2`. Vite and webpack only warn.

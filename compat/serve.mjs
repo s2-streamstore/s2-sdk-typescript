@@ -72,6 +72,8 @@ async function post(url, options) {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify(options),
+				// Also ends a request the fixture accepted but never answers.
+				signal: AbortSignal.timeout(Math.max(deadline - Date.now(), 1)),
 			});
 			return await response.text();
 		} catch (error) {
