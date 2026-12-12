@@ -134,8 +134,14 @@ jobs:
         if: ${{ matrix.known-failures }}
         run: |
           $VITEST --run \
-            --reporter=default --reporter=json --outputFile.json=vitest-report.json || true
+            --reporter=default --reporter=json --outputFile.json=vitest-report.json 2>&1 | tee vitest.log || true
           node compat/check-failures.mjs vitest-report.json ${{ matrix.known-failures }}
+          # An unhandled error fails the run without failing a test, so the
+          # report does not show it.
+          if grep -q "Vitest caught .* unhandled error" vitest.log; then
+            echo "FAILED unhandled errors during the run" >&2
+            exit 1
+          fi
 
       - name: Run default-transport e2e tests over fetch
         env:
