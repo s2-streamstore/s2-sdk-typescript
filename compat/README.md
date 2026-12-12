@@ -66,10 +66,6 @@ they depend on timing.
   `fetch(request, { redirect: "manual" })` since 0.33.1, and the Edge runtime
   that `next start` and `next dev` run locally then sends a `GET` without the
   request's headers and body. Not checked on Vercel.
-- **Next.js Node.js route, `fetch` transport:** canceling a read session that
-  is tailing does not finish within 30 seconds. `s2s`, which the SDK chooses
-  there, passes, and so does the same test over `fetch` on plain Node. Not
-  diagnosed.
 - **TypeScript 7:** with `skipLibCheck` off, the declarations fail with
   `TS2320`: `ReadSession`, `AcksStream` and `TransportReadSession` extend both
   `ReadableStream` and `AsyncIterable`, which TypeScript 7's DOM types make
@@ -78,15 +74,18 @@ they depend on timing.
   `AsyncDisposable`, which needs the `esnext.disposable` lib added in
   TypeScript 5.2. This combination is not checked.
 - **Bun below 1.4.0:** unsupported; `engines` declares Bun 1.4.0 or newer.
-  The Bun 1.3.10 job stays to show what breaks there. Three unit tests fail.
-  Two fail because Bun before 1.4.0 has no
-  `WritableStreamDefaultController.signal`: aborting the `writable` of an
-  append session or a producer waits for the blocked write instead of ending
-  at once. One (`h2-pool.test.ts`: unanswered keep-alive pings) fails because
-  Bun's `ClientHttp2Session.destroy(error)` closes open streams with
-  `rstCode = 0` without emitting `"error"` on them, which also affects `s2s`
-  users on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as clean EOF
-  instead of retrying).
+  The Bun 1.3.10 job stays to show what breaks there. Two unit tests in
+  `h2-pool.test.ts` fail. Unanswered keep-alive pings: Bun's
+  `ClientHttp2Session.destroy(error)` closes open streams with `rstCode = 0`
+  without emitting `"error"` on them, which also affects `s2s` users on Bun
+  1.3.11 to 1.3.14 (a blackholed read session ends as clean EOF instead of
+  retrying). Read backpressure: Bun's HTTP/2 client keeps taking the response
+  while the reader is not pulling, so on Bun 1.3.11 to 1.3.14 an `s2s` read
+  session buffers records the reader has not asked for; on Bun 1.3.10 the
+  test times out. Bun before 1.4.0 also has no
+  `WritableStreamDefaultController.signal`, so aborting the `writable` of an
+  append session, producer or batcher waits for a blocked write instead of
+  ending at once.
 - **Bun below 1.3.14, duplicate appends and repeated reads:** `fetch`
   silently resends requests sent on a reused keep-alive connection when the
   socket drops before the response finishes, even for `POST` (duplicating
