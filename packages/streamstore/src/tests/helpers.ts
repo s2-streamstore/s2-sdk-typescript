@@ -19,9 +19,16 @@ import {
 	type Socket,
 } from "node:net";
 import { afterEach } from "vitest";
+import type { RetryConfig } from "../common.js";
 import * as Proto from "../generated/proto/s2.js";
 import type { S2 } from "../index.js";
+import { AppendSessionImpl } from "../lib/append-session.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
+import type {
+	AppendSession,
+	AppendSessionOptions,
+	SessionTransport,
+} from "../lib/stream/types.js";
 
 export const TEST_TIMEOUT_MS = 120_000;
 
@@ -154,6 +161,7 @@ function listen(server: Server | Http2Server | NetServer): Promise<string> {
  */
 export async function serveHttp2(
 	onStream: (stream: ServerHttp2Stream, headers: IncomingHttpHeaders) => void,
+	settings?: { maxConcurrentStreams?: number },
 ): Promise<
 	LocalServer & {
 		/** Sessions opened so far, closed or not. */
@@ -161,7 +169,7 @@ export async function serveHttp2(
 		openSessions: Set<ServerHttp2Session>;
 	}
 > {
-	const server = createHttp2Server();
+	const server = createHttp2Server({ settings });
 	const openSessions = new Set<ServerHttp2Session>();
 	let sessionCount = 0;
 	let open = 0;
@@ -244,4 +252,20 @@ export async function serveHttp1(
 				relay.close(() => server.close(() => resolve()));
 			}),
 	};
+}
+
+/** An append session over `transport`, as `S2Stream.appendSession()` makes. */
+export async function makeAppendSession(
+	transport: SessionTransport,
+	stream: string,
+	options?: AppendSessionOptions,
+	retry?: RetryConfig,
+	signal?: AbortSignal,
+): Promise<AppendSession> {
+	return new AppendSessionImpl(
+		await transport.openAppendAttempt(stream, options),
+		options,
+		retry,
+		{ signal, sessions: transport.sessions },
+	);
 }

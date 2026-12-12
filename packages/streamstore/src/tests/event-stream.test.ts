@@ -159,8 +159,7 @@ describe("EventStream boundary detection (issue #118)", () => {
 			const body = streamFromBytes(buf);
 			const stream = new EventStream<string>(body, parseString);
 			await expect(collectStream(stream)).rejects.toMatchObject({
-				code: "STREAM_CLOSED_PREMATURELY",
-				status: 502,
+				name: "ConnectionLostError",
 			});
 		});
 
@@ -170,8 +169,7 @@ describe("EventStream boundary detection (issue #118)", () => {
 			const body = streamFromBytes(buf);
 			const stream = new EventStream<string>(body, parseString);
 			await expect(collectStream(stream)).rejects.toMatchObject({
-				code: "STREAM_CLOSED_PREMATURELY",
-				status: 502,
+				name: "ConnectionLostError",
 			});
 		});
 	});
@@ -219,8 +217,7 @@ describe("EventStream boundary detection (issue #118)", () => {
 				value: "first",
 			});
 			await expect(reader.read()).rejects.toMatchObject({
-				code: "STREAM_CLOSED_PREMATURELY",
-				status: 502,
+				name: "ConnectionLostError",
 			});
 		});
 	});

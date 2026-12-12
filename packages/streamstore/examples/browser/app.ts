@@ -1,7 +1,7 @@
 import {
 	AppendInput,
 	AppendRecord,
-	BatchTransform,
+	Batcher,
 	Producer,
 	S2,
 } from "../../src/index.js";
@@ -400,12 +400,10 @@ document.getElementById("btnProducer")!.addEventListener("click", async () => {
 		);
 		btn.disabled = true;
 
-		const session = await ctx.stream.appendSession();
-		const batchTransform = new BatchTransform({
+		const producer = await ctx.stream.producer({
 			lingerDurationMillis: linger,
 			maxBatchRecords: maxRecords,
 		});
-		const producer = new Producer(batchTransform, session);
 
 		const startTime = performance.now();
 		let ackedCount = 0;
@@ -434,7 +432,7 @@ document.getElementById("btnProducer")!.addEventListener("click", async () => {
 		for (const ticket of tickets) {
 			const indexedAck = await ticket.ack();
 			ackedCount++;
-			const seqNum = indexedAck.seqNum();
+			const seqNum = indexedAck.seqNum;
 			if (firstSeqNum === null) firstSeqNum = seqNum;
 			lastSeqNum = seqNum;
 		}

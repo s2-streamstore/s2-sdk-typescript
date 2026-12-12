@@ -8,13 +8,17 @@
  * from "./generated/types.gen.js" as the `API` namespace.
  */
 
-import { S2Error } from "./error.js";
+import { ValidationError } from "./error.js";
 import type * as API from "./generated/types.gen.js";
+import type { Open, UnknownVariant } from "./internal/open.js";
 import type { EncryptionAlgorithm } from "./lib/encryption.js";
 import type { ListAllArgs } from "./lib/paginate.js";
+
+export type { Open, UnknownVariant };
+
+import { checkInteger } from "./lib/validate.js";
 import {
 	meteredBytes as calculateMeteredBytes,
-	epochMillis,
 	utf8ByteLength,
 } from "./utils.js";
 
@@ -38,8 +42,8 @@ export {
 export interface StreamPosition {
 	/** Sequence number assigned by the service. */
 	readonly seqNum: number;
-	/** Timestamp of the record. */
-	readonly timestamp: Date;
+	/** Timestamp of the record, in milliseconds since the Unix epoch. */
+	readonly timestamp: number;
 }
 
 // =============================================================================
@@ -53,8 +57,8 @@ export interface StreamPosition {
 export interface StringAppendRecord {
 	readonly body: string;
 	readonly headers?: ReadonlyArray<readonly [string, string]>;
-	/** Optional timestamp (Date or milliseconds since Unix epoch). */
-	readonly timestamp?: number | Date;
+	/** Optional timestamp, in milliseconds since the Unix epoch. */
+	readonly timestamp?: number;
 	/** Pre-calculated metered size in bytes. */
 	readonly meteredBytes: number;
 }
@@ -66,8 +70,8 @@ export interface StringAppendRecord {
 export interface BytesAppendRecord {
 	readonly body: Uint8Array;
 	readonly headers?: ReadonlyArray<readonly [Uint8Array, Uint8Array]>;
-	/** Optional timestamp (Date or milliseconds since Unix epoch). */
-	readonly timestamp?: number | Date;
+	/** Optional timestamp, in milliseconds since the Unix epoch. */
+	readonly timestamp?: number;
 	/** Pre-calculated metered size in bytes. */
 	readonly meteredBytes: number;
 }
@@ -80,22 +84,9 @@ export type AppendRecord = StringAppendRecord | BytesAppendRecord;
 
 const textEncoder = new TextEncoder();
 
-function isValidTimestamp(timestamp: number | Date): boolean {
-	try {
-		const ms = epochMillis(timestamp);
-		return ms >= 0 && ms <= Number.MAX_SAFE_INTEGER;
-	} catch {
-		return false;
-	}
-}
-
-function validateTimestamp(timestamp: number | Date | null | undefined): void {
-	if (timestamp != null && !isValidTimestamp(timestamp)) {
-		throw new S2Error({
-			message:
-				"timestamp must be a valid Date or a non-negative number of milliseconds, at most Number.MAX_SAFE_INTEGER",
-			origin: "sdk",
-		});
+function validateTimestamp(timestamp: number | null | undefined): void {
+	if (timestamp != null) {
+		checkInteger("record timestamp", timestamp);
 	}
 }
 
@@ -104,15 +95,13 @@ function validateTimestamp(timestamp: number | Date | null | undefined): void {
  * {@link AppendRecord.string} or {@link AppendRecord.bytes}.
  *
  * @internal
- * @throws {S2Error} If `meteredBytes` is not a non-negative safe integer, or `timestamp` is invalid
+ * @throws {ValidationError} If `meteredBytes` is not a non-negative safe integer, or `timestamp` is invalid
  */
 export function validateAppendRecord(record: AppendRecord): void {
 	if (!Number.isSafeInteger(record.meteredBytes) || record.meteredBytes < 0) {
-		throw new S2Error({
-			message:
-				"record meteredBytes must be a non-negative safe integer; create records with AppendRecord.string() or AppendRecord.bytes()",
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			"record meteredBytes must be a non-negative safe integer; create records with AppendRecord.string() or AppendRecord.bytes()",
+		);
 	}
 	validateTimestamp(record.timestamp);
 }
@@ -123,7 +112,7 @@ export function validateAppendRecord(record: AppendRecord): void {
  * bytes.
  *
  * @internal
- * @throws {S2Error} If the batch is empty, exceeds record/byte limits, has an invalid record, or has an invalid `fencingToken` / `matchSeqNum`
+ * @throws {ValidationError} If the batch is empty, exceeds record/byte limits, has an invalid record, or has an invalid `fencingToken` / `matchSeqNum`
  */
 export function validateAppendInput(input: {
 	readonly records: ReadonlyArray<AppendRecord>;
@@ -132,17 +121,13 @@ export function validateAppendInput(input: {
 }): number {
 	const { records } = input;
 	if (records.length === 0) {
-		throw new S2Error({
-			message: "AppendInput must contain at least one record",
-			origin: "sdk",
-		});
+		throw new ValidationError("AppendInput must contain at least one record");
 	}
 
 	if (records.length > MAX_APPEND_RECORDS) {
-		throw new S2Error({
-			message: `AppendInput cannot contain more than ${MAX_APPEND_RECORDS} records (got ${records.length})`,
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			`AppendInput cannot contain more than ${MAX_APPEND_RECORDS} records (got ${records.length})`,
+		);
 	}
 
 	let totalBytes = 0;
@@ -151,28 +136,28 @@ export function validateAppendInput(input: {
 		totalBytes += record.meteredBytes;
 	}
 	if (totalBytes > MAX_APPEND_BYTES) {
-		throw new S2Error({
-			message: `AppendInput exceeds maximum of ${MAX_APPEND_BYTES} bytes (got ${totalBytes} bytes)`,
-			origin: "sdk",
-		});
-	}
-
-	if (input.fencingToken != null && utf8ByteLength(input.fencingToken) > 36) {
-		throw new S2Error({
-			message: "fencing token must not exceed 36 bytes in length",
-			origin: "sdk",
-			status: 422,
-		});
+		throw new ValidationError(
+			`AppendInput exceeds maximum of ${MAX_APPEND_BYTES} bytes (got ${totalBytes} bytes)`,
+		);
 	}
 
 	if (
-		input.matchSeqNum !== undefined &&
-		(!Number.isSafeInteger(input.matchSeqNum) || input.matchSeqNum < 0)
+		input.fencingToken != null &&
+		utf8ByteLength(input.fencingToken) > MAX_FENCING_TOKEN_BYTES
 	) {
-		throw new S2Error({
-			message: "matchSeqNum must be a non-negative safe integer",
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			"fencing token must not exceed 36 bytes in length",
+		);
+	}
+
+	if (input.matchSeqNum !== undefined) {
+		checkInteger("matchSeqNum", input.matchSeqNum);
+		// The ack's end, matchSeqNum plus the record count, must be exact too.
+		if (input.matchSeqNum > Number.MAX_SAFE_INTEGER - records.length) {
+			throw new ValidationError(
+				"matchSeqNum plus the number of records exceeds Number.MAX_SAFE_INTEGER",
+			);
+		}
 	}
 
 	return totalBytes;
@@ -188,7 +173,7 @@ export namespace AppendRecord {
 	export function string(params: {
 		readonly body: string;
 		readonly headers?: ReadonlyArray<readonly [string, string]>;
-		readonly timestamp?: number | Date;
+		readonly timestamp?: number;
 	}): StringAppendRecord {
 		validateTimestamp(params.timestamp);
 		// Create record with placeholder, then calculate actual size
@@ -213,7 +198,7 @@ export namespace AppendRecord {
 		readonly headers?: ReadonlyArray<
 			readonly [string | Uint8Array, string | Uint8Array]
 		>;
-		readonly timestamp?: number | Date;
+		readonly timestamp?: number;
 	}): BytesAppendRecord {
 		validateTimestamp(params.timestamp);
 		const headers = params.headers?.map(
@@ -242,15 +227,13 @@ export namespace AppendRecord {
 	 */
 	export function fence(
 		fencingToken: string,
-		timestamp?: number | Date,
+		timestamp?: number,
 	): StringAppendRecord {
 		const tokenBytes = utf8ByteLength(fencingToken);
-		if (tokenBytes > 36) {
-			throw new S2Error({
-				message: "fencing token must not exceed 36 bytes in length",
-				origin: "sdk",
-				status: 422,
-			});
+		if (tokenBytes > MAX_FENCING_TOKEN_BYTES) {
+			throw new ValidationError(
+				"fencing token must not exceed 36 bytes in length",
+			);
 		}
 		return string({
 			body: fencingToken,
@@ -263,16 +246,8 @@ export namespace AppendRecord {
 	 * Create a trim command record.
 	 * Bytes-format, but can be batched freely alongside string records.
 	 */
-	export function trim(
-		seqNum: number,
-		timestamp?: number | Date,
-	): BytesAppendRecord {
-		if (!Number.isSafeInteger(seqNum) || seqNum < 0) {
-			throw new S2Error({
-				message: "seqNum must be a non-negative safe integer",
-				origin: "sdk",
-			});
-		}
+	export function trim(seqNum: number, timestamp?: number): BytesAppendRecord {
+		checkInteger("seqNum", seqNum);
 		const buffer = new Uint8Array(8);
 		const view = new DataView(buffer.buffer);
 		view.setBigUint64(0, BigInt(seqNum), false);
@@ -305,6 +280,14 @@ export namespace AppendRecord {
 // =============================================================================
 
 /**
+ * What {@link ReadSession.nextEvent} returns: a record, or the tail carried by
+ * a heartbeat.
+ */
+export type ReadEvent<Format extends "string" | "bytes" = "string"> =
+	| { type: "record"; record: ReadRecord<Format> }
+	| { type: "heartbeat"; tail: StreamPosition };
+
+/**
  * Record read from a stream.
  * The Format type parameter controls whether body and headers are decoded as strings or kept as binary.
  */
@@ -314,8 +297,8 @@ export interface ReadRecord<Format extends "string" | "bytes" = "string"> {
 	readonly headers: Format extends "string"
 		? ReadonlyArray<readonly [string, string]>
 		: ReadonlyArray<readonly [Uint8Array, Uint8Array]>;
-	/** Timestamp of the record. */
-	readonly timestamp: Date;
+	/** Timestamp of the record, in milliseconds since the Unix epoch. */
+	readonly timestamp: number;
 }
 
 // =============================================================================
@@ -327,6 +310,15 @@ export const MAX_APPEND_RECORDS = 1000;
 
 /** Maximum total metered bytes for records in a single append batch (1 MiB). */
 export const MAX_APPEND_BYTES = 1024 * 1024;
+
+/** Metered bytes of a record with no headers and an empty body. */
+export const MIN_RECORD_BYTES = 8;
+
+/** Maximum metered bytes of a single record (1 MiB). */
+export const MAX_RECORD_BYTES = MAX_APPEND_BYTES;
+
+/** Maximum length of a fencing token, in UTF-8 bytes. */
+export const MAX_FENCING_TOKEN_BYTES = 36;
 
 /**
  * Input for append operations.
@@ -357,7 +349,7 @@ export namespace AppendInput {
 	 * Create an AppendInput with validation.
 	 * A batch may contain both string and bytes records.
 	 *
-	 * @throws {S2Error} If validation fails (empty, too many records, too large, or a record has an invalid `meteredBytes` or `timestamp`)
+	 * @throws {ValidationError} If validation fails (empty, too many records, too large, or a record has an invalid `meteredBytes` or `timestamp`)
 	 */
 	export function create(
 		records: ReadonlyArray<AppendRecord>,
@@ -392,7 +384,7 @@ export namespace AppendInput {
  */
 export type ReadFrom =
 	| { readonly seqNum: number }
-	| { readonly timestamp: number | Date }
+	| { readonly timestamp: number }
 	| { readonly tailOffset: number };
 
 /**
@@ -418,16 +410,17 @@ export interface ReadLimits {
 export interface ReadStop {
 	readonly limits?: ReadLimits;
 	/**
-	 * Timestamp at which to stop (exclusive).
-	 * Accepts a `Date` or milliseconds since Unix epoch.
+	 * Timestamp at which to stop (exclusive), in milliseconds since the Unix epoch.
 	 */
-	readonly untilTimestamp?: number | Date;
+	readonly untilTimestamp?: number;
 	/**
-	 * Duration in seconds to wait for new records before stopping.
-	 * Non-integer values are floored when sent to the API.
+	 * Whole number of seconds to wait for new records before stopping.
 	 */
 	readonly waitSecs?: number;
 }
+
+/** How long a read keeps retrying retryable errors. */
+export type ReadRetryPolicy = "budgeted" | "unbounded";
 
 /**
  * Input for read operations.
@@ -436,6 +429,12 @@ export interface ReadInput {
 	readonly start?: ReadStart;
 	readonly stop?: ReadStop;
 	readonly ignoreCommandRecords?: boolean;
+	/**
+	 * How long a read keeps retrying. `"budgeted"`, the default, gives up
+	 * after the client's `maxAttempts` without progress; `"unbounded"`
+	 * retries every retryable error.
+	 */
+	readonly retryPolicy?: ReadRetryPolicy;
 	/**
 	 * Stream configuration to apply if the stream is created on read.
 	 * Unset fields inherit the basin's default stream configuration.
@@ -480,10 +479,11 @@ export interface TailResponse {
  * Options for append sessions (backpressure control).
  */
 export interface AppendSessionOptions {
-	/** Max in-flight bytes before backpressure (default: 3 MiB). */
-	readonly maxInflightBytes?: number;
-	/** Max in-flight batches before backpressure. */
-	readonly maxInflightBatches?: number;
+	/**
+	 * Metered bytes of accepted, unacknowledged batches allowed before
+	 * `submit()` waits (default: 5 MiB, minimum: 1 MiB).
+	 */
+	readonly maxUnackedBytes?: number;
 	/**
 	 * Stream configuration to apply if the stream is created by the session.
 	 * Unset fields inherit the basin's default stream configuration.
@@ -598,7 +598,7 @@ export interface StreamInfo {
 	/** Deletion time, if the stream is being deleted. */
 	deletedAt?: Date | null;
 	/** Encryption algorithm for this stream, if encryption is enabled. */
-	cipher?: EncryptionAlgorithm | null;
+	cipher?: Open<EncryptionAlgorithm> | null;
 }
 
 /**
@@ -617,7 +617,7 @@ export interface DeleteOnEmptyConfig {
  */
 export interface TimestampingConfig {
 	/** Timestamping mode. */
-	mode?: API.TimestampingMode | null;
+	mode?: Open<API.TimestampingMode> | null;
 	/**
 	 * Allow client-specified timestamps to exceed the arrival time.
 	 * If false or not set, client timestamps will be capped at the arrival time.
@@ -638,7 +638,8 @@ export type RetentionPolicy =
 	| {
 			/** Retain records unless explicitly trimmed. */
 			infinite: API.InfiniteRetention;
-	  };
+	  }
+	| UnknownVariant;
 
 /**
  * Stream configuration.
@@ -704,10 +705,12 @@ export interface AwsPrivateNet {
 /**
  * How the account can reach a location over a private network. Exactly one kind applies.
  */
-export interface PrivateNet {
-	/** AWS PrivateLink. Absent for a kind this SDK version does not know. */
-	aws?: AwsPrivateNet;
-}
+export type PrivateNet =
+	| {
+			/** AWS PrivateLink. */
+			aws: AwsPrivateNet;
+	  }
+	| UnknownVariant;
 
 /**
  * Information about a location.
@@ -924,25 +927,25 @@ export interface ListAccessTokensInput {
 	limit?: number;
 }
 
-export type ListAllAccessTokensInput = Omit<
-	ListAccessTokensInput,
-	"startAfter"
->;
+export type ListAllAccessTokensInput = ListAccessTokensInput;
+
+/** Which resources of one kind a token may act on. */
+export type ResourceSet = API.ResourceSet | UnknownVariant;
 
 /**
  * Scope for an access token.
  */
 export interface AccessTokenScope {
 	/** Resource set for access tokens. */
-	accessTokens?: API.ResourceSet | null;
+	accessTokens?: ResourceSet | null;
 	/** Resource set for basins. */
-	basins?: API.ResourceSet | null;
+	basins?: ResourceSet | null;
 	/** Permitted operation groups. */
 	opGroups?: API.PermittedOperationGroups | null;
 	/** Operations allowed for the token. */
-	ops?: API.Operation[] | null;
+	ops?: Open<API.Operation>[] | null;
 	/** Resource set for streams. */
-	streams?: API.ResourceSet | null;
+	streams?: ResourceSet | null;
 }
 
 /**
@@ -962,10 +965,10 @@ export interface IssueAccessTokenInput {
 	 */
 	autoPrefixStreams?: boolean;
 	/**
-	 * Expiration time (Date, milliseconds since Unix epoch, or RFC 3339 string).
+	 * Expiration time (Date or RFC 3339 string).
 	 * If not set, the expiration will be set to that of the requestor's token.
 	 */
-	expiresAt?: Date | number | string | null;
+	expiresAt?: Date | string | null;
 	/**
 	 * Slug or full `<slug>.<nonce>` reference of a network policy to restrict the token by.
 	 * A slug binds the token to the policy that currently holds it.
@@ -1025,10 +1028,12 @@ export interface IssueAccessTokenResponse {
 /**
  * What a token may be used from over the public path.
  */
-export interface PublicNetPolicy {
-	/** Source addresses that may use the token, in CIDR notation, e.g. `203.0.113.0/24`. Between 1 and 32. */
-	cidrs: string[];
-}
+export type PublicNetPolicy =
+	| {
+			/** Source addresses that may use the token, in CIDR notation, e.g. `203.0.113.0/24`. Between 1 and 32. */
+			cidrs: string[];
+	  }
+	| UnknownVariant;
 
 /**
  * AWS PrivateLink restriction.
@@ -1041,10 +1046,12 @@ export interface AwsPrivateNetPolicy {
 /**
  * Private networks a token may be used through.
  */
-export interface PrivateNetPolicy {
-	/** AWS PrivateLink. */
-	aws: AwsPrivateNetPolicy;
-}
+export type PrivateNetPolicy =
+	| {
+			/** AWS PrivateLink. */
+			aws: AwsPrivateNetPolicy;
+	  }
+	| UnknownVariant;
 
 /**
  * What a token may be used from, per path.
@@ -1075,10 +1082,7 @@ export interface ListNetworkPoliciesInput {
 	limit?: number;
 }
 
-export type ListAllNetworkPoliciesInput = Omit<
-	ListNetworkPoliciesInput,
-	"startAfter"
->;
+export type ListAllNetworkPoliciesInput = ListNetworkPoliciesInput;
 
 /**
  * Input for creating a network policy.
@@ -1148,10 +1152,10 @@ export interface AccountMetricsInput {
 	 * the most recent such use. It requires `tokenIds`, and may lag by a couple of minutes.
 	 */
 	set: API.AccountMetricSet;
-	/** Start timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	start?: number | Date;
-	/** End timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	end?: number | Date;
+	/** Start time, floored to the second, if applicable for the metric set. */
+	start?: Date;
+	/** End time, floored to the second, if applicable for the metric set. */
+	end?: Date;
 	/** Interval to aggregate over for timeseries metric sets. */
 	interval?: API.TimeseriesInterval;
 	/**
@@ -1169,10 +1173,10 @@ export interface BasinMetricsInput {
 	basin: string;
 	/** Metric set to return. */
 	set: API.BasinMetricSet;
-	/** Start timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	start?: number | Date;
-	/** End timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	end?: number | Date;
+	/** Start time, floored to the second, if applicable for the metric set. */
+	start?: Date;
+	/** End time, floored to the second, if applicable for the metric set. */
+	end?: Date;
 	/** Interval to aggregate over for timeseries metric sets. */
 	interval?: API.TimeseriesInterval;
 }
@@ -1187,10 +1191,10 @@ export interface StreamMetricsInput {
 	stream: string;
 	/** Metric set to return. */
 	set: API.StreamMetricSet;
-	/** Start timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	start?: number | Date;
-	/** End timestamp (Date, or milliseconds since Unix epoch), if applicable for the metric set. */
-	end?: number | Date;
+	/** Start time, floored to the second, if applicable for the metric set. */
+	start?: Date;
+	/** End time, floored to the second, if applicable for the metric set. */
+	end?: Date;
 	/** Interval to aggregate over for timeseries metric sets. */
 	interval?: API.TimeseriesInterval;
 }
@@ -1206,7 +1210,7 @@ export interface ScalarMetric {
 	/** Metric name. */
 	name: string;
 	/** Unit of the metric. */
-	unit: API.MetricUnit;
+	unit: Open<API.MetricUnit>;
 	/** Metric value. */
 	value: number;
 }
@@ -1216,11 +1220,11 @@ export interface ScalarMetric {
  */
 export interface AccumulationMetric {
 	/** The interval at which data points are accumulated. */
-	interval: API.TimeseriesInterval;
+	interval: Open<API.TimeseriesInterval>;
 	/** Timeseries name. */
 	name: string;
 	/** Unit of the metric. */
-	unit: API.MetricUnit;
+	unit: Open<API.MetricUnit>;
 	/**
 	 * Timeseries values.
 	 * Each element is a pair `[timestamp, value]`.
@@ -1235,7 +1239,7 @@ export interface GaugeMetric {
 	/** Timeseries name. */
 	name: string;
 	/** Unit of the metric. */
-	unit: API.MetricUnit;
+	unit: Open<API.MetricUnit>;
 	/**
 	 * Timeseries values.
 	 * Each element is a pair `[timestamp, value]`.
@@ -1275,7 +1279,8 @@ export type Metric =
 	| { accumulation: AccumulationMetric }
 	| { gauge: GaugeMetric }
 	| { label: LabelMetric }
-	| { record: RecordMetric };
+	| { record: RecordMetric }
+	| UnknownVariant;
 
 /**
  * Response from a metrics query.

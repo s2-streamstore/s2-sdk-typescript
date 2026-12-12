@@ -7,45 +7,66 @@ type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 
 import type { S2RequestOptions } from "../../../../common.js";
 import {
-	appendSessionClosedError,
-	S2Error,
+	ProtocolError,
+	type S2Error,
 	s2Error,
+	serverError,
+	TimeoutError,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
 import type * as API from "../../../../generated/index.js";
 import { read } from "../../../../generated/index.js";
 import type * as Types from "../../../../types.js";
-import { computeAppendRecordFormat } from "../../../../utils.js";
+
+import type {
+	AcceptedBatch,
+	AppendAttempt,
+	AppendAttemptEvents,
+	OpenAppendAttempt,
+} from "../../../append-core.js";
 import { decodeFromBase64 } from "../../../base64.js";
 import { createApiClient } from "../../../client.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
 import { EventStream } from "../../../event-stream.js";
-import { FifoQueue } from "../../../queue.js";
+import { ReadSessionImpl, readAttemptsOver } from "../../../read-session.js";
 import * as Redacted from "../../../redacted.js";
-import type { AppendResult, CloseResult } from "../../../result.js";
-import { err, errClose, ok, okClose } from "../../../result.js";
-import {
-	RetryAppendSession as AppendSessionImpl,
-	RetryReadSession as ReadSessionImpl,
-} from "../../../retry.js";
 import { streamConfigHeaders } from "../../../stream-config.js";
 import { OpenSessions } from "../../open-sessions.js";
 import { canSetUserAgentHeader, DEFAULT_USER_AGENT } from "../../runtime.js";
 import type {
-	AppendRecord,
-	AppendSession,
 	AppendSessionOptions,
 	ReadArgs,
 	ReadBatch,
-	ReadRecord,
 	ReadSession,
+	ReadSessionRequestOptions,
 	SessionTransport,
-	TransportAppendSession,
 	TransportConfig,
 	TransportReadEvent,
 	TransportReadSession,
 } from "../../types.js";
-import { readResponseError, streamAppend } from "./shared.js";
+import { encodeAppendInputIfReady, streamAppendBatch } from "./shared.js";
+
+/**
+ * The error for an SSE `error` event, whose data is the API's error object
+ * with the HTTP status added.
+ */
+export function sseErrorEvent(data: string | undefined): S2Error {
+	let status: unknown;
+	try {
+		status = JSON.parse(data ?? "")?.status;
+	} catch {
+		status = undefined;
+	}
+	if (
+		typeof status !== "number" ||
+		!Number.isInteger(status) ||
+		status < 300 ||
+		status > 599
+	) {
+		return new ProtocolError("SSE error event without an HTTP error status");
+	}
+	return serverError(status, data);
+}
 
 const debug = createDebug("s2:fetch");
 
@@ -58,6 +79,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 		name: string,
 		args?: ReadArgs<Format>,
 		options?: S2RequestOptions,
+		attempt = 1,
 	) {
 		debug("FetchReadSession.create stream=%s args=%o", name, args);
 		const { as, ignore_command_records, stream_config, ...queryParams } =
@@ -72,21 +94,14 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 				accept: "text/event-stream",
 				...(as === "bytes" ? { "s2-format": "base64" } : {}),
 				...streamConfigHeaders(stream_config),
+				"s2-attempt": String(attempt),
 			},
 			query: queryParams,
 			parseAs: "stream",
 			...options,
 		});
-		if (response.error) {
-			throw readResponseError(response.response, response.error);
-		}
 		if (!response.response.body) {
-			throw new S2Error({
-				message: "No body in SSE response",
-				code: "INVALID_RESPONSE",
-				status: 502,
-				origin: "sdk",
-			});
+			throw new ProtocolError("no body in SSE response");
 		}
 		const format = (args?.as ?? "string") as Format;
 		return new FetchReadSession(response.response.body, format);
@@ -105,9 +120,10 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 	private constructor(stream: ReadableStream<Uint8Array>, format: Format) {
 		let parserError: S2Error | null = null;
 
-		// Heartbeats can be 15 seconds apart. Allow 10 seconds for delays.
+		// Restarts when a pull begins waiting on the response and on every
+		// event, so a reader that is slow to pull does not time the response out.
 		let lastPingTimeMs = performance.now();
-		const PING_TIMEOUT_MS = 25000;
+		const PING_TIMEOUT_MS = 20000;
 
 		const eventStream = new EventStream<TransportReadEvent<Format>>(
 			stream,
@@ -145,13 +161,8 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 					return { done: false, value: { ok: true, batch } };
 				}
 				if (msg.event === "error") {
-					// Treat server error events as retryable.
 					debug("parse event error");
-					parserError = new S2Error({
-						message: msg.data ?? "Unknown error",
-						status: 503,
-						origin: "server",
-					});
+					parserError = sseErrorEvent(msg.data);
 					return { done: true };
 				}
 				if (msg.event === "ping") {
@@ -196,111 +207,112 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			| { type: "timeout" }
 			| { type: "stale" };
 
-		super({
-			pull: async (controller) => {
-				// Loop to retry when stale timeouts fire
-				while (true) {
-					if (done) {
-						controller.close();
-						return;
-					}
-
-					// Capture current ping time to detect if activity happens during timeout
-					const capturedLastPingTime = lastPingTimeMs;
-					const remainingTimeMs =
-						PING_TIMEOUT_MS - (performance.now() - lastPingTimeMs);
-
-					// Reuse pending read if it exists (from previous stale timeout iteration)
+		super(
+			{
+				pull: async (controller) => {
 					if (!pendingRead) {
-						pendingRead = reader.read();
+						lastPingTimeMs = performance.now();
 					}
-					const currentRead = pendingRead;
-
-					let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-					try {
-						// Race reader.read() against timeout
-						// If timeout fires but activity happened since scheduling, it's "stale" and we retry
-						const result: RaceResult = await Promise.race([
-							currentRead.then((r) => {
-								pendingRead = null;
-								return { type: "data" as const, value: r };
-							}),
-							new Promise<RaceResult>((resolve) => {
-								timeoutHandle = setTimeout(() => {
-									if (lastPingTimeMs === capturedLastPingTime) {
-										// No activity since timeout was scheduled - actually timed out
-										debug("read session ping timeout");
-										resolve({ type: "timeout" });
-									} else {
-										// Activity happened - this timeout is stale, retry with new timeout.
-										resolve({ type: "stale" });
-									}
-								}, remainingTimeMs);
-							}),
-						]);
-
-						if (result.type === "stale") {
-							// Loop to create new timeout, reusing pendingRead
-							continue;
-						}
-
-						if (result.type === "timeout") {
-							const elapsed = performance.now() - lastPingTimeMs;
-							const timeoutError = new S2Error({
-								message: `No ping received for ${Math.floor(elapsed / 1000)}s (timeout: ${PING_TIMEOUT_MS / 1000}s)`,
-								status: 408,
-								code: "TIMEOUT",
-							});
-							debug(
-								"read session timeout elapsed_ms=%d timeout_ms=%d status=%d code=%s",
-								Math.floor(elapsed),
-								PING_TIMEOUT_MS,
-								timeoutError.status,
-								timeoutError.code,
-							);
-							controller.enqueue({ ok: false, error: timeoutError });
-							done = true;
-							await cancelReader(timeoutError);
+					// Loop to retry when stale timeouts fire
+					while (true) {
+						if (done) {
 							controller.close();
 							return;
 						}
 
-						// Got data
-						if (result.value.done) {
-							done = true;
-							// Check if stream ended due to error
-							if (parserError) {
-								controller.enqueue({ ok: false, error: parserError });
-							}
-							controller.close();
-						} else {
-							controller.enqueue(result.value.value);
+						// Capture current ping time to detect if activity happens during timeout
+						const capturedLastPingTime = lastPingTimeMs;
+						const remainingTimeMs =
+							PING_TIMEOUT_MS - (performance.now() - lastPingTimeMs);
+
+						// Reuse pending read if it exists (from previous stale timeout iteration)
+						if (!pendingRead) {
+							pendingRead = reader.read();
 						}
-						return;
-					} catch (error) {
-						// Convert unexpected errors to S2Error and emit as error result
-						const readError = s2Error(error);
-						debug(
-							"read session body error status=%d code=%s origin=%s message=%s",
-							readError.status,
-							readError.code,
-							readError.origin,
-							readError.message,
-						);
-						controller.enqueue({ ok: false, error: readError });
-						done = true;
-						await cancelReader(error);
-						controller.close();
-						return;
-					} finally {
-						if (timeoutHandle) clearTimeout(timeoutHandle);
+						const currentRead = pendingRead;
+
+						let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+						try {
+							// Race reader.read() against timeout
+							// If timeout fires but activity happened since scheduling, it's "stale" and we retry
+							const result: RaceResult = await Promise.race([
+								currentRead.then((r) => {
+									pendingRead = null;
+									return { type: "data" as const, value: r };
+								}),
+								new Promise<RaceResult>((resolve) => {
+									timeoutHandle = setTimeout(() => {
+										if (lastPingTimeMs === capturedLastPingTime) {
+											// No activity since timeout was scheduled - actually timed out
+											debug("read session ping timeout");
+											resolve({ type: "timeout" });
+										} else {
+											// Activity happened - this timeout is stale, retry with new timeout.
+											resolve({ type: "stale" });
+										}
+									}, remainingTimeMs);
+								}),
+							]);
+
+							if (result.type === "stale") {
+								// Loop to create new timeout, reusing pendingRead
+								continue;
+							}
+
+							if (result.type === "timeout") {
+								const elapsed = performance.now() - lastPingTimeMs;
+								const timeoutError = new TimeoutError(
+									`no ping received for ${Math.floor(elapsed / 1000)}s (timeout: ${PING_TIMEOUT_MS / 1000}s)`,
+								);
+								debug(
+									"read session timeout elapsed_ms=%d timeout_ms=%d",
+									Math.floor(elapsed),
+									PING_TIMEOUT_MS,
+								);
+								controller.enqueue({ ok: false, error: timeoutError });
+								done = true;
+								await cancelReader(timeoutError);
+								controller.close();
+								return;
+							}
+
+							// Got data
+							if (result.value.done) {
+								done = true;
+								// Check if stream ended due to error
+								if (parserError) {
+									controller.enqueue({ ok: false, error: parserError });
+								}
+								controller.close();
+							} else {
+								controller.enqueue(result.value.value);
+							}
+							return;
+						} catch (error) {
+							// Convert unexpected errors to S2Error and emit as error result
+							const readError = s2Error(error);
+							debug(
+								"read session body error %s message=%s",
+								readError.name,
+								readError.message,
+							);
+							controller.enqueue({ ok: false, error: readError });
+							done = true;
+							await cancelReader(error);
+							controller.close();
+							return;
+						} finally {
+							if (timeoutHandle) clearTimeout(timeoutHandle);
+						}
 					}
-				}
+				},
+				cancel: async () => {
+					await cancelReader("cancelled");
+				},
 			},
-			cancel: async () => {
-				await cancelReader("cancelled");
-			},
-		});
+			// One event per pull, none read ahead.
+			{ highWaterMark: 0 },
+		);
 	}
 
 	public lastObservedTail(): API.StreamPosition | undefined {
@@ -365,238 +377,47 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
  * Queues append requests and ensures only one is in-flight at a time (single-flight).
  * No backpressure, no retry logic, no streams - just submit/close with value-encoded errors.
  */
-export class FetchAppendSession implements TransportAppendSession {
-	// Unsent appends, sent one at a time.
-	private readonly pending = new FifoQueue<{
-		input: Types.AppendInput;
-		resolve: (result: AppendResult) => void;
-		onSend: () => void;
-	}>();
-	private readonly stream: string;
-	// Why the session sends nothing more: it closed, or an append failed.
-	private endedWith?: S2Error;
-	private processingPromise: Promise<void> | null = null;
-	private readonly client: Client;
-	// Cancels in-flight appends on close().
+/** One append `POST`, as an attempt of an append session. */
+class FetchAppendAttempt implements AppendAttempt {
+	readonly singleBatch = true;
 	private readonly abortController = new AbortController();
+	private ended = false;
 
-	static async create(
-		stream: string,
-		transportConfig: TransportConfig,
-		sessionOptions?: AppendSessionOptions,
-	): Promise<FetchAppendSession> {
-		return new FetchAppendSession(stream, transportConfig, sessionOptions);
-	}
+	constructor(
+		private readonly stream: string,
+		private readonly client: Client,
+		private readonly attempt: number,
+		private readonly events: AppendAttemptEvents,
+	) {}
 
-	private constructor(
-		stream: string,
-		transportConfig: TransportConfig,
-		sessionOptions?: AppendSessionOptions,
-	) {
-		this.stream = stream;
-		debug("[%s] FetchAppendSession created", stream);
-		const headers: Record<string, string> = {};
-		if (transportConfig.basinName) {
-			headers["s2-basin"] = transportConfig.basinName;
-		}
-		if (transportConfig.encryptionKey) {
-			headers[S2_ENCRYPTION_KEY_HEADER] = Redacted.value(
-				transportConfig.encryptionKey,
-			);
-		}
-		Object.assign(headers, streamConfigHeaders(sessionOptions?.streamConfig));
-		if (canSetUserAgentHeader()) {
-			headers["user-agent"] = DEFAULT_USER_AGENT;
-		}
-		this.client = createApiClient(
-			transportConfig.baseUrl,
-			() => Redacted.value(transportConfig.accessToken),
-			headers,
+	send(batch: AcceptedBatch, onSent: () => void): void {
+		onSent();
+		streamAppendBatch(this.stream, this.client, batch, {
+			signal: this.abortController.signal,
+			headers: { "s2-attempt": String(this.attempt) },
+		}).then(
+			(ack) => {
+				if (!this.ended) {
+					this.ended = true;
+					this.events.onAck(ack, false);
+				}
+			},
+			(error) => {
+				if (!this.ended) {
+					this.ended = true;
+					this.events.onEnd(s2Error(error));
+				}
+			},
 		);
 	}
 
-	/**
-	 * Close the append session.
-	 * Cancels any in-flight append and fails queued ones, rather than waiting
-	 * for them: the retry layer closes a session either once every append is
-	 * acknowledged, or to abandon a stalled attempt.
-	 * Never throws - returns CloseResult.
-	 */
-	async close(): Promise<CloseResult> {
-		debug("[%s] FetchAppendSession close requested", this.stream);
-		try {
-			this.endedWith ??= appendSessionClosedError();
-			// Fails the append in flight; the loop then fails the queued ones.
+	finish(): void {}
+
+	end(): void {
+		if (!this.ended) {
+			this.ended = true;
 			this.abortController.abort();
-			await this.processingPromise;
-			debug("[%s] FetchAppendSession close complete", this.stream);
-			return okClose();
-		} catch (error) {
-			const s2Err = s2Error(error);
-			debug(
-				"[%s] FetchAppendSession close error: %s",
-				this.stream,
-				s2Err.message,
-			);
-			return errClose(s2Err);
 		}
-	}
-
-	/**
-	 * Submit an append request to the session.
-	 * The request will be queued and sent when no other request is in-flight.
-	 * Never throws - returns AppendResult discriminated union.
-	 */
-	submit(input: Types.AppendInput, onSend: () => void): Promise<AppendResult> {
-		debug(
-			"[%s] FetchAppendSession.submit: records=%d, match_seq_num=%s, queueLen=%d",
-			this.stream,
-			input.records.length,
-			input.matchSeqNum ?? "none",
-			this.pending.length,
-		);
-
-		if (this.endedWith) {
-			debug(
-				"[%s] FetchAppendSession.submit: session ended, rejecting",
-				this.stream,
-			);
-			return Promise.resolve(err(this.endedWith));
-		}
-
-		// Validate batch size limits (non-retryable 400-level error)
-		// Note: This should already be validated by AppendInput.create(), but we check defensively
-		if (input.records.length > 1000) {
-			debug(
-				"[%s] FetchAppendSession.submit: batch too large (%d records)",
-				this.stream,
-				input.records.length,
-			);
-			return Promise.resolve(
-				err(
-					new S2Error({
-						message: `Batch of ${input.records.length} exceeds maximum batch size of 1000 records`,
-						status: 400,
-						code: "INVALID_ARGUMENT",
-					}),
-				),
-			);
-		}
-
-		// Validate metered size (use cached value from AppendInput)
-		const batchMeteredSize = input.meteredBytes;
-
-		if (batchMeteredSize > 1024 * 1024) {
-			debug(
-				"[%s] FetchAppendSession.submit: batch too large (%d bytes)",
-				this.stream,
-				batchMeteredSize,
-			);
-			return Promise.resolve(
-				err(
-					new S2Error({
-						message: `Batch size ${batchMeteredSize} bytes exceeds maximum of 1 MiB (1048576 bytes)`,
-						status: 400,
-						code: "INVALID_ARGUMENT",
-					}),
-				),
-			);
-		}
-
-		return new Promise((resolve) => {
-			this.pending.push({ input, resolve, onSend });
-			debug(
-				"[%s] FetchAppendSession.submit: queued, queueLen=%d",
-				this.stream,
-				this.pending.length,
-			);
-
-			// Start processing if not already running
-			if (!this.processingPromise) {
-				// Attach a catch to avoid unhandled rejection warnings on hard failures
-				this.processingPromise = this.processLoop().catch(() => {});
-			}
-		});
-	}
-
-	/**
-	 * Main processing loop that sends queued requests one at a time.
-	 * Single-flight: only one request in progress at a time.
-	 */
-	private async processLoop(): Promise<void> {
-		debug("[%s] FetchAppendSession.processLoop: starting", this.stream);
-		while (this.pending.length > 0) {
-			if (this.endedWith) {
-				this.failPending(this.endedWith);
-				break;
-			}
-			const { input, resolve, onSend } = this.pending.shift()!;
-
-			debug(
-				"[%s] FetchAppendSession.processLoop: sending %d records, match_seq_num=%s",
-				this.stream,
-				input.records.length,
-				input.matchSeqNum ?? "none",
-			);
-
-			onSend();
-
-			try {
-				const preferProtobuf = input.records.some(
-					(record) => computeAppendRecordFormat(record) === "bytes",
-				);
-				const appendOptions = {
-					signal: this.abortController.signal,
-					preferProtobuf,
-				};
-
-				const ack = await streamAppend(
-					this.stream,
-					this.client,
-					input,
-					appendOptions,
-				);
-
-				debug(
-					"[%s] FetchAppendSession.processLoop: success, seq_num=%d-%d",
-					this.stream,
-					ack.start.seqNum,
-					ack.end.seqNum,
-				);
-
-				// Resolve with success result
-				resolve(ok(ack));
-			} catch (error) {
-				// Convert error to S2Error and resolve with error result
-				const s2Err = s2Error(error);
-
-				debug(
-					"[%s] FetchAppendSession.processLoop: error, status=%s, message=%s",
-					this.stream,
-					s2Err.status,
-					s2Err.message,
-				);
-
-				// The loop then fails the queued requests with the same error.
-				resolve(err(s2Err));
-				this.endedWith ??= s2Err;
-			}
-		}
-
-		debug("[%s] FetchAppendSession.processLoop: done", this.stream);
-		this.processingPromise = null;
-	}
-
-	private failPending(error: S2Error): void {
-		debug(
-			"[%s] FetchAppendSession.processLoop: failing %d queued requests",
-			this.stream,
-			this.pending.length,
-		);
-		for (const queued of this.pending) {
-			queued.resolve(err(error));
-		}
-		this.pending.clear();
 	}
 }
 
@@ -607,7 +428,7 @@ export class FetchAppendSession implements TransportAppendSession {
 export class FetchTransport implements SessionTransport {
 	private readonly client: Client;
 	private readonly transportConfig: TransportConfig;
-	private readonly sessions = new OpenSessions();
+	readonly sessions = new OpenSessions();
 	constructor(config: TransportConfig) {
 		const headers: Record<string, string> = {};
 		if (config.basinName) {
@@ -627,41 +448,62 @@ export class FetchTransport implements SessionTransport {
 		this.transportConfig = config;
 	}
 
-	async makeAppendSession(
+	async openAppendAttempt(
 		stream: string,
 		sessionOptions?: AppendSessionOptions,
-		requestOptions?: S2RequestOptions,
-	): Promise<AppendSession> {
-		return AppendSessionImpl.create(
-			(myOptions) => {
-				return FetchAppendSession.create(
-					stream,
-					this.transportConfig,
-					myOptions,
-				);
-			},
-			sessionOptions,
-			this.transportConfig.retry,
-			stream, // Pass stream name for debug context
-			{ signal: requestOptions?.signal, sessions: this.sessions },
+	): Promise<OpenAppendAttempt> {
+		const config = this.transportConfig;
+		const headers: Record<string, string> = {};
+		if (config.basinName) {
+			headers["s2-basin"] = config.basinName;
+		}
+		if (config.encryptionKey) {
+			headers[S2_ENCRYPTION_KEY_HEADER] = Redacted.value(config.encryptionKey);
+		}
+		Object.assign(headers, streamConfigHeaders(sessionOptions?.streamConfig));
+		if (canSetUserAgentHeader()) {
+			headers["user-agent"] = DEFAULT_USER_AGENT;
+		}
+		const client = createApiClient(
+			config.baseUrl,
+			() => Redacted.value(config.accessToken),
+			headers,
 		);
+		const open: OpenAppendAttempt = (attempt, events) =>
+			new FetchAppendAttempt(stream, client, attempt, events);
+		open.encode = encodeAppendInputIfReady;
+		return open;
 	}
 
 	async makeReadSession<Format extends "string" | "bytes" = "string">(
 		stream: string,
 		args?: ReadArgs<Format>,
-		options?: S2RequestOptions,
+		options?: ReadSessionRequestOptions,
 	): Promise<ReadSession<Format>> {
-		return ReadSessionImpl.create(
-			(myArgs, signal) => {
-				return FetchReadSession.create(this.client, stream, myArgs, {
-					...options,
-					signal,
-				});
-			},
-			args,
+		const { retryPolicy, ...requestOptions } = options ?? {};
+		return new ReadSessionImpl(
+			readAttemptsOver((myArgs, signal, attempt) => {
+				return FetchReadSession.create(
+					this.client,
+					stream,
+					myArgs,
+					{ ...requestOptions, signal },
+					attempt,
+				);
+			}),
+			args ?? ({} as ReadArgs<Format>),
 			this.transportConfig.retry,
-			{ signal: options?.signal, sessions: this.sessions },
+			{
+				signal: options?.signal,
+				sessions: this.sessions,
+				lifecycle: this.transportConfig.lifecycle,
+				context: {
+					operation: "readSession",
+					basin: this.transportConfig.basin,
+					stream,
+				},
+				retryPolicy,
+			},
 		);
 	}
 

@@ -1,8 +1,8 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
-import { AppendRecord, BatchTransform, S2 } from "../index.js";
+import { AppendRecord, S2 } from "../index.js";
 import type { SessionTransports } from "../lib/stream/types.js";
-import { Producer } from "../producer.js";
+import type { Producer } from "../producer.js";
 import { hasBasinEnv, useTestBasin } from "./e2eBasin.js";
 
 const transports: SessionTransports[] = ["fetch", "s2s"];
@@ -75,19 +75,13 @@ describeIf("Producer Integration Tests", () => {
 
 			const startTail = await stream.checkTail();
 
-			const appendSession = await stream.appendSession({
-				maxInflightBytes: 2 * 1024 * 1024,
-				maxInflightBatches: 4,
+			const producer = await stream.producer({
+				lingerDurationMillis: 10,
+				maxBatchRecords: 1000,
+				maxBatchBytes: 1024 * 1024,
+				matchSeqNum: startTail.tail.seqNum,
+				maxUnackedBytes: 2 * 1024 * 1024,
 			});
-			const producer = new Producer(
-				new BatchTransform({
-					lingerDurationMillis: 10,
-					maxBatchRecords: 1000,
-					maxBatchBytes: 1024 * 1024,
-					matchSeqNum: startTail.tail.seqNum,
-				}),
-				appendSession,
-			);
 
 			try {
 				const tickets: Array<Awaited<ReturnType<Producer["submit"]>>> = [];
@@ -112,7 +106,7 @@ describeIf("Producer Integration Tests", () => {
 				const indexesToVerify = pickSampleIndexes(TOTAL_RECORDS, SAMPLE_SIZE);
 				for (const index of indexesToVerify) {
 					const ack = await tickets[index]!.ack();
-					const seqNum = ack.seqNum();
+					const seqNum = ack.seqNum;
 
 					const batch = await stream.read(
 						{
@@ -150,19 +144,11 @@ describeIf("Producer Integration Tests", () => {
 				forceTransport: transport,
 			});
 
-			const appendSession = await stream.appendSession({
-				maxInflightBytes: 1024 * 1024,
-				maxInflightBatches: 2,
+			const producer = await stream.producer({
+				lingerDurationMillis: 0,
+				maxBatchRecords: 1,
+				matchSeqNum: (await stream.checkTail()).tail.seqNum,
 			});
-			const producer = new Producer(
-				new BatchTransform({
-					lingerDurationMillis: 0,
-					maxBatchRecords: 1,
-					matchSeqNum: (await stream.checkTail()).tail.seqNum,
-				}),
-				appendSession,
-			);
-			producer.pump.catch(() => {});
 
 			const oversized = new Uint8Array(ILLEGAL_RECORD_BYTES);
 			oversized.fill(0xab);

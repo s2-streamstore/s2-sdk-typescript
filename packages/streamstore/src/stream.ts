@@ -1,5 +1,10 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { S2Error, withS2Data } from "./error.js";
+import {
+	ClientClosedError,
+	type FailureContext,
+	ValidationError,
+	withS2Data,
+} from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { checkTail } from "./generated/index.js";
 import {
@@ -7,14 +12,20 @@ import {
 	fromAPIReadBatchString,
 	fromAPITailResponse,
 	toAPIReadQuery,
+	toAPIStreamConfig,
 } from "./internal/mappers.js";
+import { snapshot } from "./internal/snapshot.js";
+import {
+	AppendSessionImpl,
+	validateAppendSessionOptions,
+} from "./lib/append-session.js";
 import {
 	type EncryptionKeyInput,
 	resolveEncryptionKey,
 	S2_ENCRYPTION_KEY_HEADER,
 } from "./lib/encryption.js";
 import * as Redacted from "./lib/redacted.js";
-import { withRetries } from "./lib/retry.js";
+import { type UnaryAttempt, withRetries } from "./lib/retry.js";
 import { createSessionTransport } from "./lib/stream/factory.js";
 import {
 	streamAppend,
@@ -28,6 +39,11 @@ import type {
 	TransportConfig,
 } from "./lib/stream/types.js";
 import { streamConfigHeaders } from "./lib/stream-config.js";
+import {
+	Producer,
+	type ProducerOptions,
+	validateProducerOptions,
+} from "./producer.js";
 import * as Types from "./types.js";
 import { isCommandRecord } from "./utils.js";
 
@@ -78,9 +94,18 @@ export class S2Stream {
 		return this._transportPromise;
 	}
 
+	private context(operation: string): FailureContext {
+		return {
+			operation,
+			basin: this.transportConfig.basin,
+			stream: this.name,
+		};
+	}
+
 	private ensureOpen(): void {
+		this.transportConfig.lifecycle?.ensureOpen();
 		if (this.closed) {
-			throw new S2Error({ message: "S2Stream is closed" });
+			throw new ClientClosedError("S2Stream is closed");
 		}
 	}
 
@@ -121,6 +146,18 @@ export class S2Stream {
 		);
 	}
 
+	/** Adds one attempt's signal and `s2-attempt` header to a call's options. */
+	private forAttempt(
+		options: RequestOptionsWithHeaders | undefined,
+		attempt: UnaryAttempt,
+	): RequestOptionsWithHeaders {
+		return {
+			...options,
+			signal: attempt.signal,
+			headers: { ...(options?.headers ?? {}), ...attempt.headers },
+		};
+	}
+
 	/**
 	 * Check the tail of the stream.
 	 *
@@ -132,19 +169,23 @@ export class S2Stream {
 		this.ensureOpen();
 		return await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				const response = await withS2Data(() =>
 					checkTail({
 						client: this.client,
 						path: {
 							stream: this.name,
 						},
-						...options,
+						...attempt,
 					}),
 				);
 				return fromAPITailResponse(response);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.transportConfig.lifecycle,
+				context: this.context("checkTail"),
+			},
 		);
 	}
 
@@ -163,22 +204,28 @@ export class S2Stream {
 		input?: Types.ReadInput,
 		options?: S2RequestOptions & { as?: Format },
 	): Promise<Types.ReadBatch<Format>> {
+		input = snapshot(input);
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
+		// Invalid input fails here, before any request is sent.
+		checkRetryPolicy(input);
+		const readArgs: ReadArgs<Format> = {
+			...toAPIReadQuery(input),
+			as,
+			ignore_command_records: input?.ignoreCommandRecords,
+		} as ReadArgs<Format>;
+		const callOptions = this.withDataPlaneHeaders(
+			requestOptions,
+			input?.streamConfig,
+		);
 		return await withRetries(
 			this.retryConfig,
-			async () => {
-				// Convert ReadInput to ReadArgs using mapper
-				const readArgs: ReadArgs<Format> = {
-					...toAPIReadQuery(input),
-					as,
-					ignore_command_records: input?.ignoreCommandRecords,
-				} as ReadArgs<Format>;
+			async (attempt) => {
 				const genBatch = await streamRead(
 					this.name,
 					this.client,
 					readArgs,
-					this.withDataPlaneHeaders(requestOptions, input?.streamConfig),
+					this.forAttempt(callOptions, attempt),
 				);
 				// Convert from API to SDK ReadBatch
 				const batch = (
@@ -194,7 +241,14 @@ export class S2Stream {
 					records: batch.records.filter((r) => !isCommandRecord(r)),
 				};
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.transportConfig.lifecycle,
+				context: this.context("read"),
+				unbounded: input?.retryPolicy === "unbounded",
+				// The server may hold the response for `wait` seconds.
+				extraTimeoutMillis: (readArgs.wait ?? 0) * 1000,
+			},
 		);
 	}
 	/**
@@ -215,26 +269,29 @@ export class S2Stream {
 		input: Types.AppendInput,
 		options?: S2RequestOptions,
 	): Promise<Types.AppendAck> {
+		input = snapshot(input);
 		this.ensureOpen();
 		Types.validateAppendInput(input);
+		const callOptions = this.withDataPlaneHeaders(options, input.streamConfig);
 		return await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await streamAppend(
 					this.name,
 					this.client,
 					input,
-					this.withDataPlaneHeaders(options, input.streamConfig),
+					this.forAttempt(callOptions, attempt),
 				);
 			},
-			options?.signal,
-			(config, error) => {
-				if ((config.appendRetryPolicy ?? "all") === "noSideEffects") {
-					return error.hasNoSideEffects();
-				}
-				return true;
+			{
+				signal: options?.signal,
+				lifecycle: this.transportConfig.lifecycle,
+				context: this.context("append"),
+				safeToRepeat: (config, error) =>
+					(config.appendRetryPolicy ?? "all") !== "noSideEffects" ||
+					error.hasNoSideEffects(),
+				trackAppendUncertainty: true,
 			},
-			true,
 		);
 	}
 	/**
@@ -246,7 +303,7 @@ export class S2Stream {
 	 * the read auto-creates the stream.
 	 *
 	 * Once `options.signal` aborts, at any point, the session ends with an
-	 * `S2Error` with code `ABORTED` (status 499) on either transport: a pending
+	 * `AbortedError` on either transport: a pending
 	 * `readSession()` rejects with it, and reading the session throws it. An
 	 * abort is never retried.
 	 */
@@ -254,18 +311,26 @@ export class S2Stream {
 		input?: Types.ReadInput,
 		options?: S2RequestOptions & { as?: Format },
 	): Promise<ReadSession<Format>> {
+		input = snapshot(input);
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
-		const transport = await this.getTransport();
-		this.ensureOpen(); // Re-check after async gap
-		// Convert ReadInput to ReadArgs using mapper
+		// Invalid input fails here, before a connection is made.
+		checkRetryPolicy(input);
+		if (input?.streamConfig != null) {
+			toAPIStreamConfig(input.streamConfig);
+		}
 		const readArgs: ReadArgs<Format> = {
 			...toAPIReadQuery(input),
 			as,
 			ignore_command_records: input?.ignoreCommandRecords,
 			stream_config: input?.streamConfig,
 		} as ReadArgs<Format>;
-		return await transport.makeReadSession(this.name, readArgs, requestOptions);
+		const transport = await this.getTransport();
+		this.ensureOpen(); // Re-check after async gap
+		return await transport.makeReadSession(this.name, readArgs, {
+			...requestOptions,
+			retryPolicy: input?.retryPolicy,
+		});
 	}
 	/**
 	 * Create an append session that guarantees ordering of submissions.
@@ -275,10 +340,10 @@ export class S2Stream {
 	 * `sessionOptions.streamConfig` is sent whenever the session connects and is
 	 * applied only if the append auto-creates the stream.
 	 *
-	 * Aborting `requestOptions.signal` fails the session with code `ABORTED`,
+	 * Aborting `requestOptions.signal` fails the session with an `AbortedError`,
 	 * without retrying: `appendSession()` rejects if it has already aborted, and
 	 * otherwise appends that may have reached the server do. As after any
-	 * failure, other appends reject with code `SESSION_CLOSED`.
+	 * failure, other appends reject with a `SessionClosedError`.
 	 *
 	 * @param sessionOptions Options that control append session behavior
 	 * @param requestOptions Optional request options
@@ -287,19 +352,65 @@ export class S2Stream {
 		sessionOptions?: Types.AppendSessionOptions,
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
+		sessionOptions = snapshot(sessionOptions);
 		this.ensureOpen();
+		validateAppendSessionOptions(sessionOptions);
 		const transport = await this.getTransport();
 		this.ensureOpen(); // Re-check after async gap
-		return await transport.makeAppendSession(
+		const openAttempt = await transport.openAppendAttempt(
 			this.name,
 			sessionOptions,
-			requestOptions,
 		);
+		this.ensureOpen();
+		return new AppendSessionImpl(
+			openAttempt,
+			sessionOptions,
+			this.retryConfig,
+			{
+				context: this.context("appendSession"),
+				signal: requestOptions?.signal,
+				sessions: transport.sessions,
+				lifecycle: this.transportConfig.lifecycle,
+			},
+		);
+	}
+
+	/**
+	 * Create a producer, which appends records one at a time and groups them
+	 * into batches on an append session of its own.
+	 *
+	 * Rejects with a `ValidationError` for an invalid option. No request is
+	 * made until a batch is ready to send. Aborting `requestOptions.signal`
+	 * aborts the producer.
+	 *
+	 * @param producerOptions Batching, capacity and stream-creation options
+	 * @param requestOptions Optional request options
+	 */
+	public async producer(
+		producerOptions?: ProducerOptions,
+		requestOptions?: S2RequestOptions,
+	): Promise<Producer> {
+		producerOptions = snapshot(producerOptions);
+		this.ensureOpen();
+		validateProducerOptions(producerOptions);
+		const transport = await this.getTransport();
+		this.ensureOpen(); // Re-check after async gap
+		const openAttempt = await transport.openAppendAttempt(
+			this.name,
+			producerOptions,
+		);
+		this.ensureOpen();
+		return new Producer(openAttempt, producerOptions, this.retryConfig, {
+			context: this.context("producer"),
+			signal: requestOptions?.signal,
+			sessions: transport.sessions,
+			lifecycle: this.transportConfig.lifecycle,
+		});
 	}
 	/**
 	 * Close the stream handle and every session opened from it.
 	 *
-	 * Read sessions end with an `S2Error` with code `ABORTED`, as when their
+	 * Read sessions end with an `AbortedError`, as when their
 	 * `signal` aborts. Append sessions close as {@link AppendSession.close}
 	 * does, waiting for inflight appends to settle; their errors surface on
 	 * the sessions, not here. The transport is then released, and `close()`
@@ -337,5 +448,15 @@ export class S2Stream {
 
 	async [Symbol.asyncDispose](): Promise<void> {
 		await this.close();
+	}
+}
+
+function checkRetryPolicy(input: Types.ReadInput | undefined): void {
+	if (
+		input?.retryPolicy !== undefined &&
+		input.retryPolicy !== "budgeted" &&
+		input.retryPolicy !== "unbounded"
+	) {
+		throw new ValidationError('retryPolicy must be "budgeted" or "unbounded"');
 	}
 }

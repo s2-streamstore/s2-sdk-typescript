@@ -4,7 +4,7 @@ import {
 	BatchSubmitTicket,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -35,7 +35,7 @@ try {
 	await basin.streams.create({ stream: streamName });
 	console.log("Created stream:", streamName);
 } catch (error: unknown) {
-	if (error instanceof S2Error && error.status === 409) {
+	if (error instanceof ServerError && error.status === 409) {
 		console.log("Stream already exists:", streamName);
 	} else {
 		throw error;
@@ -91,11 +91,11 @@ const byteSummaries = byteBatch.records.map(
 console.dir(byteSummaries);
 
 // snippet-region data-plane-append-session start
-console.log("Opening appendSession with maxInflightBytes=1MiB.");
+console.log("Opening appendSession with maxUnackedBytes=1MiB.");
 const appendSession = await stream.appendSession({
 	// This determines the maximum amount of unacknowledged, pending appends,
 	// which can be outstanding at any given time. This is used to apply backpressure.
-	maxInflightBytes: 1024 * 1024,
+	maxUnackedBytes: 1024 * 1024,
 });
 
 const startSeq = mixedAck.end.seqNum;

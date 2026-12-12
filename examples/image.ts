@@ -2,12 +2,10 @@ import { createWriteStream } from "node:fs";
 
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	type ReadRecord,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -61,7 +59,7 @@ const basin = s2.basin(basinName);
 
 // Create the image stream if it doesn't already exist.
 await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
-	if (error instanceof S2Error && error.status === 409) {
+	if (error instanceof ServerError && error.status === 409) {
 		console.log(`Stream ${streamName} already exists.`);
 		return undefined;
 	}
@@ -71,15 +69,11 @@ await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
 const stream = basin.stream(streamName);
 const startAt = await stream.checkTail();
 
-const producer = new Producer(
-	new BatchTransform({
-		lingerDurationMillis: 100,
-		matchSeqNum: startAt.tail.seqNum,
-	}),
-	await stream.appendSession({
-		maxInflightBytes: 5 * 1024 * 1024,
-	}),
-);
+const producer = await stream.producer({
+	lingerDurationMillis: 100,
+	matchSeqNum: startAt.tail.seqNum,
+	maxUnackedBytes: 5 * 1024 * 1024,
+});
 
 // Fetch an image stream from the web.
 let image = await fetch(
@@ -102,7 +96,7 @@ await image
 	.pipeTo(producer.writable);
 
 console.log(
-	`image written to S2 over ${producer.appendSession.lastAckedPosition()!.end!.seqNum - startAt.tail.seqNum} records, starting at seq_num=${startAt.tail.seqNum}`,
+	`image written to S2 over ${producer.state().lastAck!.end!.seqNum - startAt.tail.seqNum} records, starting at seq_num=${startAt.tail.seqNum}`,
 );
 
 let readSession = await stream.readSession(
@@ -110,9 +104,7 @@ let readSession = await stream.readSession(
 		start: { from: { seqNum: startAt.tail.seqNum } },
 		stop: {
 			limits: {
-				count:
-					producer.appendSession.lastAckedPosition()!.end.seqNum -
-					startAt.tail.seqNum,
+				count: producer.state().lastAck!.end.seqNum - startAt.tail.seqNum,
 			},
 		},
 	},

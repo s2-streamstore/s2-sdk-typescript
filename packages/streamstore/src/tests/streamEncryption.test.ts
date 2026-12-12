@@ -32,9 +32,9 @@ describe("Stream encryption", () => {
 
 	it("adds the encryption header to unary append and read requests", async () => {
 		vi.mocked(SharedTransport.streamAppend).mockResolvedValue({
-			start: { seqNum: 0, timestamp: new Date(0) },
-			end: { seqNum: 0, timestamp: new Date(0) },
-			tail: { seqNum: 0, timestamp: new Date(0) },
+			start: { seqNum: 0, timestamp: 0 },
+			end: { seqNum: 0, timestamp: 0 },
+			tail: { seqNum: 0, timestamp: 0 },
 		});
 		vi.mocked(SharedTransport.streamRead).mockResolvedValue({
 			records: [],
@@ -51,12 +51,14 @@ describe("Stream encryption", () => {
 			(vi.mocked(SharedTransport.streamAppend).mock.calls[0]?.[3] as any)
 				?.headers,
 		).toEqual({
+			"s2-attempt": "1",
 			"s2-encryption-key": KEY_B64,
 		});
 		expect(
 			(vi.mocked(SharedTransport.streamRead).mock.calls[0]?.[3] as any)
 				?.headers,
 		).toEqual({
+			"s2-attempt": "1",
 			"s2-encryption-key": KEY_B64,
 		});
 	});

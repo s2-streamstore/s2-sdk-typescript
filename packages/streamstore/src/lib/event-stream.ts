@@ -3,7 +3,7 @@
  */
 
 import createDebug from "debug";
-import { S2Error } from "../error.js";
+import { ConnectionLostError } from "../error.js";
 
 const debug = createDebug("s2:event-stream");
 
@@ -47,54 +47,58 @@ export class EventStream<T>
 		const upstream = responseBody.getReader();
 		let buffer: Uint8Array = new Uint8Array();
 		const eventStreamId = Math.random().toString(36).slice(2);
-		super({
-			async pull(downstream) {
-				try {
-					while ((downstream.desiredSize ?? 0) > 0) {
-						debug("pull loop, eventstream=%s", eventStreamId);
-						const match = findBoundary(buffer);
-						if (!match) {
-							const chunk = await upstream.read();
-							if (chunk.done) {
-								if (buffer.length > 0) {
-									throw new S2Error({
-										message: "SSE stream closed with incomplete data remaining",
-										status: 502,
-										code: "STREAM_CLOSED_PREMATURELY",
-										origin: "sdk",
-									});
-								}
-								return downstream.close();
-							}
-							buffer = concatBuffer(buffer, chunk.value);
-							continue;
-						}
-						const message = buffer.slice(0, match.index);
-						buffer = buffer.slice(match.index + match.length);
-						const item = parseMessage(message, parse);
-						if (item) {
-							if (item.batch) {
-								for (const chunk of item.value) {
-									downstream.enqueue(chunk);
-								}
-							} else if (item.value !== undefined) {
-								downstream.enqueue(item.value);
-							} else if (item.done) {
-								await upstream.cancel("done");
-								downstream.close();
-								return;
-							}
-						}
-					}
-				} catch (e) {
-					downstream.error(e);
+		super(
+			{
+				async pull(downstream) {
 					try {
-						await upstream.cancel(e);
-					} catch {}
-				}
+						// Runs only while a read is pending, and parses just enough of
+						// the body to answer it.
+						while (true) {
+							debug("pull loop, eventstream=%s", eventStreamId);
+							const match = findBoundary(buffer);
+							if (!match) {
+								const chunk = await upstream.read();
+								if (chunk.done) {
+									if (buffer.length > 0) {
+										throw new ConnectionLostError(
+											"SSE stream closed with incomplete data remaining",
+										);
+									}
+									return downstream.close();
+								}
+								buffer = concatBuffer(buffer, chunk.value);
+								continue;
+							}
+							const message = buffer.slice(0, match.index);
+							buffer = buffer.slice(match.index + match.length);
+							const item = parseMessage(message, parse);
+							if (item) {
+								if (item.batch) {
+									for (const chunk of item.value) {
+										downstream.enqueue(chunk);
+									}
+									if (item.value.length > 0) return;
+								} else if (item.value !== undefined) {
+									downstream.enqueue(item.value);
+									return;
+								} else if (item.done) {
+									await upstream.cancel("done");
+									downstream.close();
+									return;
+								}
+							}
+						}
+					} catch (e) {
+						downstream.error(e);
+						try {
+							await upstream.cancel(e);
+						} catch {}
+					}
+				},
+				cancel: (reason) => upstream.cancel(reason),
 			},
-			cancel: (reason) => upstream.cancel(reason),
-		});
+			{ highWaterMark: 0 },
+		);
 	}
 
 	async [Symbol.asyncDispose]() {

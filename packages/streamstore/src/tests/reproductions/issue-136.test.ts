@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../../batch-transform.js";
+import { Batcher } from "../../batching.js";
 import { AppendRecord } from "../../index.js";
 
-describe("issue-136: BatchTransform linger timer bugs", () => {
+describe("issue-136: Batcher linger timer bugs", () => {
 	it("0ms linger flushes", async () => {
-		const batcher = new BatchTransform({ lingerDurationMillis: 0 });
+		const batcher = new Batcher({ lingerDurationMillis: 0 });
 		const writer = batcher.writable.getWriter();
 		const reader = batcher.readable.getReader();
 
@@ -28,7 +28,7 @@ describe("issue-136: BatchTransform linger timer bugs", () => {
 	});
 
 	it("cancel clears linger timer", async () => {
-		const batcher = new BatchTransform({ lingerDurationMillis: 50 });
+		const batcher = new Batcher({ lingerDurationMillis: 50 });
 
 		const record = AppendRecord.string({ body: "hello" });
 
@@ -66,7 +66,7 @@ describe("issue-136: BatchTransform linger timer bugs", () => {
 	});
 
 	it("controller set in start so flush works on close", async () => {
-		const batcher = new BatchTransform({ lingerDurationMillis: 10000 });
+		const batcher = new Batcher({ lingerDurationMillis: 10000 });
 		const writer = batcher.writable.getWriter();
 		const reader = batcher.readable.getReader();
 

@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { S2Error, withS2Data } from "./error.js";
+import { deleted, ValidationError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createStream,
@@ -21,8 +21,10 @@ import {
 	provisionResultFromResponse,
 	withS2DataAndResponse,
 } from "./internal/provisioning.js";
+import { snapshot } from "./internal/snapshot.js";
 import { randomToken } from "./lib/base64.js";
-import { filterAsync, paginate } from "./lib/paginate.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
+import { checkPage, filterAsync, paginate } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 import { utf8ByteLength } from "./utils.js";
@@ -44,15 +46,14 @@ function transformStreamInfo(stream: any): Types.StreamInfo {
 /**
  * Validate a stream name (1-512 bytes, no NUL bytes).
  *
- * @throws {S2Error} If the stream name is invalid.
+ * @throws {ValidationError} If the stream name is invalid.
  */
 export function validateStreamName(name: string): void {
 	const bytes = utf8ByteLength(name);
 	if (bytes < 1 || bytes > 512 || name.includes("\0")) {
-		throw new S2Error({
-			message: `Invalid stream name: ${JSON.stringify(name)}. Stream names must be 1-512 bytes and must not contain NUL bytes.`,
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			`Invalid stream name: ${JSON.stringify(name)}. Stream names must be 1-512 bytes and must not contain NUL bytes.`,
+		);
 	}
 }
 
@@ -65,7 +66,12 @@ export class S2Streams {
 	private readonly client: Client;
 	private readonly retryConfig?: RetryConfig;
 
-	constructor(client: Client, retryConfig?: RetryConfig) {
+	constructor(
+		client: Client,
+		retryConfig?: RetryConfig,
+		private readonly lifecycle?: ClientLifecycle,
+		private readonly basin?: string,
+	) {
 		this.client = client;
 		this.retryConfig = retryConfig;
 	}
@@ -81,20 +87,26 @@ export class S2Streams {
 		args?: Types.ListStreamsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListStreamsResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					listStreams({
 						client: this.client,
 						query: toSnakeCase(args),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "streams.list", basin: this.basin },
+			},
 		);
 		const camelCased = toCamelCase<any>(response);
+		checkPage(camelCased.streams, camelCased.hasMore);
 		return {
 			...camelCased,
 			streams: camelCased.streams.map(transformStreamInfo),
@@ -105,7 +117,7 @@ export class S2Streams {
 	 * List all streams in the basin with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional options: `prefix` to filter by name prefix, `limit` for max results per page, `includeDeleted` to include streams pending deletion
+	 * @param args - Optional options: `prefix` to filter by name prefix, `startAfter` to start after a key, `limit` for max results per page, `includeDeleted` to include streams pending deletion
 	 *
 	 * @example
 	 * ```ts
@@ -118,6 +130,7 @@ export class S2Streams {
 		args?: Types.ListAllStreamsInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.StreamInfo> {
+		args = snapshot(args);
 		const { includeDeleted, ...listArgs } = args ?? {};
 		const allItems = paginate(
 			(a) =>
@@ -144,6 +157,7 @@ export class S2Streams {
 		args: Types.CreateStreamInput,
 		options?: S2RequestOptions,
 	): Promise<Types.CreateStreamResponse> {
+		args = snapshot(args);
 		validateStreamName(args.stream);
 		const requestToken = randomToken();
 		// Convert SDK config to API format (ageSecs → age)
@@ -153,17 +167,28 @@ export class S2Streams {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					createStream({
 						client: this.client,
 						body: toSnakeCase(apiArgs),
-						headers: { "s2-request-token": requestToken },
-						...options,
+						...attempt,
+						headers: {
+							...attempt.headers,
+							"s2-request-token": requestToken,
+						},
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "streams.create",
+					basin: this.basin,
+					stream: args.stream,
+				},
+			},
 		);
 		return transformStreamInfo(toCamelCase<any>(response));
 	}
@@ -177,18 +202,27 @@ export class S2Streams {
 		args: Types.GetStreamConfigInput,
 		options?: S2RequestOptions,
 	): Promise<Types.StreamConfig> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					getStreamConfig({
 						client: this.client,
 						path: args,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "streams.getConfig",
+					basin: this.basin,
+					stream: args.stream,
+				},
+			},
 		);
 		// Convert API format to SDK (age → ageSecs)
 		return toSDKStreamConfig(toCamelCase(response));
@@ -203,18 +237,29 @@ export class S2Streams {
 		args: Types.DeleteStreamInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
+		args = snapshot(args);
 		await withRetries(
 			this.retryConfig,
-			async () => {
-				return await withS2Data(() =>
-					deleteStream({
-						client: this.client,
-						path: args,
-						...options,
-					}),
+			async (attempt) => {
+				return await deleted("stream_not_found", () =>
+					withS2Data(() =>
+						deleteStream({
+							client: this.client,
+							path: args,
+							...attempt,
+						}),
+					),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "streams.delete",
+					basin: this.basin,
+					stream: args.stream,
+				},
+			},
 		);
 	}
 
@@ -232,6 +277,7 @@ export class S2Streams {
 		args: Types.EnsureStreamInput,
 		options?: S2RequestOptions,
 	): Promise<Types.EnsureStreamResponse> {
+		args = snapshot(args);
 		validateStreamName(args.stream);
 		const body =
 			args.config === undefined
@@ -241,17 +287,25 @@ export class S2Streams {
 					) as API.StreamConfig | null);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2DataAndResponse<API.StreamInfo>(() =>
 					ensureStream({
 						client: this.client,
 						path: { stream: args.stream },
 						body,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "streams.ensure",
+					basin: this.basin,
+					stream: args.stream,
+				},
+			},
 		);
 		const stream = toCamelCase<any>(response.data);
 		return {
@@ -269,6 +323,7 @@ export class S2Streams {
 		args: Types.ReconfigureStreamInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ReconfigureStreamResponse> {
+		args = snapshot(args);
 		// Convert SDK config to API format (ageSecs → age)
 		const { stream, ...reconfigArgs } = args;
 		const apiArgs = {
@@ -278,17 +333,25 @@ export class S2Streams {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					reconfigureStream({
 						client: this.client,
 						path: { stream },
 						body: toSnakeCase(apiArgs),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "streams.reconfigure",
+					basin: this.basin,
+					stream: args.stream,
+				},
+			},
 		);
 		// Convert API format to SDK (age → ageSecs)
 		const camelCased = toCamelCase<any>(response);

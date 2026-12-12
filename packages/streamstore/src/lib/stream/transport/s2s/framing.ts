@@ -16,7 +16,7 @@ export type CompressionType = "none" | "zstd" | "gzip";
 
 const FLAG_TOTAL_SIZE = 1;
 const STATUS_CODE_SIZE = 2;
-export const MAX_FRAME_BYTES = 2 * 1024 * 1024;
+export const MAX_FRAME_BYTES = 2.5 * 1024 * 1024;
 export const MAX_FRAME_PAYLOAD_BYTES = MAX_FRAME_BYTES - FLAG_TOTAL_SIZE;
 export const MAX_DECOMPRESSED_PAYLOAD_BYTES = MAX_FRAME_PAYLOAD_BYTES;
 
@@ -109,8 +109,9 @@ export class S2SFrameParser {
 	 * Returns null if not enough data available
 	 */
 	public parseFrame(): S2SFrame | null {
-		// Need at least 4 bytes (3-byte length + 1-byte flag)
-		if (this.buffer.length < 4) {
+		// The length prefix is checked as soon as it arrives, so a bad one
+		// fails even if the response ends right after it.
+		if (this.buffer.length < 3) {
 			return null;
 		}
 
@@ -151,7 +152,12 @@ export class S2SFrameParser {
 				compression = "gzip";
 				break;
 			default:
-				throw new Error("unknown compression algorithm");
+				// A terminal message is never compressed; its other flag bits
+				// are ignored.
+				if (!terminal) {
+					throw new Error("unknown compression algorithm");
+				}
+				compression = "none";
 		}
 
 		// Extract body (length includes flag byte, so body is length - 1 bytes)

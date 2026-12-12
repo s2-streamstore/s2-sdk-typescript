@@ -18,11 +18,9 @@ import * as readline from "node:readline";
 import { openai } from "@ai-sdk/openai";
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 import { type ModelMessage, streamText } from "ai";
 
@@ -81,7 +79,7 @@ const basin = s2.basin(basinName);
 
 // Ensure the stream exists (409 = already exists, which is fine).
 await basin.streams.create({ stream: streamName }).catch((err: unknown) => {
-	if (!(err instanceof S2Error && err.status === 409)) throw err;
+	if (!(err instanceof ServerError && err.status === 409)) throw err;
 });
 
 const stream = basin.stream(streamName);
@@ -142,10 +140,7 @@ if (tail.seqNum > 0) {
 // Producer for appending messages
 // ---------------------------------------------------------------------------
 
-const producer = new Producer(
-	new BatchTransform({ lingerDurationMillis: 10 }),
-	await stream.appendSession(),
-);
+const producer = await stream.producer({ lingerDurationMillis: 10 });
 
 // ---------------------------------------------------------------------------
 // Chat loop

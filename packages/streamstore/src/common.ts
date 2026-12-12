@@ -1,4 +1,5 @@
 import { S2Endpoints, type S2EndpointsInit } from "./endpoints.js";
+import { type S2Error, ValidationError } from "./error.js";
 import type { CompressionType } from "./lib/stream/transport/s2s/framing.js";
 import type { Http2Settings } from "./lib/stream/types.js";
 
@@ -22,6 +23,25 @@ export type S2Compression = CompressionType;
  *   mutation occurred.
  */
 export type AppendRetryPolicy = "all" | "noSideEffects";
+
+/** A failed attempt that is about to be retried. See {@link RetryConfig.onRetry}. */
+export type RetryEvent = {
+	/** The error the attempt failed with. */
+	error: S2Error;
+	/**
+	 * Number of the attempt that failed, starting at 1. A session starts again
+	 * at 1 once an attempt makes progress.
+	 */
+	attempt: number;
+	/** Attempts allowed, or undefined when retries are unbounded. */
+	maxAttempts: number | undefined;
+	/** Time in milliseconds the SDK waits before the next attempt. */
+	delayMillis: number;
+	/** What is being retried, as named in error messages, e.g. `"checkTail"`. */
+	operation: string;
+	basin?: string;
+	stream?: string;
+};
 
 /**
  * Retry configuration for handling transient failures.
@@ -57,10 +77,11 @@ export type RetryConfig = {
 	appendRetryPolicy?: AppendRetryPolicy;
 
 	/**
-	 * Maximum time in milliseconds to wait for an append ack before considering
-	 * the attempt timed out and applying retry logic.
+	 * Maximum time in milliseconds the server may take to respond to one
+	 * attempt of a unary call, or to acknowledge a batch on an append session,
+	 * before the attempt fails with `TimeoutError`.
 	 *
-	 * Used by retrying append sessions. When unset, defaults to 5000ms.
+	 * When unset, defaults to 5000ms.
 	 *
 	 * @deprecated Use `requestTimeoutMillis` on {@link S2ClientOptions} instead.
 	 */
@@ -78,6 +99,17 @@ export type RetryConfig = {
 	 * @deprecated Use `connectionTimeoutMillis` on {@link S2ClientOptions} instead.
 	 */
 	connectionTimeoutMillis?: number;
+
+	/**
+	 * Called each time a failed attempt is about to wait and then retry, on
+	 * unary calls, read sessions, append sessions and producers. It is not
+	 * called for the error a call or session finally fails with, nor when a
+	 * session moves to another server without using its retry budget.
+	 *
+	 * The callback runs inline before the wait, so keep it fast. Anything it
+	 * returns or throws is ignored.
+	 */
+	onRetry?: (event: RetryEvent) => void;
 };
 
 export type S2EnvironmentConfig = Partial<S2ClientOptions>;
@@ -94,11 +126,15 @@ export class S2Environment {
 		const accountEndpoint = process.env.S2_ACCOUNT_ENDPOINT;
 		const basinEndpoint = process.env.S2_BASIN_ENDPOINT;
 		if (accountEndpoint || basinEndpoint) {
-			const endpointsInit: S2EndpointsInit = {
-				account: accountEndpoint || undefined,
-				basin: basinEndpoint || undefined,
-			};
-			config.endpoints = new S2Endpoints(endpointsInit);
+			if (!accountEndpoint || !basinEndpoint) {
+				throw new ValidationError(
+					"Both S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT must be set together",
+				);
+			}
+			config.endpoints = new S2Endpoints({
+				account: accountEndpoint,
+				basin: basinEndpoint,
+			});
 		}
 
 		return config;
@@ -123,10 +159,11 @@ export type S2ClientOptions = {
 	 */
 	endpoints?: S2Endpoints | S2EndpointsInit;
 	/**
-	 * Maximum time in milliseconds to wait for an append ack before considering
-	 * the attempt timed out and applying retry logic.
+	 * Maximum time in milliseconds the server may take to respond to one
+	 * attempt of a unary call, or to acknowledge a batch on an append session,
+	 * before the attempt fails with `TimeoutError`.
 	 *
-	 * Used by retrying append sessions. When unset, defaults to 5000ms.
+	 * When unset, defaults to 5000ms.
 	 */
 	requestTimeoutMillis?: number;
 	/**

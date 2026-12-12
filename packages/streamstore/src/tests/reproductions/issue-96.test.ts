@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { S2Error } from "../../error.js";
+import { ClientClosedError, S2Error } from "../../error.js";
 
 describe("Issue #96: Race condition allows session creation after S2Stream.close()", () => {
 	it("readSession pattern: close() during transport creation should reject", async () => {
@@ -7,7 +7,7 @@ describe("Issue #96: Race condition allows session creation after S2Stream.close
 
 		function ensureOpen() {
 			if (closed) {
-				throw new S2Error({ message: "S2Stream is closed" });
+				throw new ClientClosedError("S2Stream is closed");
 			}
 		}
 
@@ -45,7 +45,7 @@ describe("Issue #96: Race condition allows session creation after S2Stream.close
 
 		function ensureOpen() {
 			if (closed) {
-				throw new S2Error({ message: "S2Stream is closed" });
+				throw new ClientClosedError("S2Stream is closed");
 			}
 		}
 
@@ -83,7 +83,7 @@ describe("Issue #96: Race condition allows session creation after S2Stream.close
 
 		function ensureOpen() {
 			if (closed) {
-				throw new S2Error({ message: "S2Stream is closed" });
+				throw new ClientClosedError("S2Stream is closed");
 			}
 		}
 

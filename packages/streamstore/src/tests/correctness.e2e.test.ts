@@ -1,13 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
 import { S2Endpoints } from "../endpoints.js";
-import {
-	AppendInput,
-	AppendRecord,
-	BatchTransform,
-	Producer,
-	S2,
-} from "../index.js";
+import { AppendInput, AppendRecord, type Producer, S2 } from "../index.js";
 import type { SessionTransports } from "../lib/stream/types.js";
 
 const transports: SessionTransports[] = ["fetch", "s2s"];
@@ -85,20 +79,14 @@ describeIf("Correctness Integration Tests", () => {
 			let concurrentTasks: readonly Promise<unknown>[] = [];
 
 			try {
-				const appendSession = await stream.appendSession(
+				const producer = await stream.producer(
 					{
-						maxInflightBatches: 4,
-						maxInflightBytes: 1024 * 1024,
-					},
-					{ signal: abortController.signal },
-				);
-
-				const producer = new Producer(
-					new BatchTransform({
 						lingerDurationMillis: 5,
 						maxBatchRecords: 4,
-					}),
-					appendSession,
+						maxBatchBytes: 512 * 1024,
+						maxUnackedBytes: 1024 * 1024,
+					},
+					{ signal: abortController.signal },
 				);
 
 				const readSession = await stream.readSession(
@@ -176,7 +164,7 @@ describeIf("Correctness Integration Tests", () => {
 						await Promise.all(
 							pendingTickets.map(async (ticket) => {
 								const ack = await ticket.ack();
-								expect(ack.seqNum()).toBeGreaterThanOrEqual(0);
+								expect(ack.seqNum).toBeGreaterThanOrEqual(0);
 							}),
 						);
 					} finally {
@@ -230,36 +218,19 @@ describeIf("Correctness Integration Tests", () => {
 					{ start: { from: { tailOffset: 2 } } },
 					{ signal: abortController.signal },
 				);
-				const reader = session.getReader();
-
 				try {
-					await expect
-						.poll(
-							() => {
-								const next = session.nextReadPosition()?.seqNum;
-								const tail = session.lastObservedTail()?.seqNum;
-								return tail !== undefined && next === tail;
-							},
-							{ timeout: TEST_TIMEOUT_MS / 2 },
-						)
-						.toBe(true);
-
-					const tailSeqNum = session.lastObservedTail()!.seqNum;
-					expect(session.isCaughtUp()).toBe(false);
-					const caughtUp = session.caughtUp();
-
-					const first = await reader.read();
-					expect(first.done).toBe(false);
-					expect(first.value?.seqNum).toBe(tailSeqNum - 2);
-					expect(session.isCaughtUp()).toBe(false);
-
-					const last = await reader.read();
-					expect(last.done).toBe(false);
-					expect(last.value?.seqNum).toBe(tailSeqNum - 1);
-					expect(session.isCaughtUp()).toBe(true);
-					await expect(caughtUp).resolves.toMatchObject({ seqNum: tailSeqNum });
+					expect(session.isCaughtUp).toBe(false);
+					const bodies: string[] = [];
+					for await (const record of session.untilCaughtUp()) {
+						bodies.push(record.body);
+					}
+					expect(bodies).toEqual(["first", "second"]);
+					expect(session.isCaughtUp).toBe(true);
+					expect(session.nextSeqNum).toBe(session.lastObservedTail?.seqNum);
+					// Catching up leaves the session open for further reads.
+					expect(session.isOpen).toBe(true);
 				} finally {
-					await reader.cancel().catch(() => {});
+					await session.cancel().catch(() => {});
 				}
 			} finally {
 				abortController.abort();

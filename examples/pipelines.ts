@@ -1,11 +1,9 @@
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	type ReadRecord,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -27,7 +25,7 @@ const s2 = new S2({
 
 const basin = s2.basin(basinName);
 await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
-	if (error instanceof S2Error && error.status === 409) {
+	if (error instanceof ServerError && error.status === 409) {
 		console.log(`Stream ${streamName} already exists.`);
 		return undefined;
 	}
@@ -38,16 +36,12 @@ const stream = basin.stream(streamName);
 const startTail = await stream.checkTail();
 
 // Producer lets us treat batches as a writable stream with built-in retry/backpressure.
-const producer = new Producer(
-	new BatchTransform({
-		lingerDurationMillis: 500,
-		maxBatchRecords: 200,
-		matchSeqNum: startTail.tail.seqNum,
-	}),
-	await stream.appendSession({
-		maxInflightBytes: 4 * 1024 * 1024,
-	}),
-);
+const producer = await stream.producer({
+	lingerDurationMillis: 500,
+	maxBatchRecords: 200,
+	matchSeqNum: startTail.tail.seqNum,
+	maxUnackedBytes: 4 * 1024 * 1024,
+});
 
 type SensorReading = {
 	id: string;
@@ -87,15 +81,13 @@ const toAppendRecord = new TransformStream<SensorReading, AppendRecord>({
 
 // Pipe the sensor stream through the transform stream and the producer's writable stream.
 // The producer can exhibit backpressure on the sensor stream.
-// The amount of backpressure can be configured via the `maxInflightBytes` and `maxInflightBatches` options
-// on the append session provided to the producer.
+// The amount of backpressure can be configured via the producer's `maxUnackedBytes` option.
 await sensorStream.pipeThrough(toAppendRecord).pipeTo(producer.writable);
 
 const producedCount =
-	producer.appendSession.lastAckedPosition()!.end.seqNum -
-	startTail.tail.seqNum;
+	producer.state().lastAck!.end.seqNum - startTail.tail.seqNum;
 console.log("Appended %d sensor readings.", producedCount);
-const lastAckedPosition = producer.appendSession.lastAckedPosition();
+const lastAckedPosition = producer.state().lastAck;
 console.log("Last acknowledged append:");
 console.dir(lastAckedPosition, { depth: null });
 
@@ -104,9 +96,7 @@ const readSession = await stream.readSession({
 	start: { from: { seqNum: startTail.tail.seqNum } },
 	stop: {
 		limits: {
-			count:
-				producer.appendSession.lastAckedPosition()!.end.seqNum -
-				startTail.tail.seqNum,
+			count: producer.state().lastAck!.end.seqNum - startTail.tail.seqNum,
 		},
 	},
 });

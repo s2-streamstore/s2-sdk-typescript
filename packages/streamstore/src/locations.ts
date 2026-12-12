@@ -7,11 +7,15 @@ import {
 	setDefaultLocation,
 } from "./generated/index.js";
 import { toCamelCase } from "./internal/case-transform.js";
+import { openUnion } from "./internal/open.js";
+import { snapshot } from "./internal/snapshot.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
 function transformLocationInfo(location: unknown): Types.LocationInfo {
-	return toCamelCase<Types.LocationInfo>(location);
+	const info = toCamelCase<Types.LocationInfo>(location);
+	return { ...info, privateNet: openUnion(info.privateNet, ["aws"]) };
 }
 
 /**
@@ -23,7 +27,11 @@ export class S2Locations {
 	private readonly client: Client;
 	private readonly retryConfig: RetryConfig;
 
-	constructor(client: Client, retryConfig: RetryConfig) {
+	constructor(
+		client: Client,
+		retryConfig: RetryConfig,
+		private readonly lifecycle?: ClientLifecycle,
+	) {
 		this.client = client;
 		this.retryConfig = retryConfig;
 	}
@@ -36,15 +44,19 @@ export class S2Locations {
 	): Promise<Types.ListLocationsResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					listLocations({
 						client: this.client,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "locations.list" },
+			},
 		);
 		return response.map(transformLocationInfo);
 	}
@@ -57,15 +69,19 @@ export class S2Locations {
 	): Promise<Types.GetDefaultLocationResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					getDefaultLocation({
 						client: this.client,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "locations.getDefault" },
+			},
 		);
 		return transformLocationInfo(response);
 	}
@@ -79,18 +95,23 @@ export class S2Locations {
 		args: Types.SetDefaultLocationInput,
 		options?: S2RequestOptions,
 	): Promise<Types.SetDefaultLocationResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					setDefaultLocation({
 						client: this.client,
 						body: args.location,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "locations.setDefault" },
+			},
 		);
 		return transformLocationInfo(response);
 	}

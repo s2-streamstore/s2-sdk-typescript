@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import * as API from "../generated/index.js";
 import { AppendInput, AppendRecord } from "../index.js";
 import * as Redacted from "../lib/redacted.js";
 import * as SharedTransport from "../lib/stream/transport/fetch/shared.js";
@@ -19,9 +18,9 @@ const makeStream = (retry?: { maxAttempts?: number }) =>
 
 // streamAppendSpy returns SDK types (camelCase)
 const makeAck = (n: number): Types.AppendAck => ({
-	start: { seqNum: n - 1, timestamp: new Date(0) },
-	end: { seqNum: n, timestamp: new Date(0) },
-	tail: { seqNum: n, timestamp: new Date(0) },
+	start: { seqNum: n - 1, timestamp: 0 },
+	end: { seqNum: n, timestamp: 0 },
+	tail: { seqNum: n, timestamp: 0 },
 });
 
 describe("AppendSession", () => {
@@ -29,8 +28,8 @@ describe("AppendSession", () => {
 
 	beforeEach(() => {
 		vi.useFakeTimers();
-		// Mock streamAppend which is what appendSession() actually uses
-		streamAppendSpy = vi.spyOn(SharedTransport, "streamAppend");
+		// Mock streamAppendBatch which is what appendSession() actually uses
+		streamAppendSpy = vi.spyOn(SharedTransport, "streamAppendBatch");
 	});
 
 	afterEach(() => {
@@ -145,7 +144,7 @@ describe("AppendSession", () => {
 		await expect(
 			session.submit(AppendInput.create([AppendRecord.string({ body: "x" })])),
 		).rejects.toMatchObject({
-			message: expect.stringContaining("AppendSession is closed"),
+			message: expect.stringContaining("append session is closed"),
 		});
 	});
 
@@ -203,7 +202,7 @@ describe("AppendSession", () => {
 			AppendInput.create([AppendRecord.string({ body: "z" })]),
 		);
 		await ticket.ack();
-		expect(session.lastAckedPosition()?.end.seqNum).toBe(42);
+		expect(session.state().lastAck?.end.seqNum).toBe(42);
 	});
 
 	it("applies backpressure when queue exceeds maxQueuedBytes", async () => {
@@ -212,7 +211,7 @@ describe("AppendSession", () => {
 		const ONE_MIB = 1024 * 1024;
 		// Create a session with the minimum allowed max inflight bytes (1 MiB)
 		const session = await stream.appendSession({
-			maxInflightBytes: ONE_MIB,
+			maxUnackedBytes: ONE_MIB,
 		});
 
 		// Control when appends resolve

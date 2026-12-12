@@ -66,13 +66,9 @@ describeIf("AppendSession Integration Tests", () => {
 			expect(ack3.end.seqNum).toBe(ack2.end.seqNum + 1);
 
 			// Verify timestamps are present
-			expect(ack1.end.timestamp.getTime()).toBeGreaterThan(0);
-			expect(ack2.end.timestamp.getTime()).toBeGreaterThanOrEqual(
-				ack1.end.timestamp.getTime(),
-			);
-			expect(ack3.end.timestamp.getTime()).toBeGreaterThanOrEqual(
-				ack2.end.timestamp.getTime(),
-			);
+			expect(ack1.end.timestamp).toBeGreaterThan(0);
+			expect(ack2.end.timestamp).toBeGreaterThanOrEqual(ack1.end.timestamp);
+			expect(ack3.end.timestamp).toBeGreaterThanOrEqual(ack2.end.timestamp);
 
 			await session.close();
 		},
@@ -156,7 +152,7 @@ describeIf("AppendSession Integration Tests", () => {
 			const session = await stream.appendSession();
 
 			// Initially, lastSeenPosition should be undefined
-			expect(session.lastAckedPosition()).toBeUndefined();
+			expect(session.state().lastAck).toBeUndefined();
 
 			// Submit a record
 			const ticket = await session.submit(
@@ -165,11 +161,9 @@ describeIf("AppendSession Integration Tests", () => {
 			const ack = await ticket.ack();
 
 			// Verify lastSeenPosition is updated
-			expect(session.lastAckedPosition()).toBeDefined();
-			expect(session.lastAckedPosition()?.end.seqNum).toBe(ack.end.seqNum);
-			expect(session.lastAckedPosition()?.end.timestamp).toBe(
-				ack.end.timestamp,
-			);
+			expect(session.state().lastAck).toBeDefined();
+			expect(session.state().lastAck?.end.seqNum).toBe(ack.end.seqNum);
+			expect(session.state().lastAck?.end.timestamp).toBe(ack.end.timestamp);
 
 			await session.close();
 		},
@@ -247,7 +241,7 @@ describeIf("AppendSession Integration Tests", () => {
 			});
 
 			await expect(readable.pipeTo(session.writable)).rejects.toMatchObject({
-				message: expect.stringContaining("sequence number mismatch"),
+				name: "SeqNumMismatchError",
 			});
 
 			await session.close().catch(() => {});
@@ -292,11 +286,11 @@ describeIf("AppendSession Integration Tests", () => {
 			});
 
 			await expect(readable.pipeTo(session.writable)).rejects.toMatchObject({
-				message: expect.stringContaining("sequence number mismatch"),
+				name: "SeqNumMismatchError",
 			});
 
 			await expect(acksPromise).rejects.toMatchObject({
-				message: expect.stringContaining("sequence number mismatch"),
+				name: "SeqNumMismatchError",
 			});
 
 			expect(ackSeqs).toHaveLength(4);

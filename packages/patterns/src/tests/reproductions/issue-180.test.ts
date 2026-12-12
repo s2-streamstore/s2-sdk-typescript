@@ -30,7 +30,7 @@ function createMockReadSession(
 		seqNum: 0,
 		body: r.body,
 		headers: r.headers,
-		timestamp: new Date(),
+		timestamp: Date.now(),
 	}));
 	let queueIndex = 0;
 
@@ -55,8 +55,8 @@ function createMockReadSession(
 	// overriding cancel on a ReadableStream instance breaks the internal slot
 	// linkage).
 	const extras = {
-		nextReadPosition: () => undefined,
-		lastObservedTail: () => undefined,
+		nextSeqNum: undefined,
+		lastObservedTail: undefined,
 		[Symbol.asyncDispose]: async () => {},
 	};
 

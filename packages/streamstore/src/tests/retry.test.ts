@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { S2Error } from "../error.js";
+import {
+	ConnectError,
+	ConnectionLostError,
+	S2Error,
+	ServerError,
+} from "../error.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
 import {
 	DEFAULT_RETRY_CONFIG,
@@ -22,7 +27,10 @@ describe("Retry Logic", () => {
 			const fn = vi
 				.fn()
 				.mockRejectedValueOnce(
-					new S2Error({ message: "Server error", status: 503 }),
+					new ServerError({
+						message: "Server error",
+						status: 503,
+					}),
 				)
 				.mockResolvedValue("success");
 
@@ -36,7 +44,10 @@ describe("Retry Logic", () => {
 		});
 
 		it("should not retry on S2Error with 4xx status", async () => {
-			const error = new S2Error({ message: "Bad request", status: 400 });
+			const error = new ServerError({
+				message: "Bad request",
+				status: 400,
+			});
 			const fn = vi.fn().mockRejectedValue(error);
 
 			await expect(
@@ -53,7 +64,10 @@ describe("Retry Logic", () => {
 			const fn = vi
 				.fn()
 				.mockRejectedValueOnce(
-					new S2Error({ message: "Request timeout", status: 408 }),
+					new ServerError({
+						message: "Request timeout",
+						status: 408,
+					}),
 				)
 				.mockResolvedValue("success");
 
@@ -67,7 +81,10 @@ describe("Retry Logic", () => {
 		});
 
 		it("should exhaust retries and throw last error", async () => {
-			const error = new S2Error({ message: "Server error", status: 503 });
+			const error = new ServerError({
+				message: "Server error",
+				status: 503,
+			});
 			const fn = vi.fn().mockRejectedValue(error);
 
 			await expect(
@@ -82,7 +99,10 @@ describe("Retry Logic", () => {
 		});
 
 		it("should not retry when maxAttempts is 1", async () => {
-			const error = new S2Error({ message: "Server error", status: 503 });
+			const error = new ServerError({
+				message: "Server error",
+				status: 503,
+			});
 			const fn = vi.fn().mockRejectedValue(error);
 
 			await expect(
@@ -106,126 +126,87 @@ describe("Retry Logic", () => {
 
 	describe("isRetryable", () => {
 		it("should retry 409 transaction_conflict", () => {
-			const error = new S2Error({
+			const error = new ServerError({
 				message: "transaction conflict",
 				status: 409,
 				code: "transaction_conflict",
-				origin: "server",
 			});
 			expect(isRetryable(error)).toBe(true);
 		});
 
 		it("should not retry 409 without transaction_conflict code", () => {
-			const error = new S2Error({
-				message: "conflict",
-				status: 409,
-				origin: "server",
-			});
+			const error = new ServerError({ message: "conflict", status: 409 });
 			expect(isRetryable(error)).toBe(false);
 		});
 
 		it("should retry 429", () => {
-			const error = new S2Error({
+			const error = new ServerError({
 				message: "too many requests",
 				status: 429,
-				origin: "server",
 			});
 			expect(isRetryable(error)).toBe(true);
 		});
 
 		it("should retry 502", () => {
-			const error = new S2Error({
-				message: "bad gateway",
-				status: 502,
-				origin: "server",
-			});
+			const error = new ServerError({ message: "bad gateway", status: 502 });
 			expect(isRetryable(error)).toBe(true);
 		});
 
 		it("should not retry 400", () => {
-			const error = new S2Error({
-				message: "bad request",
-				status: 400,
-				origin: "server",
-			});
+			const error = new ServerError({ message: "bad request", status: 400 });
 			expect(isRetryable(error)).toBe(false);
 		});
 	});
 
 	describe("S2Error.hasNoSideEffects", () => {
 		it("returns true for 429 rate_limited from server", () => {
-			const error = new S2Error({
+			const error = new ServerError({
 				message: "rate limited",
 				status: 429,
 				code: "rate_limited",
-				origin: "server",
 			});
 			expect(error.hasNoSideEffects()).toBe(true);
 		});
 
 		it("returns true for 502 hot_server from server", () => {
-			const error = new S2Error({
+			const error = new ServerError({
 				message: "hot server",
 				status: 502,
 				code: "hot_server",
-				origin: "server",
 			});
 			expect(error.hasNoSideEffects()).toBe(true);
 		});
 
 		it("returns true for ECONNREFUSED from sdk", () => {
-			const error = new S2Error({
-				message: "Connection failed: ECONNREFUSED",
-				status: 502,
-				code: "ECONNREFUSED",
-				origin: "sdk",
-			});
+			const error = new ConnectError("Connection failed: ECONNREFUSED");
 			expect(error.hasNoSideEffects()).toBe(true);
 		});
 
 		it("returns false for 503 from server", () => {
-			const error = new S2Error({
-				message: "unavailable",
-				status: 503,
-				origin: "server",
-			});
+			const error = new ServerError({ message: "unavailable", status: 503 });
 			expect(error.hasNoSideEffects()).toBe(false);
 		});
 
 		it("returns false for 500 from server", () => {
-			const error = new S2Error({
-				message: "internal error",
-				status: 500,
-				origin: "server",
-			});
+			const error = new ServerError({ message: "internal error", status: 500 });
 			expect(error.hasNoSideEffects()).toBe(false);
 		});
 
 		it("returns false for 429 without rate_limited code", () => {
-			const error = new S2Error({
+			const error = new ServerError({
 				message: "too many requests",
 				status: 429,
-				origin: "server",
 			});
 			expect(error.hasNoSideEffects()).toBe(false);
 		});
 
 		it("returns false for 502 without hot_server code", () => {
-			const error = new S2Error({
-				message: "bad gateway",
-				status: 502,
-				origin: "server",
-			});
+			const error = new ServerError({ message: "bad gateway", status: 502 });
 			expect(error.hasNoSideEffects()).toBe(false);
 		});
 
 		it("returns false for ECONNRESET from sdk", () => {
-			const error = new S2Error({
-				message: "Connection failed: ECONNRESET",
-				status: 502,
-				code: "ECONNRESET",
-				origin: "sdk",
-			});
+			const error = new ConnectionLostError("Connection failed: ECONNRESET");
 			expect(error.hasNoSideEffects()).toBe(false);
 		});
 	});
@@ -309,7 +290,7 @@ describe("retry-after-ms", () => {
 
 		await expect(
 			newS2().locations.list({ signal: controller.signal }),
-		).rejects.toMatchObject({ code: "ABORTED" });
+		).rejects.toMatchObject({ name: "AbortedError" });
 		expect(attemptTimes).toHaveLength(1);
 	}, 2000);
 

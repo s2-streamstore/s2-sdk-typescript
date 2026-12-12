@@ -25,9 +25,14 @@ export { S2Streams } from "./streams.js";
 // =============================================================================
 
 /** High-level helper for transforming streams in batches. */
-export { BatchTransform } from "./batch-transform.js";
+export { BatchAccumulator, Batcher, batchRecords } from "./batching.js";
 /** High-level producer with automatic batching. */
-export { IndexedAppendAck, Producer, RecordSubmitTicket } from "./producer.js";
+export {
+	Producer,
+	type ProducerOptions,
+	RecordAck,
+	RecordSubmitTicket,
+} from "./producer.js";
 
 // =============================================================================
 // SDK Types
@@ -97,6 +102,7 @@ export type {
 	ProvisionResult,
 	PublicNetPolicy,
 	ReadBatch,
+	ReadEvent,
 	ReadFrom,
 	ReadInput,
 	ReadLimits,
@@ -135,6 +141,9 @@ export {
 	EncryptionKeyLengthError,
 	MAX_APPEND_BYTES,
 	MAX_APPEND_RECORDS,
+	MAX_FENCING_TOKEN_BYTES,
+	MAX_RECORD_BYTES,
+	MIN_RECORD_BYTES,
 } from "./types.js";
 
 // =============================================================================
@@ -173,6 +182,7 @@ export * as API from "./generated/types.gen.js";
 export type {
 	AppendRetryPolicy,
 	RetryConfig,
+	RetryEvent,
 	S2ClientOptions,
 	S2Compression,
 	S2RequestOptions,
@@ -184,11 +194,20 @@ export type { S2EndpointsInit } from "./endpoints.js";
 // =============================================================================
 
 export {
-	AppendIndefiniteFailureError,
+	AbortedError,
+	ClientClosedError,
+	ConnectError,
+	ConnectionLostError,
 	FencingTokenMismatchError,
-	RangeNotSatisfiableError,
+	IndefiniteAppendError,
+	ProtocolError,
+	ReadUnwrittenError,
 	S2Error,
 	SeqNumMismatchError,
+	ServerError,
+	SessionClosedError,
+	TimeoutError,
+	ValidationError,
 } from "./error.js";
 
 // =============================================================================
@@ -196,17 +215,15 @@ export {
 // =============================================================================
 
 export type { StreamOptions } from "./basin.js";
-export type { BatchOutput, BatchTransformOptions } from "./batch-transform.js";
-export type {
-	CaughtUpBatch,
-	CaughtUpBoundary,
-} from "./lib/stream/caught-up-tracker.js";
-export { CaughtUpTracker } from "./lib/stream/caught-up-tracker.js";
+export type { BatcherOptions, BatchingOptions } from "./batching.js";
 export type {
 	AcksStream,
 	AppendHeaders,
 	AppendSession,
+	AppendSessionState,
+	AppendStatus,
 	Http2Settings,
+	ProducerState,
 	ReadHeaders,
 	ReadSession,
 	SessionTransports,
@@ -223,4 +240,4 @@ export { randomToken } from "./lib/base64.js";
 export type { ListAllArgs, Page, PageFetcher } from "./lib/paginate.js";
 export { paginate } from "./lib/paginate.js";
 export type { Redacted } from "./lib/redacted.js";
-export { meteredBytes, utf8ByteLength } from "./utils.js";
+export { isCommandRecord, meteredBytes, utf8ByteLength } from "./utils.js";

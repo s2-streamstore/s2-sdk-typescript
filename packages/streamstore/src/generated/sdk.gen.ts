@@ -498,6 +498,8 @@ export const append = <ThrowOnError extends boolean = false>(options: Options<Ap
 
 /**
  * Check the tail.
+ *
+ * Creates a missing stream if `create_stream_on_read` is enabled, applying `s2-stream-config`.
  */
 export const checkTail = <ThrowOnError extends boolean = false>(options: Options<CheckTailData, ThrowOnError>) => {
     return (options.client ?? client).get<CheckTailResponses, CheckTailErrors, ThrowOnError>({

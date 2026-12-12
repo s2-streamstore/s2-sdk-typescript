@@ -1,5 +1,9 @@
 import type { S2 } from "@s2-dev/streamstore";
-import { AppendRecord, FencingTokenMismatchError } from "@s2-dev/streamstore";
+import {
+	AppendRecord,
+	FencingTokenMismatchError,
+	SessionClosedError,
+} from "@s2-dev/streamstore";
 import { describe, expect, it } from "vitest";
 import { persistToS2 } from "../../protocol.js";
 
@@ -11,20 +15,15 @@ import { persistToS2 } from "../../protocol.js";
  * classifiable.
  */
 
-/** A fake S2 whose append sessions always reject with the given error. */
+/** A fake S2 whose producers have already failed with the given error. */
 function makeFencedS2(error: FencingTokenMismatchError): S2 {
-	const session = {
-		readable: new ReadableStream(),
-		writable: new WritableStream(),
-		submit: () => Promise.reject(error),
-		close: () => Promise.resolve(),
-		acks: () => new ReadableStream(),
-		lastAckedPosition: () => undefined,
-		failureCause: () => undefined,
-		[Symbol.asyncDispose]: () => Promise.resolve(),
+	const producer = {
+		submit: () =>
+			Promise.reject(new SessionClosedError("producer is closed", error)),
+		close: () => Promise.reject(error),
 	};
 	const handle = {
-		appendSession: () => Promise.resolve(session),
+		producer: () => Promise.resolve(producer),
 		close: () => Promise.resolve(),
 	};
 	return {

@@ -9,11 +9,9 @@
 import {
 	AppendInput,
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -36,7 +34,7 @@ const streamName = `docs-streams-${Date.now()}`;
 
 // Ensure stream exists
 await basin.streams.create({ stream: streamName }).catch((e) => {
-	if (!(e instanceof S2Error && e.status === 409)) throw e;
+	if (!(e instanceof ServerError && e.status === 409)) throw e;
 });
 
 
@@ -86,10 +84,7 @@ async function appendSessionExample() {
 
 async function producerExample() {
 	// ANCHOR: producer
-	const producer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 5 }),
-		await stream.appendSession(),
-	);
+	const producer = await stream.producer({ lingerDurationMillis: 5 });
 
 	// Submit individual records
 	const ticket = await producer.submit(
@@ -98,7 +93,7 @@ async function producerExample() {
 
 	// Get the exact sequence number for this record
 	const ack = await ticket.ack();
-	console.log(`Record durable at seqNum ${ack.seqNum()}`);
+	console.log(`Record durable at seqNum ${ack.seqNum}`);
 
 	await producer.close();
 	// ANCHOR_END: producer
@@ -132,7 +127,7 @@ async function readSessionTailOffset() {
 async function readSessionTimestamp() {
 	// ANCHOR: read-session-timestamp
 	// Start reading from a specific timestamp
-	const oneHourAgo = new Date(Date.now() - 3600 * 1000);
+	const oneHourAgo = Date.now() - 3600 * 1000;
 	const session = await stream.readSession({
 		start: { from: { timestamp: oneHourAgo } },
 	});
@@ -146,7 +141,7 @@ async function readSessionTimestamp() {
 async function readSessionUntil() {
 	// ANCHOR: read-session-until
 	// Read records until a specific timestamp
-	const oneHourAgo = new Date(Date.now() - 3600 * 1000);
+	const oneHourAgo = Date.now() - 3600 * 1000;
 	const session = await stream.readSession({
 		start: { from: { seqNum: 0 } },
 		stop: { untilTimestamp: oneHourAgo },

@@ -11,7 +11,7 @@ import {
 	AppendRecord,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -44,7 +44,7 @@ await client.basins
 		config: { streamCipher: "aegis-256" },
 	})
 	.catch((e) => {
-		if (!(e instanceof S2Error && e.status === 409)) throw e;
+		if (!(e instanceof ServerError && e.status === 409)) throw e;
 	});
 
 await client.basins.reconfigure({
@@ -55,7 +55,7 @@ await client.basins.reconfigure({
 
 // Ensure stream exists
 await basin.streams.create({ stream: streamName }).catch((e) => {
-	if (!(e instanceof S2Error && e.status === 409)) throw e;
+	if (!(e instanceof ServerError && e.status === 409)) throw e;
 });
 
 // ANCHOR: append-read

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BatchTransform } from "../batch-transform.js";
+import { Batcher } from "../batching.js";
 import { AppendInput, AppendRecord } from "../index.js";
 import * as Redacted from "../lib/redacted.js";
 import * as SharedTransport from "../lib/stream/transport/fetch/shared.js";
@@ -20,13 +20,13 @@ const makeAck = (n: number): any => ({
 	tail: { seqNum: n, timestamp: 0 },
 });
 
-describe("BatchTransform + AppendSession integration", () => {
+describe("Batcher + AppendSession integration", () => {
 	let streamAppendSpy: any;
 
 	beforeEach(() => {
 		vi.useFakeTimers();
-		// Mock streamAppend which is what appendSession() actually uses
-		streamAppendSpy = vi.spyOn(SharedTransport, "streamAppend");
+		// Mock streamAppendBatch which is what appendSession() actually uses
+		streamAppendSpy = vi.spyOn(SharedTransport, "streamAppendBatch");
 	});
 
 	afterEach(() => {
@@ -41,7 +41,7 @@ describe("BatchTransform + AppendSession integration", () => {
 		let cumulativeSeq = 0;
 		streamAppendSpy.mockImplementation((_0: any, _1: any, input: any) => {
 			const start = cumulativeSeq;
-			cumulativeSeq += input.records.length;
+			cumulativeSeq += input.recordCount;
 			// streamAppend returns GENERATED types (seq_num, number)
 			return Promise.resolve({
 				start: { seqNum: start, timestamp: 0 },
@@ -50,7 +50,7 @@ describe("BatchTransform + AppendSession integration", () => {
 			});
 		});
 
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 10,
 			maxBatchRecords: 100,
 		});
@@ -68,17 +68,17 @@ describe("BatchTransform + AppendSession integration", () => {
 		await pipePromise;
 
 		expect(streamAppendSpy).toHaveBeenCalledTimes(1);
-		expect(streamAppendSpy.mock.calls?.[0]?.[2]?.records).toHaveLength(2);
+		expect(streamAppendSpy.mock.calls?.[0]?.[2]?.body.records).toHaveLength(2);
 	});
 
 	it("batch overflow increments matchSeqNum across multiple flushes", async () => {
 		const stream = makeStream();
 		const session = await stream.appendSession();
 		// Mock returns ack based on number of records submitted
-		let cumulativeSeq = 0;
+		let cumulativeSeq = 5;
 		streamAppendSpy.mockImplementation((_0: any, _1: any, input: any) => {
 			const start = cumulativeSeq;
-			cumulativeSeq += input.records.length;
+			cumulativeSeq += input.recordCount;
 			// streamAppend returns GENERATED types (seq_num, number)
 			return Promise.resolve({
 				start: { seqNum: start, timestamp: 0 },
@@ -87,7 +87,7 @@ describe("BatchTransform + AppendSession integration", () => {
 			});
 		});
 
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 0,
 			maxBatchRecords: 2,
 			matchSeqNum: 5,
@@ -122,7 +122,7 @@ describe("BatchTransform + AppendSession integration", () => {
 		let cumulativeSeq = 0;
 		streamAppendSpy.mockImplementation((_0: any, _1: any, input: any) => {
 			const start = cumulativeSeq;
-			cumulativeSeq += input.records.length;
+			cumulativeSeq += input.recordCount;
 			// streamAppend returns GENERATED types (seq_num, number)
 			return Promise.resolve({
 				start: { seqNum: start, timestamp: 0 },
@@ -131,7 +131,7 @@ describe("BatchTransform + AppendSession integration", () => {
 			});
 		});
 
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 0,
 			maxBatchRecords: 10,
 		});

@@ -44,6 +44,38 @@ describeIf("ReadSession Integration Tests", () => {
 		);
 	});
 
+	// spec: r1 R6d
+	it.each(transports)(
+		"returns the server's heartbeat from nextEvent() after the records (%s)",
+		async (transport) => {
+			const stream = s2
+				.basin(basinName)
+				.stream(streamName, { forceTransport: transport });
+			const session = await stream.readSession({
+				start: { from: { seqNum: 0 } },
+			});
+			try {
+				const events = [];
+				while (events.at(-1)?.type !== "heartbeat") {
+					const event = await session.nextEvent();
+					if (!event) break;
+					events.push(event);
+				}
+				expect(
+					events.map((event) =>
+						event.type === "record"
+							? event.record.body
+							: `tail ${event.tail.seqNum}`,
+					),
+				).toEqual(["read-test-1", "read-test-2", "read-test-3", "tail 3"]);
+			} finally {
+				await session.cancel();
+				await stream.close();
+			}
+		},
+		60_000,
+	);
+
 	it.each(transports)(
 		"should read records from the beginning using readSession (%s)",
 		async (transport) => {
@@ -89,26 +121,20 @@ describeIf("ReadSession Integration Tests", () => {
 				stop: { limits: { count: 2 } },
 			});
 
-			// Initially streamPosition should be undefined
-			expect(session.nextReadPosition()).toBeUndefined();
+			expect(session.nextSeqNum).toBe(0);
 
 			const records: Array<{ seqNum: number }> = [];
 			for await (const record of session) {
 				records.push({ seqNum: record.seqNum });
 				// streamPosition should be updated after reading
-				if (session.nextReadPosition()) {
-					expect(session.nextReadPosition()?.seqNum).toBeGreaterThanOrEqual(
-						record.seqNum,
-					);
-				}
+				expect(session.nextSeqNum).toBe(record.seqNum + 1);
 				if (records.length >= 2) {
 					break;
 				}
 			}
 
 			// After reading, streamPosition should be set
-			expect(session.nextReadPosition()).toBeDefined();
-			expect(session.nextReadPosition()?.seqNum).toBeGreaterThan(0);
+			expect(session.nextSeqNum).toBeGreaterThan(0);
 		},
 	);
 

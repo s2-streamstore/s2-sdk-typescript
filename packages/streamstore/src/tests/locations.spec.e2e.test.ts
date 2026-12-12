@@ -37,10 +37,9 @@ describeIf("Locations spec parity", () => {
 			// Only present for locations where the account has a basin and that can be
 			// reached privately, so this checks the shape wherever the service returns it.
 			for (const location of await s2.locations.list()) {
-				if (location.privateNet == null) continue;
-				expect(location.privateNet.aws?.serviceName).toMatch(
-					/^com\.amazonaws\.vpce\./,
-				);
+				const privateNet = location.privateNet;
+				if (privateNet == null || !("aws" in privateNet)) continue;
+				expect(privateNet.aws.serviceName).toMatch(/^com\.amazonaws\.vpce\./);
 			}
 		},
 		TEST_TIMEOUT_MS,

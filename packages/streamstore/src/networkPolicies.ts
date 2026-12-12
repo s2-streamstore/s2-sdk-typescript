@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { withS2Data } from "./error.js";
+import { deleted, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createNetworkPolicy,
@@ -8,14 +8,26 @@ import {
 	listNetworkPolicies,
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
-import { paginate } from "./lib/paginate.js";
-import { withRetries } from "./lib/retry.js";
+import { checkKnownVariant, openUnion } from "./internal/open.js";
+import { snapshot } from "./internal/snapshot.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
+import { checkPage, paginate } from "./lib/paginate.js";
+import { onlyAfterDefiniteError, withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
 /** Transform NetworkPolicyInfo response: camelCase keys and convert createdAt to Date. */
 function transformPolicyInfo(policy: unknown): Types.NetworkPolicyInfo {
 	const camelCased = toCamelCase<any>(policy);
-	return { ...camelCased, createdAt: new Date(camelCased.createdAt) };
+	const restriction = camelCased.policy;
+	return {
+		...camelCased,
+		policy: restriction && {
+			...restriction,
+			publicNet: openUnion(restriction.publicNet, ["cidrs"]),
+			privateNet: openUnion(restriction.privateNet, ["aws"]),
+		},
+		createdAt: new Date(camelCased.createdAt),
+	};
 }
 
 /**
@@ -30,7 +42,11 @@ export class S2NetworkPolicies {
 	readonly client: Client;
 	private readonly retryConfig?: RetryConfig;
 
-	constructor(client: Client, retryConfig?: RetryConfig) {
+	constructor(
+		client: Client,
+		retryConfig?: RetryConfig,
+		private readonly lifecycle?: ClientLifecycle,
+	) {
 		this.client = client;
 		this.retryConfig = retryConfig;
 	}
@@ -46,19 +62,25 @@ export class S2NetworkPolicies {
 		args?: Types.ListNetworkPoliciesInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListNetworkPoliciesResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					listNetworkPolicies({
 						client: this.client,
 						query: toSnakeCase(args),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "networkPolicies.list" },
+			},
 		);
+		checkPage(response.network_policies, response.has_more);
 		return {
 			networkPolicies: response.network_policies.map(transformPolicyInfo),
 			hasMore: response.has_more,
@@ -69,12 +91,13 @@ export class S2NetworkPolicies {
 	 * List all network policies with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional filtering options: `prefix` to filter by slug prefix, `limit` for max results per page
+	 * @param args - Optional filtering options: `prefix` to filter by slug prefix, `startAfter` to start after a key, `limit` for max results per page
 	 */
 	public listAll(
 		args?: Types.ListAllNetworkPoliciesInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.NetworkPolicyInfo> {
+		args = snapshot(args);
 		return paginate(
 			(a) =>
 				this.list(a, options).then((r) => ({
@@ -96,18 +119,26 @@ export class S2NetworkPolicies {
 		args: Types.CreateNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<Types.NetworkPolicyInfo> {
+		args = snapshot(args);
+		checkKnownVariant("policy.publicNet", args.policy?.publicNet);
+		checkKnownVariant("policy.privateNet", args.policy?.privateNet);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					createNetworkPolicy({
 						client: this.client,
 						body: toSnakeCase(args),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "networkPolicies.create" },
+				safeToRepeat: onlyAfterDefiniteError,
+			},
 		);
 		return transformPolicyInfo(response);
 	}
@@ -121,18 +152,23 @@ export class S2NetworkPolicies {
 		args: Types.GetNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<Types.NetworkPolicyInfo> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					getNetworkPolicy({
 						client: this.client,
 						path: args,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "networkPolicies.get" },
+			},
 		);
 		return transformPolicyInfo(response);
 	}
@@ -146,18 +182,25 @@ export class S2NetworkPolicies {
 		args: Types.DeleteNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
+		args = snapshot(args);
 		await withRetries(
 			this.retryConfig,
-			async () => {
-				return await withS2Data(() =>
-					deleteNetworkPolicy({
-						client: this.client,
-						path: args,
-						...options,
-					}),
+			async (attempt) => {
+				return await deleted("network_policy_not_found", () =>
+					withS2Data(() =>
+						deleteNetworkPolicy({
+							client: this.client,
+							path: args,
+							...attempt,
+						}),
+					),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "networkPolicies.delete" },
+			},
 		);
 	}
 }

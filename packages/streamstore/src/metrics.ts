@@ -8,15 +8,18 @@ import {
 	streamMetrics,
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { openUnion } from "./internal/open.js";
+import { snapshot } from "./internal/snapshot.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
 import { withRetries } from "./lib/retry.js";
+import { toUnixSeconds } from "./lib/validate.js";
 import type * as Types from "./types.js";
-import { epochMillis } from "./utils.js";
 
-/** Convert timestamp (Date or milliseconds) to Unix seconds (floored). */
-function toEpochSeconds(value: number | Date | undefined): number | undefined {
-	return value === undefined
-		? undefined
-		: Math.floor(epochMillis(value) / 1000);
+function toEpochSeconds(
+	name: string,
+	value: Date | undefined,
+): number | undefined {
+	return value === undefined ? undefined : toUnixSeconds(name, value);
 }
 
 /** Convert API metric response to SDK types with Date conversions. */
@@ -28,7 +31,7 @@ export function fromAPIMetricSetResponse(
 
 	// Convert timeseries timestamps from seconds to Date
 	return {
-		values: camelCased.values.map((metric, i) => {
+		values: camelCased.values.map((metric, i): Types.Metric => {
 			if ("accumulation" in metric) {
 				return {
 					accumulation: {
@@ -70,7 +73,7 @@ export function fromAPIMetricSetResponse(
 					},
 				};
 			}
-			return metric;
+			return openUnion(metric, ["scalar", "label"]) as Types.Metric;
 		}),
 	};
 }
@@ -84,7 +87,11 @@ export class S2Metrics {
 	readonly client: Client;
 	private readonly retryConfig?: RetryConfig;
 
-	constructor(client: Client, retryConfig?: RetryConfig) {
+	constructor(
+		client: Client,
+		retryConfig?: RetryConfig,
+		private readonly lifecycle?: ClientLifecycle,
+	) {
 		this.client = client;
 		this.retryConfig = retryConfig;
 	}
@@ -102,24 +109,29 @@ export class S2Metrics {
 		args: Types.AccountMetricsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					accountMetrics({
 						client: this.client,
 						query: {
 							set: args.set,
-							start: toEpochSeconds(args.start),
-							end: toEpochSeconds(args.end),
+							start: toEpochSeconds("start", args.start),
+							end: toEpochSeconds("end", args.end),
 							interval: args.interval,
 							token_id: args.tokenIds,
 						},
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "metrics.account" },
+			},
 		);
 		return fromAPIMetricSetResponse(response);
 	}
@@ -137,26 +149,31 @@ export class S2Metrics {
 		args: Types.BasinMetricsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
+		args = snapshot(args);
 		const basin = args?.basin;
 		validateBasinName(basin);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					basinMetrics({
 						client: this.client,
 						path: { basin },
 						query: toSnakeCase({
 							set: args.set,
-							start: toEpochSeconds(args.start),
-							end: toEpochSeconds(args.end),
+							start: toEpochSeconds("start", args.start),
+							end: toEpochSeconds("end", args.end),
 							interval: args.interval,
 						}),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "metrics.basin", basin: args.basin },
+			},
 		);
 		return fromAPIMetricSetResponse(response);
 	}
@@ -175,26 +192,35 @@ export class S2Metrics {
 		args: Types.StreamMetricsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
+		args = snapshot(args);
 		const basin = args?.basin;
 		validateBasinName(basin);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					streamMetrics({
 						client: this.client,
 						path: { basin, stream: args.stream },
 						query: toSnakeCase({
 							set: args.set,
-							start: toEpochSeconds(args.start),
-							end: toEpochSeconds(args.end),
+							start: toEpochSeconds("start", args.start),
+							end: toEpochSeconds("end", args.end),
 							interval: args.interval,
 						}),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: {
+					operation: "metrics.stream",
+					basin: args.basin,
+					stream: args.stream,
+				},
+			},
 		);
 		return fromAPIMetricSetResponse(response);
 	}

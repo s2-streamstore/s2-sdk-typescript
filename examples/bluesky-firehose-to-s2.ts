@@ -3,11 +3,9 @@
 
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -54,7 +52,7 @@ const s2 = new S2({
 
 const basin = s2.basin(basinName);
 await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
-	if (error instanceof S2Error && error.status === 409) {
+	if (error instanceof ServerError && error.status === 409) {
 		console.log("Stream already exists:", streamName);
 		return;
 	}
@@ -63,13 +61,10 @@ await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
 
 const stream = basin.stream(streamName);
 
-const producer = new Producer(
-	new BatchTransform({
-		lingerDurationMillis: 50,
-		maxBatchRecords: 100,
-	}),
-	await stream.appendSession(),
-);
+const producer = await stream.producer({
+	lingerDurationMillis: 50,
+	maxBatchRecords: 100,
+});
 
 // Wrap WebSocket in a ReadableStream.
 function websocketToReadable(ws: WebSocket): ReadableStream<JetstreamEvent> {

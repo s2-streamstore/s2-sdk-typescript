@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { S2Error, withS2Data } from "./error.js";
+import { deleted, ValidationError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	issueAccessToken,
@@ -7,20 +7,19 @@ import {
 	revokeAccessToken,
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
-import { paginate } from "./lib/paginate.js";
-import { withRetries } from "./lib/retry.js";
+import { checkKnownVariant, openUnion } from "./internal/open.js";
+import { snapshot } from "./internal/snapshot.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
+import { checkPage, paginate } from "./lib/paginate.js";
+import { onlyAfterDefiniteError, withRetries } from "./lib/retry.js";
+import { toRfc3339 } from "./lib/validate.js";
 import type * as Types from "./types.js";
 import { utf8ByteLength } from "./utils.js";
 
-/** Convert expiresAt input (Date, milliseconds, or string) to RFC 3339 string for API. */
 function toISOString(
-	value: Date | number | string | null | undefined,
+	value: Date | string | null | undefined,
 ): string | null | undefined {
-	if (value === null) return null;
-	if (value === undefined) return undefined;
-	if (value instanceof Date) return value.toISOString();
-	if (typeof value === "number") return new Date(value).toISOString();
-	return value;
+	return value == null ? value : toRfc3339("expiresAt", value);
 }
 
 /** Convert expiresAt from API (ISO string) to Date. */
@@ -30,10 +29,19 @@ function toDate(value: string | null | undefined): Date | null | undefined {
 	return new Date(value);
 }
 
+const RESOURCE_SET_KINDS = ["exact", "prefix"];
+
 /** Transform AccessTokenInfo response: convert expiresAt to Date. */
 function transformTokenInfo(token: any): Types.AccessTokenInfo {
+	const scope = token.scope;
 	return {
 		...token,
+		scope: scope && {
+			...scope,
+			accessTokens: openUnion(scope.accessTokens, RESOURCE_SET_KINDS),
+			basins: openUnion(scope.basins, RESOURCE_SET_KINDS),
+			streams: openUnion(scope.streams, RESOURCE_SET_KINDS),
+		},
 		expiresAt: toDate(token.expiresAt),
 	};
 }
@@ -41,15 +49,14 @@ function transformTokenInfo(token: any): Types.AccessTokenInfo {
 /**
  * Validate an access token ID (1-96 bytes, no NUL bytes).
  *
- * @throws {S2Error} If the access token ID is invalid.
+ * @throws {ValidationError} If the access token ID is invalid.
  */
 function validateAccessTokenId(id: string): void {
 	const bytes = utf8ByteLength(id);
 	if (bytes < 1 || bytes > 96 || id.includes("\0")) {
-		throw new S2Error({
-			message: `Invalid access token ID: ${JSON.stringify(id)}. Access token IDs must be 1-96 bytes and must not contain NUL bytes.`,
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			`Invalid access token ID: ${JSON.stringify(id)}. Access token IDs must be 1-96 bytes and must not contain NUL bytes.`,
+		);
 	}
 }
 
@@ -62,7 +69,11 @@ export class S2AccessTokens {
 	readonly client: Client;
 	private readonly retryConfig?: RetryConfig;
 
-	constructor(client: Client, retryConfig?: RetryConfig) {
+	constructor(
+		client: Client,
+		retryConfig?: RetryConfig,
+		private readonly lifecycle?: ClientLifecycle,
+	) {
 		this.client = client;
 		this.retryConfig = retryConfig;
 	}
@@ -78,20 +89,26 @@ export class S2AccessTokens {
 		args?: Types.ListAccessTokensInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListAccessTokensResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					listAccessTokens({
 						client: this.client,
 						query: toSnakeCase(args),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "accessTokens.list" },
+			},
 		);
 		const camelCased = toCamelCase<any>(response);
+		checkPage(camelCased.accessTokens, camelCased.hasMore);
 		return {
 			...camelCased,
 			accessTokens: camelCased.accessTokens.map(transformTokenInfo),
@@ -102,7 +119,7 @@ export class S2AccessTokens {
 	 * List all access tokens with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional filtering options: `prefix` to filter by ID prefix, `limit` for max results per page
+	 * @param args - Optional filtering options: `prefix` to filter by ID prefix, `startAfter` to start after a key, `limit` for max results per page
 	 *
 	 * @example
 	 * ```ts
@@ -115,6 +132,7 @@ export class S2AccessTokens {
 		args?: Types.ListAllAccessTokensInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.AccessTokenInfo> {
+		args = snapshot(args);
 		return paginate(
 			(a) =>
 				this.list(a, options).then((r) => ({
@@ -139,7 +157,11 @@ export class S2AccessTokens {
 		args: Types.IssueAccessTokenInput,
 		options?: S2RequestOptions,
 	): Promise<Types.IssueAccessTokenResponse> {
+		args = snapshot(args);
 		validateAccessTokenId(args.id);
+		for (const kind of ["accessTokens", "basins", "streams"] as const) {
+			checkKnownVariant(`scope.${kind}`, args.scope?.[kind]);
+		}
 		// Convert Date to ISO string for API
 		const apiArgs = {
 			...args,
@@ -147,16 +169,21 @@ export class S2AccessTokens {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					issueAccessToken({
 						client: this.client,
 						body: toSnakeCase(apiArgs),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "accessTokens.issue" },
+				safeToRepeat: onlyAfterDefiniteError,
+			},
 		);
 		return toCamelCase<Types.IssueAccessTokenResponse>(response);
 	}
@@ -170,18 +197,25 @@ export class S2AccessTokens {
 		args: Types.RevokeAccessTokenInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
+		args = snapshot(args);
 		await withRetries(
 			this.retryConfig,
-			async () => {
-				return await withS2Data(() =>
-					revokeAccessToken({
-						client: this.client,
-						path: args,
-						...options,
-					}),
+			async (attempt) => {
+				return await deleted("access_token_not_found", () =>
+					withS2Data(() =>
+						revokeAccessToken({
+							client: this.client,
+							path: args,
+							...attempt,
+						}),
+					),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "accessTokens.revoke" },
+			},
 		);
 	}
 }

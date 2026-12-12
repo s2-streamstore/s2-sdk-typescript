@@ -3,7 +3,7 @@ import {
 	type AppendRecord,
 	meteredBytes,
 	type ReadHeaders,
-	S2Error,
+	ValidationError,
 } from "@s2-dev/streamstore";
 
 import {
@@ -138,7 +138,7 @@ function findReservedDedupeHeader(
  * Returns the next sequence number after the last record, so callers can
  * maintain state across multiple batches.
  *
- * @throws {S2Error} If a record already carries a reserved dedupe header
+ * @throws {ValidationError} If a record already carries a reserved dedupe header
  * (`_dedupe_seq` or `_writer_id`); no record is modified in that case.
  */
 export function injectDedupeHeaders(
@@ -154,10 +154,9 @@ export function injectDedupeHeaders(
 				| undefined,
 		);
 		if (reserved !== undefined) {
-			throw new S2Error({
-				message: `Record already contains reserved dedupe header "${reserved}"; remove it or skip dedupe injection`,
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				`Record already contains reserved dedupe header "${reserved}"; remove it or skip dedupe injection`,
+			);
 		}
 	}
 

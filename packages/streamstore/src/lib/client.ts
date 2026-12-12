@@ -1,4 +1,10 @@
-import { S2Error } from "../error.js";
+import {
+	abortedError,
+	markReadOnly,
+	ProtocolError,
+	serverErrorFromResponse,
+	transportError,
+} from "../error.js";
 import {
 	type Client,
 	createClient,
@@ -6,45 +12,48 @@ import {
 } from "../generated/client/index.js";
 
 /**
- * `fetch` that rejects with an `AbortError` once its signal has aborted,
- * whatever reason the caller passed to `abort()`, so `s2Error` reports it as
- * `ABORTED`. It maps the rejection rather than relaying the signal: on Bun a
- * request's signal is the caller's own, which may outlive many requests.
+ * `fetch` that fails with the SDK's own errors: a canceled request with
+ * `AbortedError`, a network failure with `ConnectError` or
+ * `ConnectionLostError`, and a non-2xx response with `ServerError`.
+ *
+ * It checks the signal rather than the rejection: on Bun a request's signal
+ * is the caller's own, and the rejection does not always name the abort.
  */
-async function fetchReportingAborts(
+async function fetchOrThrow(
 	input: RequestInfo | URL,
 	init?: RequestInit,
 ): Promise<Response> {
-	let response: Response;
+	const method =
+		init?.method ?? (input instanceof Request ? input.method : "GET");
 	try {
-		// S2 never redirects, and following one would forward headers such as
-		// `s2-encryption-key` to another host.
-		response = await fetch(input, { ...init, redirect: "manual" });
-	} catch (error) {
-		const signal =
-			init?.signal ?? (input instanceof Request ? input.signal : undefined);
-		if (signal?.aborted) {
-			throw new DOMException("Request cancelled", "AbortError");
+		let response: Response;
+		try {
+			// S2 never redirects, and following one would forward headers such as
+			// `s2-encryption-key` to another host.
+			response = await fetch(input, { ...init, redirect: "manual" });
+		} catch (error) {
+			const signal =
+				init?.signal ?? (input instanceof Request ? input.signal : undefined);
+			if (signal?.aborted) {
+				throw abortedError(undefined, signal.reason);
+			}
+			throw transportError(error);
 		}
-		throw error;
+		if (response.type === "opaqueredirect") {
+			// A browser hides the status of a redirect it was told not to follow.
+			throw new ProtocolError("unexpected HTTP redirect");
+		}
+		if (!response.ok) {
+			throw await serverErrorFromResponse(response);
+		}
+		return response;
+	} catch (error) {
+		// A GET only reads, so its failure cannot have had side effects.
+		throw method.toUpperCase() === "GET" ? markReadOnly(error) : error;
 	}
-	// Fail on the headers, so reading the body can't turn it into a retryable
-	// error. Browsers hide a redirect's status, leaving it 0.
-	if (
-		response.type === "opaqueredirect" ||
-		(response.status >= 300 && response.status < 400)
-	) {
-		void response.body?.cancel().catch(() => {});
-		throw new S2Error({
-			message: "unexpected HTTP redirect",
-			status: response.status,
-			origin: "server",
-		});
-	}
-	return response;
 }
 
-/** A client for the generated API whose aborted requests fail with `ABORTED`. */
+/** A client for the generated API whose requests fail with `S2Error`s. */
 export function createApiClient(
 	baseUrl: string,
 	auth: () => string,
@@ -56,7 +65,7 @@ export function createApiClient(
 			auth,
 			headers,
 			// Cast: some runtimes' `typeof fetch` carries extra members, such as Bun's `preconnect`.
-			fetch: fetchReportingAborts as typeof fetch,
+			fetch: fetchOrThrow as typeof fetch,
 		}),
 	);
 }

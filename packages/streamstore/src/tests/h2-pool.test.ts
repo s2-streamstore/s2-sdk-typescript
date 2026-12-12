@@ -1,11 +1,16 @@
-import type { ServerHttp2Session, ServerHttp2Stream } from "node:http2";
+import type {
+	Http2Session,
+	ServerHttp2Session,
+	ServerHttp2Stream,
+} from "node:http2";
 import net, { type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
+import * as Proto from "../generated/proto/s2.js";
 import * as Redacted from "../lib/redacted.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import { Http2ConnectionPool } from "../lib/stream/transport/s2s/pool.js";
-import { serveHttp2, sleep, waitFor } from "./helpers.js";
+import { serveHttp2, sleep, waitFor, withinDeadline } from "./helpers.js";
 
 const TEST_TIMEOUT_MS = 15_000;
 
@@ -427,6 +432,7 @@ describe("Http2ConnectionPool", () => {
 		TEST_TIMEOUT_MS,
 	);
 
+	// spec: r1 C13b
 	it(
 		"destroys a connection whose keep-alive pings go unanswered",
 		async () => {
@@ -448,7 +454,7 @@ describe("Http2ConnectionPool", () => {
 				proxy.blackhole();
 
 				await expect(failed).resolves.toMatchObject({
-					code: "KEEP_ALIVE_TIMEOUT",
+					name: "ConnectionLostError",
 				});
 				await waitFor(() => pool.connectionCount(proxy.origin) === 0);
 				await pool.detach(proxy.origin);
@@ -460,20 +466,162 @@ describe("Http2ConnectionPool", () => {
 	);
 });
 
+describe("Http2ConnectionPool limits", () => {
+	// spec: r1 C13, C13a
+	it(
+		"opens another connection when the server allows fewer streams than the pool",
+		async () => {
+			const server = await serveHttp2(
+				(stream) => stream.respond({ ":status": 200 }),
+				{ maxConcurrentStreams: 1 },
+			);
+			const pool = new Http2ConnectionPool();
+			try {
+				pool.attach(server.origin);
+				const first = await pool.request(server.origin, GET_HEADERS);
+				await new Promise((resolve) => first.stream.once("response", resolve));
+				const second = await pool.request(server.origin, GET_HEADERS);
+				await new Promise((resolve) => second.stream.once("response", resolve));
+				expect(pool.connectionCount(server.origin)).toBe(2);
+
+				// A freed stream slot is used again.
+				const closed = new Promise((resolve) =>
+					first.stream.once("close", resolve),
+				);
+				first.stream.close();
+				await closed;
+				const third = await pool.request(server.origin, GET_HEADERS);
+				await new Promise((resolve) => third.stream.once("response", resolve));
+				expect(server.sessionCount()).toBe(2);
+			} finally {
+				await server.close();
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	// spec: r1 C13c
+	it(
+		"closes a connection once it has carried no request for the idle timeout",
+		async () => {
+			const server = await serveHttp2((stream) =>
+				stream.respond({ ":status": 200 }),
+			);
+			const pool = new Http2ConnectionPool({ idleTimeoutMillis: 200 });
+			try {
+				pool.attach(server.origin);
+				const { stream } = await pool.request(server.origin, GET_HEADERS);
+				await sleep(400);
+				expect(pool.connectionCount(server.origin)).toBe(1);
+				expect(server.openSessions.size).toBe(1);
+
+				stream.close();
+				await waitFor(() => server.openSessions.size === 0);
+				expect(pool.connectionCount(server.origin)).toBe(0);
+			} finally {
+				await server.close();
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+});
+
+describe("S2STransport connection retirement", () => {
+	// spec: r1 T6, T6c
+	it(
+		"sends no new request on a connection whose server asked to be left",
+		async () => {
+			const held: ServerHttp2Stream[] = [];
+			const sessionOf = new Map<string, Http2Session>();
+			const hotSessions: Http2Session[] = [];
+			const server = await serveHttp2((stream, headers) => {
+				const stream_ = String(headers[":path"]).split("/")[3]!;
+				if (stream_ === "hot") {
+					hotSessions.push(stream.session!);
+					stream.respond({
+						":status": 502,
+						"content-type": "application/json",
+					});
+					stream.end(JSON.stringify({ code: "hot_server", message: "hot" }));
+					return;
+				}
+				sessionOf.set(stream_, stream.session!);
+				stream.respond({ ":status": 200 });
+				held.push(stream);
+			});
+			const batch = (seqNum: bigint) =>
+				Buffer.from(
+					frameMessage({
+						terminal: false,
+						body: Proto.ReadBatch.toBinary({
+							records: [
+								{ seqNum, timestamp: 1n, headers: [], body: new Uint8Array(1) },
+							],
+						}),
+					}),
+				);
+
+			try {
+				const transport = new S2STransport({
+					baseUrl: `${server.origin}/v1`,
+					accessToken: Redacted.make("test-token"),
+					retry: {
+						maxAttempts: 3,
+						minBaseDelayMillis: 1,
+						maxBaseDelayMillis: 2,
+					},
+				});
+				const read = async (stream: string) =>
+					(await transport.makeReadSession(stream, { seq_num: 0 })).getReader();
+
+				const sibling = await read("sibling");
+				const first = sibling.read();
+				await waitFor(() => held.length === 1);
+				held[0]!.write(batch(0n));
+				expect((await first).value?.seqNum).toBe(0);
+
+				await expect(
+					read("hot").then((hot) => hot.read()),
+				).rejects.toMatchObject({ code: "hot_server" });
+				// Each retry went to a connection of its own, the first to the sibling's.
+				expect(hotSessions[0]).toBe(sessionOf.get("sibling"));
+				expect(new Set(hotSessions).size).toBe(3);
+
+				// The request already on the retired connection goes on.
+				held[0]!.write(batch(1n));
+				expect((await sibling.read()).value?.seqNum).toBe(1);
+
+				// A new request goes elsewhere.
+				const next = await read("next");
+				const pending = next.read();
+				await waitFor(() => held.length === 2);
+				expect([sessionOf.get("sibling"), ...hotSessions]).not.toContain(
+					sessionOf.get("next"),
+				);
+				held[1]!.write(batch(0n));
+				expect((await pending).value?.seqNum).toBe(0);
+
+				// The retired connection closes when its last request ends.
+				await sibling.cancel();
+				await waitFor(() => sessionOf.get("sibling")!.closed);
+				expect(sessionOf.get("next")!.closed).toBe(false);
+
+				await next.cancel();
+				await transport.close();
+			} finally {
+				await server.close().catch(() => {});
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+});
+
 describe("S2STransport http2 settings", () => {
 	itWithServerWindowState(
 		"plumbs configured windows through to the pooled connection",
 		async () => {
 			const server = await startServer((stream) => {
-				stream.end(
-					Buffer.from(
-						frameMessage({
-							terminal: true,
-							statusCode: 200,
-							body: new Uint8Array(0),
-						}),
-					),
-				);
+				stream.end();
 			});
 
 			try {
@@ -486,7 +634,10 @@ describe("S2STransport http2 settings", () => {
 					},
 				});
 
-				const session = await transport.makeReadSession("test-stream");
+				// With a stop condition set, a clean response end finishes the read.
+				const session = await transport.makeReadSession("test-stream", {
+					count: 1,
+				});
 				for await (const _record of session) {
 					// terminal frame carries no records
 				}
@@ -533,10 +684,13 @@ describe("S2STransport read cancellation", () => {
 					accessToken: Redacted.make("test-token"),
 				});
 				const session = await transport.makeReadSession("test-stream");
+				const reader = session.getReader();
+				const pending = reader.read();
 				await streamStarted;
 				await sleep(50);
 
-				await session.cancel();
+				await reader.cancel();
+				expect((await pending).done).toBe(true);
 				await sleep(50);
 				await transport.close();
 			} finally {
@@ -551,17 +705,9 @@ describe("S2STransport connection sharing", () => {
 	it(
 		"shares one connection across transports and closes it on last close",
 		async () => {
-			// The server replies with a terminal s2s frame (status 200), which ends a read session cleanly.
+			// The server ends the response with no messages, which ends a read session cleanly.
 			const server = await startServer((stream) => {
-				stream.end(
-					Buffer.from(
-						frameMessage({
-							terminal: true,
-							statusCode: 200,
-							body: new Uint8Array(0),
-						}),
-					),
-				);
+				stream.end();
 			});
 
 			try {
@@ -574,7 +720,10 @@ describe("S2STransport connection sharing", () => {
 				const transport2 = makeTransport();
 
 				const drain = async (transport: S2STransport) => {
-					const session = await transport.makeReadSession("test-stream");
+					// With a stop condition set, a clean response end finishes the read.
+					const session = await transport.makeReadSession("test-stream", {
+						count: 1,
+					});
 					for await (const _record of session) {
 						// terminal frame carries no records
 					}
@@ -599,6 +748,154 @@ describe("S2STransport connection sharing", () => {
 				await expect(drain(transport2)).rejects.toThrow(/closed/);
 				await sleep(50);
 				expect(server.openSessions().size).toBe(0);
+			} finally {
+				await server.close().catch(() => {});
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+});
+
+describe("S2STransport read backpressure", () => {
+	// spec: r1 C13d
+	it(
+		"serves other requests on a connection while a reader is not pulling",
+		async () => {
+			const record = (seqNum: number, size: number) =>
+				Buffer.from(
+					frameMessage({
+						terminal: false,
+						body: Proto.ReadBatch.toBinary({
+							records: [
+								{
+									seqNum: BigInt(seqNum),
+									timestamp: 1n,
+									headers: [],
+									body: new Uint8Array(size),
+								},
+							],
+						}),
+					}),
+				);
+			const server = await serveHttp2((stream, headers) => {
+				stream.respond({ ":status": 200 });
+				if (String(headers[":path"]).includes("/slow/")) {
+					// More than the stream's window, so the unread rest waits there.
+					for (let i = 0; i < 64; i++) stream.write(record(i, 32 * 1024));
+				} else {
+					stream.write(record(0, 1024));
+				}
+			});
+
+			try {
+				const transport = new S2STransport({
+					baseUrl: `${server.origin}/v1`,
+					accessToken: Redacted.make("test-token"),
+					http2: {
+						initialStreamWindowSize: 65_535,
+						connectionWindowSize: 65_535,
+					},
+				});
+				const slow = (
+					await transport.makeReadSession("slow", { seq_num: 0, as: "bytes" })
+				).getReader();
+				expect((await slow.read()).value?.seqNum).toBe(0);
+				await sleep(200);
+
+				const other = (
+					await transport.makeReadSession("other", { seq_num: 0, as: "bytes" })
+				).getReader();
+				const next = await withinDeadline(other.read());
+				expect(next.value?.seqNum).toBe(0);
+				expect(server.sessionCount()).toBe(1);
+
+				await slow.cancel();
+				await other.cancel();
+				await transport.close();
+			} finally {
+				await server.close().catch(() => {});
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	// spec: r1 R6b
+	it(
+		"stops taking the response while the reader is not pulling",
+		async () => {
+			const TOTAL = 200;
+			const body = new Uint8Array(256 * 1024);
+			let sent = 0;
+			const server = await startServer((stream) => {
+				const send = () => {
+					while (sent < TOTAL) {
+						const frame = frameMessage({
+							terminal: false,
+							body: Proto.ReadBatch.toBinary({
+								records: [
+									{
+										seqNum: BigInt(sent),
+										timestamp: 1n,
+										headers: [],
+										body,
+									},
+								],
+								tail: { seqNum: BigInt(TOTAL), timestamp: 1n },
+							}),
+						});
+						sent++;
+						if (!stream.write(Buffer.from(frame))) {
+							stream.once("drain", send);
+							return;
+						}
+					}
+					stream.end();
+				};
+				send();
+			});
+
+			try {
+				const transport = new S2STransport({
+					baseUrl: `${server.origin}/v1`,
+					accessToken: Redacted.make("test-token"),
+				});
+				const session = await transport.makeReadSession("test-stream", {
+					seq_num: 0,
+					count: TOTAL,
+					as: "bytes",
+				});
+				const reader = session.getReader();
+				expect((await reader.read()).value?.seqNum).toBe(0);
+
+				// The reader is parked, so the server must stall well short of
+				// the whole response.
+				await sleep(300);
+				const stalledAt = sent;
+				expect(stalledAt).toBeLessThan(TOTAL);
+				await sleep(200);
+				expect(sent).toBe(stalledAt);
+
+				const seen: number[] = [0];
+				for (;;) {
+					const next = await reader.read();
+					if (next.done) break;
+					seen.push(next.value.seqNum);
+				}
+				expect(seen).toEqual(Array.from({ length: TOTAL }, (_, i) => i));
+
+				// Canceling a parked session must still release its request, or
+				// closing the connection waits on it forever.
+				sent = 0;
+				const parked = await transport.makeReadSession("test-stream", {
+					seq_num: 0,
+					as: "bytes",
+				});
+				const parkedReader = parked.getReader();
+				await parkedReader.read();
+				await sleep(100);
+				await parkedReader.cancel();
+				await transport.close();
+				await waitFor(() => server.openSessions().size === 0);
 			} finally {
 				await server.close().catch(() => {});
 			}

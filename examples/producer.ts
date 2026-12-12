@@ -1,10 +1,8 @@
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -33,7 +31,7 @@ try {
 	await basin.streams.create({ stream: streamName });
 	console.log("Created stream:", streamName);
 } catch (error: unknown) {
-	if (error instanceof S2Error && error.status === 409) {
+	if (error instanceof ServerError && error.status === 409) {
 		console.log("Stream already exists:", streamName);
 	} else {
 		throw error;
@@ -44,14 +42,11 @@ const stream = basin.stream(streamName);
 const tail = await stream.checkTail();
 
 // snippet-region producer-core start
-const producer = new Producer(
-	new BatchTransform({
-		// Linger and collect new records for up to 25ms per batch.
-		lingerDurationMillis: 25,
-		maxBatchRecords: 200,
-	}),
-	await stream.appendSession(),
-);
+const producer = await stream.producer({
+	// Linger and collect new records for up to 25ms per batch.
+	lingerDurationMillis: 25,
+	maxBatchRecords: 200,
+});
 
 const tickets = [];
 for (let i = 0; i < 10; i += 1) {
@@ -65,12 +60,12 @@ for (let i = 0; i < 10; i += 1) {
 
 const acks = await Promise.all(tickets.map((ticket) => ticket.ack()));
 for (const ack of acks) {
-	console.log("Record durable at seqNum:", ack.seqNum());
+	console.log("Record durable at seqNum:", ack.seqNum);
 }
 
 // Use the seqNum of the third ack as a coordinate for reading it back.
 let record3 = await stream.read({
-	start: { from: { seqNum: acks[3].seqNum() } },
+	start: { from: { seqNum: acks[3].seqNum } },
 	stop: { limits: { count: 1 } },
 });
 console.dir(record3, { depth: null });

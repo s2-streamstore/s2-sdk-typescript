@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { S2Error } from "../error.js";
+import { ValidationError } from "../error.js";
 import { EncryptionKey, EncryptionKeyLengthError } from "../index.js";
 
 const KEY_B64 = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
@@ -17,29 +17,16 @@ describe("EncryptionKey", () => {
 		expect(EncryptionKey.from(KEY_BYTES)).toBe(KEY_B64);
 	});
 
-	it("rejects empty and oversized header values", () => {
-		expect(() => EncryptionKey.from("   ")).toThrowError(
-			EncryptionKeyLengthError,
-		);
-		expect(() => EncryptionKey.from("   ")).toThrow(/length 0 is out of range/);
-		expect(() => EncryptionKey.from("A".repeat(45))).toThrow(
-			/length 45 is out of range/,
-		);
-	});
-
-	it("reports invalid key length as an sdk error without an HTTP status", () => {
+	it("reports invalid key length as a validation error", () => {
 		try {
 			EncryptionKey.from("   ");
 			throw new Error("expected EncryptionKey.from() to throw");
 		} catch (error) {
 			expect(error).toBeInstanceOf(EncryptionKeyLengthError);
-			expect(error).toBeInstanceOf(S2Error);
+			expect(error).toBeInstanceOf(ValidationError);
 			expect(error).toMatchObject({
-				message:
-					"invalid encryption key: key material length 0 is out of range",
+				message: "invalid encryption key: key material is empty",
 				length: 0,
-				origin: "sdk",
-				status: 0,
 			});
 		}
 	});

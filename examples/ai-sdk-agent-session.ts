@@ -19,11 +19,9 @@ import * as crypto from "node:crypto";
 import { openai } from "@ai-sdk/openai";
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 import { generateText, jsonSchema, stepCountIs, tool } from "ai";
 
@@ -269,15 +267,12 @@ const s2 = new S2({
 
 const basin = s2.basin(basinName);
 await basin.streams.create({ stream: streamName }).catch((err: unknown) => {
-	if (!(err instanceof S2Error && err.status === 409)) throw err;
+	if (!(err instanceof ServerError && err.status === 409)) throw err;
 });
 
 const streamClient = basin.stream(streamName);
 
-const producer = new Producer(
-	new BatchTransform({ lingerDurationMillis: 10 }),
-	await streamClient.appendSession(),
-);
+const producer = await streamClient.producer({ lingerDurationMillis: 10 });
 
 // Helper to append a typed event to the session stream.
 const enc = new TextEncoder();

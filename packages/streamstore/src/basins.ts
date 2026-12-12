@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { S2Error, withS2Data } from "./error.js";
+import { deleted, ValidationError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createBasin,
@@ -11,12 +11,16 @@ import {
 } from "./generated/index.js";
 import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { toAPIStreamConfig } from "./internal/mappers.js";
+import { openUnion } from "./internal/open.js";
 import {
 	provisionResultFromResponse,
 	withS2DataAndResponse,
 } from "./internal/provisioning.js";
+import { snapshot } from "./internal/snapshot.js";
 import { randomToken } from "./lib/base64.js";
-import { filterAsync, paginate } from "./lib/paginate.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
+import { checkPage, filterAsync, paginate } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
@@ -35,18 +39,6 @@ function transformBasinInfo(basin: any): Types.BasinInfo {
 	};
 }
 
-/** Convert SDK RetentionPolicy (ageSecs) to API RetentionPolicy (age). */
-function toAPIRetentionPolicy(
-	policy: Types.RetentionPolicy | null | undefined,
-): API.RetentionPolicy | null | undefined {
-	if (policy === null) return null;
-	if (policy === undefined) return undefined;
-	if ("ageSecs" in policy) {
-		return { age: Math.floor(policy.ageSecs) };
-	}
-	return policy; // { infinite: ... } passes through
-}
-
 /** Convert API RetentionPolicy (age) to SDK RetentionPolicy (ageSecs). */
 function toSDKRetentionPolicy(
 	policy: API.RetentionPolicy | null | undefined,
@@ -56,25 +48,7 @@ function toSDKRetentionPolicy(
 	if ("age" in policy) {
 		return { ageSecs: policy.age };
 	}
-	return policy; // { infinite: ... } passes through
-}
-
-/** Convert SDK StreamConfig to API format (handles retentionPolicy.ageSecs → age). */
-function toAPIStreamConfig(config: Types.StreamConfig | null | undefined): any {
-	if (config === null || config === undefined) return config;
-	return {
-		...config,
-		deleteOnEmpty: config.deleteOnEmpty
-			? {
-					...config.deleteOnEmpty,
-					minAgeSecs:
-						config.deleteOnEmpty.minAgeSecs === undefined
-							? undefined
-							: Math.max(0, Math.floor(config.deleteOnEmpty.minAgeSecs)),
-				}
-			: config.deleteOnEmpty,
-		retentionPolicy: toAPIRetentionPolicy(config.retentionPolicy),
-	};
+	return openUnion(policy, ["infinite"]) as Types.RetentionPolicy;
 }
 
 /** Convert API StreamConfig to SDK format (handles retentionPolicy.age → ageSecs). */
@@ -113,16 +87,14 @@ const BASIN_NAME_REGEX = /^[a-z0-9][a-z0-9-]{6,46}[a-z0-9]$/;
  * Validate a basin name against `BasinNameStr` (8-48 lowercase alphanumeric
  * characters and hyphens, no leading or trailing hyphen).
  *
- * @throws {S2Error} If the basin name is invalid.
+ * @throws {ValidationError} If the basin name is invalid.
  */
 export function validateBasinName(name: string): void {
 	if (typeof name !== "string" || !BASIN_NAME_REGEX.test(name)) {
-		throw new S2Error({
-			message:
-				`Invalid basin name${typeof name === "string" ? `: ${JSON.stringify(name)}` : ": expected a string"}. Basin names must be 8-48 characters, ` +
+		throw new ValidationError(
+			`Invalid basin name${typeof name === "string" ? `: ${JSON.stringify(name)}` : ": expected a string"}. Basin names must be 8-48 characters, ` +
 				`contain only lowercase letters, numbers, and hyphens, and cannot start or end with a hyphen.`,
-			origin: "sdk",
-		});
+		);
 	}
 }
 
@@ -135,7 +107,11 @@ export class S2Basins {
 	private readonly client: Client;
 	private readonly retryConfig: RetryConfig;
 
-	constructor(client: Client, retryConfig: RetryConfig) {
+	constructor(
+		client: Client,
+		retryConfig: RetryConfig,
+		private readonly lifecycle?: ClientLifecycle,
+	) {
 		this.client = client;
 		this.retryConfig = retryConfig;
 	}
@@ -151,20 +127,26 @@ export class S2Basins {
 		args?: Types.ListBasinsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListBasinsResponse> {
+		args = snapshot(args);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					listBasins({
 						client: this.client,
 						query: toSnakeCase(args),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.list" },
+			},
 		);
 		const camelCased = toCamelCase<any>(response);
+		checkPage(camelCased.basins, camelCased.hasMore);
 		return {
 			...camelCased,
 			basins: camelCased.basins.map(transformBasinInfo),
@@ -175,7 +157,7 @@ export class S2Basins {
 	 * List all basins with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional options: `prefix` to filter by name prefix, `limit` for max results per page, `includeDeleted` to include basins pending deletion
+	 * @param args - Optional options: `prefix` to filter by name prefix, `startAfter` to start after a key, `limit` for max results per page, `includeDeleted` to include basins pending deletion
 	 *
 	 * @example
 	 * ```ts
@@ -188,6 +170,7 @@ export class S2Basins {
 		args?: Types.ListAllBasinsInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.BasinInfo> {
+		args = snapshot(args);
 		const { includeDeleted, ...listArgs } = args ?? {};
 		const allItems = paginate(
 			(a) =>
@@ -215,6 +198,7 @@ export class S2Basins {
 		args: Types.CreateBasinInput,
 		options?: S2RequestOptions,
 	): Promise<Types.CreateBasinResponse> {
+		args = snapshot(args);
 		const basin = args?.basin;
 		validateBasinName(basin);
 		const requestToken = randomToken();
@@ -226,17 +210,24 @@ export class S2Basins {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					createBasin({
 						client: this.client,
 						body: toSnakeCase(apiArgs),
-						headers: { "s2-request-token": requestToken },
-						...options,
+						...attempt,
+						headers: {
+							...attempt.headers,
+							"s2-request-token": requestToken,
+						},
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.create", basin: args.basin },
+			},
 		);
 		return transformBasinInfo(toCamelCase(response));
 	}
@@ -250,20 +241,25 @@ export class S2Basins {
 		args: Types.GetBasinConfigInput,
 		options?: S2RequestOptions,
 	): Promise<Types.BasinConfig> {
+		args = snapshot(args);
 		const basin = args?.basin;
 		validateBasinName(basin);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					getBasinConfig({
 						client: this.client,
 						path: { basin },
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.getConfig", basin: args.basin },
+			},
 		);
 		// Convert API format to SDK (age → ageSecs)
 		return toSDKBasinConfig(toCamelCase(response));
@@ -278,20 +274,27 @@ export class S2Basins {
 		args: Types.DeleteBasinInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
+		args = snapshot(args);
 		const basin = args?.basin;
 		validateBasinName(basin);
 		await withRetries(
 			this.retryConfig,
-			async () => {
-				return await withS2Data(() =>
-					deleteBasin({
-						client: this.client,
-						path: { basin },
-						...options,
-					}),
+			async (attempt) => {
+				return await deleted("basin_not_found", () =>
+					withS2Data(() =>
+						deleteBasin({
+							client: this.client,
+							path: { basin },
+							...attempt,
+						}),
+					),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.delete", basin: args.basin },
+			},
 		);
 	}
 
@@ -309,6 +312,7 @@ export class S2Basins {
 		args: Types.EnsureBasinInput,
 		options?: S2RequestOptions,
 	): Promise<Types.EnsureBasinResponse> {
+		args = snapshot(args);
 		const { basin, ...ensureArgs } = args ?? ({} as Types.EnsureBasinInput);
 		validateBasinName(basin);
 		const apiArgs = {
@@ -319,17 +323,21 @@ export class S2Basins {
 			apiArgs.config !== undefined || apiArgs.location !== undefined;
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2DataAndResponse<API.BasinInfo>(() =>
 					ensureBasin({
 						client: this.client,
 						path: { basin },
 						body: hasBody ? toSnakeCase(apiArgs) : undefined,
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.ensure", basin: args.basin },
+			},
 		);
 		return {
 			result: provisionResultFromResponse(response.response),
@@ -346,6 +354,7 @@ export class S2Basins {
 		args: Types.ReconfigureBasinInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ReconfigureBasinResponse> {
+		args = snapshot(args);
 		// Convert SDK config to API format (ageSecs → age)
 		const { basin, ...reconfigArgs } =
 			args ?? ({} as Types.ReconfigureBasinInput);
@@ -356,17 +365,21 @@ export class S2Basins {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (attempt) => {
 				return await withS2Data(() =>
 					reconfigureBasin({
 						client: this.client,
 						path: { basin },
 						body: toSnakeCase(apiArgs),
-						...options,
+						...attempt,
 					}),
 				);
 			},
-			options?.signal,
+			{
+				signal: options?.signal,
+				lifecycle: this.lifecycle,
+				context: { operation: "basins.reconfigure", basin: args.basin },
+			},
 		);
 		// Convert API format to SDK (age → ageSecs)
 		return toSDKBasinConfig(toCamelCase(response));

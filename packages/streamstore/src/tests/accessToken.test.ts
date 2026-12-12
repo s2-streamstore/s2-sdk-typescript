@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { S2Error } from "../error.js";
+import { S2Error, ValidationError } from "../error.js";
 import { S2 } from "../index.js";
 
 it("rejects empty, non-string, and header-invalid access tokens without echoing them", () => {
@@ -30,7 +30,7 @@ it("rejects empty, non-string, and header-invalid access tokens without echoing 
 		expect(error, `token=${JSON.stringify(accessToken)}`).toBeInstanceOf(
 			S2Error,
 		);
-		expect((error as S2Error).origin).toBe("sdk");
+		expect(error).toBeInstanceOf(ValidationError);
 		expect((error as S2Error).message).not.toContain(secret);
 	}
 

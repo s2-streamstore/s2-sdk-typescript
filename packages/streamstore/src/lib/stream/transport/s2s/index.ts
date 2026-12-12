@@ -6,7 +6,7 @@
  */
 
 import type { OutgoingHttpHeaders } from "node:http";
-import type { ClientHttp2Stream } from "node:http2";
+import type { ClientHttp2Stream, IncomingHttpHeaders } from "node:http2";
 import createDebug from "debug";
 
 /** Type for ReadableStream with optional async iterator support. */
@@ -16,42 +16,41 @@ type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 
 import type { S2RequestOptions } from "../../../../common.js";
 import {
-	abortedError,
-	appendSessionClosedError,
-	isServerDraining,
-	makeAppendPreconditionError,
-	makeServerError,
-	RangeNotSatisfiableError,
-	reconnectAdvisedError,
+	ClientClosedError,
+	ConnectionLostError,
+	ProtocolError,
+	retiresConnection,
 	S2Error,
+	ServerError,
 	s2Error,
+	serverError,
+	setRetryAfter,
+	TimeoutError,
+	transportError,
 } from "../../../../error.js";
 import type * as API from "../../../../generated/index.js";
 import * as Proto from "../../../../generated/proto/s2.js";
-import { fromAPIStreamPosition } from "../../../../internal/mappers.js";
+
 import type * as Types from "../../../../types.js";
+import type {
+	AcceptedBatch,
+	AppendAttempt,
+	AppendAttemptEvents,
+	OpenAppendAttempt,
+} from "../../../append-core.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
-import { FifoQueue } from "../../../queue.js";
-import { AdvisedReconnects } from "../../../reconnect.js";
+import { ReadSessionImpl, readAttemptsOver } from "../../../read-session.js";
 import * as Redacted from "../../../redacted.js";
-import type { AppendResult, CloseResult } from "../../../result.js";
-import { err, errClose, ok, okClose } from "../../../result.js";
-import {
-	RetryAppendSession as AppendSessionImpl,
-	RetryReadSession as ReadSessionImpl,
-} from "../../../retry.js";
 import { streamConfigHeaders } from "../../../stream-config.js";
 import { OpenSessions } from "../../open-sessions.js";
 import { DEFAULT_USER_AGENT } from "../../runtime.js";
 import type {
-	AppendRecord,
-	AppendSession,
 	AppendSessionOptions,
 	ReadArgs,
 	ReadRecord,
 	ReadSession,
+	ReadSessionRequestOptions,
 	SessionTransport,
-	TransportAppendSession,
 	TransportConfig,
 	TransportReadEvent,
 	TransportReadSession,
@@ -65,13 +64,9 @@ import {
 	acceptEncodingHeader,
 	assertCompressionSupported,
 	compressFrameBody,
-	decompressFrameBody,
 } from "./compression.js";
-import {
-	type CompressionType,
-	frameMessage,
-	S2SFrameParser,
-} from "./framing.js";
+import { S2SDecoder } from "./decode.js";
+import { type CompressionType, frameMessage } from "./framing.js";
 import { type PooledStream, sharedConnectionPool } from "./pool.js";
 
 const debug = createDebug("s2:s2s");
@@ -81,14 +76,37 @@ const COMPRESSION_THRESHOLD_BYTES = 1024;
 // `http2.constants.NGHTTP2_CANCEL`; node:http2 is only imported for types here.
 const NGHTTP2_CANCEL = 0x8;
 
-/** S2 never redirects, so a 3xx response fails the attempt. */
-function redirectError(status: number): S2Error | undefined {
-	if (status >= 300 && status < 400) {
-		return new S2Error({
-			message: "unexpected HTTP redirect",
-			status,
-			origin: "server",
-		});
+/** A non-2xx response to a session request, with its body so far. */
+type HttpErrorResponse = {
+	status: number;
+	headers: IncomingHttpHeaders;
+	chunks: Uint8Array[];
+};
+
+function httpErrorFrom(response: HttpErrorResponse): S2Error {
+	const { status, headers, chunks } = response;
+	if (status < 300 || status > 599) {
+		return new ProtocolError(`unexpected HTTP status ${status}`);
+	}
+	const error = serverError(status, Buffer.concat(chunks));
+	const retryAfter = headers["retry-after-ms"];
+	// Node joins a repeated header with ", ", which the parser rejects.
+	if (typeof retryAfter === "string") {
+		setRetryAfter(error, retryAfter);
+	}
+	return error;
+}
+
+/**
+ * Whether the body so far is a whole JSON value. An error is reported as soon
+ * as its body is, since a stalled server may never end the response.
+ */
+function hasWholeBody(response: HttpErrorResponse): boolean {
+	try {
+		JSON.parse(Buffer.concat(response.chunks).toString("utf8"));
+		return true;
+	} catch {
+		return false;
 	}
 }
 
@@ -125,7 +143,7 @@ export class S2STransport implements SessionTransport {
 	private readonly transportConfig: TransportConfig;
 	private readonly compression: CompressionType;
 	private readonly endpointOrigin: string;
-	private readonly sessions = new OpenSessions();
+	readonly sessions = new OpenSessions();
 	private attached = false;
 	private closed = false;
 	private closingPromise?: Promise<void>;
@@ -136,43 +154,35 @@ export class S2STransport implements SessionTransport {
 		this.endpointOrigin = new URL(config.baseUrl).origin;
 	}
 
-	async makeAppendSession(
+	async openAppendAttempt(
 		stream: string,
 		sessionOptions?: AppendSessionOptions,
-		requestOptions?: S2RequestOptions,
-	): Promise<AppendSession> {
+	): Promise<OpenAppendAttempt> {
 		await assertCompressionSupported(this.compression);
-		const advisedReconnects = new AdvisedReconnects();
-		return AppendSessionImpl.create(
-			(myOptions) => {
-				return S2SAppendSession.create(
-					this.transportConfig.baseUrl,
-					this.transportConfig.accessToken,
-					stream,
-					(headers) => this.openH2Stream(headers),
-					this.transportConfig.basinName,
-					this.transportConfig.encryptionKey,
-					this.compression,
-					advisedReconnects,
-					myOptions,
-				);
-			},
+		const request: S2SAppendRequest = {
+			baseUrl: this.transportConfig.baseUrl,
+			authToken: this.transportConfig.accessToken,
+			streamName: stream,
+			openH2Stream: (headers) => this.openH2Stream(headers),
+			basinName: this.transportConfig.basinName,
+			encryptionKey: this.transportConfig.encryptionKey,
+			compression: this.compression,
 			sessionOptions,
-			this.transportConfig.retry,
-			stream, // Pass stream name for debug context
-			{ signal: requestOptions?.signal, sessions: this.sessions },
-		);
+		};
+		const open: OpenAppendAttempt = (attempt, events) =>
+			new S2SAppendAttempt(request, attempt, events);
+		open.encode = encodeProtoAppendInput;
+		return open;
 	}
 
 	async makeReadSession<Format extends "string" | "bytes" = "string">(
 		stream: string,
 		args?: ReadArgs<Format>,
-		options?: S2RequestOptions,
+		options?: ReadSessionRequestOptions,
 	): Promise<ReadSession<Format>> {
 		await assertCompressionSupported(this.compression);
-		const advisedReconnects = new AdvisedReconnects();
-		return ReadSessionImpl.create(
-			(myArgs) => {
+		return new ReadSessionImpl(
+			readAttemptsOver((myArgs, _signal, attempt) => {
 				return S2SReadSession.create(
 					this.transportConfig.baseUrl,
 					this.transportConfig.accessToken,
@@ -182,12 +192,22 @@ export class S2STransport implements SessionTransport {
 					this.transportConfig.basinName,
 					this.transportConfig.encryptionKey,
 					this.compression,
-					advisedReconnects,
+					attempt,
 				);
-			},
-			args,
+			}),
+			args ?? ({} as ReadArgs<Format>),
 			this.transportConfig.retry,
-			{ signal: options?.signal, sessions: this.sessions },
+			{
+				signal: options?.signal,
+				sessions: this.sessions,
+				lifecycle: this.transportConfig.lifecycle,
+				context: {
+					operation: "readSession",
+					basin: this.transportConfig.basin,
+					stream,
+				},
+				retryPolicy: options?.retryPolicy,
+			},
 		);
 	}
 
@@ -195,11 +215,7 @@ export class S2STransport implements SessionTransport {
 	private openH2Stream(headers: OutgoingHttpHeaders) {
 		// Retries may fire after close(); re-attaching then would leak the pool entry.
 		if (this.closed) {
-			throw new S2Error({
-				message: "S2STransport is closed",
-				status: 400,
-				origin: "sdk",
-			});
+			throw new ClientClosedError("S2STransport is closed");
 		}
 		if (!this.attached) {
 			sharedConnectionPool.attach(
@@ -250,7 +266,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		basinName?: string,
 		encryptionKey?: Redacted.Redacted<string>,
 		compression: CompressionType = "none",
-		advisedReconnects: AdvisedReconnects = new AdvisedReconnects(),
+		attempt = 1,
 	): Promise<S2SReadSession<Format>> {
 		const url = new URL(baseUrl);
 		return new S2SReadSession(
@@ -262,7 +278,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 			basinName,
 			encryptionKey,
 			compression,
-			advisedReconnects,
+			attempt,
 		);
 	}
 
@@ -275,328 +291,250 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		private basinName?: string,
 		private encryptionKey?: Redacted.Redacted<string>,
 		private compression: CompressionType = "none",
-		private advisedReconnects: AdvisedReconnects = new AdvisedReconnects(),
+		attempt = 1,
 	) {
-		const parser = new S2SFrameParser();
+		const decoder = new S2SDecoder();
 		const textDecoder = new TextDecoder();
 		let http2Stream: ClientHttp2Stream | undefined;
-		let controllerClosed = false;
-		// Track timeout for detecting when server stops sending data
-		const TAIL_TIMEOUT_MS = 20000; // 20 seconds
-		let timeoutTimer: NodeJS.Timeout | undefined;
-		const markControllerClosed = () => {
-			if (controllerClosed) return false;
-			controllerClosed = true;
-			if (timeoutTimer) {
-				clearTimeout(timeoutTimer);
-				timeoutTimer = undefined;
+		let closed = false;
+		// How the response ended. Reported only after every message already
+		// received has been read.
+		let ending: { error?: S2Error } | undefined;
+		// Set while a pull waits on the transport.
+		let wake: (() => void) | undefined;
+		let poison: (() => void) | undefined;
+		let poisoned = false;
+		const HEARTBEAT_TIMEOUT_MS = 20000;
+		let heartbeatTimer: NodeJS.Timeout | undefined;
+		const stopHeartbeatTimer = () => {
+			if (heartbeatTimer) {
+				clearTimeout(heartbeatTimer);
+				heartbeatTimer = undefined;
 			}
+		};
+		const releaseStream = () => {
+			stopHeartbeatTimer();
 			// An ended session can't be cancelled later, so release the stream
 			// now: a graceful close of its connection waits for it.
 			if (http2Stream && !http2Stream.closed) {
-				http2Stream.close();
+				http2Stream.close(NGHTTP2_CANCEL);
 			}
-			return true;
+			// A paused stream holds its unread data and never finishes closing.
+			http2Stream?.resume();
+		};
+		const end = (error?: unknown) => {
+			if (closed || ending) return;
+			ending = error === undefined ? {} : { error: s2Error(error) };
+			if (ending.error && retiresConnection(ending.error)) {
+				poison?.();
+			}
+			releaseStream();
+			wake?.();
+		};
+		// The timer runs only while a pull waits on the transport, so a reader
+		// that is slow to pull does not time the response out.
+		const startHeartbeatTimer = () => {
+			heartbeatTimer ??= setTimeout(() => {
+				debug("heartbeat timeout");
+				end(
+					new TimeoutError(
+						`no message received for ${HEARTBEAT_TIMEOUT_MS / 1000}s`,
+					),
+				);
+			}, HEARTBEAT_TIMEOUT_MS);
+		};
+		/** Decodes the next message already received, if there is a whole one. */
+		const nextEvent = (): TransportReadEvent<Format> | undefined => {
+			const message = decoder.next();
+			if (!message) return undefined;
+			let protoBatch: Proto.ReadBatch;
+			try {
+				protoBatch = Proto.ReadBatch.fromBinary(message.payload);
+			} catch (cause) {
+				throw new ProtocolError(`failed to parse ReadBatch: ${cause}`, {
+					cause,
+				});
+			}
+			let tail: API.StreamPosition | undefined;
+			if (protoBatch.tail) {
+				tail = convertStreamPosition(protoBatch.tail);
+				this._lastObservedTail = tail;
+			}
+			const records = protoBatch.records.map((record) =>
+				this.convertRecord(
+					record,
+					args?.as ?? ("string" as Format),
+					textDecoder,
+				),
+			);
+			// The connection takes no new requests, whether or not the session
+			// acts on the advice.
+			if (message.reconnectAdvised && !poisoned) {
+				poisoned = true;
+				poison?.();
+			}
+			return {
+				ok: true,
+				batch: {
+					records,
+					...(tail ? { tail } : {}),
+					...(message.reconnectAdvised ? { reconnectAdvised: true } : {}),
+				},
+			};
 		};
 
-		super({
-			start: async (controller) => {
-				let responseCode: number | undefined;
+		super(
+			{
+				start: async () => {
+					try {
+						const queryString = readQueryString(args);
+						const path = `${recordsPath(url, streamName)}${queryString ? `?${queryString}` : ""}`;
 
-				const safeClose = () => {
-					if (markControllerClosed()) {
-						try {
-							controller.close();
-						} catch {
-							// Controller may already be closed, ignore
+						const acceptEncoding = await acceptEncodingHeader(compression);
+						if (closed) {
+							return;
 						}
-					}
-				};
-				const safeError = (err: unknown) => {
-					if (markControllerClosed()) {
-						// Convert error to S2Error and enqueue as error result
-						controller.enqueue({ ok: false, error: s2Error(err) });
-						controller.close();
-					}
-				};
-
-				// Helper to start/reset the timeout timer
-				// Resets on every tail received, fires only if no tail for 20s
-				const resetTimeoutTimer = () => {
-					if (timeoutTimer) {
-						clearTimeout(timeoutTimer);
-					}
-					timeoutTimer = setTimeout(() => {
-						const timeoutError = new S2Error({
-							message: `No tail received for ${TAIL_TIMEOUT_MS / 1000}s`,
-							status: 408, // Request Timeout
-							code: "TIMEOUT",
-						});
-						debug("tail timeout detected");
-						safeError(timeoutError);
-					}, TAIL_TIMEOUT_MS);
-				};
-
-				try {
-					// Start the timeout timer - will fire in 20s if no tail received
-					resetTimeoutTimer();
-
-					const { as } = args ?? {};
-					const queryString = readQueryString(args);
-					const path = `${recordsPath(url, streamName)}${queryString ? `?${queryString}` : ""}`;
-
-					const acceptEncoding = await acceptEncodingHeader(compression);
-					if (controllerClosed) {
-						return;
-					}
-					const { stream, poison } = await openH2Stream({
-						":method": "GET",
-						":path": path,
-						":scheme": url.protocol.slice(0, -1),
-						":authority": url.host,
-						"user-agent": DEFAULT_USER_AGENT,
-						authorization: `Bearer ${Redacted.value(authToken)}`,
-						accept: "application/protobuf",
-						"content-type": "s2s/proto",
-						...(acceptEncoding ? { "accept-encoding": acceptEncoding } : {}),
-						...(basinName ? { "s2-basin": basinName } : {}),
-						...(encryptionKey
-							? {
-									[S2_ENCRYPTION_KEY_HEADER]: Redacted.value(encryptionKey),
-								}
-							: {}),
-						...streamConfigHeaders(args?.stream_config),
-					});
-
-					http2Stream = stream;
-					let declinedAdvice = false;
-					const handleServerError = (error: S2Error) => {
-						if (isServerDraining(error)) {
-							poison();
-							this.advisedReconnects.record();
-						}
-						safeError(error);
-					};
-					if (controllerClosed) {
-						stream.close();
-						return;
-					}
-
-					stream.on("response", (headers) => {
-						// Cache the status.
-						// This informs whether we should attempt to parse s2s frames in the "data" handler.
-						responseCode = headers[":status"] ?? 500;
-						const redirect = redirectError(responseCode);
-						if (redirect) {
-							safeError(redirect);
-							stream.close(NGHTTP2_CANCEL);
-						}
-					});
-
-					stream.on("error", (err) => {
-						safeError(err);
-					});
-
-					const processChunk = (chunk: Buffer) => {
-						if (controllerClosed) return;
-						try {
-							const status = responseCode ?? 500;
-							if (status >= 400) {
-								const errorText = textDecoder.decode(chunk);
-								debug("error response: status=%d body=%s", status, errorText);
-								if (status === 416) {
-									try {
-										const errorJson = JSON.parse(errorText);
-										safeError(
-											new RangeNotSatisfiableError({
-												status,
-												code: errorJson.code,
-												tail: errorJson.tail
-													? fromAPIStreamPosition(errorJson.tail)
-													: undefined,
-											}),
-										);
-									} catch {
-										safeError(new RangeNotSatisfiableError({ status }));
+						const opened = await openH2Stream({
+							":method": "GET",
+							":path": path,
+							":scheme": url.protocol.slice(0, -1),
+							":authority": url.host,
+							"user-agent": DEFAULT_USER_AGENT,
+							authorization: `Bearer ${Redacted.value(authToken)}`,
+							accept: "application/protobuf",
+							"content-type": "s2s/proto",
+							"s2-attempt": String(attempt),
+							...(acceptEncoding ? { "accept-encoding": acceptEncoding } : {}),
+							...(basinName ? { "s2-basin": basinName } : {}),
+							...(encryptionKey
+								? {
+										[S2_ENCRYPTION_KEY_HEADER]: Redacted.value(encryptionKey),
 									}
-									return;
-								}
-								try {
-									const errorJson = JSON.parse(errorText);
-									handleServerError(
-										new S2Error({
-											message: errorJson.message ?? "Unknown error",
-											code: errorJson.code,
-											status,
-											origin: "server",
-										}),
-									);
-								} catch {
-									handleServerError(
-										new S2Error({
-											message: errorText || "Unknown error",
-											status,
-											origin: "server",
-										}),
-									);
-								}
+								: {}),
+							...streamConfigHeaders(args?.stream_config),
+						});
+						const stream = opened.stream;
+						http2Stream = stream;
+						poison = opened.poison;
+						if (closed) {
+							stream.close();
+							return;
+						}
+
+						let httpError: HttpErrorResponse | undefined;
+						const failWithHttpError = () => {
+							if (httpError) {
+								end(httpErrorFrom(httpError));
+							}
+						};
+
+						stream.on("response", (headers) => {
+							const status = headers[":status"] ?? 0;
+							if (status >= 200 && status < 300) {
 								return;
 							}
-							// Buffer already extends Uint8Array in Node.js, no need to convert
-							parser.push(chunk);
-
-							let frame = parser.parseFrame();
-							while (frame) {
-								if (frame.terminal) {
-									if (frame.statusCode && frame.statusCode >= 400) {
-										const errorText = textDecoder.decode(frame.body);
-										try {
-											const errorJson = JSON.parse(errorText);
-											const status = frame.statusCode ?? 500;
-
-											// Map known read errors
-											if (status === 416) {
-												safeError(
-													new RangeNotSatisfiableError({
-														status,
-														code: errorJson.code,
-														tail: errorJson.tail
-															? fromAPIStreamPosition(errorJson.tail)
-															: undefined,
-													}),
-												);
-											} else {
-												handleServerError(
-													makeServerError(
-														{ status, statusText: undefined },
-														errorJson,
-													),
-												);
-											}
-										} catch {
-											handleServerError(
-												makeServerError(
-													{
-														status: frame.statusCode ?? 500,
-														statusText: undefined,
-													},
-													errorText,
-												),
-											);
-										}
-									} else {
-										safeClose();
-									}
-								} else {
-									try {
-										const batchBytes =
-											frame.compression === "none"
-												? frame.body
-												: decompressFrameBody(frame.body, frame.compression);
-										const protoBatch = Proto.ReadBatch.fromBinary(batchBytes);
-
-										resetTimeoutTimer();
-
-										let tail: API.StreamPosition | undefined;
-										if (protoBatch.tail) {
-											tail = convertStreamPosition(protoBatch.tail);
-											this._lastObservedTail = tail;
-											debug("received tail");
-										}
-
-										const records = protoBatch.records.map((record) => {
-											const converted = this.convertRecord(
-												record,
-												as ?? ("string" as Format),
-												textDecoder,
-											);
-
-											return converted;
-										});
-
-										controller.enqueue({
-											ok: true,
-											batch: { records, ...(tail ? { tail } : {}) },
-										});
-
-										// Checked after delivery so the resume position already
-										// accounts for this batch. Poisoning here rather than on
-										// reconnect keeps the pool clean whatever the retry layer
-										// goes on to do.
-										if (frame.reconnectAdvised && !declinedAdvice) {
-											poison();
-											if (this.advisedReconnects.shouldReconnect()) {
-												this.advisedReconnects.record();
-												debug("reconnect advised, ending read session");
-												safeError(reconnectAdvisedError());
-												return;
-											}
-											declinedAdvice = true;
-										}
-									} catch (err) {
-										safeError(
-											new S2Error({
-												message: `Failed to parse ReadBatch: ${err}`,
-												status: 500,
-												origin: "sdk",
-											}),
-										);
-									}
-								}
-
-								frame = parser.parseFrame();
+							httpError = { status, headers, chunks: [] };
+							// An error body is read in full, without waiting for pulls.
+							stream.resume();
+							if (status >= 300 && status < 400) {
+								// S2 never redirects; don't wait for a body.
+								failWithHttpError();
+								stream.close(NGHTTP2_CANCEL);
 							}
-						} catch (error) {
-							safeError(
-								error instanceof S2Error
-									? error
-									: new S2Error({
-											message: `Failed to process read data: ${error}`,
-											status: 500,
-											origin: "sdk",
-										}),
-							);
-						}
-					};
+						});
 
-					stream.on("data", processChunk);
+						stream.on("error", (err) => {
+							end(transportError(err));
+						});
 
-					stream.on("end", () => {
-						if (stream.rstCode != 0) {
-							debug("stream reset code=%d", stream.rstCode);
-							safeError(
-								new S2Error({
-									message: `Stream ended with error: ${stream.rstCode}`,
-									status: 500,
-									code: "stream reset",
-									origin: "sdk",
-								}),
-							);
-						}
-					});
+						stream.on("data", (chunk: Buffer) => {
+							if (closed || ending) return;
+							if (httpError) {
+								httpError.chunks.push(chunk);
+								if (hasWholeBody(httpError)) failWithHttpError();
+								return;
+							}
+							decoder.push(chunk);
+							// Take no more of the response until a pull asks for it, so
+							// the server sees backpressure from a slow reader.
+							stream.pause();
+							wake?.();
+						});
 
-					stream.on("close", () => {
-						if (parser.hasData()) {
-							safeError(
-								new S2Error({
-									message: "Stream closed with unparsed data remaining",
-									status: 500,
-									code: "STREAM_CLOSED_PREMATURELY",
-									origin: "sdk",
-								}),
-							);
-						} else {
-							safeClose();
-						}
-					});
-				} catch (err) {
-					safeError(err);
-				}
+						stream.on("end", () => {
+							if (httpError) {
+								failWithHttpError();
+							} else if (stream.rstCode != 0) {
+								debug("stream reset code=%d", stream.rstCode);
+								end(
+									new ConnectionLostError(
+										`HTTP/2 stream reset with code ${stream.rstCode}`,
+									),
+								);
+							}
+						});
+
+						stream.on("close", () => {
+							if (httpError) {
+								failWithHttpError();
+								return;
+							}
+							end();
+						});
+					} catch (err) {
+						end(err);
+					}
+				},
+				pull: (controller) =>
+					new Promise<void>((resolve) => {
+						const step = () => {
+							wake = undefined;
+							if (closed) {
+								resolve();
+								return;
+							}
+							let event: TransportReadEvent<Format> | undefined;
+							try {
+								event = nextEvent();
+								if (!event && ending && !ending.error) {
+									decoder.finish();
+								}
+							} catch (error) {
+								ending = undefined;
+								end(error);
+							}
+							if (event) {
+								stopHeartbeatTimer();
+								controller.enqueue(event);
+								resolve();
+								return;
+							}
+							if (ending) {
+								closed = true;
+								if (ending.error) {
+									controller.enqueue({ ok: false, error: ending.error });
+								}
+								controller.close();
+								resolve();
+								return;
+							}
+							wake = step;
+							startHeartbeatTimer();
+							if (http2Stream?.isPaused()) {
+								http2Stream.resume();
+							}
+						};
+						step();
+					}),
+				cancel: async () => {
+					closed = true;
+					releaseStream();
+					wake?.();
+				},
 			},
-			cancel: async () => {
-				markControllerClosed();
-			},
-		});
+			// One message per pull, none read ahead.
+			{ highWaterMark: 0 },
+		);
 	}
 
 	/**
@@ -682,411 +620,224 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
  * Pipelined: multiple requests can be in-flight simultaneously.
  * No backpressure, no retry logic, no streams - just submit/close with value-encoded errors.
  */
-class S2SAppendSession implements TransportAppendSession {
+type S2SAppendRequest = {
+	baseUrl: string;
+	authToken: Redacted.Redacted;
+	streamName: string;
+	openH2Stream: OpenH2Stream;
+	basinName: string | undefined;
+	encryptionKey: Redacted.Redacted<string> | undefined;
+	compression: CompressionType;
+	sessionOptions?: AppendSessionOptions;
+};
+
+/** One `s2s` append request: batches are pipelined and acks arrive in order. */
+class S2SAppendAttempt implements AppendAttempt {
+	readonly singleBatch = false;
+	private readonly decoder = new S2SDecoder();
 	private http2Stream?: ClientHttp2Stream;
-	private parser = new S2SFrameParser();
-	private closed = false;
-	private pendingAcks = new FifoQueue<{
-		resolve: (result: AppendResult) => void;
-		batchSize: number;
-	}>();
-	private initPromise?: Promise<void>;
-	private reconnectAdvised = false;
-	private reconnectDeclined = false;
-	private terminalError?: S2Error;
+	private ended = false;
+	private finished = false;
+	/** Resolves once frames can be written; sends are chained on it in order. */
+	private readonly ready: Promise<void>;
 
-	static async create(
-		baseUrl: string,
-		bearerToken: Redacted.Redacted,
-		streamName: string,
-		openH2Stream: OpenH2Stream,
-		basinName: string | undefined,
-		encryptionKey: Redacted.Redacted<string> | undefined,
-		compression: CompressionType,
-		advisedReconnects: AdvisedReconnects,
-		sessionOptions?: AppendSessionOptions,
-	): Promise<S2SAppendSession> {
-		return new S2SAppendSession(
-			baseUrl,
-			bearerToken,
-			streamName,
-			openH2Stream,
-			basinName,
-			encryptionKey,
-			compression,
-			advisedReconnects,
-			sessionOptions,
-		);
-	}
-
-	private constructor(
-		private baseUrl: string,
-		private authToken: Redacted.Redacted,
-		private streamName: string,
-		private openH2Stream: OpenH2Stream,
-		private basinName: string | undefined,
-		private encryptionKey: Redacted.Redacted<string> | undefined,
-		private compression: CompressionType,
-		private advisedReconnects: AdvisedReconnects,
-		private sessionOptions?: AppendSessionOptions,
+	constructor(
+		private readonly request: S2SAppendRequest,
+		private readonly attempt: number,
+		private readonly events: AppendAttemptEvents,
 	) {
-		// No stream setup
-		// Initialization happens lazily on first submit
+		this.ready = this.open().catch((error) => this.fail(s2Error(error)));
 	}
 
-	private async initializeStream(): Promise<void> {
-		const url = new URL(this.baseUrl);
+	/** Report the first error, and reset the stream. */
+	private fail(error: S2Error): void {
+		if (this.ended) {
+			return;
+		}
+		this.end();
+		this.events.onEnd(error);
+	}
 
-		const path = recordsPath(url, this.streamName);
-
-		const acceptEncoding = await acceptEncodingHeader(this.compression);
-		const { stream, poison } = await this.openH2Stream({
+	private async open(): Promise<void> {
+		const { request } = this;
+		const url = new URL(request.baseUrl);
+		const acceptEncoding = await acceptEncodingHeader(request.compression);
+		if (this.ended) {
+			return;
+		}
+		const { stream, poison } = await request.openH2Stream({
 			":method": "POST",
-			":path": path,
+			":path": recordsPath(url, request.streamName),
 			":scheme": url.protocol.slice(0, -1),
 			":authority": url.host,
 			"user-agent": DEFAULT_USER_AGENT,
-			authorization: `Bearer ${Redacted.value(this.authToken)}`,
+			authorization: `Bearer ${Redacted.value(request.authToken)}`,
 			"content-type": "s2s/proto",
 			accept: "application/protobuf",
+			"s2-attempt": String(this.attempt),
 			...(acceptEncoding ? { "accept-encoding": acceptEncoding } : {}),
-			...(this.basinName ? { "s2-basin": this.basinName } : {}),
-			...(this.encryptionKey
+			...(request.basinName ? { "s2-basin": request.basinName } : {}),
+			...(request.encryptionKey
 				? {
-						[S2_ENCRYPTION_KEY_HEADER]: Redacted.value(this.encryptionKey),
+						[S2_ENCRYPTION_KEY_HEADER]: Redacted.value(request.encryptionKey),
 					}
 				: {}),
-			...streamConfigHeaders(this.sessionOptions?.streamConfig),
+			...streamConfigHeaders(request.sessionOptions?.streamConfig),
 		});
-
+		if (this.ended) {
+			stream.on("error", () => {});
+			stream.close(NGHTTP2_CANCEL);
+			return;
+		}
 		this.http2Stream = stream;
 
-		const textDecoder = new TextDecoder();
-		let responseCode: number | undefined;
-
-		const safeError = (error: unknown) => {
-			const normalized = s2Error(error);
-			this.terminalError = normalized;
-			// Resolve all pending acks with error result
-			for (const pending of this.pendingAcks) {
-				pending.resolve(err(normalized));
-			}
-			this.pendingAcks.clear();
-		};
-		const handleServerError = (error: S2Error) => {
-			if (isServerDraining(error)) {
+		const failServer = (error: S2Error) => {
+			if (retiresConnection(error)) {
+				// No new request goes to a server that asked to be left.
 				poison();
-				if (!this.reconnectAdvised || this.reconnectDeclined) {
-					this.advisedReconnects.record();
-				}
 			}
-			safeError(error);
+			this.fail(error);
 		};
 
-		// Capture HTTP response status
+		let httpError: HttpErrorResponse | undefined;
+		const failWithHttpError = () => {
+			if (httpError) {
+				failServer(httpErrorFrom(httpError));
+			}
+		};
+
 		stream.on("response", (headers) => {
-			responseCode = headers[":status"] ?? 500;
-			const redirect = redirectError(responseCode);
-			if (redirect) {
-				safeError(redirect);
-				stream.close(NGHTTP2_CANCEL);
+			if (this.ended) return;
+			const status = headers[":status"] ?? 0;
+			if (status === 200) {
+				this.events.onOpen();
+				return;
+			}
+			if (status >= 200 && status < 300) {
+				this.fail(new ProtocolError(`unexpected HTTP status ${status}`));
+				return;
+			}
+			httpError = { status, headers, chunks: [] };
+			if (status >= 300 && status < 400) {
+				// S2 never redirects; don't wait for a body.
+				failWithHttpError();
 			}
 		});
 
-		// Handle incoming data (acks or error response)
-		const processChunk = (chunk: Buffer) => {
+		stream.on("data", (chunk: Buffer) => {
+			if (this.ended) return;
+			if (httpError) {
+				httpError.chunks.push(chunk);
+				if (hasWholeBody(httpError)) failWithHttpError();
+				return;
+			}
 			try {
-				// Check for HTTP-level errors first (before s2s frame parsing)
-				if ((responseCode ?? 200) >= 400) {
-					const errorText = textDecoder.decode(chunk);
+				this.decoder.push(chunk);
+				for (
+					let message = this.decoder.next();
+					message && !this.ended;
+					message = this.decoder.next()
+				) {
+					if (message.reconnectAdvised) {
+						poison();
+					}
+					let ack: Types.AppendAck;
 					try {
-						const errorJson = JSON.parse(errorText);
-						handleServerError(
-							new S2Error({
-								message: errorJson.message ?? "Unknown error",
-								code: errorJson.code,
-								status: responseCode,
-								origin: "server",
-							}),
-						);
-					} catch {
-						handleServerError(
-							new S2Error({
-								message: errorText || "Unknown error",
-								status: responseCode,
-								origin: "server",
-							}),
-						);
+						ack = convertAppendAck(Proto.AppendAck.fromBinary(message.payload));
+					} catch (cause) {
+						throw cause instanceof S2Error
+							? cause
+							: new ProtocolError(`failed to parse AppendAck: ${cause}`, {
+									cause,
+								});
 					}
-					return;
-				}
-
-				this.parser.push(chunk);
-
-				let frame = this.parser.parseFrame();
-				while (frame) {
-					if (frame.terminal) {
-						if (frame.statusCode && frame.statusCode >= 400) {
-							const errorText = textDecoder.decode(frame.body);
-							const status = frame.statusCode ?? 500;
-							try {
-								const errorJson = JSON.parse(errorText);
-								const err =
-									status === 412
-										? makeAppendPreconditionError(status, errorJson)
-										: makeServerError(
-												{ status, statusText: undefined },
-												errorJson,
-											);
-								queueMicrotask(() => handleServerError(err));
-							} catch {
-								const err = makeServerError(
-									{ status, statusText: undefined },
-									errorText,
-								);
-								queueMicrotask(() => handleServerError(err));
-							}
-						}
-						stream.close();
-					} else {
-						// The first advice poisons the pooled connection immediately,
-						// so no new stream reuses a connection pinned to the draining
-						// server, whatever this session goes on to do.
-						if (frame.reconnectAdvised && !this.reconnectAdvised) {
-							this.reconnectAdvised = true;
-							poison();
-							if (this.advisedReconnects.shouldReconnect()) {
-								this.advisedReconnects.record();
-								debug("reconnect advised, draining append session");
-							} else {
-								this.reconnectDeclined = true;
-							}
-						}
-						// Parse AppendAck
-						try {
-							const ackBytes =
-								frame.compression === "none"
-									? frame.body
-									: decompressFrameBody(frame.body, frame.compression);
-							const protoAck = Proto.AppendAck.fromBinary(ackBytes);
-							const ack = convertAppendAck(protoAck);
-
-							// Resolve the pending ack promise (FIFO)
-							const pending = this.pendingAcks.shift();
-							if (pending) {
-								pending.resolve(ok(ack));
-							}
-							if (this.pendingAcks.length === 0) {
-								// Everything submitted was acknowledged; half-close so the
-								// draining server can end the response cleanly.
-								if (
-									this.reconnectAdvised &&
-									!this.reconnectDeclined &&
-									!stream.writableEnded
-								) {
-									stream.end();
-								}
-							}
-						} catch (parseErr) {
-							queueMicrotask(() =>
-								safeError(
-									new S2Error({
-										message: `Failed to parse AppendAck: ${parseErr}`,
-										status: 500,
-									}),
-								),
-							);
-						}
-					}
-
-					frame = this.parser.parseFrame();
+					this.events.onAck(ack, message.reconnectAdvised);
 				}
 			} catch (error) {
-				queueMicrotask(() => safeError(error));
+				failServer(s2Error(error));
 			}
-		};
+		});
 
-		stream.on("data", processChunk);
+		stream.on("end", () => {
+			if (this.ended) return;
+			if (httpError) {
+				failWithHttpError();
+				return;
+			}
+			try {
+				this.decoder.finish();
+			} catch (error) {
+				this.fail(s2Error(error));
+				return;
+			}
+			this.fail(new ConnectionLostError("append session response ended"));
+		});
 
 		stream.on("error", (streamErr: Error) => {
-			queueMicrotask(() => safeError(streamErr));
+			this.fail(transportError(streamErr));
 		});
 
 		stream.on("close", () => {
-			// Stream closed - resolve any remaining pending acks with error
-			// This can happen if the server closes the stream without sending all acks
-			if (this.pendingAcks.length > 0) {
-				queueMicrotask(() =>
-					safeError(
-						new S2Error({
-							message: "Stream closed with pending acks",
-							status: 502,
-							code: "BAD_GATEWAY",
-						}),
-					),
-				);
-			}
+			failWithHttpError();
+			this.fail(new ConnectionLostError("append session request closed"));
 		});
 	}
 
-	/**
-	 * Send a batch and wait for ack. Returns AppendResult (never throws).
-	 * Pipelined: multiple sends can be in-flight; acks resolve FIFO.
-	 */
-	private async sendBatch(
-		input: Types.AppendInput,
-		onSend: () => void,
-	): Promise<AppendResult> {
-		if (this.closed) {
-			return err(appendSessionClosedError());
-		}
-		if (this.reconnectAdvised && !this.reconnectDeclined) {
-			// Refuse the advised stream without writing, so the retry layer can
-			// resubmit on a fresh session with no risk of duplication.
-			return err(reconnectAdvisedError());
-		}
-		if (this.terminalError) {
-			return err(this.terminalError);
-		}
-		if (!this.http2Stream || this.http2Stream.closed) {
-			return err(
-				new S2Error({ message: "HTTP/2 stream is not open", status: 502 }),
-			);
-		}
-
-		const protoBytes = encodeProtoAppendInput(input);
-		const shouldCompress =
-			this.compression !== "none" &&
-			protoBytes.byteLength >= COMPRESSION_THRESHOLD_BYTES;
-		const frameCompression: CompressionType = shouldCompress
-			? this.compression
-			: "none";
-		const bodyBytes = shouldCompress
-			? compressFrameBody(protoBytes, this.compression)
-			: protoBytes;
-
-		const frame = frameMessage({
-			terminal: false,
-			compression: frameCompression,
-			body: bodyBytes,
-		});
-
-		// Track pending ack - this promise resolves when the ack is received (FIFO)
-		return new Promise((resolve) => {
-			this.pendingAcks.push({
-				resolve,
-				batchSize: input.meteredBytes,
-			});
-
-			// Send the frame (pipelined - non-blocking)
-			onSend();
-			this.http2Stream!.write(frame, (writeErr) => {
+	send(batch: AcceptedBatch, onSent: () => void): void {
+		void this.ready.then(() => {
+			const stream = this.http2Stream;
+			if (this.ended || this.finished || !stream) {
+				return;
+			}
+			let frame: Uint8Array;
+			try {
+				const { compression } = this.request;
+				const protoBytes =
+					batch.body instanceof Uint8Array
+						? batch.body
+						: encodeProtoAppendInput(batch.body);
+				const shouldCompress =
+					compression !== "none" &&
+					protoBytes.byteLength >= COMPRESSION_THRESHOLD_BYTES;
+				frame = frameMessage({
+					terminal: false,
+					compression: shouldCompress ? compression : "none",
+					body: shouldCompress
+						? compressFrameBody(protoBytes, compression)
+						: protoBytes,
+				});
+			} catch (error) {
+				this.fail(s2Error(error));
+				return;
+			}
+			onSent();
+			stream.write(frame, (writeErr) => {
 				if (writeErr) {
-					// Remove from pending acks on write error
-					this.pendingAcks.removeFirst((p) => p.resolve === resolve);
-					// Resolve with error result
-					resolve(err(s2Error(writeErr)));
+					this.fail(transportError(writeErr));
 				}
-				// Write completed successfully - promise resolves later when ack is received
 			});
 		});
 	}
 
-	/**
-	 * Close the append session.
-	 * Fails pending appends and cancels the stream, rather than waiting for
-	 * acks: the retry layer closes a session either once every append is
-	 * acknowledged, or to abandon a stalled attempt. `cancel` resets the
-	 * stream even with no pending acks, so the server cannot hold it open.
-	 * Never throws - returns CloseResult.
-	 */
-	async close(options?: { cancel?: boolean }): Promise<CloseResult> {
-		try {
-			this.closed = true;
-
-			// Wait for any in-flight lazy initialization to finish. Otherwise a
-			// concurrent initializeStream() can open and assign the HTTP/2 stream
-			// after close() has already returned, orphaning it and permanently
-			// holding a pool slot (activeStreams only decrements on stream close).
-			// initPromise is only set by submit(), so if it's unset no stream was
-			// ever opened and there is nothing to await.
-			if (this.initPromise) {
-				await this.initPromise.catch(() => {});
+	finish(): void {
+		void this.ready.then(() => {
+			if (this.ended || this.finished) {
+				return;
 			}
-
-			const abandoned = this.pendingAcks.length > 0;
-			if (abandoned) {
-				const error = abortedError("Append session closed with pending acks");
-				for (const pending of this.pendingAcks) {
-					pending.resolve(err(error));
-				}
-				this.pendingAcks.clear();
-			}
-
-			// Client doesn't send a terminal frame for a clean close; reset the
-			// stream instead if acks were abandoned or the caller cancels.
-			if (this.http2Stream && !this.http2Stream.closed) {
-				if (abandoned || options?.cancel) {
-					this.http2Stream.close(NGHTTP2_CANCEL);
-				} else {
-					this.http2Stream.end();
-				}
-			}
-
-			return okClose();
-		} catch (error) {
-			return errClose(s2Error(error));
-		}
+			this.finished = true;
+			this.http2Stream?.end();
+		});
 	}
 
-	/**
-	 * Submit an append request to the session.
-	 * Returns AppendResult (never throws).
-	 * Pipelined: multiple submits can be in-flight; acks resolve FIFO.
-	 */
-	async submit(
-		input: Types.AppendInput,
-		onSend: () => void,
-	): Promise<AppendResult> {
-		// Validate closed state
-		if (this.closed) {
-			return err(appendSessionClosedError());
+	end(): void {
+		if (this.ended) {
+			return;
 		}
-
-		// Lazy initialize HTTP/2 stream on first submit
-		if (!this.initPromise) {
-			this.initPromise = this.initializeStream();
+		this.ended = true;
+		const stream = this.http2Stream;
+		if (stream && !stream.closed) {
+			stream.close(NGHTTP2_CANCEL);
 		}
-
-		try {
-			await this.initPromise;
-		} catch (initErr) {
-			return err(s2Error(initErr));
-		}
-
-		// Validate batch size limits (non-retryable 400-level error)
-		// Note: This should already be validated by AppendInput.create(), but we check defensively
-		if (input.records.length > 1000) {
-			return err(
-				new S2Error({
-					message: `Batch of ${input.records.length} exceeds maximum batch size of 1000 records`,
-					status: 400,
-					code: "INVALID_ARGUMENT",
-				}),
-			);
-		}
-
-		if (input.meteredBytes > 1024 * 1024) {
-			return err(
-				new S2Error({
-					message: `Batch size ${input.meteredBytes} bytes exceeds maximum of 1 MiB (1048576 bytes)`,
-					status: 400,
-					code: "INVALID_ARGUMENT",
-				}),
-			);
-		}
-
-		return this.sendBatch(input, onSend);
 	}
 }
 
@@ -1108,14 +859,12 @@ function convertStreamPosition(
 function toSDKStreamPosition(pos: API.StreamPosition): Types.StreamPosition {
 	return {
 		seqNum: pos.seq_num,
-		timestamp: new Date(pos.timestamp),
+		timestamp: pos.timestamp,
 	};
 }
 function convertAppendAck(proto: Proto.AppendAck): Types.AppendAck {
 	if (!proto.start || !proto.end || !proto.tail) {
-		throw new Error(
-			"Invariant violation: AppendAck is missing required fields",
-		);
+		throw new ProtocolError("append ack is missing a position");
 	}
 	return {
 		start: toSDKStreamPosition(convertStreamPosition(proto.start)),

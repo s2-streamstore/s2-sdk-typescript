@@ -1,4 +1,4 @@
-import { S2Error } from "../error.js";
+import { ValidationError } from "../error.js";
 import { encodeToBase64 } from "./base64.js";
 import * as Redacted from "./redacted.js";
 
@@ -20,27 +20,19 @@ export type EncryptionKeyInput = string | Uint8Array;
  */
 export const S2_ENCRYPTION_KEY_HEADER = "s2-encryption-key";
 
-export const MAX_ENCRYPTION_KEY_HEADER_VALUE_LEN = 44;
-
-export class EncryptionKeyLengthError extends S2Error {
+export class EncryptionKeyLengthError extends ValidationError {
 	public readonly length: number;
 
 	constructor(length: number) {
-		super({
-			message: `invalid encryption key: key material length ${length} is out of range`,
-			origin: "sdk",
-		});
+		super("invalid encryption key: key material is empty");
 		this.length = length;
 		this.name = "EncryptionKeyLengthError";
 	}
 }
 
-export class EncryptionKeyFormatError extends S2Error {
+export class EncryptionKeyFormatError extends ValidationError {
 	constructor() {
-		super({
-			message: "invalid encryption key: key material is not valid base64",
-			origin: "sdk",
-		});
+		super("invalid encryption key: key material is not valid base64");
 		this.name = "EncryptionKeyFormatError";
 	}
 }
@@ -55,7 +47,7 @@ export const EncryptionKey = {
 	/**
 	 * Normalize key material into the base64-encoded header form accepted by S2.
 	 *
-	 * @throws {EncryptionKeyLengthError} If the key is empty or too long
+	 * @throws {EncryptionKeyLengthError} If the key is empty
 	 * @throws {EncryptionKeyFormatError} If a string key is not base64
 	 */
 	from(value: EncryptionKeyInput): string {
@@ -64,10 +56,8 @@ export const EncryptionKey = {
 		const keyMaterialLength =
 			typeof value === "string" ? normalized.length : value.byteLength;
 
-		if (
-			normalized.length === 0 ||
-			normalized.length > MAX_ENCRYPTION_KEY_HEADER_VALUE_LEN
-		) {
+		// Only an empty key is rejected here: the required length depends on the stream's cipher.
+		if (normalized.length === 0) {
 			throw new EncryptionKeyLengthError(keyMaterialLength);
 		}
 		if (!BASE64_PATTERN.test(normalized)) {

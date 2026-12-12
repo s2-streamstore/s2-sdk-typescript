@@ -91,7 +91,7 @@ const streamId = process.env.S2_STREAM ?? "read-write";
 const stream = s2.basin(basinId).stream(streamId);
 
 const appender = new SerializingAppendSession<ChatMessage>(
-	await stream.appendSession({ maxInflightBatches: 10 }),
+	await stream.appendSession({}),
 	(msg) => encode(msg),
 	{ dedupeSeq: 0n },
 );

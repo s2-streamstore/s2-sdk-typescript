@@ -3,7 +3,7 @@ import {
 	AppendRecord,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -36,7 +36,7 @@ await streams
 		},
 	})
 	.catch((error: unknown) => {
-		if (error instanceof S2Error && error.status === 409) {
+		if (error instanceof ServerError && error.status === 409) {
 			console.log(`Stream ${streamName} already exists.`);
 			return;
 		}
@@ -52,7 +52,7 @@ try {
 		"Append without timestamp unexpectedly succeeded - timestamping mode should reject it.",
 	);
 } catch (error: unknown) {
-	if (error instanceof S2Error && error.status === 400) {
+	if (error instanceof ServerError && error.status === 400) {
 		console.log("Stream correctly rejected append without a timestamp.");
 	} else {
 		throw error;
@@ -63,23 +63,23 @@ const ack = await stream.append(
 	AppendInput.create([
 		AppendRecord.string({
 			body: "Hello, world! With a timestamp.",
-			timestamp: new Date(2026, 1, 1, 12, 0, 0, 0),
+			timestamp: new Date(2026, 1, 1, 12, 0, 0, 0).getTime(),
 		}),
 		AppendRecord.string({
 			body: "Hello, world! With a timestamp.",
-			timestamp: new Date(2027, 1, 1, 12, 0, 0, 0),
+			timestamp: new Date(2027, 1, 1, 12, 0, 0, 0).getTime(),
 		}),
 	]),
 );
 
 const batch1 = await stream.read({
-	start: { from: { timestamp: new Date(2026, 2, 1, 12) } },
+	start: { from: { timestamp: new Date(2026, 2, 1, 12).getTime() } },
 });
 console.log("Read starting from 2026-03-01T12:00:00.000Z:");
 console.dir(batch1, { depth: null });
 
 const batch2 = await stream.read({
-	start: { from: { timestamp: new Date(2025, 2, 1, 12) } },
+	start: { from: { timestamp: new Date(2025, 2, 1, 12).getTime() } },
 });
 console.log("Read starting from 2025-03-01T12:00:00.000Z:");
 console.dir(batch2, { depth: null });
