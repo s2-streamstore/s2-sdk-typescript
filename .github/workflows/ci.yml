@@ -128,12 +128,12 @@ jobs:
 
       - name: Run tests
         if: ${{ !matrix.known-failures }}
-        run: $VITEST --run --exclude '**/account-basin*' --exclude '**/accessTokens*' --exclude '**/metrics*'
+        run: $VITEST --run
 
       - name: Run tests, accepting only the known failures
         if: ${{ matrix.known-failures }}
         run: |
-          $VITEST --run --exclude '**/account-basin*' --exclude '**/accessTokens*' --exclude '**/metrics*' \
+          $VITEST --run \
             --reporter=default --reporter=json --outputFile.json=vitest-report.json || true
           node compat/check-failures.mjs vitest-report.json ${{ matrix.known-failures }}
 
@@ -244,6 +244,6 @@ jobs:
             "ref": "${{ github.ref }}",
             "lang": "bun",
             "bun-version": "latest",
-            "test_cmd": "S2_LITE=1 bun run vitest --run --exclude '**/account-basin*' --exclude '**/accessTokens*' --exclude '**/metrics*'"
+            "test_cmd": "S2_LITE=1 bun run vitest --run"
           }
         ]
