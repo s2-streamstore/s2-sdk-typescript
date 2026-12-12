@@ -25,8 +25,8 @@ describe("Batcher + AppendSession integration", () => {
 
 	beforeEach(() => {
 		vi.useFakeTimers();
-		// Mock streamAppend which is what appendSession() actually uses
-		streamAppendSpy = vi.spyOn(SharedTransport, "streamAppend");
+		// Mock streamAppendBatch which is what appendSession() actually uses
+		streamAppendSpy = vi.spyOn(SharedTransport, "streamAppendBatch");
 	});
 
 	afterEach(() => {
@@ -41,7 +41,7 @@ describe("Batcher + AppendSession integration", () => {
 		let cumulativeSeq = 0;
 		streamAppendSpy.mockImplementation((_0: any, _1: any, input: any) => {
 			const start = cumulativeSeq;
-			cumulativeSeq += input.records.length;
+			cumulativeSeq += input.recordCount;
 			// streamAppend returns GENERATED types (seq_num, number)
 			return Promise.resolve({
 				start: { seqNum: start, timestamp: 0 },
@@ -68,7 +68,7 @@ describe("Batcher + AppendSession integration", () => {
 		await pipePromise;
 
 		expect(streamAppendSpy).toHaveBeenCalledTimes(1);
-		expect(streamAppendSpy.mock.calls?.[0]?.[2]?.records).toHaveLength(2);
+		expect(streamAppendSpy.mock.calls?.[0]?.[2]?.body.records).toHaveLength(2);
 	});
 
 	it("batch overflow increments matchSeqNum across multiple flushes", async () => {
@@ -78,7 +78,7 @@ describe("Batcher + AppendSession integration", () => {
 		let cumulativeSeq = 5;
 		streamAppendSpy.mockImplementation((_0: any, _1: any, input: any) => {
 			const start = cumulativeSeq;
-			cumulativeSeq += input.records.length;
+			cumulativeSeq += input.recordCount;
 			// streamAppend returns GENERATED types (seq_num, number)
 			return Promise.resolve({
 				start: { seqNum: start, timestamp: 0 },
@@ -122,7 +122,7 @@ describe("Batcher + AppendSession integration", () => {
 		let cumulativeSeq = 0;
 		streamAppendSpy.mockImplementation((_0: any, _1: any, input: any) => {
 			const start = cumulativeSeq;
-			cumulativeSeq += input.records.length;
+			cumulativeSeq += input.recordCount;
 			// streamAppend returns GENERATED types (seq_num, number)
 			return Promise.resolve({
 				start: { seqNum: start, timestamp: 0 },

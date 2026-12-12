@@ -120,6 +120,19 @@ export class BatchAccumulator {
 	 * `Number.MAX_SAFE_INTEGER`. The batch being built is unchanged.
 	 */
 	push(record: AppendRecord): boolean {
+		return this.add(record, true);
+	}
+
+	/**
+	 * As {@link push}, for a record that the caller can no longer change.
+	 *
+	 * @internal
+	 */
+	pushOwned(record: AppendRecord): boolean {
+		return this.add(record, false);
+	}
+
+	private add(record: AppendRecord, copy: boolean): boolean {
 		validateAppendRecord(record);
 		const size = record.meteredBytes;
 		if (size > this.maxBatchBytes) {
@@ -142,7 +155,7 @@ export class BatchAccumulator {
 				"matchSeqNum plus the number of records exceeds Number.MAX_SAFE_INTEGER",
 			);
 		}
-		this.records.push(snapshot(record));
+		this.records.push(copy ? snapshot(record) : record);
 		this.bytes += size;
 		return true;
 	}

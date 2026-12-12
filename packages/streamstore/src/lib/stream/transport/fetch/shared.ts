@@ -7,12 +7,16 @@ import { toAPIAppendRecord } from "../../../../internal/mappers.js";
 import type * as Types from "../../../../types.js";
 import { computeAppendRecordFormat } from "../../../../utils.js";
 import { appendAckFromJson, validateAppendAck } from "../../../ack.js";
+import type { AcceptedBatch } from "../../../append-core.js";
 import { streamConfigHeaders } from "../../../stream-config.js";
 import type { ReadArgs, ReadBatch } from "../../types.js";
 
+let protoCodec: typeof import("../proto.js") | undefined;
+
 const loadProtoCodec = async () => {
 	try {
-		return await import("../proto.js");
+		protoCodec ??= await import("../proto.js");
+		return protoCodec;
 	} catch (cause) {
 		throw new ProtocolError(
 			`failed to load the protobuf codec: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -105,10 +109,44 @@ type FetchAppendOptions = RequestOptionsWithHeaders & {
 	preferProtobuf?: boolean;
 };
 
-export async function streamAppend(
+const hasBytesRecords = (input: Types.AppendInput) =>
+	input.records.some((record) => computeAppendRecordFormat(record) === "bytes");
+
+/**
+ * The protobuf encoding of `input`, if `streamAppend` would send it as
+ * protobuf and the codec is loaded; the first protobuf append loads it.
+ */
+export function encodeAppendInputIfReady(
+	input: Types.AppendInput,
+): Uint8Array | undefined {
+	return protoCodec && hasBytesRecords(input)
+		? protoCodec.encodeProtoAppendInput(input)
+		: undefined;
+}
+
+export function streamAppend(
 	stream: string,
 	client: Client,
 	input: Types.AppendInput,
+	options?: FetchAppendOptions,
+) {
+	return streamAppendBatch(
+		stream,
+		client,
+		{
+			recordCount: input.records.length,
+			matchSeqNum: input.matchSeqNum,
+			meteredBytes: input.meteredBytes,
+			body: input,
+		},
+		options,
+	);
+}
+
+export async function streamAppendBatch(
+	stream: string,
+	client: Client,
+	batch: AcceptedBatch,
 	options?: FetchAppendOptions,
 ) {
 	const {
@@ -117,24 +155,21 @@ export async function streamAppend(
 		...requestOptions
 	} = options ?? {};
 
-	const batch = {
-		recordCount: input.records.length,
-		matchSeqNum: input.matchSeqNum,
-	};
-	const hasAnyBytesRecords = input.records.some(
-		(record) => computeAppendRecordFormat(record) === "bytes",
-	);
-	const useProtobuf = hasAnyBytesRecords || preferProtobuf === true;
-
+	const input = batch.body;
 	let response: any;
 
-	if (useProtobuf) {
+	if (
+		input instanceof Uint8Array ||
+		hasBytesRecords(input) ||
+		preferProtobuf === true
+	) {
 		const {
 			decodeProtoAppendAck,
 			encodeProtoAppendInput,
 			protoAppendAckToJson,
 		} = await loadProtoCodec();
-		const protoBody = encodeProtoAppendInput(input);
+		const protoBody =
+			input instanceof Uint8Array ? input : encodeProtoAppendInput(input);
 
 		const headers = mergeHeaders(customHeaders, {
 			Accept: "application/protobuf",

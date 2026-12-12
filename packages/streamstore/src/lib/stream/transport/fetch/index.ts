@@ -19,6 +19,7 @@ import { read } from "../../../../generated/index.js";
 import type * as Types from "../../../../types.js";
 
 import type {
+	AcceptedBatch,
 	AppendAttempt,
 	AppendAttemptEvents,
 	OpenAppendAttempt,
@@ -43,7 +44,7 @@ import type {
 	TransportReadEvent,
 	TransportReadSession,
 } from "../../types.js";
-import { streamAppend } from "./shared.js";
+import { encodeAppendInputIfReady, streamAppendBatch } from "./shared.js";
 
 /**
  * The error for an SSE `error` event, whose data is the API's error object
@@ -389,9 +390,9 @@ class FetchAppendAttempt implements AppendAttempt {
 		private readonly events: AppendAttemptEvents,
 	) {}
 
-	send(input: Types.AppendInput, onSent: () => void): void {
+	send(batch: AcceptedBatch, onSent: () => void): void {
 		onSent();
-		streamAppend(this.stream, this.client, input, {
+		streamAppendBatch(this.stream, this.client, batch, {
 			signal: this.abortController.signal,
 			headers: { "s2-attempt": String(this.attempt) },
 		}).then(
@@ -468,8 +469,10 @@ export class FetchTransport implements SessionTransport {
 			() => Redacted.value(config.accessToken),
 			headers,
 		);
-		return (attempt, events) =>
+		const open: OpenAppendAttempt = (attempt, events) =>
 			new FetchAppendAttempt(stream, client, attempt, events);
+		open.encode = encodeAppendInputIfReady;
+		return open;
 	}
 
 	async makeReadSession<Format extends "string" | "bytes" = "string">(

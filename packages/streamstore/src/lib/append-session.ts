@@ -1,11 +1,12 @@
 import type { RetryConfig } from "../common.js";
-import { abortedFromReason, ValidationError } from "../error.js";
+import { abortedFromReason, s2Error, ValidationError } from "../error.js";
 import { toAPIStreamConfig } from "../internal/mappers.js";
-import { snapshot } from "../internal/snapshot.js";
 import * as Types from "../types.js";
 import {
+	type AcceptedBatch,
 	AppendCore,
 	type AppendCoreConfig,
+	acceptBatch,
 	type OpenAppendAttempt,
 } from "./append-core.js";
 import { attachSession, type SessionOptions } from "./retry.js";
@@ -119,7 +120,7 @@ export class AppendSessionImpl implements AppendSessionType {
 	private readonly release: () => void;
 
 	constructor(
-		openAttempt: OpenAppendAttempt,
+		private readonly openAttempt: OpenAppendAttempt,
 		sessionOptions?: AppendSessionOptions,
 		retry?: RetryConfig,
 		options?: SessionOptions,
@@ -165,7 +166,7 @@ export class AppendSessionImpl implements AppendSessionType {
 		input: Types.AppendInput,
 		options?: { signal?: AbortSignal },
 	): Promise<BatchSubmitTicket> {
-		input = snapshot(input);
+		let batch: AcceptedBatch;
 		try {
 			// A NaN here would stick in unackedBytes and stall capacity for good.
 			if (!Number.isSafeInteger(input.meteredBytes) || input.meteredBytes < 0) {
@@ -179,18 +180,21 @@ export class AppendSessionImpl implements AppendSessionType {
 				);
 			}
 			Types.validateAppendInput(input);
+			// Nothing runs between the checks and the copy, so both see the
+			// same input.
+			batch = acceptBatch(input, this.openAttempt);
 		} catch (error) {
-			return Promise.reject(error);
+			return Promise.reject(s2Error(error));
 		}
-		const bytes = input.meteredBytes;
+		const bytes = batch.meteredBytes;
 		return this.core.acquire(
 			bytes,
 			options?.signal,
 			() =>
 				new BatchSubmitTicket(
-					this.core.enqueue(input),
+					this.core.enqueue(batch),
 					bytes,
-					input.records.length,
+					batch.recordCount,
 				),
 		);
 	}

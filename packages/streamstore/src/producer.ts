@@ -6,6 +6,7 @@ import {
 	s2Error,
 	ValidationError,
 } from "./error.js";
+import { snapshot } from "./internal/snapshot.js";
 import { AppendCore, type OpenAppendAttempt } from "./lib/append-core.js";
 import {
 	DEFAULT_MAX_UNACKED_BYTES,
@@ -212,7 +213,10 @@ export class Producer implements AsyncDisposable {
 		} catch (error) {
 			return Promise.reject(error);
 		}
-		return this.core.acquire(bytes, options?.signal, () => this.accept(record));
+		// Copied before the wait for capacity, during which the caller may
+		// change the record.
+		const owned = snapshot(record);
+		return this.core.acquire(bytes, options?.signal, () => this.accept(owned));
 	}
 
 	private accept(record: AppendRecord): RecordSubmitTicket {
@@ -227,9 +231,9 @@ export class Producer implements AsyncDisposable {
 				"matchSeqNum plus the number of records exceeds Number.MAX_SAFE_INTEGER",
 			);
 		}
-		if (!this.accumulator.push(record)) {
+		if (!this.accumulator.pushOwned(record)) {
 			this.cut();
-			this.accumulator.push(record);
+			this.accumulator.pushOwned(record);
 		}
 		const ticket = new RecordSubmitTicket(
 			new Promise<RecordAck>((resolve, reject) => {
@@ -259,12 +263,19 @@ export class Producer implements AsyncDisposable {
 			this.nextMatchSeqNum += records.length;
 		}
 		this.submitted.push(records);
-		this.core.enqueue(input).catch((error) => {
-			const failure = s2Error(error);
-			for (const record of records) {
-				record.reject(failure);
-			}
-		});
+		this.core
+			.enqueue({
+				recordCount: input.records.length,
+				matchSeqNum: input.matchSeqNum,
+				meteredBytes: input.meteredBytes,
+				body: input,
+			})
+			.catch((error) => {
+				const failure = s2Error(error);
+				for (const record of records) {
+					record.reject(failure);
+				}
+			});
 	}
 
 	private onAck(ack: AppendAck): void {

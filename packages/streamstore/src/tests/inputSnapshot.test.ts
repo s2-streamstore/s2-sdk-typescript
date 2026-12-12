@@ -7,6 +7,8 @@ import {
 	type ReadInput,
 	S2,
 } from "../index.js";
+import type { AppendAttemptEvents } from "../lib/append-core.js";
+import { Producer } from "../producer.js";
 import { cleanupAfterEach, serveHttp1, withinDeadline } from "./helpers.js";
 
 const cleanup = cleanupAfterEach();
@@ -133,4 +135,60 @@ it("sends what the caller passed, whatever the caller changes afterwards", async
 	const reads = seen.get("GET /v1/streams/s/records")!;
 	expect(reads[1]).toBe(reads[0]);
 	expect(reads[0]).toContain("seq_num=9");
+});
+
+// spec: r1 C10
+it("sends a record as it was when submit() began waiting for capacity", async () => {
+	const sent: Uint8Array[] = [];
+	let events!: AppendAttemptEvents;
+	const producer = new Producer(
+		(_attempt, attemptEvents) => {
+			events = attemptEvents;
+			return {
+				singleBatch: false,
+				send(batch, onSent) {
+					onSent();
+					const input = batch.body as AppendInput;
+					sent.push(input.records[0]!.body as Uint8Array);
+				},
+				finish() {},
+				end() {},
+			};
+		},
+		{
+			maxUnackedBytes: 1 << 20,
+			maxBatchBytes: 1 << 19,
+			lingerDurationMillis: 0,
+		},
+	);
+	const record = (fill: number) =>
+		AppendRecord.bytes({ body: new Uint8Array(400_000).fill(fill) });
+	await producer.submit(record(1));
+	await producer.submit(record(2));
+	const waiting = record(3);
+	const accepted = producer.submit(waiting);
+	(waiting.body as Uint8Array).fill(9);
+
+	events.onOpen();
+	const position = (seqNum: number) => ({ seqNum, timestamp: 1 });
+	for (const seqNum of [0, 1, 2]) {
+		await withinDeadline(
+			(async () => {
+				while (sent.length <= seqNum) {
+					await new Promise((resolve) => setTimeout(resolve, 1));
+				}
+			})(),
+		);
+		events.onAck(
+			{
+				start: position(seqNum),
+				end: position(seqNum + 1),
+				tail: position(seqNum + 1),
+			},
+			false,
+		);
+	}
+	await withinDeadline(accepted);
+	await withinDeadline(producer.close());
+	expect(sent.map((body) => body[0])).toEqual([1, 2, 3]);
 });

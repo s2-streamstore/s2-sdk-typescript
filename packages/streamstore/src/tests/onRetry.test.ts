@@ -7,7 +7,7 @@ import {
 	ValidationError,
 } from "../error.js";
 import { AppendInput, AppendRecord } from "../index.js";
-import { AppendCore } from "../lib/append-core.js";
+import { AppendCore, acceptBatch } from "../lib/append-core.js";
 import { ReadSessionImpl } from "../lib/read-session.js";
 import { withRetries } from "../lib/retry.js";
 
@@ -187,7 +187,7 @@ describe("onRetry", () => {
 								return;
 							}
 							events.onOpen();
-							const end = sent + input.records.length;
+							const end = sent + input.recordCount;
 							events.onAck(
 								{
 									start: { seqNum: sent, timestamp: 1 },
@@ -220,7 +220,12 @@ describe("onRetry", () => {
 		);
 		let sent = 0;
 		const input = () =>
-			AppendInput.create([AppendRecord.string({ body: "x" })]);
+			acceptBatch(
+				AppendInput.create([AppendRecord.string({ body: "x" })]),
+				() => {
+					throw new Error("unused");
+				},
+			);
 		await core.enqueue(input());
 		await core.enqueue(input());
 		expect(opened).toBe(3);

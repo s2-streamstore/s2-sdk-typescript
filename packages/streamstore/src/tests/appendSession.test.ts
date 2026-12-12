@@ -28,8 +28,8 @@ describe("AppendSession", () => {
 
 	beforeEach(() => {
 		vi.useFakeTimers();
-		// Mock streamAppend which is what appendSession() actually uses
-		streamAppendSpy = vi.spyOn(SharedTransport, "streamAppend");
+		// Mock streamAppendBatch which is what appendSession() actually uses
+		streamAppendSpy = vi.spyOn(SharedTransport, "streamAppendBatch");
 	});
 
 	afterEach(() => {

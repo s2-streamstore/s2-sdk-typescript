@@ -33,6 +33,7 @@ import * as Proto from "../../../../generated/proto/s2.js";
 
 import type * as Types from "../../../../types.js";
 import type {
+	AcceptedBatch,
 	AppendAttempt,
 	AppendAttemptEvents,
 	OpenAppendAttempt,
@@ -168,7 +169,10 @@ export class S2STransport implements SessionTransport {
 			compression: this.compression,
 			sessionOptions,
 		};
-		return (attempt, events) => new S2SAppendAttempt(request, attempt, events);
+		const open: OpenAppendAttempt = (attempt, events) =>
+			new S2SAppendAttempt(request, attempt, events);
+		open.encode = encodeProtoAppendInput;
+		return open;
 	}
 
 	async makeReadSession<Format extends "string" | "bytes" = "string">(
@@ -779,7 +783,7 @@ class S2SAppendAttempt implements AppendAttempt {
 		});
 	}
 
-	send(input: Types.AppendInput, onSent: () => void): void {
+	send(batch: AcceptedBatch, onSent: () => void): void {
 		void this.ready.then(() => {
 			const stream = this.http2Stream;
 			if (this.ended || this.finished || !stream) {
@@ -788,7 +792,10 @@ class S2SAppendAttempt implements AppendAttempt {
 			let frame: Uint8Array;
 			try {
 				const { compression } = this.request;
-				const protoBytes = encodeProtoAppendInput(input);
+				const protoBytes =
+					batch.body instanceof Uint8Array
+						? batch.body
+						: encodeProtoAppendInput(batch.body);
 				const shouldCompress =
 					compression !== "none" &&
 					protoBytes.byteLength >= COMPRESSION_THRESHOLD_BYTES;

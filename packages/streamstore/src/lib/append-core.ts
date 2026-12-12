@@ -13,6 +13,7 @@ import {
 	s2Error,
 	TimeoutError,
 } from "../error.js";
+import { snapshot } from "../internal/snapshot.js";
 import type { AppendAck, AppendInput } from "../types.js";
 import { validateAppendAck } from "./ack.js";
 import { FifoQueue } from "./queue.js";
@@ -51,8 +52,8 @@ export interface AppendAttempt {
 	 * than any number of pipelined batches.
 	 */
 	readonly singleBatch: boolean;
-	/** Send `input`, calling `onSent` before any of it can leave. */
-	send(input: AppendInput, onSent: () => void): void;
+	/** Send `batch`, calling `onSent` before any of it can leave. */
+	send(batch: AcceptedBatch, onSent: () => void): void;
 	/** Send nothing more, but keep receiving acks. */
 	finish(): void;
 	/** End the request without waiting on the server. */
@@ -60,13 +61,47 @@ export interface AppendAttempt {
 }
 
 /** Opens a request whose `s2-attempt` header is `attempt`. */
-export type OpenAppendAttempt = (
+export type OpenAppendAttempt = ((
 	attempt: number,
 	events: AppendAttemptEvents,
-) => AppendAttempt;
+) => AppendAttempt) & {
+	/**
+	 * The protobuf encoding of `input`, if the transport can produce it now and
+	 * would send `input` that way.
+	 */
+	encode?: (input: AppendInput) => Uint8Array | undefined;
+};
+
+/**
+ * A batch a session has accepted. Nothing in it is shared with the caller,
+ * so every attempt sends what the caller passed.
+ */
+export interface AcceptedBatch {
+	readonly recordCount: number;
+	readonly matchSeqNum?: number;
+	readonly meteredBytes: number;
+	/** The batch, or its protobuf encoding. */
+	readonly body: AppendInput | Uint8Array;
+}
+
+/**
+ * Take `input` from the caller. Encoding copies it once; a transport that
+ * cannot encode yet gets a copy to encode later.
+ */
+export function acceptBatch(
+	input: AppendInput,
+	openAttempt: OpenAppendAttempt,
+): AcceptedBatch {
+	return {
+		recordCount: input.records.length,
+		matchSeqNum: input.matchSeqNum,
+		meteredBytes: input.meteredBytes,
+		body: openAttempt.encode?.(input) ?? snapshot(input),
+	};
+}
 
 type Batch = {
-	input: AppendInput;
+	input: AcceptedBatch;
 	/** Sent in the current attempt. */
 	sent: boolean;
 	/** Sent in an attempt that ended with an error that may have applied it. */
@@ -250,7 +285,7 @@ export class AppendCore {
 	 * Accept a batch whose bytes `acquire` reserved. The promise settles with
 	 * the batch's outcome.
 	 */
-	enqueue(input: AppendInput): Promise<AppendAck> {
+	enqueue(input: AcceptedBatch): Promise<AppendAck> {
 		const outcome = new Promise<AppendAck>((resolve, reject) => {
 			const batch: Batch = {
 				input,
@@ -436,7 +471,7 @@ export class AppendCore {
 				ack,
 				head?.sent
 					? {
-							recordCount: head.input.records.length,
+							recordCount: head.input.recordCount,
 							matchSeqNum: head.input.matchSeqNum,
 						}
 					: undefined,
