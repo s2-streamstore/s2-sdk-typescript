@@ -3,10 +3,10 @@ import { type S2ClientOptions, S2Environment } from "../common.js";
 import { AppendRecord, S2 } from "../index.js";
 import type { SessionTransports } from "../lib/stream/types.js";
 import type { Producer } from "../producer.js";
+import { hasBasinEnv, useTestBasin } from "./e2eBasin.js";
 
 const transports: SessionTransports[] = ["fetch", "s2s"];
-const hasEnv = !!process.env.S2_ACCESS_TOKEN && !!process.env.S2_BASIN;
-const describeIf = hasEnv ? describe : describe.skip;
+const describeIf = hasBasinEnv ? describe : describe.skip;
 
 const TOTAL_RECORDS = 192;
 const SAMPLE_SIZE = 8;
@@ -45,11 +45,12 @@ const buildChunk = (index: number): Uint8Array => {
 };
 
 describeIf("Producer Integration Tests", () => {
+	const testBasin = useTestBasin();
 	let s2: S2;
 	let basinName: string;
 
 	beforeAll(() => {
-		const basin = process.env.S2_BASIN;
+		const basin = testBasin();
 		if (!basin) return;
 		const env = S2Environment.parse();
 		if (!env.accessToken) return;

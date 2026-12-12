@@ -14,6 +14,11 @@ import { serveHttp2, sleep, waitFor, withinDeadline } from "./helpers.js";
 
 const TEST_TIMEOUT_MS = 15_000;
 
+// Bun's HTTP/2 server does not report the peer's connection window in
+// `session.state.remoteWindowSize`, so tests that read it cannot run there.
+// A Bun client does send the window; a Node server sees it.
+const itWithServerWindowState = typeof Bun === "undefined" ? it : it.skip;
+
 interface TestServer {
 	origin: string;
 	sessionCount: () => number;
@@ -257,7 +262,7 @@ describe("Http2ConnectionPool", () => {
 		TEST_TIMEOUT_MS,
 	);
 
-	it(
+	itWithServerWindowState(
 		"applies configured flow-control windows to new connections",
 		async () => {
 			const server = await newServer();
@@ -612,7 +617,7 @@ describe("S2STransport connection retirement", () => {
 });
 
 describe("S2STransport http2 settings", () => {
-	it(
+	itWithServerWindowState(
 		"plumbs configured windows through to the pooled connection",
 		async () => {
 			const server = await startServer((stream) => {

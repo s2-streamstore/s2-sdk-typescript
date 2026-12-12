@@ -1,0 +1,34 @@
+[
+	{
+		"file": "producer.test.ts",
+		"test": "writer.abort() under backpressure",
+		"error": "did not settle within",
+		"reason": "Bun below 1.4.0 has no WritableStreamDefaultController.signal, so abort waits for the blocked write"
+	},
+	{
+		"file": "retryAppendSession.test.ts",
+		"test": "writable.abort() aborts immediately while write() is blocked on capacity",
+		"error": "did not settle within",
+		"reason": "Bun below 1.4.0 has no WritableStreamDefaultController.signal, so abort waits for the blocked write"
+	},
+	{
+		"file": "h2-pool.test.ts",
+		"test": "destroys a connection whose keep-alive pings go unanswered",
+		"error": "Error\n    at task (",
+		"reason": "Bun below 1.4.0: ClientHttp2Session.destroy(err) closes open streams without emitting 'error' on them"
+	},
+	{
+		"file": "faults.e2e.test.ts",
+		"test": "fetch, append retry policy noSideEffects",
+		"error": ", faults: ",
+		"sometimes": true,
+		"reason": "Bun below 1.3.14: fetch resends a POST on a reused keep-alive connection after a socket drop, duplicating appends"
+	},
+	{
+		"file": "faults.e2e.test.ts",
+		"test": "fetch, append retry policy all",
+		"error": ", faults: ",
+		"sometimes": true,
+		"reason": "Bun below 1.3.14: fetch resends a streaming SSE GET on a reused keep-alive connection after a mid-stream socket drop, replaying or splicing records"
+	}
+]

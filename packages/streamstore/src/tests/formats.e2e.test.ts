@@ -2,12 +2,13 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
 import type { SessionTransports } from "../lib/stream/types.js";
+import { hasBasinEnv, useTestBasin } from "./e2eBasin.js";
 
 const transports: SessionTransports[] = ["fetch", "s2s"];
-const hasEnv = !!process.env.S2_ACCESS_TOKEN && !!process.env.S2_BASIN;
-const describeIf = hasEnv ? describe : describe.skip;
+const describeIf = hasBasinEnv ? describe : describe.skip;
 
 describeIf("Mixed format integration tests", () => {
+	const testBasin = useTestBasin();
 	let s2: S2;
 	let basinName: string;
 	const createdStreams: string[] = [];
@@ -46,7 +47,7 @@ describeIf("Mixed format integration tests", () => {
 	};
 
 	beforeAll(() => {
-		const basin = process.env.S2_BASIN;
+		const basin = testBasin();
 		if (!basin) return;
 		const env = S2Environment.parse();
 		if (!env.accessToken) return;

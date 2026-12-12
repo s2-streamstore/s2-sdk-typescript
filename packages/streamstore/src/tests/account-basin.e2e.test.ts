@@ -3,7 +3,8 @@ import { type S2ClientOptions, S2Environment } from "../common.js";
 import { AppendInput, AppendRecord, S2, type S2Basin } from "../index.js";
 import { randomToken } from "../lib/base64.js";
 
-const hasEnv = !!process.env.S2_ACCESS_TOKEN;
+// s2-lite reports no default storage class.
+const hasEnv = !!process.env.S2_ACCESS_TOKEN && !process.env.S2_LITE;
 const describeIf = hasEnv ? describe : describe.skip;
 
 const TEST_TIMEOUT_MS = 60_000; // 1 minute

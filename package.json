@@ -18,6 +18,7 @@
     "build:patterns": "bun run --cwd packages/patterns build",
     "build:resumable-stream": "bun run --cwd packages/resumable-stream build",
     "test": "vitest --run",
+    "test:compat": "bun run build:core && node compat/run.mjs",
     "test:core": "bun run --cwd packages/streamstore test",
     "test:patterns": "bun run --cwd packages/patterns test",
     "check": "bun run snippets && bun run check:snippets && biome check && bun run build:core && bun run --cwd packages/streamstore check && bun run --cwd packages/patterns check && bun run --cwd packages/resumable-stream check",

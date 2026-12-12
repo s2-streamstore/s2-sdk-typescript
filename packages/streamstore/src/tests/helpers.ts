@@ -11,7 +11,13 @@ import {
 	type ServerHttp2Session,
 	type ServerHttp2Stream,
 } from "node:http2";
-import type { AddressInfo } from "node:net";
+import {
+	type AddressInfo,
+	connect,
+	createServer as createNetServer,
+	type Server as NetServer,
+	type Socket,
+} from "node:net";
 import { afterEach } from "vitest";
 import type { RetryConfig } from "../common.js";
 import * as Proto from "../generated/proto/s2.js";
@@ -139,7 +145,7 @@ export function s2sAckFrame(start: number, end: number): Buffer {
 	);
 }
 
-function listen(server: Server | Http2Server): Promise<string> {
+function listen(server: Server | Http2Server | NetServer): Promise<string> {
 	return new Promise((resolve) => {
 		server.listen(0, "127.0.0.1", () => {
 			const { port } = server.address() as AddressInfo;
@@ -197,24 +203,53 @@ export async function serveHttp2(
  * An HTTP/1.1 server that hands each request to `onRequest`. `close()`
  * destroys open responses and connections so requests a test holds open
  * don't keep it from closing.
+ *
+ * Clients connect through a TCP relay, which is what tells `open()` that a
+ * client hung up: Bun's `node:http` before 1.4.0 never emits `"close"` on a
+ * response whose client disconnected.
  */
 export async function serveHttp1(
 	onRequest: (req: IncomingMessage, res: ServerResponse) => void,
 ): Promise<LocalServer> {
-	const responses = new Set<ServerResponse>();
+	// Open responses, each with the relay's port on the connection it came in on.
+	const responses = new Map<ServerResponse, number | undefined>();
 	const server = createServer((req, res) => {
-		responses.add(res);
+		responses.set(res, req.socket.remotePort);
 		res.on("close", () => responses.delete(res));
 		onRequest(req, res);
 	});
+	const { port } = new URL(await listen(server));
+	const clients = new Set<Socket>();
+	const relay = createNetServer((client) => {
+		const upstream = connect(Number(port), "127.0.0.1");
+		clients.add(client);
+		// Read while connected: Bun drops `localPort` once the socket closes.
+		let relayPort: number | undefined;
+		upstream.on("connect", () => {
+			relayPort = upstream.localPort;
+		});
+		client.on("error", () => {});
+		upstream.on("error", () => {});
+		client.on("close", () => {
+			clients.delete(client);
+			for (const [res, port] of responses) {
+				if (port === relayPort) responses.delete(res);
+			}
+			upstream.destroy();
+		});
+		upstream.on("close", () => client.destroy());
+		client.pipe(upstream);
+		upstream.pipe(client);
+	});
 	return {
-		origin: await listen(server),
+		origin: await listen(relay),
 		open: () => responses.size,
 		close: () =>
 			new Promise<void>((resolve) => {
-				for (const res of responses) res.destroy();
+				for (const res of responses.keys()) res.destroy();
+				for (const client of clients) client.destroy();
 				server.closeAllConnections();
-				server.close(() => resolve());
+				relay.close(() => server.close(() => resolve()));
 			}),
 	};
 }
