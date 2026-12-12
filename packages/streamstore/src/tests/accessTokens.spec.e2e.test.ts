@@ -9,7 +9,8 @@ import {
 	waitForBasinReady,
 } from "./helpers.js";
 
-const hasEnv = !!process.env.S2_ACCESS_TOKEN;
+// s2-lite does not implement these endpoints.
+const hasEnv = !!process.env.S2_ACCESS_TOKEN && !process.env.S2_LITE;
 const describeIf = hasEnv ? describe : describe.skip;
 
 describeIf("Access tokens spec parity", () => {

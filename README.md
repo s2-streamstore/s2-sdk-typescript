@@ -42,6 +42,8 @@ See it in action on the [playground](https://s2.dev/playground).
 npm install @s2-dev/streamstore
 ```
 
+Supported runtimes: Node.js 20 or newer, Bun 1.4.0 or newer, browsers and Cloudflare Workers. Older Bun still installs the SDK, but its `fetch` can resend a request after a dropped connection, which can store an append twice.
+
 ## Quick start
 
 Want to get up and running? Head to the [S2 dashboard](https://s2.dev/dashboard) to sign-up and grab an access key, and create a new "basin" from the UI.

@@ -24,6 +24,7 @@ export default defineConfig(({ mode }) => ({
   },
   test: {
     env: loadEnv(mode, process.cwd(), ''),
+    setupFiles: [resolve(__dirname, 'packages/streamstore/src/tests/setup.ts')],
     // Run e2e tests in a separate pool with limited concurrency
     poolMatchGlobs: [['**/*.e2e.test.ts', 'forks']],
     poolOptions: {

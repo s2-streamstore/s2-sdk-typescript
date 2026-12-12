@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "NEXT_TELEMETRY_DISABLED=1 next build && NEXT_TELEMETRY_DISABLED=1 node run.mjs" },
+  "dependencies": { "next": "15.5.29", "react": "19.2.0", "react-dom": "19.2.0" }
+}
