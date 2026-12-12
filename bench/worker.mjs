@@ -159,6 +159,36 @@ const workloads = {
 		return { ...result, units: batches * 100, bytes: batches * 100 * 1024 };
 	},
 
+	// The same batches at 50 per second (about 5 MiB/s), below what either
+	// transport can carry, so the session's unacked window never fills.
+	"append-session-paced": async () => {
+		const { stream } = await newStream();
+		const batches = 100 * SCALE;
+		const inputs = Array.from({ length: batches }, () =>
+			batchOf(bodies(100, 1024)),
+		);
+		const result = await measure(async () => {
+			const session = await stream.appendSession();
+			const samples = [];
+			const acks = [];
+			const begin = performance.now();
+			for (const [index, input] of inputs.entries()) {
+				const due = begin + index * 20;
+				const wait = due - performance.now();
+				if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+				// Timed from when the batch was due, so a late submit counts.
+				const ticket = await session.submit(input);
+				acks.push(
+					ticket.ack().then(() => samples.push(performance.now() - due)),
+				);
+			}
+			await Promise.all(acks);
+			await session.close();
+			return latencies(samples);
+		});
+		return { ...result, units: batches * 100, bytes: batches * 100 * 1024 };
+	},
+
 	// Small records submitted one at a time, so the cost per record shows.
 	producer: async () => {
 		const { stream } = await newStream();

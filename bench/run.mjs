@@ -37,6 +37,7 @@ const WORKLOADS = [
 	"unary-append",
 	"unary-read",
 	"append-session",
+	"append-session-paced",
 	"producer",
 	"read-session",
 	"sessions-8",
