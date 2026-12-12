@@ -273,8 +273,9 @@ export class Batcher
 			start: (controller) => {
 				this.writableController = controller;
 				// The sink's abort() waits for a write in progress, which may itself
-				// be waiting for a reader; the signal fires at once.
-				controller.signal.addEventListener("abort", () =>
+				// be waiting for a reader; the signal fires at once. Bun below 1.4.0
+				// has no signal.
+				controller.signal?.addEventListener("abort", () =>
 					this.fail(controller.signal.reason),
 				);
 			},

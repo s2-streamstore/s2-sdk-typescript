@@ -541,8 +541,10 @@ function errorCodeOf(error: unknown): string | undefined {
 }
 
 // System and undici codes for a connection that was never established, so no
-// request bytes were written.
+// request bytes were written. `ConnectionRefused` is what Bun below 1.4.0
+// reports for a refused connection or a failed name lookup.
 const CONNECT_FAILURE_CODES = new Set([
+	"ConnectionRefused",
 	"ECONNREFUSED",
 	"ENOTFOUND",
 	"EAI_AGAIN",
