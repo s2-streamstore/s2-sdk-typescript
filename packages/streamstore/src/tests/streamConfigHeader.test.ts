@@ -54,15 +54,13 @@ const ack = {
 	tail: { seqNum: 0, timestamp: new Date(0) },
 };
 
-describe("s2-stream-config header", () => {
+describe("s2-stream-config header (C4)", () => {
 	beforeEach(() => {
 		vi.resetAllMocks();
 	});
 
-	it("encodes the config in API wire format", () => {
-		expect(JSON.parse(streamConfigHeaderValue(streamConfig))).toEqual(
-			JSON.parse(expectedHeader),
-		);
+	it("encodes compact printable-ASCII JSON in API wire format", () => {
+		expect(streamConfigHeaderValue(streamConfig)).toBe(expectedHeader);
 		expect(
 			JSON.parse(
 				streamConfigHeaderValue({
@@ -81,81 +79,6 @@ describe("s2-stream-config header", () => {
 		expect(JSON.parse(nonAsciiHeader)).toEqual({ storage_class: "caf\u00e9" });
 	});
 
-	it("is sent on unary append and read alongside the encryption header", async () => {
-		vi.mocked(SharedTransport.streamAppend).mockResolvedValue(ack);
-		vi.mocked(SharedTransport.streamRead).mockResolvedValue({ records: [] });
-
-		const stream = makeStream().withEncryptionKey(KEY_B64);
-		await stream.append(
-			AppendInput.create([AppendRecord.string({ body: "a" })], {
-				streamConfig,
-			}),
-		);
-		await stream.read({ streamConfig });
-
-		const appendOptions = vi.mocked(SharedTransport.streamAppend).mock
-			.calls[0]?.[3] as any;
-		expect(appendOptions?.headers).toEqual({
-			"s2-encryption-key": KEY_B64,
-			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
-		});
-
-		const [, , readArgs, readOptions] = vi.mocked(SharedTransport.streamRead)
-			.mock.calls[0] as any[];
-		expect(readOptions?.headers).toEqual({
-			"s2-encryption-key": KEY_B64,
-			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
-		});
-		expect(readArgs).not.toHaveProperty("stream_config");
-	});
-
-	it("is omitted when no config is given", async () => {
-		vi.mocked(SharedTransport.streamAppend).mockResolvedValue(ack);
-		vi.mocked(SharedTransport.streamRead).mockResolvedValue({ records: [] });
-
-		const stream = makeStream();
-		await stream.append(
-			AppendInput.create([AppendRecord.string({ body: "a" })]),
-		);
-		await stream.read();
-
-		expect(
-			(vi.mocked(SharedTransport.streamAppend).mock.calls[0]?.[3] as any)
-				?.headers,
-		).toBeUndefined();
-		expect(
-			(vi.mocked(SharedTransport.streamRead).mock.calls[0]?.[3] as any)
-				?.headers,
-		).toBeUndefined();
-	});
-
-	it("reaches the session transport for append and read sessions", async () => {
-		const makeAppendSession = vi.fn().mockResolvedValue({});
-		const makeReadSession = vi.fn().mockResolvedValue({});
-		vi.mocked(createSessionTransport).mockResolvedValue({
-			makeAppendSession,
-			makeReadSession,
-			close: vi.fn(),
-		} as any);
-
-		const stream = makeStream();
-		await stream.appendSession({ maxInflightBatches: 2, streamConfig });
-		await stream.readSession({
-			start: { from: { seqNum: 7 } },
-			streamConfig,
-		});
-
-		expect(makeAppendSession).toHaveBeenCalledWith(
-			"events",
-			{ maxInflightBatches: 2, streamConfig },
-			undefined,
-		);
-		expect(makeReadSession.mock.calls[0]?.[1]).toMatchObject({
-			seq_num: 7,
-			stream_config: streamConfig,
-		});
-	});
-
 	it("sends handle streamConfig on checkTail, append, read, and sessions, while omitting s2-encryption-key on checkTail", async () => {
 		vi.mocked(SharedTransport.streamAppend).mockResolvedValue(ack);
 		vi.mocked(SharedTransport.streamRead).mockResolvedValue({ records: [] });
@@ -168,7 +91,8 @@ describe("s2-stream-config header", () => {
 		} as any);
 
 		const client = makeClient();
-		const stream = makeStream(client)
+		const baseStream = makeStream(client);
+		const stream = baseStream
 			.withEncryptionKey(KEY_B64)
 			.withStreamConfig(streamConfig);
 
@@ -177,8 +101,8 @@ describe("s2-stream-config header", () => {
 			AppendInput.create([AppendRecord.string({ body: "a" })]),
 		);
 		await stream.read();
-		await stream.appendSession();
-		await stream.readSession();
+		await stream.appendSession({ maxInflightBatches: 2 });
+		await stream.readSession({ start: { from: { seqNum: 7 } } });
 
 		const checkTailCall = client.get.mock.calls[0]?.[0];
 		expect(checkTailCall?.headers).toEqual({
@@ -200,37 +124,35 @@ describe("s2-stream-config header", () => {
 			"s2-encryption-key": KEY_B64,
 			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
 		});
+		expect(
+			vi.mocked(createSessionTransport).mock.calls[0]?.[0]?.streamConfig,
+		).toEqual(streamConfig);
 		expect(makeAppendSession).toHaveBeenCalledWith(
 			"events",
-			{ streamConfig },
+			{ maxInflightBatches: 2 },
 			undefined,
 		);
-		expect(makeReadSession.mock.calls[0]?.[1]).toMatchObject({
-			stream_config: streamConfig,
-		});
-	});
+		expect(makeReadSession.mock.calls[0]?.[1]).toMatchObject({ seq_num: 7 });
 
-	it("omits s2-stream-config on checkTail when unset and lets per-call options override handle config", async () => {
-		const client = makeClient();
-		const baseStream = makeStream(client).withEncryptionKey(KEY_B64);
-
+		// Sibling handle stays unconfigured and omits both headers.
 		await baseStream.checkTail();
-		expect(client.get.mock.calls[0]?.[0]?.headers).toBeUndefined();
-
-		const override: StreamConfig = { retentionPolicy: { ageSecs: 60 } };
-		const configuredStream = baseStream.withStreamConfig(streamConfig);
-		await configuredStream.checkTail({ streamConfig: override });
-
-		const overrideCall = client.get.mock.calls[1]?.[0];
-		expect(overrideCall?.headers).toEqual({
-			[S2_STREAM_CONFIG_HEADER]: JSON.stringify({
-				retention_policy: { age: 60 },
-			}),
-		});
-		expect(overrideCall).not.toHaveProperty("streamConfig");
+		await baseStream.append(
+			AppendInput.create([AppendRecord.string({ body: "b" })]),
+		);
+		await baseStream.read();
+		expect(client.get.mock.calls[1]?.[0]?.headers).toBeUndefined();
+		expect(
+			(vi.mocked(SharedTransport.streamAppend).mock.calls[1]?.[3] as any)
+				?.headers,
+		).toBeUndefined();
+		expect(
+			(vi.mocked(SharedTransport.streamRead).mock.calls[1]?.[3] as any)
+				?.headers,
+		).toBeUndefined();
 	});
 
-	it("preserves streamConfig across withEncryptionKey and snapshots mutations (C10)", async () => {
+	it("preserves sibling settings across withStreamConfig and withEncryptionKey and snapshots mutations (C10)", async () => {
+		vi.mocked(SharedTransport.streamRead).mockResolvedValue({ records: [] });
 		const client = makeClient();
 		const mutableConfig: StreamConfig = {
 			retentionPolicy: { ageSecs: 3600 },
@@ -250,9 +172,24 @@ describe("s2-stream-config header", () => {
 		expect(client.get.mock.calls[0]?.[0]?.headers).toEqual({
 			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
 		});
+
+		// Replacing streamConfig via withStreamConfig keeps encryptionKey and leaves parent untouched.
+		const replaced = stream.withStreamConfig({
+			retentionPolicy: { infinite: {} },
+		});
+		await replaced.read();
+		expect(
+			(vi.mocked(SharedTransport.streamRead).mock.calls[0]?.[3] as any)
+				?.headers,
+		).toEqual({
+			"s2-encryption-key": KEY_B64,
+			[S2_STREAM_CONFIG_HEADER]: JSON.stringify({
+				retention_policy: { infinite: {} },
+			}),
+		});
 	});
 
-	it("validates streamConfig eagerly at handle construction and per-call options (C2, C4, D5, F2)", async () => {
+	it("validates streamConfig eagerly at handle construction (C2, C4, D5, F2)", () => {
 		const basin = new S2Basin("demo-basin", {
 			accessToken: Redacted.make("token"),
 			baseUrl: "https://demo-basin.b.s2.dev/v1",
@@ -295,61 +232,17 @@ describe("s2-stream-config header", () => {
 			"not-an-object",
 		];
 
-		const client = makeClient();
-		const stream = makeStream(client);
-
+		const stream = makeStream();
 		for (const bad of invalidConfigs) {
 			const cfg = bad as StreamConfig;
 			expect(() => basin.stream("events", { streamConfig: cfg })).toThrowError(
 				S2Error,
 			);
 			expect(() => stream.withStreamConfig(cfg)).toThrowError(S2Error);
-			await expect(
-				stream.checkTail({ streamConfig: cfg }),
-			).rejects.toMatchObject({ origin: "sdk", status: 0 });
 		}
-		// No HTTP request should have been sent for any invalid config.
-		expect(client.get).not.toHaveBeenCalled();
 	});
 
-	it("snapshots sessionOptions and readInput when streamConfig starts unset", async () => {
-		const makeAppendSession = vi.fn().mockResolvedValue({});
-		const makeReadSession = vi.fn().mockResolvedValue({});
-		vi.mocked(createSessionTransport).mockResolvedValue({
-			makeAppendSession,
-			makeReadSession,
-			close: vi.fn(),
-		} as any);
-
-		const stream = makeStream();
-		const sessionOptions: {
-			maxInflightBatches: number;
-			streamConfig?: StreamConfig;
-		} = { maxInflightBatches: 2 };
-		const readInput: {
-			start: { from: { seqNum: number } };
-			streamConfig?: StreamConfig;
-		} = { start: { from: { seqNum: 0 } } };
-
-		const appendPromise = stream.appendSession(sessionOptions);
-		const readPromise = stream.readSession(readInput);
-
-		// Mutate caller-owned options immediately after calling while getTransport() is in flight.
-		sessionOptions.streamConfig = streamConfig;
-		readInput.streamConfig = streamConfig;
-
-		await appendPromise;
-		await readPromise;
-
-		expect(makeAppendSession).toHaveBeenCalledWith(
-			"events",
-			{ maxInflightBatches: 2, streamConfig: undefined },
-			undefined,
-		);
-		expect(makeReadSession.mock.calls[0]?.[1]?.stream_config).toBeUndefined();
-	});
-
-	it("accepts cross-realm plain StreamConfig objects and still rejects non-plain cross-realm objects", () => {
+	it("accepts cross-realm plain StreamConfig objects and rejects non-plain cross-realm objects", () => {
 		const crossRealmConfig = vm.runInNewContext(`({
 			retentionPolicy: { ageSecs: 3600 },
 			deleteOnEmpty: { minAgeSecs: 300 },

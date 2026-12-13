@@ -95,10 +95,11 @@ export class S2Stream {
 
 	private withDataPlaneHeaders(
 		options?: S2RequestOptions,
-		streamConfig?: Types.StreamConfig,
 	): RequestOptionsWithHeaders | undefined {
 		const encryptionKey = this.transportConfig.encryptionKey;
-		const configHeaders = streamConfigHeaders(streamConfig);
+		const configHeaders = streamConfigHeaders(
+			this.transportConfig.streamConfig,
+		);
 		if (!encryptionKey && !configHeaders) {
 			return options;
 		}
@@ -118,9 +119,10 @@ export class S2Stream {
 
 	private withStreamConfigHeaders(
 		options?: S2RequestOptions,
-		streamConfig?: Types.StreamConfig,
 	): RequestOptionsWithHeaders | undefined {
-		const configHeaders = streamConfigHeaders(streamConfig);
+		const configHeaders = streamConfigHeaders(
+			this.transportConfig.streamConfig,
+		);
 		if (!configHeaders) {
 			return options;
 		}
@@ -174,23 +176,15 @@ export class S2Stream {
 	 * Check the tail of the stream.
 	 *
 	 * Returns the next sequence number and timestamp to be assigned (`tail`).
-	 * Sends `s2-stream-config` when configured on the stream handle or in `options`
-	 * (applied only if `checkTail()` auto-creates the stream). Never sends
-	 * `s2-encryption-key`.
+	 * Sends `s2-stream-config` when configured on the stream handle via
+	 * {@link S2Basin.stream} or {@link S2Stream.withStreamConfig} (applied only
+	 * if `checkTail()` auto-creates the stream). Never sends `s2-encryption-key`.
 	 */
 	public async checkTail(
-		options?: Types.CheckTailOptions,
+		options?: S2RequestOptions,
 	): Promise<Types.TailResponse> {
 		this.ensureOpen();
-		const { streamConfig, ...requestOptions } = options ?? {};
-		const effectiveStreamConfig =
-			streamConfig !== undefined
-				? resolveStreamConfig(streamConfig)
-				: this.transportConfig.streamConfig;
-		const callOptions = this.withStreamConfigHeaders(
-			requestOptions,
-			effectiveStreamConfig,
-		);
+		const callOptions = this.withStreamConfigHeaders(options);
 		return await withRetries(
 			this.retryConfig,
 			async () => {
@@ -205,7 +199,7 @@ export class S2Stream {
 				);
 				return fromAPITailResponse(response);
 			},
-			requestOptions.signal,
+			options?.signal,
 		);
 	}
 
@@ -218,7 +212,7 @@ export class S2Stream {
 	 * - When `ignoreCommandRecords` is set, command records are filtered from the single
 	 *   returned batch, which may then be empty. Use `readSession` to keep reading until
 	 *   data records are found.
-	 * - `streamConfig` (from the stream handle or input) is applied only if the read auto-creates the stream.
+	 * - Any `streamConfig` configured on the stream handle is applied only if the read auto-creates the stream.
 	 */
 	public async read<Format extends "string" | "bytes" = "string">(
 		input?: Types.ReadInput,
@@ -226,14 +220,7 @@ export class S2Stream {
 	): Promise<Types.ReadBatch<Format>> {
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
-		const effectiveStreamConfig =
-			input?.streamConfig !== undefined
-				? resolveStreamConfig(input.streamConfig)
-				: this.transportConfig.streamConfig;
-		const callOptions = this.withDataPlaneHeaders(
-			requestOptions,
-			effectiveStreamConfig,
-		);
+		const callOptions = this.withDataPlaneHeaders(requestOptions);
 		return await withRetries(
 			this.retryConfig,
 			async () => {
@@ -272,7 +259,7 @@ export class S2Stream {
 	 * - Supports conditional appends via `fencingToken` and `matchSeqNum` in the input.
 	 * - Returns the acknowledged range and the stream tail after the append.
 	 * - A batch may contain both string and bytes records.
-	 * - `streamConfig` (from the stream handle or input) is applied only if the append auto-creates the stream.
+	 * - Any `streamConfig` configured on the stream handle is applied only if the append auto-creates the stream.
 	 *
 	 * Use {@link AppendInput.create} to construct a validated AppendInput.
 	 * For high-throughput sequential appends, use `appendSession()` instead.
@@ -286,14 +273,7 @@ export class S2Stream {
 	): Promise<Types.AppendAck> {
 		this.ensureOpen();
 		Types.validateAppendInput(input);
-		const effectiveStreamConfig =
-			input.streamConfig !== undefined
-				? resolveStreamConfig(input.streamConfig)
-				: this.transportConfig.streamConfig;
-		const callOptions = this.withDataPlaneHeaders(
-			options,
-			effectiveStreamConfig,
-		);
+		const callOptions = this.withDataPlaneHeaders(options);
 		return await withRetries(
 			this.retryConfig,
 			async () => {
@@ -314,7 +294,7 @@ export class S2Stream {
 	 *
 	 * Use the returned session as an async iterable or as a readable stream.
 	 * When `as: "bytes"` is provided, bodies and headers are decoded to `Uint8Array`.
-	 * `streamConfig` (from the stream handle or input) is sent whenever the session
+	 * Any `streamConfig` configured on the stream handle is sent whenever the session
 	 * connects and is applied only if the read auto-creates the stream.
 	 *
 	 * Once `options.signal` aborts, at any point, the session ends with an
@@ -328,16 +308,11 @@ export class S2Stream {
 	): Promise<ReadSession<Format>> {
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
-		const effectiveStreamConfig =
-			input?.streamConfig !== undefined
-				? resolveStreamConfig(input.streamConfig)
-				: this.transportConfig.streamConfig;
 		// Convert ReadInput to ReadArgs eagerly so post-call mutations cannot leak across the async gap.
 		const readArgs: ReadArgs<Format> = {
 			...toAPIReadQuery(input),
 			as,
 			ignore_command_records: input?.ignoreCommandRecords,
-			stream_config: effectiveStreamConfig,
 		} as ReadArgs<Format>;
 		const transport = await this.getTransport();
 		this.ensureOpen(); // Re-check after async gap
@@ -348,8 +323,8 @@ export class S2Stream {
 	 *
 	 * Use this to coordinate high-throughput, sequential appends with backpressure.
 	 * Records can be either string or bytes format - the format is specified in each record.
-	 * `streamConfig` (from the stream handle or `sessionOptions.streamConfig`) is sent
-	 * whenever the session connects and is applied only if the append auto-creates the stream.
+	 * Any `streamConfig` configured on the stream handle is sent whenever the session
+	 * connects and is applied only if the append auto-creates the stream.
 	 *
 	 * Aborting `requestOptions.signal` fails the session with code `ABORTED`,
 	 * without retrying: `appendSession()` rejects if it has already aborted, and
@@ -364,19 +339,12 @@ export class S2Stream {
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
 		this.ensureOpen();
-		const effectiveStreamConfig =
-			sessionOptions?.streamConfig !== undefined
-				? resolveStreamConfig(sessionOptions.streamConfig)
-				: this.transportConfig.streamConfig;
-		const effectiveSessionOptions =
-			sessionOptions !== undefined || effectiveStreamConfig !== undefined
-				? { ...sessionOptions, streamConfig: effectiveStreamConfig }
-				: undefined;
+		const snapshotOptions = sessionOptions ? { ...sessionOptions } : undefined;
 		const transport = await this.getTransport();
 		this.ensureOpen(); // Re-check after async gap
 		return await transport.makeAppendSession(
 			this.name,
-			effectiveSessionOptions,
+			snapshotOptions,
 			requestOptions,
 		);
 	}

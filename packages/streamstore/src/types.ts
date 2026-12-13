@@ -8,12 +8,10 @@
  * from "./generated/types.gen.js" as the `API` namespace.
  */
 
-import type { S2RequestOptions } from "./common.js";
 import { S2Error } from "./error.js";
 import type * as API from "./generated/types.gen.js";
 import type { EncryptionAlgorithm } from "./lib/encryption.js";
 import type { ListAllArgs } from "./lib/paginate.js";
-import { resolveStreamConfig } from "./lib/stream-config.js";
 import {
 	meteredBytes as calculateMeteredBytes,
 	epochMillis,
@@ -338,15 +336,6 @@ export interface AppendInput {
 	readonly records: ReadonlyArray<AppendRecord>;
 	readonly matchSeqNum?: number;
 	readonly fencingToken?: string;
-	/**
-	 * Stream configuration to apply if the stream is created on append.
-	 * Unset fields inherit the basin's default stream configuration.
-	 * Ignored if the stream already exists.
-	 *
-	 * Only used by {@link S2Stream.append}; append sessions send it once at
-	 * connect, see {@link AppendSessionOptions.streamConfig}.
-	 */
-	readonly streamConfig?: StreamConfig;
 	/** Pre-calculated total metered size in bytes. */
 	readonly meteredBytes: number;
 }
@@ -366,7 +355,6 @@ export namespace AppendInput {
 		options?: {
 			readonly matchSeqNum?: number;
 			readonly fencingToken?: string;
-			readonly streamConfig?: StreamConfig;
 		},
 	): AppendInput {
 		const totalBytes = validateAppendInput({
@@ -374,13 +362,11 @@ export namespace AppendInput {
 			matchSeqNum: options?.matchSeqNum,
 			fencingToken: options?.fencingToken,
 		});
-		const streamConfig = resolveStreamConfig(options?.streamConfig);
 
 		return {
 			records,
 			matchSeqNum: options?.matchSeqNum,
 			fencingToken: options?.fencingToken,
-			streamConfig,
 			meteredBytes: totalBytes,
 		};
 	}
@@ -439,12 +425,6 @@ export interface ReadInput {
 	readonly start?: ReadStart;
 	readonly stop?: ReadStop;
 	readonly ignoreCommandRecords?: boolean;
-	/**
-	 * Stream configuration to apply if the stream is created on read.
-	 * Unset fields inherit the basin's default stream configuration.
-	 * Ignored if the stream already exists.
-	 */
-	readonly streamConfig?: StreamConfig;
 }
 
 // =============================================================================
@@ -469,19 +449,6 @@ export interface ReadBatch<Format extends "string" | "bytes" = "string"> {
 }
 
 /**
- * Options for checking the tail of a stream.
- */
-export type CheckTailOptions = S2RequestOptions & {
-	/**
-	 * Stream configuration to apply if `checkTail()` auto-creates the stream.
-	 * Overrides any `streamConfig` configured on the stream handle for this call.
-	 * Unset fields inherit the basin's default stream configuration.
-	 * Ignored if the stream already exists.
-	 */
-	readonly streamConfig?: StreamConfig;
-};
-
-/**
  * Response from checking the tail of a stream.
  */
 export interface TailResponse {
@@ -500,13 +467,6 @@ export interface AppendSessionOptions {
 	readonly maxInflightBytes?: number;
 	/** Max in-flight batches before backpressure. */
 	readonly maxInflightBatches?: number;
-	/**
-	 * Stream configuration to apply if the stream is created by the session.
-	 * Unset fields inherit the basin's default stream configuration.
-	 * Ignored if the stream already exists.
-	 * Sent when the session connects and reconnects.
-	 */
-	readonly streamConfig?: StreamConfig;
 }
 
 // =============================================================================

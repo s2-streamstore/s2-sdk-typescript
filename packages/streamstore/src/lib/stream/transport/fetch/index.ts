@@ -63,8 +63,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 		options?: S2RequestOptions,
 	) {
 		debug("FetchReadSession.create stream=%s args=%o", name, args);
-		const { as, ignore_command_records, stream_config, ...queryParams } =
-			args ?? {};
+		const { as, ignore_command_records, ...queryParams } = args ?? {};
 
 		const response = await read({
 			client,
@@ -74,7 +73,6 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			headers: {
 				accept: "text/event-stream",
 				...(as === "bytes" ? { "s2-format": "base64" } : {}),
-				...streamConfigHeaders(stream_config),
 			},
 			query: queryParams,
 			parseAs: "stream",
@@ -386,16 +384,11 @@ export class FetchAppendSession implements TransportAppendSession {
 	static async create(
 		stream: string,
 		transportConfig: TransportConfig,
-		sessionOptions?: AppendSessionOptions,
 	): Promise<FetchAppendSession> {
-		return new FetchAppendSession(stream, transportConfig, sessionOptions);
+		return new FetchAppendSession(stream, transportConfig);
 	}
 
-	private constructor(
-		stream: string,
-		transportConfig: TransportConfig,
-		sessionOptions?: AppendSessionOptions,
-	) {
+	private constructor(stream: string, transportConfig: TransportConfig) {
 		this.stream = stream;
 		debug("[%s] FetchAppendSession created", stream);
 		const headers: Record<string, string> = {};
@@ -407,12 +400,7 @@ export class FetchAppendSession implements TransportAppendSession {
 				transportConfig.encryptionKey,
 			);
 		}
-		Object.assign(
-			headers,
-			streamConfigHeaders(
-				sessionOptions?.streamConfig ?? transportConfig.streamConfig,
-			),
-		);
+		Object.assign(headers, streamConfigHeaders(transportConfig.streamConfig));
 		if (canSetUserAgentHeader()) {
 			headers["user-agent"] = DEFAULT_USER_AGENT;
 		}
@@ -626,6 +614,7 @@ export class FetchTransport implements SessionTransport {
 		if (config.encryptionKey) {
 			headers[S2_ENCRYPTION_KEY_HEADER] = Redacted.value(config.encryptionKey);
 		}
+		Object.assign(headers, streamConfigHeaders(streamConfig));
 		if (canSetUserAgentHeader()) {
 			headers["user-agent"] = DEFAULT_USER_AGENT;
 		}
@@ -643,23 +632,12 @@ export class FetchTransport implements SessionTransport {
 		sessionOptions?: AppendSessionOptions,
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
-		const effectiveStreamConfig =
-			sessionOptions?.streamConfig !== undefined
-				? resolveStreamConfig(sessionOptions.streamConfig)
-				: this.transportConfig.streamConfig;
-		const effectiveOptions =
-			sessionOptions !== undefined || effectiveStreamConfig !== undefined
-				? { ...sessionOptions, streamConfig: effectiveStreamConfig }
-				: undefined;
+		const snapshotOptions = sessionOptions ? { ...sessionOptions } : undefined;
 		return AppendSessionImpl.create(
-			(myOptions) => {
-				return FetchAppendSession.create(
-					stream,
-					this.transportConfig,
-					myOptions,
-				);
+			() => {
+				return FetchAppendSession.create(stream, this.transportConfig);
 			},
-			effectiveOptions,
+			snapshotOptions,
 			this.transportConfig.retry,
 			stream, // Pass stream name for debug context
 			{ signal: requestOptions?.signal, sessions: this.sessions },
@@ -671,17 +649,7 @@ export class FetchTransport implements SessionTransport {
 		args?: ReadArgs<Format>,
 		options?: S2RequestOptions,
 	): Promise<ReadSession<Format>> {
-		const effectiveStreamConfig =
-			args?.stream_config !== undefined
-				? resolveStreamConfig(args.stream_config)
-				: this.transportConfig.streamConfig;
-		const effectiveArgs =
-			args !== undefined || effectiveStreamConfig !== undefined
-				? ({
-						...args,
-						stream_config: effectiveStreamConfig,
-					} as ReadArgs<Format>)
-				: undefined;
+		const snapshotArgs = args ? ({ ...args } as ReadArgs<Format>) : undefined;
 		return ReadSessionImpl.create(
 			(myArgs, signal) => {
 				return FetchReadSession.create(this.client, stream, myArgs, {
@@ -689,7 +657,7 @@ export class FetchTransport implements SessionTransport {
 					signal,
 				});
 			},
-			effectiveArgs,
+			snapshotArgs,
 			this.transportConfig.retry,
 			{ signal: options?.signal, sessions: this.sessions },
 		);

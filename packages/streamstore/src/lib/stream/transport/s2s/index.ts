@@ -192,18 +192,11 @@ export class S2STransport implements SessionTransport {
 		sessionOptions?: AppendSessionOptions,
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
-		const effectiveStreamConfig =
-			sessionOptions?.streamConfig !== undefined
-				? resolveStreamConfig(sessionOptions.streamConfig)
-				: this.transportConfig.streamConfig;
-		const effectiveOptions =
-			sessionOptions !== undefined || effectiveStreamConfig !== undefined
-				? { ...sessionOptions, streamConfig: effectiveStreamConfig }
-				: undefined;
+		const snapshotOptions = sessionOptions ? { ...sessionOptions } : undefined;
 		await assertCompressionSupported(this.compression);
 		const advisedReconnects = new AdvisedReconnects();
 		return AppendSessionImpl.create(
-			(myOptions) => {
+			() => {
 				return S2SAppendSession.create(
 					this.transportConfig.baseUrl,
 					this.transportConfig.accessToken,
@@ -211,12 +204,12 @@ export class S2STransport implements SessionTransport {
 					(headers) => this.openH2Stream(headers),
 					this.transportConfig.basinName,
 					this.transportConfig.encryptionKey,
+					this.transportConfig.streamConfig,
 					this.compression,
 					advisedReconnects,
-					myOptions,
 				);
 			},
-			effectiveOptions,
+			snapshotOptions,
 			this.transportConfig.retry,
 			stream, // Pass stream name for debug context
 			{ signal: requestOptions?.signal, sessions: this.sessions },
@@ -228,17 +221,7 @@ export class S2STransport implements SessionTransport {
 		args?: ReadArgs<Format>,
 		options?: S2RequestOptions,
 	): Promise<ReadSession<Format>> {
-		const effectiveStreamConfig =
-			args?.stream_config !== undefined
-				? resolveStreamConfig(args.stream_config)
-				: this.transportConfig.streamConfig;
-		const effectiveArgs =
-			args !== undefined || effectiveStreamConfig !== undefined
-				? ({
-						...args,
-						stream_config: effectiveStreamConfig,
-					} as ReadArgs<Format>)
-				: undefined;
+		const snapshotArgs = args ? ({ ...args } as ReadArgs<Format>) : undefined;
 		await assertCompressionSupported(this.compression);
 		const advisedReconnects = new AdvisedReconnects();
 		return ReadSessionImpl.create(
@@ -251,11 +234,12 @@ export class S2STransport implements SessionTransport {
 					(headers) => this.openH2Stream(headers),
 					this.transportConfig.basinName,
 					this.transportConfig.encryptionKey,
+					this.transportConfig.streamConfig,
 					this.compression,
 					advisedReconnects,
 				);
 			},
-			effectiveArgs,
+			snapshotArgs,
 			this.transportConfig.retry,
 			{ signal: options?.signal, sessions: this.sessions },
 		);
@@ -319,6 +303,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		openH2Stream: OpenH2Stream,
 		basinName?: string,
 		encryptionKey?: Redacted.Redacted<string>,
+		streamConfig?: Types.StreamConfig,
 		compression: CompressionType = "none",
 		advisedReconnects: AdvisedReconnects = new AdvisedReconnects(),
 	): Promise<S2SReadSession<Format>> {
@@ -331,6 +316,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 			openH2Stream,
 			basinName,
 			encryptionKey,
+			streamConfig,
 			compression,
 			advisedReconnects,
 		);
@@ -344,6 +330,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		private openH2Stream: OpenH2Stream,
 		private basinName?: string,
 		private encryptionKey?: Redacted.Redacted<string>,
+		private streamConfig?: Types.StreamConfig,
 		private compression: CompressionType = "none",
 		private advisedReconnects: AdvisedReconnects = new AdvisedReconnects(),
 	) {
@@ -435,7 +422,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 									[S2_ENCRYPTION_KEY_HEADER]: Redacted.value(encryptionKey),
 								}
 							: {}),
-						...streamConfigHeaders(args?.stream_config),
+						...streamConfigHeaders(streamConfig),
 					});
 
 					http2Stream = stream;
@@ -808,9 +795,9 @@ class S2SAppendSession implements TransportAppendSession {
 		openH2Stream: OpenH2Stream,
 		basinName: string | undefined,
 		encryptionKey: Redacted.Redacted<string> | undefined,
+		streamConfig: Types.StreamConfig | undefined,
 		compression: CompressionType,
 		advisedReconnects: AdvisedReconnects,
-		sessionOptions?: AppendSessionOptions,
 	): Promise<S2SAppendSession> {
 		return new S2SAppendSession(
 			baseUrl,
@@ -819,9 +806,9 @@ class S2SAppendSession implements TransportAppendSession {
 			openH2Stream,
 			basinName,
 			encryptionKey,
+			streamConfig,
 			compression,
 			advisedReconnects,
-			sessionOptions,
 		);
 	}
 
@@ -832,9 +819,9 @@ class S2SAppendSession implements TransportAppendSession {
 		private openH2Stream: OpenH2Stream,
 		private basinName: string | undefined,
 		private encryptionKey: Redacted.Redacted<string> | undefined,
+		private streamConfig: Types.StreamConfig | undefined,
 		private compression: CompressionType,
 		private advisedReconnects: AdvisedReconnects,
-		private sessionOptions?: AppendSessionOptions,
 	) {
 		// No stream setup
 		// Initialization happens lazily on first submit
@@ -862,7 +849,7 @@ class S2SAppendSession implements TransportAppendSession {
 						[S2_ENCRYPTION_KEY_HEADER]: Redacted.value(this.encryptionKey),
 					}
 				: {}),
-			...streamConfigHeaders(this.sessionOptions?.streamConfig),
+			...streamConfigHeaders(this.streamConfig),
 		});
 
 		this.http2Stream = stream;

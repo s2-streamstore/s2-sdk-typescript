@@ -51,7 +51,6 @@ export type {
 	BasinInfo,
 	BasinMetricsInput,
 	BytesAppendRecord,
-	CheckTailOptions,
 	CreateBasinInput,
 	CreateBasinResponse,
 	CreateNetworkPolicyInput,
