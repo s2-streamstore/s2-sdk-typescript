@@ -18,6 +18,18 @@
 		"reason": "Bun below 1.4.0: ClientHttp2Session.destroy(err) closes open streams without emitting 'error' on them"
 	},
 	{
+		"file": "s2sHttp2ResetGoaway.test.ts",
+		"test": "retries pipelined non-idempotent batches under 'noSideEffects' on goaway_unprocessed",
+		"error": "Connection failed: ERR_HTTP2_STREAM_ERROR",
+		"reason": "Bun below 1.4.0: ClientHttp2Session 'goaway' reports the client's highest stream ID instead of the peer GOAWAY frame's lastStreamID"
+	},
+	{
+		"file": "s2sHttp2ResetGoaway.test.ts",
+		"test": "retries GOAWAY when stream.id > lastStreamID under 'noSideEffects'",
+		"error": "Connection failed: ERR_HTTP2_STREAM_ERROR",
+		"reason": "Bun below 1.4.0: ClientHttp2Session 'goaway' reports the client's highest stream ID instead of the peer GOAWAY frame's lastStreamID"
+	},
+	{
 		"file": "faults.e2e.test.ts",
 		"test": "fetch, append retry policy noSideEffects",
 		"error": ", faults: ",

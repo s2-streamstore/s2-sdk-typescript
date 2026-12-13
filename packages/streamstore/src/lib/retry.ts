@@ -6,6 +6,7 @@ import {
 	appendSessionClosedError,
 	invariantViolation,
 	isServerDraining,
+	isUnprocessedHttp2StreamError,
 	RECONNECT_ADVISED_CODE,
 	retryAfterMillis,
 	S2Error,
@@ -1545,11 +1546,12 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				// Under noSideEffects, also check that all inflight entries
 				// are idempotent. Non-idempotent entries that were already
 				// sent may have been processed, and resubmitting would cause
-				// duplicates. A drain handoff is exempt: the server acknowledged
-				// every accepted input before ending the session, so the
-				// unacknowledged remainder was never processed.
+				// duplicates. Drain handoffs and unprocessed HTTP/2 streams
+				// (REFUSED_STREAM or stream.id > GOAWAY lastStreamID) are
+				// exempt: no unacknowledged batch on the stream was processed.
 				if (
 					!draining &&
+					!isUnprocessedHttp2StreamError(error) &&
 					this.retryConfig.appendRetryPolicy === "noSideEffects"
 				) {
 					const hasNonIdempotentSent = this.inflight.some(
