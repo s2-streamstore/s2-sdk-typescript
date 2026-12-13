@@ -320,11 +320,12 @@ type ReadSessionGenerator<Format extends "string" | "bytes"> = (
 	signal: AbortSignal,
 ) => Promise<TransportReadSession<Format>>;
 
-type ReadDelivery<Format extends "string" | "bytes"> = {
-	records: Types.ReadRecord<Format>[];
+type BufferedBatch<Format extends "string" | "bytes"> = {
+	records: ReadRecord<Format>[];
 	next: number;
+	tail?: API.StreamPosition;
+	tailApplied: boolean;
 	boundary?: CaughtUpBoundary;
-	onDrained?: () => void;
 };
 
 export class RetryReadSession<Format extends "string" | "bytes" = "string">
@@ -440,83 +441,37 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 		};
 		const format = (args?.as ?? "string") as Format;
 		const caughtUpTracker = new CaughtUpTracker();
+		const stopController = new AbortController();
 		let session: TransportReadSession<Format> | undefined = initialSession;
 		let currentReader:
 			| ReadableStreamDefaultReader<TransportReadEvent<Format>>
 			| undefined;
+		let streamController:
+			| ReadableStreamDefaultController<Types.ReadRecord<Format>>
+			| undefined;
 		let cancelled = false;
-		const deliveries = new FifoQueue<ReadDelivery<Format>>();
-		let wakePull: (() => void) | undefined;
-		let resolvePendingDelivery: (() => void) | undefined;
-		let pumpDone = false;
-		let pumpError: S2Error | undefined;
-		// The pump stops quietly: a cancel needs no error, and an abort has
-		// already failed the pump.
+		let terminal = false;
+		let buffered: BufferedBatch<Format> | undefined;
+
+		const nextArgs = { ...args } as ReadArgs<Format>;
+		const baselineCount = args?.count;
+		const baselineBytes = args?.bytes;
+		const baselineWait = args?.wait;
+		let attempt = 0;
+
 		const stopped = () => cancelled || abortSignal.aborted;
 
-		const wake = () => {
-			const resolve = wakePull;
-			wakePull = undefined;
-			resolve?.();
-		};
-		const enqueueBatch = async (
-			records: Types.ReadRecord<Format>[],
-			boundary?: CaughtUpBoundary,
-		) => {
-			if (!boundary) {
-				if (records.length > 0) {
-					deliveries.push({ records, next: 0 });
-					wake();
-				}
-				return;
-			}
-			await new Promise<void>((onDrained) => {
-				resolvePendingDelivery = onDrained;
-				if (records.length === 0 && deliveries.length === 0) {
-					boundary.markDelivered();
-					onDrained();
-					return;
-				}
-				deliveries.push({
-					records,
-					next: 0,
-					boundary,
-					onDrained,
-				});
-				wake();
-			});
-			resolvePendingDelivery = undefined;
-		};
-		const failPump = (
-			error: S2Error,
-			options?: { discardBuffered?: boolean },
-		) => {
-			if (!options?.discardBuffered && pumpError) {
-				return;
-			}
-			if (options?.discardBuffered) {
-				deliveries.clear();
-			}
-			caughtUpTracker.end(error);
-			pumpError = error;
-			resolvePendingDelivery?.();
-			wake();
-			if (options?.discardBuffered) {
-				release();
-			}
-		};
-		const handlePumpError = (error: unknown) => {
-			if (!cancelled) {
-				failPump(s2Error(error));
-			}
-		};
 		const cancelTransport = async (reason: unknown) => {
+			const reader = currentReader;
+			const activeSession = session;
+			currentReader = undefined;
+			session = undefined;
 			try {
 				// Cancel through the locked reader so the transport stream closes.
-				if (currentReader) {
-					await currentReader.cancel(reason);
-				} else {
-					await session?.cancel(reason);
+				if (reader) {
+					await reader.cancel(reason);
+				} else if (activeSession) {
+					await activeSession.cancel(reason);
 				}
 			} catch (err) {
 				if (!hasErrorCode(err, "ERR_INVALID_STATE")) {
@@ -524,311 +479,373 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 				}
 			}
 		};
-		// Also after the pump is done or failed: records it fetched may still be unread.
-		abortSignal.addEventListener("abort", () => {
-			if (cancelled) {
+
+		const applyTail = (tail: API.StreamPosition | null | undefined) => {
+			if (!tail) {
 				return;
 			}
-			failPump(abortedError(), { discardBuffered: true });
+			this._lastTailAtMs = performance.now();
+			if (
+				!this._lastObservedTail ||
+				tail.seq_num > this._lastObservedTail.seq_num ||
+				(tail.seq_num === this._lastObservedTail.seq_num &&
+					tail.timestamp >= this._lastObservedTail.timestamp)
+			) {
+				this._lastObservedTail = tail;
+			}
+		};
+
+		const advanceRecord = (record: ReadRecord<Format>) => {
+			this._nextReadPosition = {
+				seq_num: record.seq_num + 1,
+				timestamp: record.timestamp,
+			};
+			this._recordsRead++;
+			this._bytesRead += meteredBytes(record);
+		};
+
+		const isFiltered = (record: ReadRecord<Format>) =>
+			Boolean(args?.ignore_command_records && isCommandRecord(record));
+
+		const deliverNextFromBuffer = (): Types.ReadRecord<Format> | undefined => {
+			const batch = buffered;
+			if (!batch) {
+				return undefined;
+			}
+
+			if (!batch.tailApplied) {
+				batch.tailApplied = true;
+				applyTail(batch.tail);
+			}
+
+			while (batch.next < batch.records.length) {
+				const record = batch.records[batch.next++]!;
+				advanceRecord(record);
+				if (isFiltered(record)) {
+					continue;
+				}
+
+				let hasMoreVisible = false;
+				for (let i = batch.next; i < batch.records.length; i++) {
+					if (!isFiltered(batch.records[i]!)) {
+						hasMoreVisible = true;
+						break;
+					}
+				}
+				if (!hasMoreVisible) {
+					while (batch.next < batch.records.length) {
+						advanceRecord(batch.records[batch.next++]!);
+					}
+					buffered = undefined;
+					batch.boundary?.markDelivered();
+				}
+
+				return toSDKReadRecord(record, format);
+			}
+
+			buffered = undefined;
+			batch.boundary?.markDelivered();
+			return undefined;
+		};
+
+		const failTerminal = (
+			error: S2Error,
+			controller?: ReadableStreamDefaultController<Types.ReadRecord<Format>>,
+		) => {
+			if (terminal) {
+				return;
+			}
+			terminal = true;
+			buffered = undefined;
+			caughtUpTracker.end(error);
+			stopController.abort();
+			release();
+			try {
+				(controller ?? streamController)?.error(error);
+			} catch {}
+		};
+
+		const finishClean = (
+			controller: ReadableStreamDefaultController<Types.ReadRecord<Format>>,
+		) => {
+			if (terminal) {
+				return;
+			}
+			terminal = true;
+			caughtUpTracker.end();
+			stopController.abort();
+			release();
+			controller.close();
+		};
+
+		abortSignal.addEventListener("abort", () => {
+			if (cancelled || terminal) {
+				return;
+			}
+			failTerminal(abortedError());
 			void cancelTransport("aborted").catch(() => {});
 		});
 
-		const pump = async () => {
-			let nextArgs = { ...args } as ReadArgs<Format>;
-			const baselineCount = args?.count;
-			const baselineBytes = args?.bytes;
-			const baselineWait = args?.wait;
-			let attempt = 0;
-
-			while (true) {
-				if (stopped()) {
-					return;
-				}
-
-				if (!session) {
-					debugRead("starting read session with args: %o", nextArgs);
-
-					try {
-						session = await generator(nextArgs, abortSignal);
-						if (stopped()) {
-							try {
-								await session.cancel?.("cancelled");
-							} catch {}
-							return;
-						}
-					} catch (err) {
-						if (stopped()) {
-							return;
-						}
-						const error = s2Error(err);
-						const draining = isServerDraining(error);
-
-						const effectiveMax = Math.max(1, retryConfig.maxAttempts);
-						if (
-							isRetryable(error) &&
-							(draining || attempt < effectiveMax - 1)
-						) {
-							const delay = draining
-								? 0
-								: calculateDelay(
-										attempt,
-										retryConfig.minBaseDelayMillis,
-										retryConfig.maxBaseDelayMillis,
-									);
-							debugRead(
-								"connection error, will retry after %dms, status=%s",
-								delay,
-								error.status,
-							);
-							await sleep(delay, abortSignal);
-							if (!draining) {
-								attempt++;
-							}
-							continue;
-						}
-
-						debugRead("connection error not retryable: %s", error);
-						failPump(error);
-						return;
-					}
-				}
-
-				const reader = session.getReader();
-				currentReader = reader;
-
-				while (true) {
-					if (stopped()) {
-						return;
-					}
-					let read: Awaited<ReturnType<typeof reader.read>>;
-					try {
-						read = await reader.read();
-					} catch (err) {
-						const error = s2Error(err);
-						debugRead(
-							"transport stream threw, normalized status=%d code=%s origin=%s message=%s",
-							error.status,
-							error.code,
-							error.origin,
-							error.message,
-						);
-						read = {
-							done: false,
-							value: { ok: false, error },
-						};
-					}
-					if (abortSignal.aborted) {
-						return;
-					}
-					const { done, value: result } = read;
-					try {
-						const tail = session.lastObservedTail?.();
-						if (tail) {
-							this._lastObservedTail = tail;
-							this._lastTailAtMs = performance.now();
-						}
-					} catch {}
-					if (done || cancelled) {
-						reader.releaseLock();
-						currentReader = undefined;
-						caughtUpTracker.end();
-						pumpDone = true;
-						wake();
-						return;
-					}
-
-					if (!result.ok) {
-						reader.releaseLock();
-						currentReader = undefined;
-						const error = result.error;
-
-						// Planned drain handoffs do not consume retry attempts.
-						const draining =
-							error.code === RECONNECT_ADVISED_CODE || isServerDraining(error);
-						const effectiveMax = Math.max(1, retryConfig.maxAttempts);
-						if (
-							isRetryable(error) &&
-							(draining || attempt < effectiveMax - 1)
-						) {
-							const retryFromSeqNum =
-								this._nextReadPosition?.seq_num ?? nextArgs.seq_num;
-							if (this._nextReadPosition) {
-								nextArgs.seq_num = this._nextReadPosition.seq_num;
-								// Only one start position may be set.
-								delete nextArgs.timestamp;
-								delete nextArgs.tail_offset;
-							}
-							const delay = draining
-								? 0
-								: calculateDelay(
-										attempt,
-										retryConfig.minBaseDelayMillis,
-										retryConfig.maxBaseDelayMillis,
-									);
-							if (baselineCount !== undefined) {
-								nextArgs.count = Math.max(0, baselineCount - this._recordsRead);
-							}
-							if (baselineBytes !== undefined) {
-								nextArgs.bytes = Math.max(0, baselineBytes - this._bytesRead);
-							}
-							// Avoid a useless reconnect for a read that was already
-							// satisfied when the advice arrived.
-							if (draining && (nextArgs.count === 0 || nextArgs.bytes === 0)) {
-								debugRead("read limits reached on server advice");
-								try {
-									await session.cancel?.("limits reached");
-								} catch {}
-								session = undefined;
-								caughtUpTracker.end();
-								pumpDone = true;
-								wake();
-								return;
-							}
-							// After observing a tail, subtract elapsed time and retry delay.
-							if (baselineWait !== undefined) {
-								if (this._lastTailAtMs !== undefined) {
-									const elapsedSeconds =
-										(performance.now() - this._lastTailAtMs) / 1000;
-									nextArgs.wait = Math.max(
-										0,
-										Math.floor(baselineWait - (elapsedSeconds + delay / 1000)),
-									);
-								} else {
-									nextArgs.wait = baselineWait;
-								}
-							}
-							caughtUpTracker.reconnect();
-
-							try {
-								await session.cancel?.("retry");
-							} catch {}
-
-							session = undefined;
-
-							if (draining) {
-								debugRead(
-									"reconnecting read session while server drains, next_seq_num=%s records_read=%d",
-									retryFromSeqNum ?? "unknown",
-									this._recordsRead,
-								);
-							} else {
-								debugRead(
-									"will retry after %dms, status=%s code=%s attempt=%d/%d next_seq_num=%s records_read=%d",
-									delay,
-									error.status,
-									error.code,
-									attempt + 1,
-									effectiveMax - 1,
-									retryFromSeqNum ?? "unknown",
-									this._recordsRead,
-								);
-							}
-							await sleep(delay, abortSignal);
-							if (!draining) {
-								attempt++;
-							}
-							break;
-						}
-
-						debugRead("error in retry loop: %s", error);
-						failPump(error);
-						return;
-					}
-
-					const { records, tail } = result.batch;
-					// Any batch — records or an empty heartbeat tail — proves the
-					// session is healthy and restores the retry budget.
-					attempt = 0;
-					const lastRecord = records.at(-1);
-					const boundary = caughtUpTracker.observeBatch({
-						recordCount: records.length,
-						lastSeqNum: lastRecord?.seq_num,
-						tail: tail ? toSDKStreamPosition(tail) : undefined,
-					});
-					// An empty batch with a tail still resolves a timestamp or
-					// tail-relative start. Anchoring here keeps a reconnect from
-					// evaluating the original start against a newer tail and
-					// skipping or re-reading records appended in between.
-					if (records.length === 0 && tail) {
-						this._nextReadPosition = {
-							seq_num: tail.seq_num,
-							timestamp: tail.timestamp,
-						};
-					}
-					const visibleRecords: Types.ReadRecord<Format>[] = [];
-					for (const record of records) {
-						this._nextReadPosition = {
-							seq_num: record.seq_num + 1,
-							timestamp: record.timestamp,
-						};
-						this._recordsRead++;
-						this._bytesRead += meteredBytes(record);
-						if (!(args?.ignore_command_records && isCommandRecord(record))) {
-							visibleRecords.push(toSDKReadRecord(record, format));
-						}
-					}
-					await enqueueBatch(visibleRecords, boundary);
-				}
-			}
-		};
-		const finishDelivery = (delivery: ReadDelivery<Format>) => {
-			delivery.boundary?.markDelivered();
-			delivery.onDrained?.();
-		};
-
 		super(
 			{
-				start: () => {
-					queueMicrotask(() => void pump().catch(handlePumpError));
+				start: (controller) => {
+					streamController = controller;
 				},
 				pull: async (controller) => {
-					while (!cancelled) {
+					while (true) {
 						if (abortSignal.aborted) {
-							controller.error(pumpError ?? abortedError());
+							failTerminal(abortedError(), controller);
 							return;
 						}
-						const delivery = deliveries.peek();
-						if (delivery) {
-							let delivered = false;
-							if (delivery.next < delivery.records.length) {
-								controller.enqueue(delivery.records[delivery.next++]!);
-								delivered = true;
-							}
-							if (delivery.next === delivery.records.length) {
-								deliveries.shift();
-								finishDelivery(delivery);
-							}
-							if (delivered) {
-								while (deliveries.peek()?.records.length === 0) {
-									finishDelivery(deliveries.shift()!);
+						if (cancelled || terminal) {
+							return;
+						}
+
+						const nextRecord = deliverNextFromBuffer();
+						if (nextRecord !== undefined) {
+							controller.enqueue(nextRecord);
+							return;
+						}
+
+						if (!session) {
+							debugRead("starting read session with args: %o", nextArgs);
+							try {
+								const opened = await generator(nextArgs, stopController.signal);
+								if (stopped() || terminal) {
+									try {
+										await opened.cancel?.("cancelled");
+									} catch {}
+									if (abortSignal.aborted) {
+										failTerminal(abortedError(), controller);
+									}
+									return;
 								}
+								session = opened;
+							} catch (err) {
+								if (stopped() || terminal) {
+									if (abortSignal.aborted) {
+										failTerminal(abortedError(), controller);
+									}
+									return;
+								}
+								const error = s2Error(err);
+								const draining = isServerDraining(error);
+								const effectiveMax = Math.max(1, retryConfig.maxAttempts);
+								if (
+									isRetryable(error) &&
+									(draining || attempt < effectiveMax - 1)
+								) {
+									const delay = draining
+										? 0
+										: calculateDelay(
+												attempt,
+												retryConfig.minBaseDelayMillis,
+												retryConfig.maxBaseDelayMillis,
+											);
+									debugRead(
+										"connection error, will retry after %dms, status=%s",
+										delay,
+										error.status,
+									);
+									await sleep(delay, stopController.signal);
+									if (!draining) {
+										attempt++;
+									}
+									continue;
+								}
+
+								debugRead("connection error not retryable: %s", error);
+								failTerminal(error, controller);
 								return;
 							}
+						}
+
+						const reader =
+							currentReader ?? (currentReader = session.getReader());
+						let read: Awaited<ReturnType<typeof reader.read>>;
+						try {
+							read = await reader.read();
+						} catch (err) {
+							const error = s2Error(err);
+							debugRead(
+								"transport stream threw, normalized status=%d code=%s origin=%s message=%s",
+								error.status,
+								error.code,
+								error.origin,
+								error.message,
+							);
+							read = {
+								done: false,
+								value: { ok: false, error },
+							};
+						}
+
+						if (abortSignal.aborted) {
+							failTerminal(abortedError(), controller);
+							return;
+						}
+						if (cancelled || terminal) {
+							return;
+						}
+
+						const { done, value: result } = read;
+						if (done) {
+							reader.releaseLock();
+							currentReader = undefined;
+							session = undefined;
+							finishClean(controller);
+							return;
+						}
+
+						if (!result.ok) {
+							reader.releaseLock();
+							currentReader = undefined;
+							const error = result.error;
+
+							// Planned drain handoffs do not consume retry attempts.
+							const draining =
+								error.code === RECONNECT_ADVISED_CODE ||
+								isServerDraining(error);
+							const effectiveMax = Math.max(1, retryConfig.maxAttempts);
+							if (
+								isRetryable(error) &&
+								(draining || attempt < effectiveMax - 1)
+							) {
+								const retryFromSeqNum =
+									this._nextReadPosition?.seq_num ?? nextArgs.seq_num;
+								if (this._nextReadPosition) {
+									nextArgs.seq_num = this._nextReadPosition.seq_num;
+									// Only one start position may be set.
+									delete nextArgs.timestamp;
+									delete nextArgs.tail_offset;
+								}
+								const delay = draining
+									? 0
+									: calculateDelay(
+											attempt,
+											retryConfig.minBaseDelayMillis,
+											retryConfig.maxBaseDelayMillis,
+										);
+								if (baselineCount !== undefined) {
+									nextArgs.count = Math.max(
+										0,
+										baselineCount - this._recordsRead,
+									);
+								}
+								if (baselineBytes !== undefined) {
+									nextArgs.bytes = Math.max(0, baselineBytes - this._bytesRead);
+								}
+								// Avoid a useless reconnect for a read that was already
+								// satisfied when the advice arrived.
+								if (
+									draining &&
+									(nextArgs.count === 0 || nextArgs.bytes === 0)
+								) {
+									debugRead("read limits reached on server advice");
+									try {
+										await session.cancel?.("limits reached");
+									} catch {}
+									session = undefined;
+									finishClean(controller);
+									return;
+								}
+								// After observing a tail, subtract elapsed time and retry delay.
+								if (baselineWait !== undefined) {
+									if (this._lastTailAtMs !== undefined) {
+										const elapsedSeconds =
+											(performance.now() - this._lastTailAtMs) / 1000;
+										nextArgs.wait = Math.max(
+											0,
+											Math.floor(
+												baselineWait - (elapsedSeconds + delay / 1000),
+											),
+										);
+									} else {
+										nextArgs.wait = baselineWait;
+									}
+								}
+								caughtUpTracker.reconnect();
+
+								try {
+									await session.cancel?.("retry");
+								} catch {}
+								session = undefined;
+
+								if (draining) {
+									debugRead(
+										"reconnecting read session while server drains, next_seq_num=%s records_read=%d",
+										retryFromSeqNum ?? "unknown",
+										this._recordsRead,
+									);
+								} else {
+									debugRead(
+										"will retry after %dms, status=%s code=%s attempt=%d/%d next_seq_num=%s records_read=%d",
+										delay,
+										error.status,
+										error.code,
+										attempt + 1,
+										effectiveMax - 1,
+										retryFromSeqNum ?? "unknown",
+										this._recordsRead,
+									);
+								}
+								await sleep(delay, stopController.signal);
+								if (!draining) {
+									attempt++;
+								}
+								continue;
+							}
+
+							debugRead("error in retry loop: %s", error);
+							try {
+								await session.cancel?.("error");
+							} catch {}
+							session = undefined;
+							failTerminal(error, controller);
+							return;
+						}
+
+						const { records, tail } = result.batch;
+						// Any batch — records or an empty heartbeat tail — proves the
+						// session is healthy and restores the retry budget.
+						attempt = 0;
+						const lastRecord = records.at(-1);
+						const boundary = caughtUpTracker.observeBatch({
+							recordCount: records.length,
+							lastSeqNum: lastRecord?.seq_num,
+							tail: tail ? toSDKStreamPosition(tail) : undefined,
+						});
+						if (records.length === 0) {
+							// An empty batch with a tail still resolves a timestamp or
+							// tail-relative start. Anchoring here keeps a reconnect from
+							// evaluating the original start against a newer tail and
+							// skipping or re-reading records appended in between.
+							if (tail) {
+								applyTail(tail);
+								this._nextReadPosition = {
+									seq_num: tail.seq_num,
+									timestamp: tail.timestamp,
+								};
+							}
+							boundary?.markDelivered();
 							continue;
 						}
-						if (pumpError) {
-							controller.error(pumpError);
-							release();
-							return;
-						}
-						if (pumpDone) {
-							controller.close();
-							release();
-							return;
-						}
-						await new Promise<void>((resolve) => {
-							wakePull = resolve;
-						});
+
+						buffered = {
+							records,
+							next: 0,
+							...(tail ? { tail } : {}),
+							tailApplied: false,
+							boundary,
+						};
 					}
 				},
 				cancel: async (reason) => {
 					cancelled = true;
+					terminal = true;
+					buffered = undefined;
 					caughtUpTracker.end();
-					pumpDone = true;
-					deliveries.clear();
-					resolvePendingDelivery?.();
-					resolvePendingDelivery = undefined;
-					wake();
+					stopController.abort();
 					release();
 					await cancelTransport(reason);
 				},
