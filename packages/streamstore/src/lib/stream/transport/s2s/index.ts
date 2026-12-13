@@ -415,7 +415,6 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 
 					http2Stream = stream;
 					let declinedAdvice = false;
-					let streamAborted = false;
 					const hasStopOption =
 						args?.count !== undefined ||
 						args?.bytes !== undefined ||
@@ -442,10 +441,6 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							safeError(redirect);
 							stream.close(NGHTTP2_CANCEL);
 						}
-					});
-
-					stream.on("aborted", () => {
-						streamAborted = true;
 					});
 
 					stream.on("error", (err) => {
@@ -638,15 +633,6 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 								new S2Error({
 									message: "Stream closed with unparsed data remaining",
 									status: 500,
-									code: "STREAM_CLOSED_PREMATURELY",
-									origin: "sdk",
-								}),
-							);
-						} else if (streamAborted) {
-							safeError(
-								new S2Error({
-									message: "Stream aborted prematurely",
-									status: 502,
 									code: "STREAM_CLOSED_PREMATURELY",
 									origin: "sdk",
 								}),

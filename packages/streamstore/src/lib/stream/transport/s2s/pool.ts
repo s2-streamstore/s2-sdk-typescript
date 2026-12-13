@@ -393,14 +393,14 @@ export class Http2ConnectionPool {
 
 		// A connection that errors or shuts down should get no new streams.
 		// Its open streams observe the failure through their own events.
-		session.on("goaway", (_errorCode, lastStreamID) => {
+		session.on("goaway", (errorCode, lastStreamID) => {
 			if (
 				connection.goawayLastStreamId === undefined ||
 				lastStreamID < connection.goawayLastStreamId
 			) {
 				connection.goawayLastStreamId = lastStreamID;
 			}
-			this.evict(key, connection);
+			this.evict(key, connection, { close: errorCode === 0 });
 		});
 		session.on("close", () => this.evict(key, connection));
 		session.on("error", () => this.evict(key, connection));
@@ -474,11 +474,18 @@ export class Http2ConnectionPool {
 		session.once("close", () => clearInterval(interval));
 	}
 
-	private evict(key: string, connection: PooledConnection): void {
+	private evict(
+		key: string,
+		connection: PooledConnection,
+		opts?: { close?: boolean },
+	): void {
 		connection.dead = true;
 		const endpoint = this.endpoints.get(key);
 		if (endpoint) {
 			removeFrom(endpoint.connections, connection);
+		}
+		if (opts?.close === false) {
+			return;
 		}
 		// The pool loses track of the connection here, so make sure it winds
 		// down instead of relying on the server to close it.
