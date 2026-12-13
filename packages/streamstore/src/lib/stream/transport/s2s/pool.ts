@@ -78,6 +78,7 @@ interface PooledConnection {
 	session: ClientHttp2Session;
 	activeStreams: number;
 	dead: boolean;
+	goawayLastStreamId?: number;
 }
 
 interface PendingConnection {
@@ -107,6 +108,12 @@ export interface PooledStream {
 	 * including from another stream sharing it — is a no-op.
 	 */
 	poison: () => void;
+	/**
+	 * Returns true if the server sent a GOAWAY whose `lastStreamID` is strictly
+	 * less than this stream's ID, guaranteeing per RFC 9113 §6.8 that the
+	 * server performed no processing on this stream.
+	 */
+	isUnprocessedByGoaway: () => boolean;
 }
 
 export class Http2ConnectionPool {
@@ -212,7 +219,11 @@ export class Http2ConnectionPool {
 			}
 
 			const usable = endpoint.connections.find(
-				(c) => !c.dead && c.activeStreams < this.maxStreamsPerConnection,
+				(c) =>
+					!c.dead &&
+					!c.session.closed &&
+					!c.session.destroyed &&
+					c.activeStreams < this.maxStreamsPerConnection,
 			);
 			if (usable) {
 				return this.pooledStream(key, usable, headers);
@@ -246,9 +257,22 @@ export class Http2ConnectionPool {
 		headers: OutgoingHttpHeaders,
 		opts?: { reserved: boolean },
 	): PooledStream {
+		const stream = this.openStream(key, connection, headers, opts);
+		let streamId = typeof stream.id === "number" ? stream.id : undefined;
+		const isUnprocessedByGoaway = (): boolean => {
+			if (typeof stream.id === "number") {
+				streamId = stream.id;
+			}
+			return (
+				connection.goawayLastStreamId !== undefined &&
+				streamId !== undefined &&
+				streamId > connection.goawayLastStreamId
+			);
+		};
 		return {
-			stream: this.openStream(connection, headers, opts),
+			stream,
 			poison: () => this.evict(key, connection),
+			isUnprocessedByGoaway,
 		};
 	}
 
@@ -259,6 +283,7 @@ export class Http2ConnectionPool {
 	}
 
 	private openStream(
+		key: string,
 		connection: PooledConnection,
 		headers: OutgoingHttpHeaders,
 		opts?: { reserved: boolean },
@@ -269,6 +294,16 @@ export class Http2ConnectionPool {
 		} catch (err) {
 			if (opts?.reserved) {
 				connection.activeStreams -= 1;
+			}
+			if (
+				connection.session.closed ||
+				connection.session.destroyed ||
+				(err &&
+					typeof err === "object" &&
+					"code" in err &&
+					err.code === "ERR_HTTP2_GOAWAY_SESSION")
+			) {
+				this.evict(key, connection);
 			}
 			throw err;
 		}
@@ -358,7 +393,15 @@ export class Http2ConnectionPool {
 
 		// A connection that errors or shuts down should get no new streams.
 		// Its open streams observe the failure through their own events.
-		session.on("goaway", () => this.evict(key, connection));
+		session.on("goaway", (_errorCode, lastStreamID) => {
+			if (
+				connection.goawayLastStreamId === undefined ||
+				lastStreamID < connection.goawayLastStreamId
+			) {
+				connection.goawayLastStreamId = lastStreamID;
+			}
+			this.evict(key, connection);
+		});
 		session.on("close", () => this.evict(key, connection));
 		session.on("error", () => this.evict(key, connection));
 

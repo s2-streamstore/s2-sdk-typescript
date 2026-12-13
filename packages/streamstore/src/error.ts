@@ -56,7 +56,7 @@ function isConnectionError(error: unknown): boolean {
 
 	const code = getErrorCode(error);
 
-	// Common connection error codes from Node.js net module
+	// Common connection error codes from Node.js net/http2 modules and undici
 	const connectionErrorCodes = [
 		"ECONNREFUSED", // Connection refused
 		"ENOTFOUND", // DNS lookup failed
@@ -70,9 +70,21 @@ function isConnectionError(error: unknown): boolean {
 		"UND_ERR_CONNECT_TIMEOUT", // undici: connect timeout
 		"UND_ERR_HEADERS_TIMEOUT", // undici: headers timeout
 		"UND_ERR_BODY_TIMEOUT", // undici: body timeout
+		"ERR_HTTP2_STREAM_ERROR", // node:http2: stream closed with non-zero RST_STREAM code
+		"ERR_HTTP2_SESSION_ERROR", // node:http2: session closed with non-zero HTTP/2 error code
+		"ERR_HTTP2_GOAWAY_SESSION", // node:http2: new streams cannot be created after GOAWAY
 	];
 
 	return typeof code === "string" && connectionErrorCodes.includes(code);
+}
+
+function isRefusedStreamError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	if (error.message.includes("NGHTTP2_REFUSED_STREAM")) return true;
+	const cause = (error as ErrorWithCode).cause;
+	return (
+		cause instanceof Error && cause.message.includes("NGHTTP2_REFUSED_STREAM")
+	);
 }
 
 export function s2Error(error: any): S2Error {
@@ -90,6 +102,18 @@ export function s2Error(error: any): S2Error {
 				message: `DNS resolution failed (ENOTFOUND)`,
 				code,
 				status: 400, // Client error - not retryable
+				origin: "sdk",
+			});
+		}
+
+		// HTTP/2 REFUSED_STREAM guarantees the server performed no application
+		// processing on the stream (RFC 9113 §8.7), so preserve that distinction
+		// for hasNoSideEffects().
+		if (code === "ERR_HTTP2_STREAM_ERROR" && isRefusedStreamError(error)) {
+			return new S2Error({
+				message: "Connection failed: NGHTTP2_REFUSED_STREAM",
+				code: "NGHTTP2_REFUSED_STREAM",
+				status: 502,
 				origin: "sdk",
 			});
 		}
@@ -227,8 +251,10 @@ export class S2Error extends Error {
 	 *
 	 * Certain server errors (`rate_limited`, `hot_server`, `server_draining`),
 	 * pre-connection client errors (`ECONNREFUSED`, `EAI_AGAIN`,
-	 * `UND_ERR_CONNECT_TIMEOUT`) and `SESSION_CLOSED`, for an append a session
-	 * never sent, are safe to retry since they guarantee no side effects.
+	 * `UND_ERR_CONNECT_TIMEOUT`), server-confirmed unprocessed HTTP/2 streams
+	 * (`NGHTTP2_REFUSED_STREAM`, `ERR_HTTP2_GOAWAY_SESSION`), and
+	 * `SESSION_CLOSED`, for an append a session never sent, are safe to retry
+	 * since they guarantee no side effects.
 	 *
 	 * A draining server acknowledges every input it accepted before ending the
 	 * session with `server_draining`, so anything still unacknowledged was never
@@ -244,13 +270,16 @@ export class S2Error extends Error {
 			);
 		}
 		if (this.origin === "sdk") {
-			// Pre-connection errors: the TCP handshake never completed, so no
-			// request bytes could have been written and no mutation occurred.
+			// Pre-connection errors (TCP handshake never completed) and
+			// server-confirmed unprocessed HTTP/2 streams guarantee no
+			// mutation occurred.
 			return [
 				"ECONNREFUSED",
 				"EAI_AGAIN",
 				"UND_ERR_CONNECT_TIMEOUT",
 				"SESSION_CLOSED",
+				"NGHTTP2_REFUSED_STREAM",
+				"ERR_HTTP2_GOAWAY_SESSION",
 			].includes(this.code as string);
 		}
 		return false;

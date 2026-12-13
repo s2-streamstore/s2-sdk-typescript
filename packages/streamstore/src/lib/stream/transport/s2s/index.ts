@@ -78,8 +78,53 @@ const debug = createDebug("s2:s2s");
 
 const COMPRESSION_THRESHOLD_BYTES = 1024;
 
-// `http2.constants.NGHTTP2_CANCEL`; node:http2 is only imported for types here.
+// `http2.constants.NGHTTP2_*`; node:http2 is only imported for types here.
+const NGHTTP2_NO_ERROR = 0x0;
+const NGHTTP2_REFUSED_STREAM = 0x7;
 const NGHTTP2_CANCEL = 0x8;
+
+/**
+ * Normalize an HTTP/2 stream failure into a retryable S2Error while preserving
+ * RFC 9113 definite no-side-effects guarantees (`NGHTTP2_REFUSED_STREAM` and
+ * streams above a peer `GOAWAY` `lastStreamID`).
+ */
+function http2StreamError(
+	stream: ClientHttp2Stream,
+	isUnprocessedByGoaway: () => boolean,
+	cause?: unknown,
+): S2Error {
+	if (cause instanceof S2Error) {
+		return cause;
+	}
+	if (isUnprocessedByGoaway()) {
+		return new S2Error({
+			message: `HTTP/2 stream ${stream.id} was not processed by server (GOAWAY)`,
+			code: "ERR_HTTP2_GOAWAY_SESSION",
+			status: 502,
+			origin: "sdk",
+		});
+	}
+	if (stream.rstCode === NGHTTP2_REFUSED_STREAM) {
+		return new S2Error({
+			message: "HTTP/2 stream refused by server (NGHTTP2_REFUSED_STREAM)",
+			code: "NGHTTP2_REFUSED_STREAM",
+			status: 502,
+			origin: "sdk",
+		});
+	}
+	if (cause !== undefined) {
+		const normalized = s2Error(cause);
+		if (normalized.status !== 0 || stream.rstCode === NGHTTP2_NO_ERROR) {
+			return normalized;
+		}
+	}
+	return new S2Error({
+		message: `HTTP/2 stream closed with error code ${stream.rstCode}`,
+		code: "ERR_HTTP2_STREAM_ERROR",
+		status: 502,
+		origin: "sdk",
+	});
+}
 
 /** S2 never redirects, so a 3xx response fails the attempt. */
 function redirectError(status: number): S2Error | undefined {
@@ -349,7 +394,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					if (controllerClosed) {
 						return;
 					}
-					const { stream, poison } = await openH2Stream({
+					const { stream, poison, isUnprocessedByGoaway } = await openH2Stream({
 						":method": "GET",
 						":path": path,
 						":scheme": url.protocol.slice(0, -1),
@@ -370,6 +415,12 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 
 					http2Stream = stream;
 					let declinedAdvice = false;
+					let streamAborted = false;
+					const hasStopOption =
+						args?.count !== undefined ||
+						args?.bytes !== undefined ||
+						args?.until !== undefined ||
+						args?.wait !== undefined;
 					const handleServerError = (error: S2Error) => {
 						if (isServerDraining(error)) {
 							poison();
@@ -393,8 +444,12 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						}
 					});
 
+					stream.on("aborted", () => {
+						streamAborted = true;
+					});
+
 					stream.on("error", (err) => {
-						safeError(err);
+						safeError(http2StreamError(stream, isUnprocessedByGoaway, err));
 					});
 
 					const processChunk = (chunk: Buffer) => {
@@ -562,25 +617,64 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					stream.on("data", processChunk);
 
 					stream.on("end", () => {
-						if (stream.rstCode != 0) {
+						if (
+							isUnprocessedByGoaway() ||
+							stream.rstCode !== NGHTTP2_NO_ERROR
+						) {
 							debug("stream reset code=%d", stream.rstCode);
-							safeError(
-								new S2Error({
-									message: `Stream ended with error: ${stream.rstCode}`,
-									status: 500,
-									code: "stream reset",
-									origin: "sdk",
-								}),
-							);
+							safeError(http2StreamError(stream, isUnprocessedByGoaway));
 						}
 					});
 
 					stream.on("close", () => {
-						if (parser.hasData()) {
+						if (
+							isUnprocessedByGoaway() ||
+							stream.rstCode !== NGHTTP2_NO_ERROR
+						) {
+							debug("stream closed with reset code=%d", stream.rstCode);
+							safeError(http2StreamError(stream, isUnprocessedByGoaway));
+						} else if (parser.hasData()) {
 							safeError(
 								new S2Error({
 									message: "Stream closed with unparsed data remaining",
 									status: 500,
+									code: "STREAM_CLOSED_PREMATURELY",
+									origin: "sdk",
+								}),
+							);
+						} else if (streamAborted) {
+							safeError(
+								new S2Error({
+									message: "Stream aborted prematurely",
+									status: 502,
+									code: "STREAM_CLOSED_PREMATURELY",
+									origin: "sdk",
+								}),
+							);
+						} else if (responseCode === undefined) {
+							safeError(
+								new S2Error({
+									message:
+										"Stream closed before response headers were received",
+									status: 502,
+									code: "STREAM_CLOSED_PREMATURELY",
+									origin: "sdk",
+								}),
+							);
+						} else if (responseCode >= 400) {
+							handleServerError(
+								new S2Error({
+									message: `Request failed with status ${responseCode}`,
+									status: responseCode,
+									origin: "server",
+								}),
+							);
+						} else if (!hasStopOption) {
+							safeError(
+								new S2Error({
+									message:
+										"Stream closed unexpectedly without a stop condition",
+									status: 502,
 									code: "STREAM_CLOSED_PREMATURELY",
 									origin: "sdk",
 								}),
@@ -684,6 +778,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
  */
 class S2SAppendSession implements TransportAppendSession {
 	private http2Stream?: ClientHttp2Stream;
+	private isUnprocessedByGoaway: () => boolean = () => false;
 	private parser = new S2SFrameParser();
 	private closed = false;
 	private pendingAcks = new FifoQueue<{
@@ -740,7 +835,7 @@ class S2SAppendSession implements TransportAppendSession {
 		const path = recordsPath(url, this.streamName);
 
 		const acceptEncoding = await acceptEncodingHeader(this.compression);
-		const { stream, poison } = await this.openH2Stream({
+		const { stream, poison, isUnprocessedByGoaway } = await this.openH2Stream({
 			":method": "POST",
 			":path": path,
 			":scheme": url.protocol.slice(0, -1),
@@ -760,11 +855,15 @@ class S2SAppendSession implements TransportAppendSession {
 		});
 
 		this.http2Stream = stream;
+		this.isUnprocessedByGoaway = isUnprocessedByGoaway;
 
 		const textDecoder = new TextDecoder();
 		let responseCode: number | undefined;
 
 		const safeError = (error: unknown) => {
+			if (this.terminalError) {
+				return;
+			}
 			const normalized = s2Error(error);
 			this.terminalError = normalized;
 			// Resolve all pending acks with error result
@@ -909,22 +1008,30 @@ class S2SAppendSession implements TransportAppendSession {
 		stream.on("data", processChunk);
 
 		stream.on("error", (streamErr: Error) => {
-			queueMicrotask(() => safeError(streamErr));
+			const error = http2StreamError(stream, isUnprocessedByGoaway, streamErr);
+			queueMicrotask(() => safeError(error));
 		});
 
 		stream.on("close", () => {
-			// Stream closed - resolve any remaining pending acks with error
-			// This can happen if the server closes the stream without sending all acks
-			if (this.pendingAcks.length > 0) {
-				queueMicrotask(() =>
-					safeError(
-						new S2Error({
-							message: "Stream closed with pending acks",
-							status: 502,
-							code: "BAD_GATEWAY",
-						}),
-					),
-				);
+			if (this.closed) {
+				return;
+			}
+			// Stream closed - resolve any remaining pending acks with error.
+			// Capture reset / GOAWAY state synchronously before teardown.
+			if (
+				this.pendingAcks.length > 0 ||
+				isUnprocessedByGoaway() ||
+				stream.rstCode !== NGHTTP2_NO_ERROR
+			) {
+				const error =
+					isUnprocessedByGoaway() || stream.rstCode !== NGHTTP2_NO_ERROR
+						? http2StreamError(stream, isUnprocessedByGoaway)
+						: new S2Error({
+								message: "Stream closed with pending acks",
+								status: 502,
+								code: "BAD_GATEWAY",
+							});
+				queueMicrotask(() => safeError(error));
 			}
 		});
 	}
@@ -985,7 +1092,16 @@ class S2SAppendSession implements TransportAppendSession {
 					// Remove from pending acks on write error
 					this.pendingAcks.removeFirst((p) => p.resolve === resolve);
 					// Resolve with error result
-					resolve(err(s2Error(writeErr)));
+					resolve(
+						err(
+							this.terminalError ??
+								http2StreamError(
+									this.http2Stream!,
+									this.isUnprocessedByGoaway,
+									writeErr,
+								),
+						),
+					);
 				}
 				// Write completed successfully - promise resolves later when ack is received
 			});
