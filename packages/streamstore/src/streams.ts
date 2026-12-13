@@ -83,12 +83,13 @@ export class S2Streams {
 	): Promise<Types.ListStreamsResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					listStreams({
 						client: this.client,
 						query: toSnakeCase(args),
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -153,13 +154,14 @@ export class S2Streams {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					createStream({
 						client: this.client,
 						body: toSnakeCase(apiArgs),
 						headers: { "s2-request-token": requestToken },
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -179,12 +181,13 @@ export class S2Streams {
 	): Promise<Types.StreamConfig> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					getStreamConfig({
 						client: this.client,
 						path: args,
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -205,12 +208,13 @@ export class S2Streams {
 	): Promise<void> {
 		await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					deleteStream({
 						client: this.client,
 						path: args,
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -241,13 +245,14 @@ export class S2Streams {
 					) as API.StreamConfig | null);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2DataAndResponse<API.StreamInfo>(() =>
 					ensureStream({
 						client: this.client,
 						path: { stream: args.stream },
 						body,
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -278,13 +283,14 @@ export class S2Streams {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					reconfigureStream({
 						client: this.client,
 						path: { stream },
 						body: toSnakeCase(apiArgs),
 						...options,
+						signal,
 					}),
 				);
 			},

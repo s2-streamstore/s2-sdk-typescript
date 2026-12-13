@@ -8,6 +8,7 @@ import {
 	isServerDraining,
 	isUnprocessedHttp2StreamError,
 	RECONNECT_ADVISED_CODE,
+	requestTimeoutError,
 	retryAfterMillis,
 	S2Error,
 	s2Error,
@@ -197,25 +198,120 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	});
 }
 
+type AttemptTimeout = {
+	signal: AbortSignal;
+	abortPromise: Promise<never>;
+	didTimeout: () => boolean;
+	error: S2Error;
+	cleanup: () => void;
+};
+
+/**
+ * Create a per-attempt AbortSignal that aborts when either `timeoutMillis`
+ * elapses or `callerSignal` aborts. Uses a dedicated AbortController rather
+ * than `AbortSignal.any` so it works on all Node >= 20 runtimes and removes
+ * its listener from `callerSignal` deterministically in `cleanup()`.
+ */
+function createAttemptTimeout(
+	timeoutMillis: number,
+	callerSignal?: AbortSignal,
+): AttemptTimeout {
+	const controller = new AbortController();
+	const error = requestTimeoutError(timeoutMillis);
+	let timedOut = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let settled = false;
+
+	let rejectAttempt!: (err: S2Error) => void;
+	const abortPromise = new Promise<never>((_, reject) => {
+		rejectAttempt = reject;
+	});
+	// Prevent unhandled rejections if the signal settles after the race finishes.
+	abortPromise.catch(() => {});
+
+	const onCallerAbort = () => {
+		if (!controller.signal.aborted) {
+			controller.abort(callerSignal?.reason);
+		}
+		rejectAttempt(abortedError());
+	};
+
+	if (callerSignal) {
+		if (callerSignal.aborted) {
+			onCallerAbort();
+		} else {
+			callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+		}
+	}
+
+	const schedule = (remainingMs: number) => {
+		if (settled || controller.signal.aborted) {
+			return;
+		}
+		if (remainingMs > MAX_TIMEOUT_MILLIS) {
+			timer = setTimeout(
+				() => schedule(remainingMs - MAX_TIMEOUT_MILLIS),
+				MAX_TIMEOUT_MILLIS,
+			);
+			return;
+		}
+		timer = setTimeout(
+			() => {
+				if (settled || callerSignal?.aborted) {
+					return;
+				}
+				timedOut = true;
+				controller.abort(error);
+				rejectAttempt(error);
+			},
+			Math.max(0, remainingMs),
+		);
+	};
+
+	if (Number.isFinite(timeoutMillis) && !controller.signal.aborted) {
+		schedule(Math.max(0, timeoutMillis));
+	}
+
+	return {
+		signal: controller.signal,
+		abortPromise,
+		didTimeout: () => timedOut,
+		error,
+		cleanup: () => {
+			settled = true;
+			if (timer !== undefined) {
+				clearTimeout(timer);
+				timer = undefined;
+			}
+			callerSignal?.removeEventListener("abort", onCallerAbort);
+		},
+	};
+}
+
 /**
  * Executes an async function with automatic retry logic for transient failures.
  *
- * @param retryConfig Retry configuration (max attempts, backoff duration)
- * @param fn The async function to execute
- * @param signal The caller's abort signal; aborting ends the wait before a retry
+ * Each attempt is bounded by `requestTimeoutMillis` (plus any
+ * `extraTimeoutMillis`, e.g. for long-poll reads) combined with `signal`.
+ *
+ * @param retryConfig Retry configuration (max attempts, backoff duration, request timeout)
+ * @param fn The async function to execute; receives the per-attempt abort signal
+ * @param signal The caller's abort signal; aborting cancels the in-flight attempt or backoff wait
  * @param isPolicyCompliant Additional per-error retry gate (append retry policy)
  * @param trackAppendUncertainty When set, remember that a retried attempt may
  *   have taken effect so a later definite error is not reported as side-effect free
+ * @param extraTimeoutMillis Additional milliseconds added to `requestTimeoutMillis` for each attempt
  * @returns The result of the function
  * @throws The last error if all retry attempts are exhausted
  */
 export async function withRetries<T>(
 	retryConfig: RetryConfig | undefined,
-	fn: () => Promise<T>,
+	fn: (signal: AbortSignal) => Promise<T>,
 	signal?: AbortSignal,
 	isPolicyCompliant: (config: RetryConfig, error: S2Error) => boolean = () =>
 		true,
 	trackAppendUncertainty: boolean = false,
+	extraTimeoutMillis: number = 0,
 ): Promise<T> {
 	const config = {
 		...DEFAULT_RETRY_CONFIG,
@@ -225,61 +321,98 @@ export async function withRetries<T>(
 	// Enforce minimum of 1 attempt (1 = no retries)
 	if (config.maxAttempts < 1) config.maxAttempts = 1;
 
+	const baseTimeoutMillis =
+		typeof config.requestTimeoutMillis === "number" &&
+		!Number.isNaN(config.requestTimeoutMillis)
+			? config.requestTimeoutMillis
+			: DEFAULT_RETRY_CONFIG.requestTimeoutMillis;
+	const timeoutMillis = baseTimeoutMillis + Math.max(0, extraTimeoutMillis);
+
 	let lastError: S2Error | undefined = undefined;
 	let priorUncertainty = false;
 
 	// attemptNo is 1-based: 1..maxAttempts
 	for (let attemptNo = 1; attemptNo <= config.maxAttempts; attemptNo++) {
+		if (signal?.aborted) {
+			throw withPriorUncertainty(abortedError(), priorUncertainty);
+		}
+
+		const attempt = createAttemptTimeout(timeoutMillis, signal);
+		let outcome:
+			| { ok: true; value: T }
+			| { ok: false; error: unknown; timedOut: boolean };
 		try {
-			const result = await fn();
+			const fnPromise = fn(attempt.signal);
+			// Avoid unhandled rejections if timeout/abort wins the race before fn settles.
+			fnPromise.catch(() => {});
+			const value = await Promise.race([fnPromise, attempt.abortPromise]);
+			outcome = { ok: true, value };
+		} catch (error) {
+			outcome = { ok: false, error, timedOut: attempt.didTimeout() };
+		} finally {
+			attempt.cleanup();
+		}
+
+		if (outcome.ok) {
 			if (attemptNo > 1) {
 				debugWith("succeeded after %d retries", attemptNo - 1);
 			}
-			return result;
-		} catch (error) {
-			// withRetry only handles S2Errors (withS2Error should be called first)
-			if (!(error instanceof S2Error)) {
-				debugWith("non-S2Error thrown, rethrowing immediately: %s", error);
-				throw error;
-			}
+			return outcome.value;
+		}
 
-			lastError = error;
+		let error: unknown = outcome.error;
+		if (signal?.aborted) {
+			throw withPriorUncertainty(abortedError(), priorUncertainty);
+		}
+		if (
+			outcome.timedOut &&
+			!(error instanceof S2Error && error.origin === "server")
+		) {
+			error = attempt.error;
+		}
 
-			// Don't retry if this is the last attempt
-			if (attemptNo === config.maxAttempts) {
-				debugWith("max attempts exhausted, throwing error");
-				break;
-			}
+		// withRetry only handles S2Errors (withS2Error should be called first)
+		if (!(error instanceof S2Error)) {
+			debugWith("non-S2Error thrown, rethrowing immediately: %s", error);
+			throw error;
+		}
 
-			// Check if error is retryable
-			if (!isPolicyCompliant(config, lastError) || !isRetryable(lastError)) {
-				debugWith("error not retryable, throwing immediately");
-				throw withPriorUncertainty(error, priorUncertainty);
-			}
+		lastError = error;
 
-			if (trackAppendUncertainty && !error.hasNoSideEffects()) {
-				priorUncertainty = true;
-			}
+		// Don't retry if this is the last attempt
+		if (attemptNo === config.maxAttempts) {
+			debugWith("max attempts exhausted, throwing error");
+			break;
+		}
 
-			// Calculate delay and wait before retrying. A server retry-after-ms
-			// hint raises it, and is not capped by maxBaseDelayMillis.
-			const delay = Math.max(
-				calculateDelay(
-					attemptNo - 1,
-					config.minBaseDelayMillis,
-					config.maxBaseDelayMillis,
-				),
-				retryAfterMillis(error) ?? 0,
-			);
-			debugWith(
-				"retryable error, backing off for %dms, status=%s",
-				delay,
-				error.status,
-			);
-			await sleep(delay, signal);
-			if (signal?.aborted) {
-				throw withPriorUncertainty(abortedError(), priorUncertainty);
-			}
+		// Check if error is retryable
+		if (!isPolicyCompliant(config, lastError) || !isRetryable(lastError)) {
+			debugWith("error not retryable, throwing immediately");
+			throw withPriorUncertainty(error, priorUncertainty);
+		}
+
+		if (trackAppendUncertainty && !error.hasNoSideEffects()) {
+			priorUncertainty = true;
+		}
+
+		// Calculate delay and wait before retrying. A server retry-after-ms
+		// hint raises it, and is not capped by maxBaseDelayMillis.
+		const delay = Math.max(
+			calculateDelay(
+				attemptNo - 1,
+				config.minBaseDelayMillis,
+				config.maxBaseDelayMillis,
+			),
+			retryAfterMillis(error) ?? 0,
+		);
+		debugWith(
+			"retryable error, backing off for %dms, status=%s",
+			delay,
+			error.status,
+		);
+		await sleep(delay, signal);
+		if (signal?.aborted) {
+			throw withPriorUncertainty(abortedError(), priorUncertainty);
 		}
 	}
 

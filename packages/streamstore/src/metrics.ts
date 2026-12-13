@@ -104,7 +104,7 @@ export class S2Metrics {
 	): Promise<Types.MetricSetResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					accountMetrics({
 						client: this.client,
@@ -116,6 +116,7 @@ export class S2Metrics {
 							token_id: args.tokenIds,
 						},
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -141,7 +142,7 @@ export class S2Metrics {
 		validateBasinName(basin);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					basinMetrics({
 						client: this.client,
@@ -153,6 +154,7 @@ export class S2Metrics {
 							interval: args.interval,
 						}),
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -179,7 +181,7 @@ export class S2Metrics {
 		validateBasinName(basin);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					streamMetrics({
 						client: this.client,
@@ -191,6 +193,7 @@ export class S2Metrics {
 							interval: args.interval,
 						}),
 						...options,
+						signal,
 					}),
 				);
 			},

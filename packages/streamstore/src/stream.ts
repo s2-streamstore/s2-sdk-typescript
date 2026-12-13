@@ -205,7 +205,7 @@ export class S2Stream {
 		const callOptions = this.withStreamConfigHeaders(options);
 		return await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				const response = await withS2Data(() =>
 					checkTail({
 						client: this.client,
@@ -213,6 +213,7 @@ export class S2Stream {
 							stream: this.name,
 						},
 						...callOptions,
+						signal,
 					}),
 				);
 				return fromAPITailResponse(response);
@@ -241,28 +242,28 @@ export class S2Stream {
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
 		const callOptions = this.withDataPlaneHeaders(requestOptions);
+		const readQuery = toAPIReadQuery(input);
+		const waitMillis = (readQuery.wait ?? 0) * 1000;
+		const ignoreCommandRecords = input?.ignoreCommandRecords;
 		return await withRetries(
 			this.retryConfig,
-			async () => {
-				// Convert ReadInput to ReadArgs using mapper
+			async (signal) => {
 				const readArgs: ReadArgs<Format> = {
-					...toAPIReadQuery(input),
+					...readQuery,
 					as,
-					ignore_command_records: input?.ignoreCommandRecords,
+					ignore_command_records: ignoreCommandRecords,
 				} as ReadArgs<Format>;
-				const genBatch = await streamRead(
-					this.name,
-					this.client,
-					readArgs,
-					callOptions,
-				);
+				const genBatch = await streamRead(this.name, this.client, readArgs, {
+					...callOptions,
+					signal,
+				});
 				// Convert from API to SDK ReadBatch
 				const batch = (
 					as === "bytes"
 						? fromAPIReadBatchBytes(genBatch)
 						: fromAPIReadBatchString(genBatch)
 				) as Types.ReadBatch<Format>;
-				if (!input?.ignoreCommandRecords) {
+				if (!ignoreCommandRecords) {
 					return batch;
 				}
 				return {
@@ -271,6 +272,9 @@ export class S2Stream {
 				};
 			},
 			options?.signal,
+			undefined,
+			false,
+			waitMillis,
 		);
 	}
 	/**
@@ -298,8 +302,11 @@ export class S2Stream {
 		const callOptions = this.withDataPlaneHeaders(options);
 		return await withRetries(
 			this.retryConfig,
-			async () => {
-				return await streamAppend(this.name, this.client, input, callOptions);
+			async (signal) => {
+				return await streamAppend(this.name, this.client, input, {
+					...callOptions,
+					signal,
+				});
 			},
 			options?.signal,
 			(config, error) => {

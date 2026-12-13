@@ -80,12 +80,13 @@ export class S2AccessTokens {
 	): Promise<Types.ListAccessTokensResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					listAccessTokens({
 						client: this.client,
 						query: toSnakeCase(args),
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -147,12 +148,13 @@ export class S2AccessTokens {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					issueAccessToken({
 						client: this.client,
 						body: toSnakeCase(apiArgs),
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -172,12 +174,13 @@ export class S2AccessTokens {
 	): Promise<void> {
 		await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					revokeAccessToken({
 						client: this.client,
 						path: args,
 						...options,
+						signal,
 					}),
 				);
 			},
