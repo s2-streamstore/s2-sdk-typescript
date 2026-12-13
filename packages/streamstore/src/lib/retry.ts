@@ -230,6 +230,10 @@ function createAttemptTimeout(
 	abortPromise.catch(() => {});
 
 	const onCallerAbort = () => {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
 		if (!controller.signal.aborted) {
 			controller.abort(callerSignal?.reason);
 		}
@@ -324,9 +328,15 @@ export async function withRetries<T>(
 	const baseTimeoutMillis =
 		typeof config.requestTimeoutMillis === "number" &&
 		!Number.isNaN(config.requestTimeoutMillis)
-			? config.requestTimeoutMillis
+			? Math.max(0, config.requestTimeoutMillis)
 			: DEFAULT_RETRY_CONFIG.requestTimeoutMillis;
-	const timeoutMillis = baseTimeoutMillis + Math.max(0, extraTimeoutMillis);
+	const validExtraTimeoutMillis =
+		typeof extraTimeoutMillis === "number" &&
+		Number.isFinite(extraTimeoutMillis) &&
+		extraTimeoutMillis > 0
+			? extraTimeoutMillis
+			: 0;
+	const timeoutMillis = baseTimeoutMillis + validExtraTimeoutMillis;
 
 	let lastError: S2Error | undefined = undefined;
 	let priorUncertainty = false;

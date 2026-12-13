@@ -243,7 +243,12 @@ export class S2Stream {
 		const { as, ...requestOptions } = options ?? {};
 		const callOptions = this.withDataPlaneHeaders(requestOptions);
 		const readQuery = toAPIReadQuery(input);
-		const waitMillis = (readQuery.wait ?? 0) * 1000;
+		const waitMillis =
+			typeof readQuery.wait === "number" &&
+			Number.isFinite(readQuery.wait) &&
+			readQuery.wait > 0
+				? readQuery.wait * 1000
+				: 0;
 		const ignoreCommandRecords = input?.ignoreCommandRecords;
 		return await withRetries(
 			this.retryConfig,

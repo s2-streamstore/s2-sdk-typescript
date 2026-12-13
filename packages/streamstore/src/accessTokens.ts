@@ -159,6 +159,8 @@ export class S2AccessTokens {
 				);
 			},
 			options?.signal,
+			// Non-idempotent without a request token: only retry errors guaranteed to have no side effects.
+			(_config, error) => error.hasNoSideEffects(),
 		);
 		return toCamelCase<Types.IssueAccessTokenResponse>(response);
 	}

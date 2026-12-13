@@ -1,5 +1,5 @@
 import { getEventListeners } from "node:events";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RetryConfig } from "../common.js";
 import { AppendIndefiniteFailureError, S2Error } from "../error.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
@@ -302,5 +302,226 @@ describe("unary requestTimeoutMillis", () => {
 			1_000,
 		);
 		expect(getEventListeners(sharedController.signal, "abort")).toHaveLength(0);
+	});
+
+	describe("non-idempotent creation calls (definite-only retries)", () => {
+		afterEach(() => {
+			vi.unstubAllGlobals();
+		});
+
+		const definiteCreateOps: Array<
+			[string, (s2: S2) => Promise<unknown>, unknown]
+		> = [
+			[
+				"accessTokens.issue",
+				(s2) =>
+					s2.accessTokens.issue({
+						id: "tok-1",
+						scope: { ops: ["read"] },
+					}),
+				{ access_token: "secret-token" },
+			],
+			[
+				"networkPolicies.create",
+				(s2) =>
+					s2.networkPolicies.create({
+						slug: "pol-1",
+						policy: { publicNet: { cidrs: ["203.0.113.0/24"] } },
+					}),
+				{
+					slug: "pol-1",
+					nonce: "abc",
+					ref: "pol-1.abc",
+					policy: { public_net: { cidrs: ["203.0.113.0/24"] } },
+					created_at: "2026-01-01T00:00:00Z",
+				},
+			],
+		];
+
+		it.each(definiteCreateOps)(
+			"does not retry timed-out %s (avoids turning creation into 409 conflict)",
+			async (_name, call) => {
+				let requests = 0;
+				const server = await serveHttp1((req, res) => {
+					requests++;
+					req.resume();
+					if (requests === 1) {
+						// Stall attempt 1 past requestTimeoutMillis.
+						return;
+					}
+					// A second request would hit a 409 duplicate-ID conflict.
+					req.on("end", () => {
+						res.writeHead(409, { "content-type": "application/json" });
+						res.end(
+							JSON.stringify({
+								code: "resource_already_exists",
+								message: "already exists",
+							}),
+						);
+					});
+				});
+				cleanup(server.close);
+
+				const s2 = makeClient(server.origin, {
+					requestTimeoutMillis: 80,
+					retry: {
+						maxAttempts: 3,
+						minBaseDelayMillis: 1,
+						maxBaseDelayMillis: 5,
+					},
+				});
+
+				const error = await withinDeadline(call(s2), 1_000).catch(
+					(e: unknown) => e,
+				);
+				expect(error).toBeInstanceOf(S2Error);
+				expect(error).toMatchObject({
+					status: 408,
+					code: "REQUEST_TIMEOUT",
+					origin: "sdk",
+				});
+				expect(requests).toBe(1);
+			},
+		);
+
+		it.each(definiteCreateOps)(
+			"retries %s on definite no-side-effect pre-connection failure (ECONNREFUSED)",
+			async (_name, call, successBody) => {
+				let attempts = 0;
+				vi.stubGlobal("fetch", async () => {
+					attempts++;
+					if (attempts === 1) {
+						const err = new TypeError("fetch failed");
+						(err as { cause?: unknown }).cause = { code: "ECONNREFUSED" };
+						throw err;
+					}
+					return new Response(JSON.stringify(successBody), {
+						status: 201,
+						headers: { "content-type": "application/json" },
+					});
+				});
+
+				const s2 = makeClient("http://127.0.0.1:1", {
+					requestTimeoutMillis: 500,
+					retry: {
+						maxAttempts: 3,
+						minBaseDelayMillis: 1,
+						maxBaseDelayMillis: 5,
+					},
+				});
+
+				await expect(withinDeadline(call(s2), 1_000)).resolves.toBeDefined();
+				expect(attempts).toBe(2);
+			},
+		);
+
+		it.each(definiteCreateOps)(
+			"retries %s on definite no-side-effect server error (429 rate_limited)",
+			async (_name, call, successBody) => {
+				let requests = 0;
+				const server = await serveHttp1((req, res) => {
+					requests++;
+					req.resume();
+					req.on("end", () => {
+						if (requests === 1) {
+							res.writeHead(429, { "content-type": "application/json" });
+							res.end(
+								JSON.stringify({ code: "rate_limited", message: "slow down" }),
+							);
+							return;
+						}
+						res.writeHead(201, { "content-type": "application/json" });
+						res.end(JSON.stringify(successBody));
+					});
+				});
+				cleanup(server.close);
+
+				const s2 = makeClient(server.origin, {
+					requestTimeoutMillis: 500,
+					retry: {
+						maxAttempts: 3,
+						minBaseDelayMillis: 1,
+						maxBaseDelayMillis: 5,
+					},
+				});
+
+				await expect(withinDeadline(call(s2), 1_000)).resolves.toBeDefined();
+				expect(requests).toBe(2);
+			},
+		);
+	});
+
+	it.each([
+		[
+			"basins.create",
+			(s2: S2) => s2.basins.create({ basin: "test-basin" }),
+			{
+				name: "test-basin",
+				location: "aws:us-east-1",
+				created_at: "2026-01-01T00:00:00Z",
+			},
+		],
+		[
+			"streams.create",
+			(s2: S2) => s2.basin("test-basin").streams.create({ stream: "s" }),
+			{
+				name: "s",
+				created_at: "2026-01-01T00:00:00Z",
+			},
+		],
+	])(
+		"retries timed-out %s with the same s2-request-token",
+		async (_name, call, successBody) => {
+			const tokens: Array<string | string[] | undefined> = [];
+			const server = await serveHttp1((req, res) => {
+				tokens.push(req.headers["s2-request-token"]);
+				req.resume();
+				if (tokens.length === 1) {
+					return;
+				}
+				req.on("end", () => {
+					res.writeHead(201, { "content-type": "application/json" });
+					res.end(JSON.stringify(successBody));
+				});
+			});
+			cleanup(server.close);
+
+			const s2 = makeClient(server.origin, {
+				requestTimeoutMillis: 80,
+				retry: { maxAttempts: 2, minBaseDelayMillis: 1, maxBaseDelayMillis: 5 },
+			});
+
+			await expect(withinDeadline(call(s2), 1_000)).resolves.toBeDefined();
+			expect(tokens).toHaveLength(2);
+			expect(typeof tokens[0]).toBe("string");
+			expect(tokens[1]).toBe(tokens[0]);
+		},
+	);
+
+	it("still enforces requestTimeoutMillis when read waitSecs is NaN", async () => {
+		const server = await serveHttp1((req) => {
+			req.resume();
+		});
+		cleanup(server.close);
+
+		const s2 = makeClient(server.origin, {
+			requestTimeoutMillis: 80,
+			retry: { maxAttempts: 1 },
+		});
+
+		const error = await withinDeadline(
+			s2
+				.basin("test-basin")
+				.stream("s")
+				.read({ stop: { waitSecs: Number.NaN } }),
+			1_000,
+		).catch((e: unknown) => e);
+
+		expect(error).toBeInstanceOf(S2Error);
+		expect(error).toMatchObject({
+			status: 408,
+			code: "REQUEST_TIMEOUT",
+			origin: "sdk",
+		});
 	});
 });

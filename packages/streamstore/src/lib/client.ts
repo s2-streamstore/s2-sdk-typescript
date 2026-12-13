@@ -26,7 +26,8 @@ async function fetchReportingAborts(
 		if (signal?.aborted) {
 			if (
 				signal.reason instanceof S2Error &&
-				signal.reason.code === "REQUEST_TIMEOUT"
+				signal.reason.code === "REQUEST_TIMEOUT" &&
+				signal.reason.origin === "sdk"
 			) {
 				throw signal.reason;
 			}

@@ -110,6 +110,8 @@ export class S2NetworkPolicies {
 				);
 			},
 			options?.signal,
+			// Non-idempotent without a request token: only retry errors guaranteed to have no side effects.
+			(_config, error) => error.hasNoSideEffects(),
 		);
 		return transformPolicyInfo(response);
 	}
