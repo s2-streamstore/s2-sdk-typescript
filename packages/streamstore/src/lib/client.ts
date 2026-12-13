@@ -24,6 +24,13 @@ async function fetchReportingAborts(
 		const signal =
 			init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		if (signal?.aborted) {
+			if (
+				signal.reason instanceof S2Error &&
+				signal.reason.code === "REQUEST_TIMEOUT" &&
+				signal.reason.origin === "sdk"
+			) {
+				throw signal.reason;
+			}
 			throw new DOMException("Request cancelled", "AbortError");
 		}
 		throw error;

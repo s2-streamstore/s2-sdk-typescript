@@ -153,12 +153,13 @@ export class S2Basins {
 	): Promise<Types.ListBasinsResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					listBasins({
 						client: this.client,
 						query: toSnakeCase(args),
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -226,13 +227,14 @@ export class S2Basins {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					createBasin({
 						client: this.client,
 						body: toSnakeCase(apiArgs),
 						headers: { "s2-request-token": requestToken },
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -254,12 +256,13 @@ export class S2Basins {
 		validateBasinName(basin);
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					getBasinConfig({
 						client: this.client,
 						path: { basin },
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -282,12 +285,13 @@ export class S2Basins {
 		validateBasinName(basin);
 		await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					deleteBasin({
 						client: this.client,
 						path: { basin },
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -319,13 +323,14 @@ export class S2Basins {
 			apiArgs.config !== undefined || apiArgs.location !== undefined;
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2DataAndResponse<API.BasinInfo>(() =>
 					ensureBasin({
 						client: this.client,
 						path: { basin },
 						body: hasBody ? toSnakeCase(apiArgs) : undefined,
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -356,13 +361,14 @@ export class S2Basins {
 		};
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					reconfigureBasin({
 						client: this.client,
 						path: { basin },
 						body: toSnakeCase(apiArgs),
 						...options,
+						signal,
 					}),
 				);
 			},

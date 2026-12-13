@@ -48,12 +48,13 @@ export class S2NetworkPolicies {
 	): Promise<Types.ListNetworkPoliciesResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					listNetworkPolicies({
 						client: this.client,
 						query: toSnakeCase(args),
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -98,16 +99,19 @@ export class S2NetworkPolicies {
 	): Promise<Types.NetworkPolicyInfo> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					createNetworkPolicy({
 						client: this.client,
 						body: toSnakeCase(args),
 						...options,
+						signal,
 					}),
 				);
 			},
 			options?.signal,
+			// Non-idempotent without a request token: only retry errors guaranteed to have no side effects.
+			(_config, error) => error.hasNoSideEffects(),
 		);
 		return transformPolicyInfo(response);
 	}
@@ -123,12 +127,13 @@ export class S2NetworkPolicies {
 	): Promise<Types.NetworkPolicyInfo> {
 		const response = await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					getNetworkPolicy({
 						client: this.client,
 						path: args,
 						...options,
+						signal,
 					}),
 				);
 			},
@@ -148,12 +153,13 @@ export class S2NetworkPolicies {
 	): Promise<void> {
 		await withRetries(
 			this.retryConfig,
-			async () => {
+			async (signal) => {
 				return await withS2Data(() =>
 					deleteNetworkPolicy({
 						client: this.client,
 						path: args,
 						...options,
+						signal,
 					}),
 				);
 			},

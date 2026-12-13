@@ -343,6 +343,16 @@ export function invariantViolation(
 	});
 }
 
+/** Helper: construct a client-side request timeout error (408, retryable). */
+export function requestTimeoutError(timeoutMillis: number): S2Error {
+	return new S2Error({
+		message: `Request timed out after ${timeoutMillis}ms`,
+		code: "REQUEST_TIMEOUT",
+		status: 408,
+		origin: "sdk",
+	});
+}
+
 /** Helper: construct an aborted/cancelled error (499). */
 export function abortedError(
 	message: string = "Request cancelled",

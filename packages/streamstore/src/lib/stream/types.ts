@@ -309,7 +309,7 @@ export interface TransportConfig {
 	 */
 	basinName?: string;
 	/**
-	 * Maximum time in milliseconds to wait for an append ack before timing out.
+	 * Timeout in milliseconds for requests.
 	 */
 	requestTimeoutMillis?: number;
 	/**
