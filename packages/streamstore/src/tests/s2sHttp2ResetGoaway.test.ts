@@ -5,7 +5,10 @@ import { S2Error, s2Error } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
 import * as Redacted from "../lib/redacted.js";
 import { isRetryable } from "../lib/retry.js";
-import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
+import {
+	frameMessage,
+	S2SFrameParser,
+} from "../lib/stream/transport/s2s/framing.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
@@ -403,6 +406,92 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 			expect(err).toBeInstanceOf(S2Error);
 			expect(err.hasNoSideEffects()).toBe(true);
 			expect(attempts).toBe(1);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.each(["refused_stream", "goaway_unprocessed"] as const)(
+		"retries pipelined non-idempotent batches under 'noSideEffects' on %s",
+		async (fault) => {
+			let postAttempts = 0;
+			const server = await serveHttp2((stream, headers) => {
+				if (headers[":method"] === "GET") {
+					stream.respond({ ":status": 200 });
+					stream.end(
+						Buffer.from(
+							frameMessage({
+								terminal: true,
+								statusCode: 200,
+								body: new Uint8Array(0),
+							}),
+						),
+					);
+					return;
+				}
+				postAttempts++;
+				const parser = new S2SFrameParser();
+				let received = 0;
+				if (postAttempts === 1) {
+					stream.on("data", (chunk: Buffer) => {
+						parser.push(chunk);
+						while (parser.parseFrame()) {
+							received++;
+						}
+						if (received >= 2) {
+							if (fault === "refused_stream") {
+								stream.close(h2Constants.NGHTTP2_REFUSED_STREAM);
+							} else {
+								stream.session?.goaway(h2Constants.NGHTTP2_INTERNAL_ERROR, 1);
+							}
+						}
+					});
+					return;
+				}
+				stream.respond({ ":status": 200 });
+				let nextSeq = 0;
+				stream.on("data", (chunk: Buffer) => {
+					parser.push(chunk);
+					while (parser.parseFrame()) {
+						stream.write(s2sAckFrame(nextSeq, nextSeq + 1));
+						nextSeq++;
+					}
+				});
+				stream.on("end", () => stream.end());
+			});
+			cleanup(server.close);
+
+			const transport = new S2STransport({
+				baseUrl: `${server.origin}/v1`,
+				accessToken: Redacted.make("token"),
+				retry: {
+					maxAttempts: 3,
+					minBaseDelayMillis: 1,
+					maxBaseDelayMillis: 5,
+					appendRetryPolicy: "noSideEffects",
+				},
+			});
+			cleanup(() => withinDeadline(transport.close()));
+
+			if (fault === "goaway_unprocessed") {
+				const r = await transport.makeReadSession("warmup");
+				for await (const _ of r) {
+					// empty terminal frame establishes stream id 1
+				}
+			}
+
+			const session = await transport.makeAppendSession("events");
+			const [t1, t2] = await Promise.all([
+				session.submit(batch("a")),
+				session.submit(batch("b")),
+			]);
+			const [ack1, ack2] = await withinDeadline(
+				Promise.all([t1.ack(), t2.ack()]),
+				5_000,
+			);
+
+			expect(postAttempts).toBe(2);
+			expect(ack1.start.seqNum).toBe(0);
+			expect(ack2.start.seqNum).toBe(1);
 		},
 		TEST_TIMEOUT_MS,
 	);

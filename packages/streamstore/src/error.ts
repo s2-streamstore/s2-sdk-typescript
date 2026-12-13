@@ -406,6 +406,18 @@ export function isServerDraining(error: S2Error): boolean {
 }
 
 /**
+ * Returns true when an HTTP/2 error guarantees that the entire stream (and
+ * therefore every pipelined batch sent on it) was not processed by the server.
+ */
+export function isUnprocessedHttp2StreamError(error: S2Error): boolean {
+	return (
+		error.origin === "sdk" &&
+		(error.code === "NGHTTP2_REFUSED_STREAM" ||
+			error.code === "ERR_HTTP2_GOAWAY_SESSION")
+	);
+}
+
+/**
  * Helper: construct a reconnect-advised error (503, retryable).
  *
  * Raised when a draining server flags session frames with reconnect advice.
