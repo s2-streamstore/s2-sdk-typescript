@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { S2Error } from "../error.js";
-import { EncryptionKey, EncryptionKeyLengthError } from "../index.js";
+import {
+	EncryptionKey,
+	EncryptionKeyFormatError,
+	EncryptionKeyLengthError,
+} from "../index.js";
 
 const KEY_B64 = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
 const KEY_BYTES = new Uint8Array([
@@ -9,38 +13,49 @@ const KEY_BYTES = new Uint8Array([
 ]);
 
 describe("EncryptionKey", () => {
-	it("trims base64-encoded string input", () => {
+	it("normalizes base64 strings and raw bytes and defers key length checks to the server", () => {
+		expect(EncryptionKey.from(KEY_B64)).toBe(KEY_B64);
 		expect(EncryptionKey.from(`  ${KEY_B64}\n`)).toBe(KEY_B64);
-	});
-
-	it("encodes raw key material as base64", () => {
 		expect(EncryptionKey.from(KEY_BYTES)).toBe(KEY_B64);
+		// Short and long valid keys are accepted; cipher-specific length checks belong on the server (C4).
+		expect(EncryptionKey.from("+/8=")).toBe("+/8=");
+		const longBytes = new Uint8Array(64).fill(0xab);
+		const longB64 = EncryptionKey.from(longBytes);
+		expect(longB64.length).toBe(88);
+		expect(EncryptionKey.from(longB64)).toBe(longB64);
 	});
 
-	it("rejects empty and oversized header values", () => {
-		expect(() => EncryptionKey.from("   ")).toThrowError(
-			EncryptionKeyLengthError,
-		);
-		expect(() => EncryptionKey.from("   ")).toThrow(/length 0 is out of range/);
-		expect(() => EncryptionKey.from("A".repeat(45))).toThrow(
-			/length 45 is out of range/,
-		);
+	it("rejects empty keys as an sdk error without an HTTP status", () => {
+		for (const input of ["", "   \n", new Uint8Array(0)]) {
+			try {
+				EncryptionKey.from(input);
+				throw new Error("expected EncryptionKey.from() to throw");
+			} catch (error) {
+				expect(error).toBeInstanceOf(EncryptionKeyLengthError);
+				expect(error).toBeInstanceOf(S2Error);
+				expect(error).toMatchObject({
+					message:
+						"invalid encryption key: key material length 0 is out of range",
+					length: 0,
+					origin: "sdk",
+					status: 0,
+				});
+			}
+		}
 	});
 
-	it("reports invalid key length as an sdk error without an HTTP status", () => {
-		try {
-			EncryptionKey.from("   ");
-			throw new Error("expected EncryptionKey.from() to throw");
-		} catch (error) {
-			expect(error).toBeInstanceOf(EncryptionKeyLengthError);
-			expect(error).toBeInstanceOf(S2Error);
-			expect(error).toMatchObject({
-				message:
-					"invalid encryption key: key material length 0 is out of range",
-				length: 0,
-				origin: "sdk",
-				status: 0,
-			});
+	it("rejects non-standard base64 text", () => {
+		const invalid = [
+			"!!!INVALID!!!",
+			"AAECAwQFBgcICQoLDA0O\nDxAREhMUFRYXGBkaGxwdHh8=",
+			"AAECAwQFBgcICQoLDA0O DxAREhMUFRYXGBkaGxwdHh8=",
+			"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+			"-_8=",
+		];
+		for (const input of invalid) {
+			expect(() => EncryptionKey.from(input)).toThrowError(
+				EncryptionKeyFormatError,
+			);
 		}
 	});
 });

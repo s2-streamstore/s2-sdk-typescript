@@ -8,10 +8,12 @@
  * from "./generated/types.gen.js" as the `API` namespace.
  */
 
+import type { S2RequestOptions } from "./common.js";
 import { S2Error } from "./error.js";
 import type * as API from "./generated/types.gen.js";
 import type { EncryptionAlgorithm } from "./lib/encryption.js";
 import type { ListAllArgs } from "./lib/paginate.js";
+import { resolveStreamConfig } from "./lib/stream-config.js";
 import {
 	meteredBytes as calculateMeteredBytes,
 	epochMillis,
@@ -372,12 +374,13 @@ export namespace AppendInput {
 			matchSeqNum: options?.matchSeqNum,
 			fencingToken: options?.fencingToken,
 		});
+		const streamConfig = resolveStreamConfig(options?.streamConfig);
 
 		return {
 			records,
 			matchSeqNum: options?.matchSeqNum,
 			fencingToken: options?.fencingToken,
-			streamConfig: options?.streamConfig,
+			streamConfig,
 			meteredBytes: totalBytes,
 		};
 	}
@@ -464,6 +467,19 @@ export interface ReadBatch<Format extends "string" | "bytes" = "string"> {
 	readonly records: ReadonlyArray<ReadRecord<Format>>;
 	readonly tail?: StreamPosition;
 }
+
+/**
+ * Options for checking the tail of a stream.
+ */
+export type CheckTailOptions = S2RequestOptions & {
+	/**
+	 * Stream configuration to apply if `checkTail()` auto-creates the stream.
+	 * Overrides any `streamConfig` configured on the stream handle for this call.
+	 * Unset fields inherit the basin's default stream configuration.
+	 * Ignored if the stream already exists.
+	 */
+	readonly streamConfig?: StreamConfig;
+};
 
 /**
  * Response from checking the tail of a stream.

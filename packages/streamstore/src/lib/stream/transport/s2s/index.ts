@@ -40,7 +40,10 @@ import {
 	RetryAppendSession as AppendSessionImpl,
 	RetryReadSession as ReadSessionImpl,
 } from "../../../retry.js";
-import { streamConfigHeaders } from "../../../stream-config.js";
+import {
+	resolveStreamConfig,
+	streamConfigHeaders,
+} from "../../../stream-config.js";
 import { OpenSessions } from "../../open-sessions.js";
 import { DEFAULT_USER_AGENT } from "../../runtime.js";
 import type {
@@ -176,7 +179,9 @@ export class S2STransport implements SessionTransport {
 	private closingPromise?: Promise<void>;
 
 	constructor(config: TransportConfig) {
-		this.transportConfig = config;
+		const streamConfig = resolveStreamConfig(config.streamConfig);
+		this.transportConfig =
+			streamConfig !== undefined ? { ...config, streamConfig } : config;
 		this.compression = config.compression ?? "none";
 		this.endpointOrigin = new URL(config.baseUrl).origin;
 	}
@@ -186,6 +191,14 @@ export class S2STransport implements SessionTransport {
 		sessionOptions?: AppendSessionOptions,
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
+		const effectiveStreamConfig =
+			sessionOptions?.streamConfig !== undefined
+				? resolveStreamConfig(sessionOptions.streamConfig)
+				: this.transportConfig.streamConfig;
+		const effectiveOptions =
+			effectiveStreamConfig !== undefined
+				? { ...sessionOptions, streamConfig: effectiveStreamConfig }
+				: sessionOptions;
 		await assertCompressionSupported(this.compression);
 		const advisedReconnects = new AdvisedReconnects();
 		return AppendSessionImpl.create(
@@ -202,7 +215,7 @@ export class S2STransport implements SessionTransport {
 					myOptions,
 				);
 			},
-			sessionOptions,
+			effectiveOptions,
 			this.transportConfig.retry,
 			stream, // Pass stream name for debug context
 			{ signal: requestOptions?.signal, sessions: this.sessions },
@@ -214,6 +227,17 @@ export class S2STransport implements SessionTransport {
 		args?: ReadArgs<Format>,
 		options?: S2RequestOptions,
 	): Promise<ReadSession<Format>> {
+		const effectiveStreamConfig =
+			args?.stream_config !== undefined
+				? resolveStreamConfig(args.stream_config)
+				: this.transportConfig.streamConfig;
+		const effectiveArgs =
+			effectiveStreamConfig !== undefined
+				? ({
+						...args,
+						stream_config: effectiveStreamConfig,
+					} as ReadArgs<Format>)
+				: args;
 		await assertCompressionSupported(this.compression);
 		const advisedReconnects = new AdvisedReconnects();
 		return ReadSessionImpl.create(
@@ -230,7 +254,7 @@ export class S2STransport implements SessionTransport {
 					advisedReconnects,
 				);
 			},
-			args,
+			effectiveArgs,
 			this.transportConfig.retry,
 			{ signal: options?.signal, sessions: this.sessions },
 		);

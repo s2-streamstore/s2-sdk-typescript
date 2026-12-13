@@ -305,6 +305,11 @@ export interface TransportConfig {
 	 * Optional base64-encoded client-supplied encryption key for data-plane requests.
 	 */
 	encryptionKey?: Redacted.Redacted<string>;
+	/**
+	 * Optional stream configuration sent in the `s2-stream-config` header on
+	 * append, read, and `checkTail()` requests for create-on-first-use.
+	 */
+	streamConfig?: Types.StreamConfig;
 	forceTransport?: SessionTransports;
 	/**
 	 * Basin name to include in s2-basin header when using account endpoint

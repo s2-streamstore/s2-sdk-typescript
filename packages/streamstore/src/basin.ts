@@ -14,8 +14,10 @@ import type {
 	SessionTransports,
 	TransportConfig,
 } from "./lib/stream/types.js";
+import { resolveStreamConfig } from "./lib/stream-config.js";
 import { S2Stream } from "./stream.js";
 import { S2Streams, validateStreamName } from "./streams.js";
+import type * as Types from "./types.js";
 
 export class S2Basin {
 	private readonly client: Client;
@@ -74,16 +76,18 @@ export class S2Basin {
 	/**
 	 * Create a stream-scoped helper bound to `this` basin.
 	 * @param name Stream name (1-512 bytes, no NUL bytes)
-	 * @throws {S2Error} If the stream name is invalid.
+	 * @throws {S2Error} If the stream name, `encryptionKey`, or `streamConfig` is invalid.
 	 */
 	public stream(name: string, options?: StreamOptions) {
 		validateStreamName(name);
+		const streamConfig = resolveStreamConfig(options?.streamConfig);
 		return new S2Stream(
 			name,
 			this.client,
 			{
 				...this.transportConfig,
 				encryptionKey: resolveEncryptionKey(options?.encryptionKey),
+				...(streamConfig !== undefined ? { streamConfig } : {}),
 				forceTransport: options?.forceTransport,
 			},
 			this.retryConfig,
@@ -99,4 +103,12 @@ export interface StreamOptions {
 	 * Accepts either base64-encoded key material or raw bytes.
 	 */
 	encryptionKey?: EncryptionKeyInput;
+	/**
+	 * Stream configuration to apply if an append, read, or `checkTail()`
+	 * auto-creates the stream.
+	 *
+	 * Unset fields inherit the basin's default stream configuration.
+	 * Ignored if the stream already exists.
+	 */
+	streamConfig?: Types.StreamConfig;
 }

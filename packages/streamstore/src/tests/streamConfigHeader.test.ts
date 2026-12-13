@@ -9,6 +9,8 @@ vi.mock("../lib/stream/transport/fetch/shared.js", () => ({
 	streamRead: vi.fn(),
 }));
 
+import { S2Basin } from "../basin.js";
+import { S2Error } from "../error.js";
 import * as Redacted from "../lib/redacted.js";
 import { createSessionTransport } from "../lib/stream/factory.js";
 import * as SharedTransport from "../lib/stream/transport/fetch/shared.js";
@@ -33,8 +35,14 @@ const expectedHeader = JSON.stringify({
 	storage_class: "express",
 });
 
-const makeStream = () =>
-	new S2Stream("events", {} as any, {
+const makeClient = () => ({
+	get: vi.fn().mockResolvedValue({
+		data: { tail: { seq_num: 0, timestamp: 0 } },
+	}),
+});
+
+const makeStream = (client = makeClient()) =>
+	new S2Stream("events", client as any, {
 		baseUrl: "https://demo-basin.b.s2.dev/v1",
 		accessToken: Redacted.make("token"),
 	});
@@ -140,5 +148,161 @@ describe("s2-stream-config header", () => {
 			seq_num: 7,
 			stream_config: streamConfig,
 		});
+	});
+
+	it("sends handle streamConfig on checkTail, append, read, and sessions, while omitting s2-encryption-key on checkTail", async () => {
+		vi.mocked(SharedTransport.streamAppend).mockResolvedValue(ack);
+		vi.mocked(SharedTransport.streamRead).mockResolvedValue({ records: [] });
+		const makeAppendSession = vi.fn().mockResolvedValue({});
+		const makeReadSession = vi.fn().mockResolvedValue({});
+		vi.mocked(createSessionTransport).mockResolvedValue({
+			makeAppendSession,
+			makeReadSession,
+			close: vi.fn(),
+		} as any);
+
+		const client = makeClient();
+		const stream = makeStream(client)
+			.withEncryptionKey(KEY_B64)
+			.withStreamConfig(streamConfig);
+
+		await stream.checkTail();
+		await stream.append(
+			AppendInput.create([AppendRecord.string({ body: "a" })]),
+		);
+		await stream.read();
+		await stream.appendSession();
+		await stream.readSession();
+
+		const checkTailCall = client.get.mock.calls[0]?.[0];
+		expect(checkTailCall?.headers).toEqual({
+			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
+		});
+		expect(checkTailCall?.headers).not.toHaveProperty("s2-encryption-key");
+
+		expect(
+			(vi.mocked(SharedTransport.streamAppend).mock.calls[0]?.[3] as any)
+				?.headers,
+		).toEqual({
+			"s2-encryption-key": KEY_B64,
+			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
+		});
+		expect(
+			(vi.mocked(SharedTransport.streamRead).mock.calls[0]?.[3] as any)
+				?.headers,
+		).toEqual({
+			"s2-encryption-key": KEY_B64,
+			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
+		});
+		expect(makeAppendSession).toHaveBeenCalledWith(
+			"events",
+			{ streamConfig },
+			undefined,
+		);
+		expect(makeReadSession.mock.calls[0]?.[1]).toMatchObject({
+			stream_config: streamConfig,
+		});
+	});
+
+	it("omits s2-stream-config on checkTail when unset and lets per-call options override handle config", async () => {
+		const client = makeClient();
+		const baseStream = makeStream(client).withEncryptionKey(KEY_B64);
+
+		await baseStream.checkTail();
+		expect(client.get.mock.calls[0]?.[0]?.headers).toBeUndefined();
+
+		const override: StreamConfig = { retentionPolicy: { ageSecs: 60 } };
+		const configuredStream = baseStream.withStreamConfig(streamConfig);
+		await configuredStream.checkTail({ streamConfig: override });
+
+		const overrideCall = client.get.mock.calls[1]?.[0];
+		expect(overrideCall?.headers).toEqual({
+			[S2_STREAM_CONFIG_HEADER]: JSON.stringify({
+				retention_policy: { age: 60 },
+			}),
+		});
+		expect(overrideCall).not.toHaveProperty("streamConfig");
+	});
+
+	it("preserves streamConfig across withEncryptionKey and snapshots mutations (C10)", async () => {
+		const client = makeClient();
+		const mutableConfig: StreamConfig = {
+			retentionPolicy: { ageSecs: 3600 },
+			deleteOnEmpty: { minAgeSecs: 300 },
+			storageClass: "express",
+		};
+		const stream = makeStream(client)
+			.withStreamConfig(mutableConfig)
+			.withEncryptionKey(KEY_B64);
+
+		// Mutate caller-owned objects after configuring the stream handle.
+		(mutableConfig.retentionPolicy as { ageSecs: number }).ageSecs = 9999;
+		mutableConfig.deleteOnEmpty!.minAgeSecs = 9999;
+		mutableConfig.storageClass = "standard";
+
+		await stream.checkTail();
+		expect(client.get.mock.calls[0]?.[0]?.headers).toEqual({
+			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
+		});
+	});
+
+	it("validates streamConfig eagerly at handle construction and per-call options (C2, C4, D5, F2)", async () => {
+		const basin = new S2Basin("demo-basin", {
+			accessToken: Redacted.make("token"),
+			baseUrl: "https://demo-basin.b.s2.dev/v1",
+			includeBasinHeader: false,
+		});
+
+		// Zero whole seconds and open string enums are valid (D5, F2).
+		expect(
+			streamConfigHeaderValue({
+				retentionPolicy: { ageSecs: 0 },
+				deleteOnEmpty: { minAgeSecs: 0 },
+				storageClass: "future-tier",
+				timestamping: { mode: "future-mode" as any },
+			}),
+		).toBe(
+			JSON.stringify({
+				retention_policy: { age: 0 },
+				delete_on_empty: { min_age_secs: 0 },
+				storage_class: "future-tier",
+				timestamping: { mode: "future-mode" },
+			}),
+		);
+
+		const invalidConfigs: unknown[] = [
+			{ retentionPolicy: { ageSecs: -1 } },
+			{ retentionPolicy: { ageSecs: 1.5 } },
+			{ retentionPolicy: { ageSecs: 0.5 } },
+			{ retentionPolicy: { ageSecs: Number.NaN } },
+			{ retentionPolicy: { ageSecs: Number.POSITIVE_INFINITY } },
+			{ retentionPolicy: { ageSecs: Number.MAX_SAFE_INTEGER + 1 } },
+			{ deleteOnEmpty: { minAgeSecs: -1 } },
+			{ deleteOnEmpty: { minAgeSecs: 1.5 } },
+			{ deleteOnEmpty: { minAgeSecs: 0.5 } },
+			{ deleteOnEmpty: { minAgeSecs: Number.NaN } },
+			{ deleteOnEmpty: { minAgeSecs: Number.POSITIVE_INFINITY } },
+			{ deleteOnEmpty: { minAgeSecs: Number.MAX_SAFE_INTEGER + 1 } },
+			{ retentionPolicy: {} },
+			{ retentionPolicy: { unknown: {} } },
+			{ retentionPolicy: { ageSecs: 60, infinite: {} } },
+			"not-an-object",
+		];
+
+		const client = makeClient();
+		const stream = makeStream(client);
+
+		for (const bad of invalidConfigs) {
+			const cfg = bad as StreamConfig;
+			expect(() => basin.stream("events", { streamConfig: cfg })).toThrowError(
+				S2Error,
+			);
+			expect(() => stream.withStreamConfig(cfg)).toThrowError(S2Error);
+			await expect(
+				stream.checkTail({ streamConfig: cfg }),
+			).rejects.toMatchObject({ origin: "sdk", status: 0 });
+		}
+		// No HTTP request should have been sent for any invalid config.
+		expect(client.get).not.toHaveBeenCalled();
 	});
 });

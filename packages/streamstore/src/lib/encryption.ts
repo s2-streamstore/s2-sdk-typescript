@@ -20,8 +20,6 @@ export type EncryptionKeyInput = string | Uint8Array;
  */
 export const S2_ENCRYPTION_KEY_HEADER = "s2-encryption-key";
 
-export const MAX_ENCRYPTION_KEY_HEADER_VALUE_LEN = 44;
-
 export class EncryptionKeyLengthError extends S2Error {
 	public readonly length: number;
 
@@ -55,8 +53,12 @@ export const EncryptionKey = {
 	/**
 	 * Normalize key material into the base64-encoded header form accepted by S2.
 	 *
-	 * @throws {EncryptionKeyLengthError} If the key is empty or too long
-	 * @throws {EncryptionKeyFormatError} If a string key is not base64
+	 * Rejects empty keys and non-base64 strings; key length validation is
+	 * otherwise left to the server since the required length depends on the
+	 * stream's cipher.
+	 *
+	 * @throws {EncryptionKeyLengthError} If the key is empty
+	 * @throws {EncryptionKeyFormatError} If a string key is not valid standard base64
 	 */
 	from(value: EncryptionKeyInput): string {
 		const normalized =
@@ -64,10 +66,9 @@ export const EncryptionKey = {
 		const keyMaterialLength =
 			typeof value === "string" ? normalized.length : value.byteLength;
 
-		if (
-			normalized.length === 0 ||
-			normalized.length > MAX_ENCRYPTION_KEY_HEADER_VALUE_LEN
-		) {
+		// Key length validation beyond non-emptiness is left to the server,
+		// since the required length depends on the stream's cipher.
+		if (normalized.length === 0) {
 			throw new EncryptionKeyLengthError(keyMaterialLength);
 		}
 		if (!BASE64_PATTERN.test(normalized)) {
