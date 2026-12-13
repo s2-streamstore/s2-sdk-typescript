@@ -35,8 +35,6 @@ export type ReadArgs<Format extends "string" | "bytes" = "string"> =
 	API.ReadData["query"] & {
 		as?: Format;
 		ignore_command_records?: boolean;
-		/** Sent as the `s2-stream-config` header, not as a query parameter. */
-		stream_config?: Types.StreamConfig;
 	};
 
 export type AppendHeaders<Format extends "string" | "bytes" = "string"> =
@@ -230,8 +228,7 @@ export interface ReadSession<Format extends "string" | "bytes" = "string">
 /**
  * Options that control client-side append backpressure and concurrency.
  *
- * Backpressure limits are applied by {@link AppendSession}; transports only
- * consume `streamConfig`.
+ * Backpressure limits are applied by {@link AppendSession}.
  */
 export interface AppendSessionOptions {
 	/**
@@ -243,11 +240,6 @@ export interface AppendSessionOptions {
 	 * applying backpressure.
 	 */
 	maxInflightBatches?: number;
-	/**
-	 * Stream configuration sent as the `s2-stream-config` header when the
-	 * transport session connects.
-	 */
-	streamConfig?: Types.StreamConfig;
 }
 
 export interface SessionTransport {
@@ -302,9 +294,15 @@ export interface TransportConfig {
 	baseUrl: string;
 	accessToken: Redacted.Redacted;
 	/**
-	 * Optional base64-encoded client-supplied encryption key for data-plane requests.
+	 * Optional standard padded base64 client-supplied encryption key for record
+	 * data-plane calls (`append()`, `read()`, and sessions). Never sent on `checkTail()`.
 	 */
 	encryptionKey?: Redacted.Redacted<string>;
+	/**
+	 * Optional create-on-first-use stream configuration sent on `append()`, `read()`,
+	 * `checkTail()`, and sessions. Ignored by the server if the stream already exists.
+	 */
+	streamConfig?: Types.StreamConfig;
 	forceTransport?: SessionTransports;
 	/**
 	 * Basin name to include in s2-basin header when using account endpoint

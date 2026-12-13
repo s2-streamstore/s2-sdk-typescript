@@ -14,8 +14,10 @@ import type {
 	SessionTransports,
 	TransportConfig,
 } from "./lib/stream/types.js";
+import { resolveStreamConfig } from "./lib/stream-config.js";
 import { S2Stream } from "./stream.js";
 import { S2Streams, validateStreamName } from "./streams.js";
+import type * as Types from "./types.js";
 
 export class S2Basin {
 	private readonly client: Client;
@@ -74,16 +76,18 @@ export class S2Basin {
 	/**
 	 * Create a stream-scoped helper bound to `this` basin.
 	 * @param name Stream name (1-512 bytes, no NUL bytes)
-	 * @throws {S2Error} If the stream name is invalid.
+	 * @throws {S2Error} If the stream name, `encryptionKey`, or `streamConfig` is invalid.
 	 */
 	public stream(name: string, options?: StreamOptions) {
 		validateStreamName(name);
+		const streamConfig = resolveStreamConfig(options?.streamConfig);
 		return new S2Stream(
 			name,
 			this.client,
 			{
 				...this.transportConfig,
 				encryptionKey: resolveEncryptionKey(options?.encryptionKey),
+				...(streamConfig !== undefined ? { streamConfig } : {}),
 				forceTransport: options?.forceTransport,
 			},
 			this.retryConfig,
@@ -94,9 +98,22 @@ export class S2Basin {
 export interface StreamOptions {
 	forceTransport?: SessionTransports;
 	/**
-	 * Client-supplied encryption key for append/read operations on this stream.
+	 * Client-supplied encryption key for record data-plane calls (`append()`,
+	 * `read()`, and sessions opened from this handle).
 	 *
-	 * Accepts either base64-encoded key material or raw bytes.
+	 * Accepts standard padded base64 text or raw key bytes. Key length validation
+	 * beyond non-emptiness is left to the server, since the required length
+	 * depends on the stream's cipher. `checkTail()` never sends an encryption key
+	 * header.
 	 */
 	encryptionKey?: EncryptionKeyInput;
+	/**
+	 * Create-on-first-use stream configuration sent on every `append()`, `read()`,
+	 * `checkTail()`, and session opened from this handle.
+	 *
+	 * Applied only if a request auto-creates the stream. Unset fields inherit the
+	 * basin's default stream configuration, and the configuration is ignored by the
+	 * server if the stream already exists.
+	 */
+	streamConfig?: Types.StreamConfig;
 }

@@ -181,22 +181,23 @@ async function checkTailExample() {
 
 async function autoCreateWithConfigExample() {
 	// ANCHOR: auto-create-config
-	// Applied only if the stream is created by this call; ignored if it exists.
+	// Applied only if a request auto-creates the stream; ignored if it exists.
 	// Unset fields inherit the basin's default stream configuration.
 	const streamConfig = { retentionPolicy: { ageSecs: 3600 } };
+	const configuredStream = basin.stream(streamName, { streamConfig });
 
-	await stream.append(
-		AppendInput.create([AppendRecord.string({ body: "hello" })], {
-			streamConfig,
-		}),
+	await configuredStream.checkTail();
+	await configuredStream.append(
+		AppendInput.create([AppendRecord.string({ body: "hello" })]),
 	);
-	await stream.read({ streamConfig });
+	await configuredStream.read();
 
-	// Sessions send the config each time they connect.
-	const appendSession = await stream.appendSession({ streamConfig });
+	// Sessions send the handle's config each time they connect.
+	const appendSession = await configuredStream.appendSession();
 	await appendSession.close();
-	const readSession = await stream.readSession({ streamConfig });
+	const readSession = await configuredStream.readSession();
 	await readSession.cancel();
+	await configuredStream.close();
 	// ANCHOR_END: auto-create-config
 }
 

@@ -28,7 +28,10 @@ import {
 	RetryAppendSession as AppendSessionImpl,
 	RetryReadSession as ReadSessionImpl,
 } from "../../../retry.js";
-import { streamConfigHeaders } from "../../../stream-config.js";
+import {
+	resolveStreamConfig,
+	streamConfigHeaders,
+} from "../../../stream-config.js";
 import { OpenSessions } from "../../open-sessions.js";
 import { canSetUserAgentHeader, DEFAULT_USER_AGENT } from "../../runtime.js";
 import type {
@@ -60,8 +63,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 		options?: S2RequestOptions,
 	) {
 		debug("FetchReadSession.create stream=%s args=%o", name, args);
-		const { as, ignore_command_records, stream_config, ...queryParams } =
-			args ?? {};
+		const { as, ignore_command_records, ...queryParams } = args ?? {};
 
 		const response = await read({
 			client,
@@ -71,7 +73,6 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			headers: {
 				accept: "text/event-stream",
 				...(as === "bytes" ? { "s2-format": "base64" } : {}),
-				...streamConfigHeaders(stream_config),
 			},
 			query: queryParams,
 			parseAs: "stream",
@@ -383,16 +384,11 @@ export class FetchAppendSession implements TransportAppendSession {
 	static async create(
 		stream: string,
 		transportConfig: TransportConfig,
-		sessionOptions?: AppendSessionOptions,
 	): Promise<FetchAppendSession> {
-		return new FetchAppendSession(stream, transportConfig, sessionOptions);
+		return new FetchAppendSession(stream, transportConfig);
 	}
 
-	private constructor(
-		stream: string,
-		transportConfig: TransportConfig,
-		sessionOptions?: AppendSessionOptions,
-	) {
+	private constructor(stream: string, transportConfig: TransportConfig) {
 		this.stream = stream;
 		debug("[%s] FetchAppendSession created", stream);
 		const headers: Record<string, string> = {};
@@ -404,7 +400,7 @@ export class FetchAppendSession implements TransportAppendSession {
 				transportConfig.encryptionKey,
 			);
 		}
-		Object.assign(headers, streamConfigHeaders(sessionOptions?.streamConfig));
+		Object.assign(headers, streamConfigHeaders(transportConfig.streamConfig));
 		if (canSetUserAgentHeader()) {
 			headers["user-agent"] = DEFAULT_USER_AGENT;
 		}
@@ -609,6 +605,8 @@ export class FetchTransport implements SessionTransport {
 	private readonly transportConfig: TransportConfig;
 	private readonly sessions = new OpenSessions();
 	constructor(config: TransportConfig) {
+		const { streamConfig: rawStreamConfig, ...restConfig } = config;
+		const streamConfig = resolveStreamConfig(rawStreamConfig);
 		const headers: Record<string, string> = {};
 		if (config.basinName) {
 			headers["s2-basin"] = config.basinName;
@@ -616,6 +614,7 @@ export class FetchTransport implements SessionTransport {
 		if (config.encryptionKey) {
 			headers[S2_ENCRYPTION_KEY_HEADER] = Redacted.value(config.encryptionKey);
 		}
+		Object.assign(headers, streamConfigHeaders(streamConfig));
 		if (canSetUserAgentHeader()) {
 			headers["user-agent"] = DEFAULT_USER_AGENT;
 		}
@@ -624,7 +623,8 @@ export class FetchTransport implements SessionTransport {
 			() => Redacted.value(config.accessToken),
 			headers,
 		);
-		this.transportConfig = config;
+		this.transportConfig =
+			streamConfig !== undefined ? { ...restConfig, streamConfig } : restConfig;
 	}
 
 	async makeAppendSession(
@@ -632,15 +632,12 @@ export class FetchTransport implements SessionTransport {
 		sessionOptions?: AppendSessionOptions,
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
+		const snapshotOptions = sessionOptions ? { ...sessionOptions } : undefined;
 		return AppendSessionImpl.create(
-			(myOptions) => {
-				return FetchAppendSession.create(
-					stream,
-					this.transportConfig,
-					myOptions,
-				);
+			() => {
+				return FetchAppendSession.create(stream, this.transportConfig);
 			},
-			sessionOptions,
+			snapshotOptions,
 			this.transportConfig.retry,
 			stream, // Pass stream name for debug context
 			{ signal: requestOptions?.signal, sessions: this.sessions },
@@ -652,6 +649,7 @@ export class FetchTransport implements SessionTransport {
 		args?: ReadArgs<Format>,
 		options?: S2RequestOptions,
 	): Promise<ReadSession<Format>> {
+		const snapshotArgs = args ? ({ ...args } as ReadArgs<Format>) : undefined;
 		return ReadSessionImpl.create(
 			(myArgs, signal) => {
 				return FetchReadSession.create(this.client, stream, myArgs, {
@@ -659,7 +657,7 @@ export class FetchTransport implements SessionTransport {
 					signal,
 				});
 			},
-			args,
+			snapshotArgs,
 			this.transportConfig.retry,
 			{ signal: options?.signal, sessions: this.sessions },
 		);

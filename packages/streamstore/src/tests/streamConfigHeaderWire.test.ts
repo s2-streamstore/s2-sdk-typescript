@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
+import { BatchTransform } from "../batch-transform.js";
+import { S2_ENCRYPTION_KEY_HEADER } from "../lib/encryption.js";
 import * as Redacted from "../lib/redacted.js";
 import { FetchTransport } from "../lib/stream/transport/fetch/index.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import type { SessionTransport } from "../lib/stream/types.js";
 import { S2_STREAM_CONFIG_HEADER } from "../lib/stream-config.js";
+import { Producer } from "../producer.js";
+import { S2 } from "../s2.js";
 import { AppendInput, AppendRecord, type StreamConfig } from "../types.js";
 import { s2sAckFrame, serveHttp1, serveHttp2, waitFor } from "./helpers.js";
 
 const TEST_TIMEOUT_MS = 15_000;
+
+const KEY_B64 = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
 
 const streamConfig: StreamConfig = {
 	retentionPolicy: { ageSecs: 3600 },
@@ -19,7 +25,12 @@ const expectedHeader = JSON.stringify({
 	delete_on_empty: { min_age_secs: 300 },
 });
 
-type Captured = { method: string; path: string; header: string | undefined };
+type Captured = {
+	method: string;
+	path: string;
+	header: string | undefined;
+	encryptionKey: string | undefined;
+};
 
 const failure = JSON.stringify({ message: "boom" });
 
@@ -53,6 +64,7 @@ async function startH2Server(): Promise<TestServer> {
 			method: headers[":method"] ?? "",
 			path: headers[":path"] ?? "",
 			header: headers[S2_STREAM_CONFIG_HEADER] as string | undefined,
+			encryptionKey: headers[S2_ENCRYPTION_KEY_HEADER] as string | undefined,
 		});
 		if (shouldFail(headers[":method"] ?? "")) {
 			stream.respond({ ":status": 500, "content-type": "application/json" });
@@ -79,6 +91,9 @@ async function startH1Server(): Promise<TestServer> {
 			method: req.method ?? "",
 			path: req.url ?? "",
 			header: req.headers[S2_STREAM_CONFIG_HEADER] as string | undefined,
+			encryptionKey: req.headers[S2_ENCRYPTION_KEY_HEADER] as
+				| string
+				| undefined,
 		});
 		if (shouldFail(req.method ?? "")) {
 			req.on("data", () => {});
@@ -111,16 +126,25 @@ async function startH1Server(): Promise<TestServer> {
 async function exercise(transport: SessionTransport, server: TestServer) {
 	const readSession = await transport.makeReadSession("events", {
 		seq_num: 0,
-		stream_config: streamConfig,
 	});
-	const appendSession = await transport.makeAppendSession("events", {
-		streamConfig,
-	});
+	const appendSession = await transport.makeAppendSession("events");
 	const ticket = await appendSession.submit(
 		AppendInput.create([AppendRecord.string({ body: "a" })]),
 	);
 	await ticket.ack();
 	await appendSession.close();
+
+	// Producer uses the stream's append session, so it also sends the handle's streamConfig.
+	const producer = new Producer(
+		new BatchTransform({ lingerDurationMillis: 1 }),
+		await transport.makeAppendSession("events"),
+	);
+	const recordTicket = await producer.submit(
+		AppendRecord.string({ body: "b" }),
+	);
+	await recordTicket.ack();
+	await producer.close();
+
 	await waitFor(
 		() => server.requests.filter((r) => r.method === "GET").length >= 2,
 	);
@@ -129,12 +153,13 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 	const reads = server.requests.filter((r) => r.method === "GET");
 	const appends = server.requests.filter((r) => r.method === "POST");
 	expect(reads.length).toBeGreaterThanOrEqual(2);
-	expect(appends.length).toBeGreaterThanOrEqual(2);
+	expect(appends.length).toBeGreaterThanOrEqual(3);
 	for (const r of reads) {
 		expect(r.path).toBe("/v1/streams/events/records?seq_num=0");
 	}
 	for (const r of [...reads, ...appends]) {
 		expect(r.header).toBe(expectedHeader);
+		expect(r.encryptionKey).toBe(KEY_B64);
 	}
 }
 
@@ -142,12 +167,14 @@ const retry = { maxAttempts: 3, minBaseDelayMillis: 1, maxBaseDelayMillis: 5 };
 
 describe("s2-stream-config on the wire", () => {
 	it(
-		"is sent by s2s read and append sessions on connect and reconnect",
+		"is sent by s2s read sessions, append sessions, and producers on connect and reconnect",
 		async () => {
 			const server = await startH2Server();
 			const transport = new S2STransport({
 				baseUrl: `${server.origin}/v1`,
 				accessToken: Redacted.make("token"),
+				encryptionKey: Redacted.make(KEY_B64),
+				streamConfig,
 				retry,
 			});
 			try {
@@ -161,12 +188,14 @@ describe("s2-stream-config on the wire", () => {
 	);
 
 	it(
-		"is sent by fetch read and append sessions on connect and reconnect",
+		"is sent by fetch read sessions, append sessions, and producers on connect and reconnect",
 		async () => {
 			const server = await startH1Server();
 			const transport = new FetchTransport({
 				baseUrl: `${server.origin}/v1`,
 				accessToken: Redacted.make("token"),
+				encryptionKey: Redacted.make(KEY_B64),
+				streamConfig,
 				retry,
 			});
 			try {
@@ -174,6 +203,118 @@ describe("s2-stream-config on the wire", () => {
 			} finally {
 				await server.close().catch(() => {});
 				await transport.close().catch(() => {});
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"is sent by checkTail on initial attempt and retries without s2-encryption-key, and omitted when unset",
+		async () => {
+			const seen: Captured[] = [];
+			let failNext = true;
+			const server = await serveHttp1((req, res) => {
+				seen.push({
+					method: req.method ?? "",
+					path: req.url ?? "",
+					header: req.headers[S2_STREAM_CONFIG_HEADER] as string | undefined,
+					encryptionKey: req.headers[S2_ENCRYPTION_KEY_HEADER] as
+						| string
+						| undefined,
+				});
+				if (failNext) {
+					failNext = false;
+					res.writeHead(500, { "content-type": "application/json" });
+					res.end(failure);
+					return;
+				}
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ tail: { seq_num: 42, timestamp: 1234 } }));
+			});
+
+			try {
+				const client = new S2({
+					accessToken: "token",
+					endpoints: {
+						account: server.origin,
+						basin: server.origin,
+					},
+					retry,
+				});
+				const basin = client.basin("demo-basin");
+				const mutableConfig: StreamConfig = {
+					retentionPolicy: { ageSecs: 3600 },
+					deleteOnEmpty: { minAgeSecs: 300 },
+				};
+				const stream = basin.stream("events", {
+					encryptionKey: KEY_B64,
+					streamConfig: mutableConfig,
+				});
+				// Mutate after stream construction to verify snapshotting across retries.
+				(mutableConfig.retentionPolicy as { ageSecs: number }).ageSecs = 1;
+
+				const res = await stream.checkTail();
+				expect(res.tail.seqNum).toBe(42);
+				expect(seen).toHaveLength(2);
+				for (const req of seen) {
+					expect(req.method).toBe("GET");
+					expect(req.path).toBe("/v1/streams/events/records/tail");
+					expect(req.header).toBe(expectedHeader);
+					expect(req.encryptionKey).toBeUndefined();
+				}
+
+				const unconfigured = basin.stream("events");
+				await unconfigured.checkTail();
+				expect(seen).toHaveLength(3);
+				expect(seen[2]?.header).toBeUndefined();
+				expect(seen[2]?.encryptionKey).toBeUndefined();
+			} finally {
+				await server.close().catch(() => {});
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"omits s2-stream-config across s2s and fetch reconnects when unconfigured even if transportConfig is mutated",
+		async () => {
+			for (const kind of ["s2s", "fetch"] as const) {
+				const server =
+					kind === "s2s" ? await startH2Server() : await startH1Server();
+				const config: {
+					baseUrl: string;
+					accessToken: Redacted.Redacted;
+					retry: typeof retry;
+					streamConfig?: StreamConfig;
+				} = {
+					baseUrl: `${server.origin}/v1`,
+					accessToken: Redacted.make("token"),
+					retry,
+				};
+				const transport: SessionTransport =
+					kind === "s2s"
+						? new S2STransport(config)
+						: new FetchTransport(config);
+				// Mutate caller-owned config after transport construction.
+				config.streamConfig = streamConfig;
+
+				try {
+					const appendSession = await transport.makeAppendSession("events");
+					const ticket = await appendSession.submit(
+						AppendInput.create([AppendRecord.string({ body: "a" })]),
+					);
+					await ticket.ack();
+					await appendSession.close();
+
+					const appends = server.requests.filter((r) => r.method === "POST");
+					expect(appends.length).toBeGreaterThanOrEqual(2);
+					for (const r of appends) {
+						expect(r.header).toBeUndefined();
+					}
+				} finally {
+					await server.close().catch(() => {});
+					await transport.close().catch(() => {});
+				}
 			}
 		},
 		TEST_TIMEOUT_MS,

@@ -8,10 +8,13 @@ import * as Redacted from "./redacted.js";
 export type EncryptionAlgorithm = "aegis-256" | "aes-256-gcm";
 
 /**
- * Accepted input for client-supplied encryption keys.
+ * Client-supplied encryption key input for server-side encryption.
  *
- * - `string`: base64-encoded key material
- * - `Uint8Array`: raw key material, which will be base64-encoded automatically
+ * - `string`: standard padded base64 text (surrounding whitespace is ignored)
+ * - `Uint8Array`: raw key bytes, encoded as standard padded base64 automatically
+ *
+ * Key length validation beyond non-emptiness is left to the server, since the
+ * required length depends on the stream's cipher.
  */
 export type EncryptionKeyInput = string | Uint8Array;
 
@@ -20,9 +23,14 @@ export type EncryptionKeyInput = string | Uint8Array;
  */
 export const S2_ENCRYPTION_KEY_HEADER = "s2-encryption-key";
 
-export const MAX_ENCRYPTION_KEY_HEADER_VALUE_LEN = 44;
-
+/**
+ * Thrown when a client-supplied encryption key is empty.
+ *
+ * Key length validation beyond non-emptiness is left to the server, since the
+ * required length depends on the stream's cipher.
+ */
 export class EncryptionKeyLengthError extends S2Error {
+	/** Length of the supplied key material (characters for strings, bytes for `Uint8Array`). */
 	public readonly length: number;
 
 	constructor(length: number) {
@@ -35,6 +43,9 @@ export class EncryptionKeyLengthError extends S2Error {
 	}
 }
 
+/**
+ * Thrown when a string encryption key is not valid standard padded base64.
+ */
 export class EncryptionKeyFormatError extends S2Error {
 	constructor() {
 		super({
@@ -49,14 +60,20 @@ const BASE64_PATTERN =
 	/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 /**
- * Helpers for normalizing client-supplied encryption keys.
+ * Helpers for normalizing client-supplied encryption keys for server-side encryption.
  */
 export const EncryptionKey = {
 	/**
-	 * Normalize key material into the base64-encoded header form accepted by S2.
+	 * Normalize non-empty key material into standard padded base64 for the
+	 * `s2-encryption-key` header.
 	 *
-	 * @throws {EncryptionKeyLengthError} If the key is empty or too long
-	 * @throws {EncryptionKeyFormatError} If a string key is not base64
+	 * Accepts raw key bytes (`Uint8Array`) or standard padded base64 text
+	 * (`string`, ignoring surrounding whitespace). Key length validation beyond
+	 * non-emptiness is left to the server, since the required length depends on
+	 * the stream's cipher.
+	 *
+	 * @throws {EncryptionKeyLengthError} If the key is empty.
+	 * @throws {EncryptionKeyFormatError} If a string key is not valid standard padded base64.
 	 */
 	from(value: EncryptionKeyInput): string {
 		const normalized =
@@ -64,10 +81,9 @@ export const EncryptionKey = {
 		const keyMaterialLength =
 			typeof value === "string" ? normalized.length : value.byteLength;
 
-		if (
-			normalized.length === 0 ||
-			normalized.length > MAX_ENCRYPTION_KEY_HEADER_VALUE_LEN
-		) {
+		// Key length validation beyond non-emptiness is left to the server,
+		// since the required length depends on the stream's cipher.
+		if (normalized.length === 0) {
 			throw new EncryptionKeyLengthError(keyMaterialLength);
 		}
 		if (!BASE64_PATTERN.test(normalized)) {
