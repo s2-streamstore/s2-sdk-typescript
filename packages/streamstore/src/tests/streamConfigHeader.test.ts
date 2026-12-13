@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../lib/stream/factory.js", () => ({
@@ -304,5 +305,74 @@ describe("s2-stream-config header", () => {
 		}
 		// No HTTP request should have been sent for any invalid config.
 		expect(client.get).not.toHaveBeenCalled();
+	});
+
+	it("snapshots sessionOptions and readInput when streamConfig starts unset", async () => {
+		const makeAppendSession = vi.fn().mockResolvedValue({});
+		const makeReadSession = vi.fn().mockResolvedValue({});
+		vi.mocked(createSessionTransport).mockResolvedValue({
+			makeAppendSession,
+			makeReadSession,
+			close: vi.fn(),
+		} as any);
+
+		const stream = makeStream();
+		const sessionOptions: {
+			maxInflightBatches: number;
+			streamConfig?: StreamConfig;
+		} = { maxInflightBatches: 2 };
+		const readInput: {
+			start: { from: { seqNum: number } };
+			streamConfig?: StreamConfig;
+		} = { start: { from: { seqNum: 0 } } };
+
+		const appendPromise = stream.appendSession(sessionOptions);
+		const readPromise = stream.readSession(readInput);
+
+		// Mutate caller-owned options immediately after calling while getTransport() is in flight.
+		sessionOptions.streamConfig = streamConfig;
+		readInput.streamConfig = streamConfig;
+
+		await appendPromise;
+		await readPromise;
+
+		expect(makeAppendSession).toHaveBeenCalledWith(
+			"events",
+			{ maxInflightBatches: 2, streamConfig: undefined },
+			undefined,
+		);
+		expect(makeReadSession.mock.calls[0]?.[1]?.stream_config).toBeUndefined();
+	});
+
+	it("accepts cross-realm plain StreamConfig objects and still rejects non-plain cross-realm objects", () => {
+		const crossRealmConfig = vm.runInNewContext(`({
+			retentionPolicy: { ageSecs: 3600 },
+			deleteOnEmpty: { minAgeSecs: 300 },
+			storageClass: "express",
+			timestamping: { mode: "client-require", uncapped: true },
+		})`) as StreamConfig;
+
+		expect(streamConfigHeaderValue(crossRealmConfig)).toBe(
+			JSON.stringify({
+				retention_policy: { age: 3600 },
+				delete_on_empty: { min_age_secs: 300 },
+				storage_class: "express",
+				timestamping: { mode: "client-require", uncapped: true },
+			}),
+		);
+
+		const crossRealmInfinite = vm.runInNewContext(`({
+			retentionPolicy: { infinite: {} },
+		})`) as StreamConfig;
+		expect(streamConfigHeaderValue(crossRealmInfinite)).toBe(
+			JSON.stringify({ retention_policy: { infinite: {} } }),
+		);
+
+		const crossRealmDate = vm.runInNewContext("new Date()") as StreamConfig;
+		const crossRealmArray = vm.runInNewContext("[]") as StreamConfig;
+		expect(() => streamConfigHeaderValue(crossRealmDate)).toThrowError(S2Error);
+		expect(() => streamConfigHeaderValue(crossRealmArray)).toThrowError(
+			S2Error,
+		);
 	});
 });

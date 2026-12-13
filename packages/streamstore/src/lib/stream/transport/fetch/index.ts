@@ -617,7 +617,8 @@ export class FetchTransport implements SessionTransport {
 	private readonly transportConfig: TransportConfig;
 	private readonly sessions = new OpenSessions();
 	constructor(config: TransportConfig) {
-		const streamConfig = resolveStreamConfig(config.streamConfig);
+		const { streamConfig: rawStreamConfig, ...restConfig } = config;
+		const streamConfig = resolveStreamConfig(rawStreamConfig);
 		const headers: Record<string, string> = {};
 		if (config.basinName) {
 			headers["s2-basin"] = config.basinName;
@@ -634,7 +635,7 @@ export class FetchTransport implements SessionTransport {
 			headers,
 		);
 		this.transportConfig =
-			streamConfig !== undefined ? { ...config, streamConfig } : config;
+			streamConfig !== undefined ? { ...restConfig, streamConfig } : restConfig;
 	}
 
 	async makeAppendSession(
@@ -647,9 +648,9 @@ export class FetchTransport implements SessionTransport {
 				? resolveStreamConfig(sessionOptions.streamConfig)
 				: this.transportConfig.streamConfig;
 		const effectiveOptions =
-			effectiveStreamConfig !== undefined
+			sessionOptions !== undefined || effectiveStreamConfig !== undefined
 				? { ...sessionOptions, streamConfig: effectiveStreamConfig }
-				: sessionOptions;
+				: undefined;
 		return AppendSessionImpl.create(
 			(myOptions) => {
 				return FetchAppendSession.create(
@@ -675,12 +676,12 @@ export class FetchTransport implements SessionTransport {
 				? resolveStreamConfig(args.stream_config)
 				: this.transportConfig.streamConfig;
 		const effectiveArgs =
-			effectiveStreamConfig !== undefined
+			args !== undefined || effectiveStreamConfig !== undefined
 				? ({
 						...args,
 						stream_config: effectiveStreamConfig,
 					} as ReadArgs<Format>)
-				: args;
+				: undefined;
 		return ReadSessionImpl.create(
 			(myArgs, signal) => {
 				return FetchReadSession.create(this.client, stream, myArgs, {

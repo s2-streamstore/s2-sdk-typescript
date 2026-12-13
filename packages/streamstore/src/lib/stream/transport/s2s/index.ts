@@ -179,9 +179,10 @@ export class S2STransport implements SessionTransport {
 	private closingPromise?: Promise<void>;
 
 	constructor(config: TransportConfig) {
-		const streamConfig = resolveStreamConfig(config.streamConfig);
+		const { streamConfig: rawStreamConfig, ...restConfig } = config;
+		const streamConfig = resolveStreamConfig(rawStreamConfig);
 		this.transportConfig =
-			streamConfig !== undefined ? { ...config, streamConfig } : config;
+			streamConfig !== undefined ? { ...restConfig, streamConfig } : restConfig;
 		this.compression = config.compression ?? "none";
 		this.endpointOrigin = new URL(config.baseUrl).origin;
 	}
@@ -196,9 +197,9 @@ export class S2STransport implements SessionTransport {
 				? resolveStreamConfig(sessionOptions.streamConfig)
 				: this.transportConfig.streamConfig;
 		const effectiveOptions =
-			effectiveStreamConfig !== undefined
+			sessionOptions !== undefined || effectiveStreamConfig !== undefined
 				? { ...sessionOptions, streamConfig: effectiveStreamConfig }
-				: sessionOptions;
+				: undefined;
 		await assertCompressionSupported(this.compression);
 		const advisedReconnects = new AdvisedReconnects();
 		return AppendSessionImpl.create(
@@ -232,12 +233,12 @@ export class S2STransport implements SessionTransport {
 				? resolveStreamConfig(args.stream_config)
 				: this.transportConfig.streamConfig;
 		const effectiveArgs =
-			effectiveStreamConfig !== undefined
+			args !== undefined || effectiveStreamConfig !== undefined
 				? ({
 						...args,
 						stream_config: effectiveStreamConfig,
 					} as ReadArgs<Format>)
-				: args;
+				: undefined;
 		await assertCompressionSupported(this.compression);
 		const advisedReconnects = new AdvisedReconnects();
 		return ReadSessionImpl.create(

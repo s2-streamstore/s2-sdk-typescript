@@ -59,13 +59,15 @@ export class S2Stream {
 		transportConfig: TransportConfig,
 		retryConfig?: RetryConfig,
 	) {
-		const streamConfig = resolveStreamConfig(transportConfig.streamConfig);
+		const { streamConfig: rawStreamConfig, ...restTransportConfig } =
+			transportConfig;
+		const streamConfig = resolveStreamConfig(rawStreamConfig);
 		this.name = name;
 		this.client = client;
 		this.transportConfig =
 			streamConfig !== undefined
-				? { ...transportConfig, streamConfig }
-				: transportConfig;
+				? { ...restTransportConfig, streamConfig }
+				: restTransportConfig;
 		this.retryConfig = retryConfig;
 	}
 
@@ -330,15 +332,15 @@ export class S2Stream {
 			input?.streamConfig !== undefined
 				? resolveStreamConfig(input.streamConfig)
 				: this.transportConfig.streamConfig;
-		const transport = await this.getTransport();
-		this.ensureOpen(); // Re-check after async gap
-		// Convert ReadInput to ReadArgs using mapper
+		// Convert ReadInput to ReadArgs eagerly so post-call mutations cannot leak across the async gap.
 		const readArgs: ReadArgs<Format> = {
 			...toAPIReadQuery(input),
 			as,
 			ignore_command_records: input?.ignoreCommandRecords,
 			stream_config: effectiveStreamConfig,
 		} as ReadArgs<Format>;
+		const transport = await this.getTransport();
+		this.ensureOpen(); // Re-check after async gap
 		return await transport.makeReadSession(this.name, readArgs, requestOptions);
 	}
 	/**
@@ -367,9 +369,9 @@ export class S2Stream {
 				? resolveStreamConfig(sessionOptions.streamConfig)
 				: this.transportConfig.streamConfig;
 		const effectiveSessionOptions =
-			effectiveStreamConfig !== undefined
+			sessionOptions !== undefined || effectiveStreamConfig !== undefined
 				? { ...sessionOptions, streamConfig: effectiveStreamConfig }
-				: sessionOptions;
+				: undefined;
 		const transport = await this.getTransport();
 		this.ensureOpen(); // Re-check after async gap
 		return await transport.makeAppendSession(

@@ -15,7 +15,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 		return false;
 	}
 	const proto = Object.getPrototypeOf(value);
-	return proto === Object.prototype || proto === null;
+	return proto === null || Object.getPrototypeOf(proto) === null;
 }
 
 function validateWholeSeconds(value: unknown, field: string): number {

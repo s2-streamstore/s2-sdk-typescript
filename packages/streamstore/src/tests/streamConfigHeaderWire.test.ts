@@ -301,4 +301,51 @@ describe("s2-stream-config on the wire", () => {
 		},
 		TEST_TIMEOUT_MS,
 	);
+
+	it(
+		"ignores post-call mutation of sessionOptions.streamConfig when initially unset across s2s and fetch reconnects",
+		async () => {
+			for (const kind of ["s2s", "fetch"] as const) {
+				const server =
+					kind === "s2s" ? await startH2Server() : await startH1Server();
+				const config = {
+					baseUrl: `${server.origin}/v1`,
+					accessToken: Redacted.make("token"),
+					retry,
+				};
+				const transport: SessionTransport =
+					kind === "s2s"
+						? new S2STransport(config)
+						: new FetchTransport(config);
+				try {
+					const sessionOptions: {
+						maxInflightBatches: number;
+						streamConfig?: StreamConfig;
+					} = { maxInflightBatches: 2 };
+					const appendSession = await transport.makeAppendSession(
+						"events",
+						sessionOptions,
+					);
+					// Mutate after appendSession() is created, before lazy connect and reconnect.
+					sessionOptions.streamConfig = streamConfig;
+
+					const ticket = await appendSession.submit(
+						AppendInput.create([AppendRecord.string({ body: "a" })]),
+					);
+					await ticket.ack();
+					await appendSession.close();
+
+					const appends = server.requests.filter((r) => r.method === "POST");
+					expect(appends.length).toBeGreaterThanOrEqual(2);
+					for (const r of appends) {
+						expect(r.header).toBeUndefined();
+					}
+				} finally {
+					await server.close().catch(() => {});
+					await transport.close().catch(() => {});
+				}
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
 });
