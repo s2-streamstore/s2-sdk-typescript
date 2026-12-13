@@ -233,29 +233,20 @@ describeIf("Correctness Integration Tests", () => {
 				const reader = session.getReader();
 
 				try {
-					await expect
-						.poll(
-							() => {
-								const next = session.nextReadPosition()?.seqNum;
-								const tail = session.lastObservedTail()?.seqNum;
-								return tail !== undefined && next === tail;
-							},
-							{ timeout: TEST_TIMEOUT_MS / 2 },
-						)
-						.toBe(true);
-
-					const tailSeqNum = session.lastObservedTail()!.seqNum;
 					expect(session.isCaughtUp()).toBe(false);
 					const caughtUp = session.caughtUp();
 
 					const first = await reader.read();
 					expect(first.done).toBe(false);
+					const tailSeqNum = session.lastObservedTail()!.seqNum;
 					expect(first.value?.seqNum).toBe(tailSeqNum - 2);
+					expect(session.nextReadPosition()?.seqNum).toBe(tailSeqNum - 1);
 					expect(session.isCaughtUp()).toBe(false);
 
 					const last = await reader.read();
 					expect(last.done).toBe(false);
 					expect(last.value?.seqNum).toBe(tailSeqNum - 1);
+					expect(session.nextReadPosition()?.seqNum).toBe(tailSeqNum);
 					expect(session.isCaughtUp()).toBe(true);
 					await expect(caughtUp).resolves.toMatchObject({ seqNum: tailSeqNum });
 				} finally {

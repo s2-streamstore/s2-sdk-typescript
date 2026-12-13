@@ -127,6 +127,8 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 	const readSession = await transport.makeReadSession("events", {
 		seq_num: 0,
 	});
+	const readReader = readSession.getReader();
+	const pendingRead = readReader.read().catch(() => {});
 	const appendSession = await transport.makeAppendSession("events");
 	const ticket = await appendSession.submit(
 		AppendInput.create([AppendRecord.string({ body: "a" })]),
@@ -148,7 +150,8 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 	await waitFor(
 		() => server.requests.filter((r) => r.method === "GET").length >= 2,
 	);
-	await readSession.cancel();
+	await readReader.cancel();
+	await pendingRead;
 
 	const reads = server.requests.filter((r) => r.method === "GET");
 	const appends = server.requests.filter((r) => r.method === "POST");

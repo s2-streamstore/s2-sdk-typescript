@@ -273,23 +273,24 @@ describe("ReadSession caught-up signal (unit)", () => {
 
 		transport.push(readBatch([record(0)], tailAt(3)));
 		transport.push(readBatch([record(1), record(2)], tailAt(3)));
-		await vi.waitFor(() => {
-			expect(session.nextReadPosition()?.seqNum).toBe(3);
-		});
+		expect(session.nextReadPosition()).toBeUndefined();
 		expect(session.isCaughtUp()).toBe(false);
 		expect(settled).not.toHaveBeenCalled();
 
 		const first = await reader.read();
 		expect(first.value?.seqNum).toBe(0);
+		expect(session.nextReadPosition()?.seqNum).toBe(1);
 		expect(session.isCaughtUp()).toBe(false);
 		expect(settled).not.toHaveBeenCalled();
 
 		const second = await reader.read();
 		expect(second.value?.seqNum).toBe(1);
+		expect(session.nextReadPosition()?.seqNum).toBe(2);
 		expect(session.isCaughtUp()).toBe(false);
 
 		const third = await reader.read();
 		expect(third.value?.seqNum).toBe(2);
+		expect(session.nextReadPosition()?.seqNum).toBe(3);
 		await expect(pending).resolves.toMatchObject({ seqNum: 3 });
 		expect(session.isCaughtUp()).toBe(true);
 		await expect(session.caughtUp()).resolves.toMatchObject({ seqNum: 3 });
@@ -311,13 +312,17 @@ describe("ReadSession caught-up signal (unit)", () => {
 
 		transport.push(readBatch([record(0), record(1)]));
 		transport.push(readBatch([], tailAt(2)));
-		await vi.waitFor(() => {
-			expect(session.nextReadPosition()?.seqNum).toBe(2);
-		});
+		expect(session.nextReadPosition()).toBeUndefined();
 
 		expect((await reader.read()).value?.seqNum).toBe(0);
+		expect(session.nextReadPosition()?.seqNum).toBe(1);
 		expect(session.isCaughtUp()).toBe(false);
 		expect((await reader.read()).value?.seqNum).toBe(1);
+		expect(session.nextReadPosition()?.seqNum).toBe(2);
+		expect(session.isCaughtUp()).toBe(false);
+
+		const next = reader.read();
+		void next.catch(() => {});
 		await expect(pending).resolves.toMatchObject({ seqNum: 2 });
 		expect(session.isCaughtUp()).toBe(true);
 
@@ -334,11 +339,12 @@ describe("ReadSession caught-up signal (unit)", () => {
 		const caughtUp = session.caughtUp();
 		const reader = session.getReader();
 
-		transport.reportTail(tailAt(7));
+		transport.push(readBatch([record(3)], tailAt(7)));
 		transport.push(readBatch([record(4)], tailAt(5)));
-		await vi.waitFor(() => {
-			expect(session.lastObservedTail()?.seqNum).toBe(7);
-		});
+
+		expect((await reader.read()).value?.seqNum).toBe(3);
+		expect(session.lastObservedTail()?.seqNum).toBe(7);
+		expect(session.isCaughtUp()).toBe(false);
 
 		expect((await reader.read()).value?.seqNum).toBe(4);
 		await expect(caughtUp).resolves.toMatchObject({ seqNum: 5 });
@@ -399,11 +405,10 @@ describe("ReadSession caught-up signal (unit)", () => {
 			),
 		);
 
-		await vi.waitFor(() => {
-			expect(session.nextReadPosition()?.seqNum).toBe(2);
-		});
+		expect(session.nextReadPosition()).toBeUndefined();
 		expect(session.isCaughtUp()).toBe(false);
 		expect((await reader.read()).value?.seqNum).toBe(0);
+		expect(session.nextReadPosition()?.seqNum).toBe(2);
 		await expect(pending).resolves.toMatchObject({ seqNum: 2 });
 		expect(session.isCaughtUp()).toBe(true);
 		await reader.cancel();
@@ -641,9 +646,6 @@ describe("ReadSession buffered delivery and heartbeat retries", () => {
 			readError(new S2Error({ message: "bad request", status: 400 })),
 		);
 
-		// Wait until the pump has processed the terminal error while records stay buffered.
-		await expect(caughtUp).rejects.toMatchObject({ status: 400 });
-
 		const delivered: number[] = [];
 		let thrown: unknown;
 		try {
@@ -656,6 +658,7 @@ describe("ReadSession buffered delivery and heartbeat retries", () => {
 
 		expect(delivered).toEqual([0, 1]);
 		expect(thrown).toMatchObject({ status: 400 });
+		await expect(caughtUp).rejects.toMatchObject({ status: 400 });
 		expect(session.nextReadPosition()?.seqNum).toBe(2);
 	});
 
@@ -674,11 +677,15 @@ describe("ReadSession buffered delivery and heartbeat retries", () => {
 		transport.push(
 			readError(new S2Error({ message: "bad request", status: 400 })),
 		);
-		await expect(caughtUp).rejects.toMatchObject({ status: 400 });
+
+		const reader = session.getReader();
+		expect((await reader.read()).value?.seqNum).toBe(0);
+		expect(session.nextReadPosition()?.seqNum).toBe(1);
 
 		controller.abort();
-		const reader = session.getReader();
 		await expect(reader.read()).rejects.toMatchObject({ code: "ABORTED" });
+		await expect(caughtUp).rejects.toMatchObject({ code: "ABORTED" });
+		expect(session.nextReadPosition()?.seqNum).toBe(1);
 		reader.releaseLock();
 	});
 
