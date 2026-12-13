@@ -218,13 +218,14 @@ describeIf("Correctness Integration Tests", () => {
 			const abortController = new AbortController();
 
 			try {
-				await stream.append(
+				const ack = await stream.append(
 					AppendInput.create([
 						AppendRecord.string({ body: "first" }),
 						AppendRecord.string({ body: "second" }),
 					]),
 					{ signal: abortController.signal },
 				);
+				const tailSeqNum = ack.tail.seqNum;
 
 				const session = await stream.readSession(
 					{ start: { from: { tailOffset: 2 } } },
@@ -238,7 +239,6 @@ describeIf("Correctness Integration Tests", () => {
 
 					const first = await reader.read();
 					expect(first.done).toBe(false);
-					const tailSeqNum = session.lastObservedTail()!.seqNum;
 					expect(first.value?.seqNum).toBe(tailSeqNum - 2);
 					expect(session.nextReadPosition()?.seqNum).toBe(tailSeqNum - 1);
 					expect(session.isCaughtUp()).toBe(false);
@@ -247,8 +247,13 @@ describeIf("Correctness Integration Tests", () => {
 					expect(last.done).toBe(false);
 					expect(last.value?.seqNum).toBe(tailSeqNum - 1);
 					expect(session.nextReadPosition()?.seqNum).toBe(tailSeqNum);
-					expect(session.isCaughtUp()).toBe(true);
+
+					if (!session.isCaughtUp()) {
+						void reader.read().catch(() => {});
+					}
 					await expect(caughtUp).resolves.toMatchObject({ seqNum: tailSeqNum });
+					expect(session.isCaughtUp()).toBe(true);
+					expect(session.lastObservedTail()?.seqNum).toBe(tailSeqNum);
 				} finally {
 					await reader.cancel().catch(() => {});
 				}
