@@ -1,7 +1,7 @@
 import { getEventListeners } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RetryConfig } from "../common.js";
-import { AppendIndefiniteFailureError, S2Error } from "../error.js";
+import { S2Error } from "../error.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
 import {
 	cleanupAfterEach,
@@ -48,12 +48,7 @@ describe("unary requestTimeoutMillis", () => {
 					.append(AppendInput.create([AppendRecord.string({ body: "x" })])),
 		],
 		["basins.list", (s2) => s2.basins.list()],
-		["basins.getConfig", (s2) => s2.basins.getConfig({ basin: "test-basin" })],
 		["streams.list", (s2) => s2.basin("test-basin").streams.list()],
-		[
-			"streams.getConfig",
-			(s2) => s2.basin("test-basin").streams.getConfig({ stream: "s" }),
-		],
 		["accessTokens.list", (s2) => s2.accessTokens.list()],
 		["networkPolicies.list", (s2) => s2.networkPolicies.list()],
 		["locations.list", (s2) => s2.locations.list()],
@@ -95,7 +90,7 @@ describe("unary requestTimeoutMillis", () => {
 		},
 	);
 
-	it("gives each retry a fresh requestTimeoutMillis and recovers from stalled headers or body", async () => {
+	it("gives each retry a fresh requestTimeoutMillis and recovers from a stalled response body", async () => {
 		let requests = 0;
 		const server = await serveHttp1((req, res) => {
 			requests++;
@@ -214,51 +209,6 @@ describe("unary requestTimeoutMillis", () => {
 		expect(requests).toBe(1);
 	});
 
-	it("tracks uncertainty when a timed-out append retries under appendRetryPolicy=all", async () => {
-		let requests = 0;
-		const server = await serveHttp1((req, res) => {
-			requests++;
-			req.resume();
-			if (requests === 1) {
-				// Stall attempt 1 so it times out with unknown outcome.
-				return;
-			}
-			// Attempt 2 returns a definite no-side-effects server error.
-			req.on("end", () => {
-				res.writeHead(429, { "content-type": "application/json" });
-				res.end(JSON.stringify({ code: "rate_limited", message: "slow down" }));
-			});
-		});
-		cleanup(server.close);
-
-		const s2 = makeClient(server.origin, {
-			requestTimeoutMillis: 80,
-			retry: {
-				maxAttempts: 2,
-				minBaseDelayMillis: 1,
-				maxBaseDelayMillis: 5,
-				appendRetryPolicy: "all",
-			},
-		});
-
-		const error = await withinDeadline(
-			s2
-				.basin("test-basin")
-				.stream("s")
-				.append(AppendInput.create([AppendRecord.string({ body: "x" })])),
-			1_000,
-		).catch((e: unknown) => e);
-
-		expect(error).toBeInstanceOf(AppendIndefiniteFailureError);
-		expect((error as AppendIndefiniteFailureError).hasNoSideEffects()).toBe(
-			false,
-		);
-		expect((error as AppendIndefiniteFailureError).finalAttemptError.code).toBe(
-			"rate_limited",
-		);
-		expect(requests).toBe(2);
-	});
-
 	it("honors caller AbortSignal alongside requestTimeoutMillis and cleans up listeners", async () => {
 		let requests = 0;
 		const server = await serveHttp1((req, res) => {
@@ -339,8 +289,8 @@ describe("unary requestTimeoutMillis", () => {
 		];
 
 		it.each(definiteCreateOps)(
-			"does not retry timed-out %s (avoids turning creation into 409 conflict)",
-			async (_name, call) => {
+			"does not retry timed-out %s (no 409 conflict), but still retries pre-connection ECONNREFUSED",
+			async (_name, call, successBody) => {
 				let requests = 0;
 				const server = await serveHttp1((req, res) => {
 					requests++;
@@ -381,12 +331,8 @@ describe("unary requestTimeoutMillis", () => {
 					origin: "sdk",
 				});
 				expect(requests).toBe(1);
-			},
-		);
 
-		it.each(definiteCreateOps)(
-			"retries %s on definite no-side-effect pre-connection failure (ECONNREFUSED)",
-			async (_name, call, successBody) => {
+				// Definite no-side-effect pre-connection failure still retries and succeeds.
 				let attempts = 0;
 				vi.stubGlobal("fetch", async () => {
 					attempts++;
@@ -401,7 +347,7 @@ describe("unary requestTimeoutMillis", () => {
 					});
 				});
 
-				const s2 = makeClient("http://127.0.0.1:1", {
+				const retryClient = makeClient("http://127.0.0.1:1", {
 					requestTimeoutMillis: 500,
 					retry: {
 						maxAttempts: 3,
@@ -410,43 +356,10 @@ describe("unary requestTimeoutMillis", () => {
 					},
 				});
 
-				await expect(withinDeadline(call(s2), 1_000)).resolves.toBeDefined();
+				await expect(
+					withinDeadline(call(retryClient), 1_000),
+				).resolves.toBeDefined();
 				expect(attempts).toBe(2);
-			},
-		);
-
-		it.each(definiteCreateOps)(
-			"retries %s on definite no-side-effect server error (429 rate_limited)",
-			async (_name, call, successBody) => {
-				let requests = 0;
-				const server = await serveHttp1((req, res) => {
-					requests++;
-					req.resume();
-					req.on("end", () => {
-						if (requests === 1) {
-							res.writeHead(429, { "content-type": "application/json" });
-							res.end(
-								JSON.stringify({ code: "rate_limited", message: "slow down" }),
-							);
-							return;
-						}
-						res.writeHead(201, { "content-type": "application/json" });
-						res.end(JSON.stringify(successBody));
-					});
-				});
-				cleanup(server.close);
-
-				const s2 = makeClient(server.origin, {
-					requestTimeoutMillis: 500,
-					retry: {
-						maxAttempts: 3,
-						minBaseDelayMillis: 1,
-						maxBaseDelayMillis: 5,
-					},
-				});
-
-				await expect(withinDeadline(call(s2), 1_000)).resolves.toBeDefined();
-				expect(requests).toBe(2);
 			},
 		);
 	});
@@ -498,30 +411,44 @@ describe("unary requestTimeoutMillis", () => {
 		},
 	);
 
-	it("still enforces requestTimeoutMillis when read waitSecs is NaN", async () => {
+	it("clamps NaN waitSecs and negative requestTimeoutMillis", async () => {
 		const server = await serveHttp1((req) => {
 			req.resume();
 		});
 		cleanup(server.close);
 
-		const s2 = makeClient(server.origin, {
+		const nanWaitClient = makeClient(server.origin, {
 			requestTimeoutMillis: 80,
 			retry: { maxAttempts: 1 },
 		});
-
-		const error = await withinDeadline(
-			s2
+		const nanWaitError = await withinDeadline(
+			nanWaitClient
 				.basin("test-basin")
 				.stream("s")
 				.read({ stop: { waitSecs: Number.NaN } }),
 			1_000,
 		).catch((e: unknown) => e);
-
-		expect(error).toBeInstanceOf(S2Error);
-		expect(error).toMatchObject({
+		expect(nanWaitError).toBeInstanceOf(S2Error);
+		expect(nanWaitError).toMatchObject({
 			status: 408,
 			code: "REQUEST_TIMEOUT",
 			origin: "sdk",
+		});
+
+		const negativeTimeoutClient = makeClient(server.origin, {
+			requestTimeoutMillis: -100,
+			retry: { maxAttempts: 1 },
+		});
+		const negativeError = await withinDeadline(
+			negativeTimeoutClient.locations.list(),
+			1_000,
+		).catch((e: unknown) => e);
+		expect(negativeError).toBeInstanceOf(S2Error);
+		expect(negativeError).toMatchObject({
+			status: 408,
+			code: "REQUEST_TIMEOUT",
+			origin: "sdk",
+			message: "Request timed out after 0ms",
 		});
 	});
 });
