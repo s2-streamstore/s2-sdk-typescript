@@ -5,10 +5,10 @@
  * Info and metric types are used directly from generated types.
  */
 
-import type * as API from "../generated/types.gen.js";
+import * as API from "../generated/types.gen.js";
 import { decodeFromBase64, encodeToBase64 } from "../lib/base64.js";
 import type * as InternalTypes from "../lib/stream/types.js";
-import type * as Types from "../types.js";
+import * as Types from "../types.js";
 import { epochMillis } from "../utils.js";
 
 // =============================================================================

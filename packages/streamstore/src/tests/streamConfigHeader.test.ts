@@ -74,6 +74,11 @@ describe("s2-stream-config header", () => {
 			retention_policy: { infinite: {} },
 			timestamping: { mode: "client-require", uncapped: true },
 		});
+		const nonAsciiHeader = streamConfigHeaderValue({
+			storageClass: "caf\u00e9",
+		});
+		expect(nonAsciiHeader).toBe('{"storage_class":"caf\\u00e9"}');
+		expect(JSON.parse(nonAsciiHeader)).toEqual({ storage_class: "caf\u00e9" });
 	});
 
 	it("is sent on unary append and read alongside the encryption header", async () => {

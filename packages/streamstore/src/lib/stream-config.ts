@@ -206,7 +206,11 @@ export function streamConfigHeaderValue(config: Types.StreamConfig): string {
 			origin: "sdk",
 		});
 	}
-	return JSON.stringify(toSnakeCase(toAPIStreamConfig(validated)));
+	const json = JSON.stringify(toSnakeCase(toAPIStreamConfig(validated)));
+	return json.replace(
+		/[^\x20-\x7e]/g,
+		(ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+	);
 }
 
 /** Headers to attach for `config`, or `undefined` when there is none. */
