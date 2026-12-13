@@ -54,7 +54,7 @@ const ack = {
 	tail: { seqNum: 0, timestamp: new Date(0) },
 };
 
-describe("s2-stream-config header (C4)", () => {
+describe("s2-stream-config header", () => {
 	beforeEach(() => {
 		vi.resetAllMocks();
 	});
@@ -151,7 +151,7 @@ describe("s2-stream-config header (C4)", () => {
 		).toBeUndefined();
 	});
 
-	it("preserves sibling settings across withStreamConfig and withEncryptionKey and snapshots mutations (C10)", async () => {
+	it("preserves sibling settings across withStreamConfig and withEncryptionKey and snapshots mutations", async () => {
 		vi.mocked(SharedTransport.streamRead).mockResolvedValue({ records: [] });
 		const client = makeClient();
 		const mutableConfig: StreamConfig = {
@@ -189,14 +189,14 @@ describe("s2-stream-config header (C4)", () => {
 		});
 	});
 
-	it("validates streamConfig eagerly at handle construction (C2, C4, D5, F2)", () => {
+	it("validates streamConfig eagerly at handle construction", () => {
 		const basin = new S2Basin("demo-basin", {
 			accessToken: Redacted.make("token"),
 			baseUrl: "https://demo-basin.b.s2.dev/v1",
 			includeBasinHeader: false,
 		});
 
-		// Zero whole seconds and open string enums are valid (D5, F2).
+		// Zero whole seconds and open string enums are valid client-side.
 		expect(
 			streamConfigHeaderValue({
 				retentionPolicy: { ageSecs: 0 },

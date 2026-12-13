@@ -4,9 +4,9 @@ import { toAPIStreamConfig } from "../internal/mappers.js";
 import type * as Types from "../types.js";
 
 /**
- * Header carrying a JSON-encoded stream config to apply if an append, read, or
- * `checkTail()` auto-creates the stream. Ignored by the server if the stream
- * already exists.
+ * Header carrying a JSON-encoded create-on-first-use stream configuration sent
+ * on `append()`, `read()`, `checkTail()`, and sessions opened from a stream
+ * handle. Ignored by the server if the stream already exists.
  */
 export const S2_STREAM_CONFIG_HEADER = "s2-stream-config";
 
@@ -144,11 +144,13 @@ function validateAndSnapshotTimestamping(
 }
 
 /**
- * Validate and deep-snapshot a stream config for `s2-stream-config`.
+ * Validate and deep-snapshot a stream configuration for `s2-stream-config`.
  *
  * Returns `undefined` when unset (`undefined` or `null`).
  *
- * @throws {S2Error} If any field violates numeric (D5) or tagged-union (F2) rules.
+ * @throws {S2Error} If `config` is not a plain object, contains an invalid
+ * whole-second duration, or specifies a missing, ambiguous, or unrecognized
+ * `retentionPolicy` variant.
  */
 export function resolveStreamConfig(
 	config: Types.StreamConfig | undefined | null,

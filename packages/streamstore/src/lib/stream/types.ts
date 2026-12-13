@@ -294,12 +294,13 @@ export interface TransportConfig {
 	baseUrl: string;
 	accessToken: Redacted.Redacted;
 	/**
-	 * Optional base64-encoded client-supplied encryption key for data-plane requests.
+	 * Optional standard padded base64 client-supplied encryption key for record
+	 * data-plane calls (`append()`, `read()`, and sessions). Never sent on `checkTail()`.
 	 */
 	encryptionKey?: Redacted.Redacted<string>;
 	/**
-	 * Optional stream configuration sent in the `s2-stream-config` header on
-	 * append, read, and `checkTail()` requests for create-on-first-use.
+	 * Optional create-on-first-use stream configuration sent on `append()`, `read()`,
+	 * `checkTail()`, and sessions. Ignored by the server if the stream already exists.
 	 */
 	streamConfig?: Types.StreamConfig;
 	forceTransport?: SessionTransports;

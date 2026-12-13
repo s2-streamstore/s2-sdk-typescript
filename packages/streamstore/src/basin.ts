@@ -98,17 +98,22 @@ export class S2Basin {
 export interface StreamOptions {
 	forceTransport?: SessionTransports;
 	/**
-	 * Client-supplied encryption key for append/read operations on this stream.
+	 * Client-supplied encryption key for record data-plane calls (`append()`,
+	 * `read()`, and sessions opened from this handle).
 	 *
-	 * Accepts either base64-encoded key material or raw bytes.
+	 * Accepts standard padded base64 text or raw key bytes. Key length validation
+	 * beyond non-emptiness is left to the server, since the required length
+	 * depends on the stream's cipher. `checkTail()` never sends an encryption key
+	 * header.
 	 */
 	encryptionKey?: EncryptionKeyInput;
 	/**
-	 * Stream configuration to apply if an append, read, or `checkTail()`
-	 * auto-creates the stream.
+	 * Create-on-first-use stream configuration sent on every `append()`, `read()`,
+	 * `checkTail()`, and session opened from this handle.
 	 *
-	 * Unset fields inherit the basin's default stream configuration.
-	 * Ignored if the stream already exists.
+	 * Applied only if a request auto-creates the stream. Unset fields inherit the
+	 * basin's default stream configuration, and the configuration is ignored by the
+	 * server if the stream already exists.
 	 */
 	streamConfig?: Types.StreamConfig;
 }

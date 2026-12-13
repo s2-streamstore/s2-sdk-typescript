@@ -17,7 +17,7 @@ describe("EncryptionKey", () => {
 		expect(EncryptionKey.from(KEY_B64)).toBe(KEY_B64);
 		expect(EncryptionKey.from(`  ${KEY_B64}\n`)).toBe(KEY_B64);
 		expect(EncryptionKey.from(KEY_BYTES)).toBe(KEY_B64);
-		// Short and long valid keys are accepted; cipher-specific length checks belong on the server (C4).
+		// Short and long valid keys are accepted; cipher-specific length checks belong on the server.
 		expect(EncryptionKey.from("+/8=")).toBe("+/8=");
 		const longBytes = new Uint8Array(64).fill(0xab);
 		const longB64 = EncryptionKey.from(longBytes);

@@ -165,7 +165,7 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 
 const retry = { maxAttempts: 3, minBaseDelayMillis: 1, maxBaseDelayMillis: 5 };
 
-describe("s2-stream-config on the wire (C4)", () => {
+describe("s2-stream-config on the wire", () => {
 	it(
 		"is sent by s2s read sessions, append sessions, and producers on connect and reconnect",
 		async () => {
@@ -250,7 +250,7 @@ describe("s2-stream-config on the wire (C4)", () => {
 					encryptionKey: KEY_B64,
 					streamConfig: mutableConfig,
 				});
-				// Mutate after stream construction to verify C10 snapshotting across retries.
+				// Mutate after stream construction to verify snapshotting across retries.
 				(mutableConfig.retentionPolicy as { ageSecs: number }).ageSecs = 1;
 
 				const res = await stream.checkTail();

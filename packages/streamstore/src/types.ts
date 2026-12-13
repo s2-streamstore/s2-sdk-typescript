@@ -578,55 +578,64 @@ export interface StreamInfo {
 }
 
 /**
- * Delete-on-empty configuration.
+ * Configuration for automatically deleting a stream when it becomes empty.
  */
 export interface DeleteOnEmptyConfig {
 	/**
 	 * Minimum age in seconds before an empty stream can be deleted.
-	 * Set to 0 (default) to disable delete-on-empty.
+	 * Set to `0` (default) to disable automatic deletion.
 	 */
 	minAgeSecs?: number;
 }
 
 /**
- * Timestamping configuration.
+ * Configuration for timestamping behavior.
  */
 export interface TimestampingConfig {
-	/** Timestamping mode. */
+	/**
+	 * Timestamping mode for appends that influences how timestamps are handled.
+	 * Server defaults to `"client-prefer"`.
+	 */
 	mode?: API.TimestampingMode | null;
 	/**
 	 * Allow client-specified timestamps to exceed the arrival time.
-	 * If false or not set, client timestamps will be capped at the arrival time.
+	 * Server defaults to `false`, capping client timestamps at the arrival time.
 	 */
 	uncapped?: boolean | null;
 }
 
 /**
- * Retention policy for automatic trimming.
+ * Retention policy for records in a stream.
  *
- * Either specify `ageSecs` for time-based retention, or `infinite` for unlimited retention.
+ * Specify either `ageSecs` for time-based retention or `infinite` to retain
+ * records indefinitely unless explicitly trimmed.
  */
 export type RetentionPolicy =
 	| {
-			/** Age in seconds for automatic trimming of records older than this threshold. Must be > 0. */
+			/**
+			 * Age in seconds. Records older than this age are automatically trimmed.
+			 *
+			 * The server requires a value greater than `0`; validation of positivity
+			 * is left to the server.
+			 */
 			ageSecs: number;
 	  }
 	| {
-			/** Retain records unless explicitly trimmed. */
+			/** Records are retained indefinitely unless explicitly trimmed. */
 			infinite: API.InfiniteRetention;
 	  };
 
 /**
- * Stream configuration.
+ * Configuration for a stream.
  */
 export interface StreamConfig {
-	/** Delete-on-empty configuration. */
+	/** Configuration for automatically deleting the stream when it becomes empty. */
 	deleteOnEmpty?: DeleteOnEmptyConfig | null;
-	/** Retention policy. */
+	/** Retention policy for records in the stream. Server defaults to 7 days. */
 	retentionPolicy?: RetentionPolicy | null;
-	/** Storage class for recent writes. See {@link S2Locations.list}. */
+	/** [Storage class](https://s2.dev/docs/storage-classes) for the stream. See {@link S2Locations.list}. */
 	storageClass?: string | null;
-	/** Timestamping configuration. */
+	/** Configuration for timestamping behavior. */
 	timestamping?: TimestampingConfig | null;
 }
 

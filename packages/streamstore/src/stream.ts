@@ -138,7 +138,18 @@ export class S2Stream {
 	}
 
 	/**
-	 * Return a new stream handle that sends the supplied encryption key on append/read requests.
+	 * Return a new stream handle configured with an encryption key for record
+	 * data-plane calls (`append()`, `read()`, and sessions opened from this handle).
+	 *
+	 * Preserves any `streamConfig` set on this handle. Sibling handles and
+	 * already-opened sessions are unaffected. `checkTail()` never sends an
+	 * encryption key header.
+	 *
+	 * Key length validation beyond non-emptiness is left to the server, since the
+	 * required length depends on the stream's cipher.
+	 *
+	 * @throws {EncryptionKeyLengthError} If the key is empty.
+	 * @throws {EncryptionKeyFormatError} If a string key is not valid standard padded base64.
 	 */
 	public withEncryptionKey(encryptionKey: EncryptionKeyInput): S2Stream {
 		return new S2Stream(
@@ -153,12 +164,17 @@ export class S2Stream {
 	}
 
 	/**
-	 * Return a new stream handle that sends the supplied stream configuration
-	 * in the `s2-stream-config` header on append, read, and `checkTail()` requests.
+	 * Return a new stream handle configured with a create-on-first-use
+	 * {@link StreamConfig} sent on every `append()`, `read()`, `checkTail()`, and
+	 * session opened from this handle.
 	 *
-	 * Applied only if a request auto-creates the stream; ignored if it already exists.
+	 * Applied only if a request auto-creates the stream. Unset fields inherit the
+	 * basin's default stream configuration, and the configuration is ignored by the
+	 * server if the stream already exists. Preserves any `encryptionKey` set on
+	 * this handle. Sibling handles and already-opened sessions are unaffected.
 	 *
-	 * @throws {S2Error} If `streamConfig` is invalid.
+	 * @throws {S2Error} If `streamConfig` is invalid (for example, contains an
+	 * unrecognized `retentionPolicy` variant or an invalid whole-second duration).
 	 */
 	public withStreamConfig(streamConfig: Types.StreamConfig): S2Stream {
 		return new S2Stream(
@@ -173,12 +189,14 @@ export class S2Stream {
 	}
 
 	/**
-	 * Check the tail of the stream.
+	 * Check the tail position of the stream.
 	 *
 	 * Returns the next sequence number and timestamp to be assigned (`tail`).
-	 * Sends `s2-stream-config` when configured on the stream handle via
-	 * {@link S2Basin.stream} or {@link S2Stream.withStreamConfig} (applied only
-	 * if `checkTail()` auto-creates the stream). Never sends `s2-encryption-key`.
+	 *
+	 * To supply a create-on-first-use {@link StreamConfig}, configure it on the
+	 * stream handle via {@link S2Basin.stream} or {@link S2Stream.withStreamConfig}
+	 * (applied only if `checkTail()` auto-creates the stream; ignored if the
+	 * stream already exists). `checkTail()` never sends an encryption key header.
 	 */
 	public async checkTail(
 		options?: S2RequestOptions,
@@ -212,7 +230,9 @@ export class S2Stream {
 	 * - When `ignoreCommandRecords` is set, command records are filtered from the single
 	 *   returned batch, which may then be empty. Use `readSession` to keep reading until
 	 *   data records are found.
-	 * - Any `streamConfig` configured on the stream handle is applied only if the read auto-creates the stream.
+	 * - To supply a create-on-first-use {@link StreamConfig}, configure it on the
+	 *   stream handle via {@link S2Basin.stream} or {@link S2Stream.withStreamConfig}
+	 *   (applied only if the read auto-creates the stream; ignored if it already exists).
 	 */
 	public async read<Format extends "string" | "bytes" = "string">(
 		input?: Types.ReadInput,
@@ -259,7 +279,9 @@ export class S2Stream {
 	 * - Supports conditional appends via `fencingToken` and `matchSeqNum` in the input.
 	 * - Returns the acknowledged range and the stream tail after the append.
 	 * - A batch may contain both string and bytes records.
-	 * - Any `streamConfig` configured on the stream handle is applied only if the append auto-creates the stream.
+	 * - To supply a create-on-first-use {@link StreamConfig}, configure it on the
+	 *   stream handle via {@link S2Basin.stream} or {@link S2Stream.withStreamConfig}
+	 *   (applied only if the append auto-creates the stream; ignored if it already exists).
 	 *
 	 * Use {@link AppendInput.create} to construct a validated AppendInput.
 	 * For high-throughput sequential appends, use `appendSession()` instead.
@@ -294,8 +316,9 @@ export class S2Stream {
 	 *
 	 * Use the returned session as an async iterable or as a readable stream.
 	 * When `as: "bytes"` is provided, bodies and headers are decoded to `Uint8Array`.
-	 * Any `streamConfig` configured on the stream handle is sent whenever the session
-	 * connects and is applied only if the read auto-creates the stream.
+	 * Any `streamConfig` configured on the stream handle via {@link S2Basin.stream}
+	 * or {@link S2Stream.withStreamConfig} is sent whenever the session connects
+	 * (applied only if the read auto-creates the stream; ignored if it already exists).
 	 *
 	 * Once `options.signal` aborts, at any point, the session ends with an
 	 * `S2Error` with code `ABORTED` (status 499) on either transport: a pending
@@ -323,8 +346,9 @@ export class S2Stream {
 	 *
 	 * Use this to coordinate high-throughput, sequential appends with backpressure.
 	 * Records can be either string or bytes format - the format is specified in each record.
-	 * Any `streamConfig` configured on the stream handle is sent whenever the session
-	 * connects and is applied only if the append auto-creates the stream.
+	 * Any `streamConfig` configured on the stream handle via {@link S2Basin.stream}
+	 * or {@link S2Stream.withStreamConfig} is sent whenever the session connects
+	 * (applied only if the append auto-creates the stream; ignored if it already exists).
 	 *
 	 * Aborting `requestOptions.signal` fails the session with code `ABORTED`,
 	 * without retrying: `appendSession()` rejects if it has already aborted, and
