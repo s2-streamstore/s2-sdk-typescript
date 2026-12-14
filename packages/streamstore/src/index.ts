@@ -207,6 +207,7 @@ export type {
 	AppendHeaders,
 	AppendSession,
 	Http2Settings,
+	ReadBatchSession,
 	ReadHeaders,
 	ReadSession,
 	SessionTransports,

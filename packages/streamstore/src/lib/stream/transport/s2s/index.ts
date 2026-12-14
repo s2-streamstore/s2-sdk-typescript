@@ -38,6 +38,7 @@ import type { AppendResult, CloseResult } from "../../../result.js";
 import { err, errClose, ok, okClose } from "../../../result.js";
 import {
 	RetryAppendSession as AppendSessionImpl,
+	RetryReadBatchSession as ReadBatchSessionImpl,
 	RetryReadSession as ReadSessionImpl,
 } from "../../../retry.js";
 import {
@@ -51,6 +52,7 @@ import type {
 	AppendSession,
 	AppendSessionOptions,
 	ReadArgs,
+	ReadBatchSession,
 	ReadRecord,
 	ReadSession,
 	SessionTransport,
@@ -216,6 +218,25 @@ export class S2STransport implements SessionTransport {
 		);
 	}
 
+	private readSessionGenerator<Format extends "string" | "bytes">(
+		stream: string,
+		advisedReconnects: AdvisedReconnects,
+	) {
+		return (myArgs: ReadArgs<Format>) =>
+			S2SReadSession.create(
+				this.transportConfig.baseUrl,
+				this.transportConfig.accessToken,
+				stream,
+				myArgs,
+				(headers) => this.openH2Stream(headers),
+				this.transportConfig.basinName,
+				this.transportConfig.encryptionKey,
+				this.transportConfig.streamConfig,
+				this.compression,
+				advisedReconnects,
+			);
+	}
+
 	async makeReadSession<Format extends "string" | "bytes" = "string">(
 		stream: string,
 		args?: ReadArgs<Format>,
@@ -225,20 +246,23 @@ export class S2STransport implements SessionTransport {
 		await assertCompressionSupported(this.compression);
 		const advisedReconnects = new AdvisedReconnects();
 		return ReadSessionImpl.create(
-			(myArgs) => {
-				return S2SReadSession.create(
-					this.transportConfig.baseUrl,
-					this.transportConfig.accessToken,
-					stream,
-					myArgs,
-					(headers) => this.openH2Stream(headers),
-					this.transportConfig.basinName,
-					this.transportConfig.encryptionKey,
-					this.transportConfig.streamConfig,
-					this.compression,
-					advisedReconnects,
-				);
-			},
+			this.readSessionGenerator<Format>(stream, advisedReconnects),
+			snapshotArgs,
+			this.transportConfig.retry,
+			{ signal: options?.signal, sessions: this.sessions },
+		);
+	}
+
+	async makeReadBatchSession<Format extends "string" | "bytes" = "string">(
+		stream: string,
+		args?: ReadArgs<Format>,
+		options?: S2RequestOptions,
+	): Promise<ReadBatchSession<Format>> {
+		const snapshotArgs = args ? ({ ...args } as ReadArgs<Format>) : undefined;
+		await assertCompressionSupported(this.compression);
+		const advisedReconnects = new AdvisedReconnects();
+		return ReadBatchSessionImpl.create(
+			this.readSessionGenerator<Format>(stream, advisedReconnects),
 			snapshotArgs,
 			this.transportConfig.retry,
 			{ signal: options?.signal, sessions: this.sessions },

@@ -165,4 +165,33 @@ describeIf("ReadSession Integration Tests", () => {
 		},
 		20_000,
 	);
+
+	it.each(transports)(
+		"should read whole non-empty batches using readBatchSession (%s)",
+		async (transport) => {
+			const basin = s2.basin(basinName);
+			const stream = basin.stream(streamName, { forceTransport: transport });
+
+			const session = await stream.readBatchSession({
+				start: { from: { seqNum: 0 } },
+				stop: { limits: { count: 3 } },
+			});
+
+			const records: Array<{ seqNum: number; body: string }> = [];
+			for await (const batch of session) {
+				expect(batch.records.length).toBeGreaterThan(0);
+				for (const record of batch.records) {
+					records.push({ seqNum: record.seqNum, body: record.body });
+				}
+			}
+
+			expect(records.map((r) => r.body)).toEqual([
+				"read-test-1",
+				"read-test-2",
+				"read-test-3",
+			]);
+			expect(records.map((r) => r.seqNum)).toEqual([0, 1, 2]);
+			expect(session.nextReadPosition()?.seqNum).toBe(3);
+		},
+	);
 });

@@ -441,10 +441,26 @@ export interface AppendAck {
 }
 
 /**
- * Batch of records read from a stream.
+ * Batch of records returned by {@link S2Stream.read} or streamed by
+ * {@link S2Stream.readBatchSession}.
  */
 export interface ReadBatch<Format extends "string" | "bytes" = "string"> {
+	/**
+	 * Records that are durably sequenced on the stream.
+	 *
+	 * Never empty on a {@link S2Stream.readBatchSession} batch.
+	 * On a {@link S2Stream.read} call, may be empty when no records match before
+	 * reaching the tail (including after `waitSecs` elapses) or hitting a `count`,
+	 * `bytes`, or `untilTimestamp` bound.
+	 */
 	readonly records: ReadonlyArray<ReadRecord<Format>>;
+	/**
+	 * Sequence number that will be assigned to the next record on the stream, and
+	 * timestamp of the last record.
+	 *
+	 * Included whenever a read reaches the tail without hitting a `count` or
+	 * `bytes` limit, as well as on non-empty batches serving recent records.
+	 */
 	readonly tail?: StreamPosition;
 }
 

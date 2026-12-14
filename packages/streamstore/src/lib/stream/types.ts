@@ -226,6 +226,68 @@ export interface ReadSession<Format extends "string" | "bytes" = "string">
 }
 
 /**
+ * Public-facing batch read session interface.
+ *
+ * Yields whole non-empty {@link Types.ReadBatch}es as the server delivers them
+ * (as an async iterable or `ReadableStream`), skips empty heartbeats while
+ * updating session state, and translates transport errors into thrown exceptions.
+ *
+ * Server batch boundaries are a transport framing detail and do not necessarily
+ * match how records were appended. Track progress using
+ * {@link ReadBatchSession.nextReadPosition} and
+ * {@link ReadBatchSession.lastObservedTail}.
+ *
+ * @example
+ * ```ts
+ * const session = await stream.readBatchSession({
+ *   start: { from: { tailOffset: 50 } },
+ *   stop: { waitSecs: 15 },
+ * });
+ *
+ * for await (const batch of session) {
+ *   console.log(batch.records.length, batch.tail);
+ * }
+ * ```
+ */
+export interface ReadBatchSession<Format extends "string" | "bytes" = "string">
+	extends ReadableStream<Types.ReadBatch<Format>>,
+		AsyncIterable<Types.ReadBatch<Format>>,
+		AsyncDisposable {
+	/**
+	 * Get the next read position, if known.
+	 *
+	 * This is the position of the next record the session expects: one past the
+	 * last record of the last delivered batch, or the reported tail once an empty
+	 * heartbeat shows the session is caught up. A reconnect resumes from here.
+	 */
+	nextReadPosition(): Types.StreamPosition | undefined;
+	/**
+	 * Returns the latest tail reported for this session. This does not mean the
+	 * session has read through that tail.
+	 */
+	lastObservedTail(): Types.StreamPosition | undefined;
+	/**
+	 * Reports whether the session has read through its latest reported tail.
+	 * Returns false while records remain before the reported tail, after a batch
+	 * without a tail, or after a reconnect.
+	 * Ignored command records count toward progress.
+	 * Use {@link S2Stream.checkTail} for the current stream tail.
+	 */
+	isCaughtUp(): boolean;
+	/**
+	 * Returns a promise for the next caught-up state.
+	 * Resolves immediately if the session is already caught up.
+	 * Remains pending across reconnects.
+	 * Call again after the session falls behind.
+	 * Continue reading batches while the promise is pending.
+	 *
+	 * Resolves with the tail captured for that state.
+	 * Rejects with the read error or `SESSION_CLOSED` if the session ends first.
+	 */
+	caughtUp(): Promise<Types.StreamPosition>;
+}
+
+/**
  * Options that control client-side append backpressure and concurrency.
  *
  * Backpressure limits are applied by {@link AppendSession}.
@@ -253,6 +315,11 @@ export interface SessionTransport {
 		args?: ReadArgs<Format>,
 		options?: S2RequestOptions,
 	): Promise<ReadSession<Format>>;
+	makeReadBatchSession<Format extends "string" | "bytes" = "string">(
+		stream: string,
+		args?: ReadArgs<Format>,
+		options?: S2RequestOptions,
+	): Promise<ReadBatchSession<Format>>;
 	close(): Promise<void>;
 }
 
