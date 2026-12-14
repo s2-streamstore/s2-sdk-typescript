@@ -23,6 +23,7 @@ import {
 import type {
 	AppendSession,
 	ReadArgs,
+	ReadBatchSession,
 	ReadSession,
 	SessionTransport,
 	TransportConfig,
@@ -323,8 +324,20 @@ export class S2Stream {
 			true,
 		);
 	}
+	private toReadArgs<Format extends "string" | "bytes">(
+		input?: Types.ReadInput,
+		as?: Format,
+	): ReadArgs<Format> {
+		// Convert ReadInput to ReadArgs eagerly so post-call mutations cannot leak across the async gap.
+		return {
+			...toAPIReadQuery(input),
+			as,
+			ignore_command_records: input?.ignoreCommandRecords,
+		} as ReadArgs<Format>;
+	}
+
 	/**
-	 * Open a streaming read session
+	 * Open a streaming read session yielding individual records.
 	 *
 	 * Use the returned session as an async iterable or as a readable stream.
 	 * When `as: "bytes"` is provided, bodies and headers are decoded to `Uint8Array`.
@@ -343,15 +356,41 @@ export class S2Stream {
 	): Promise<ReadSession<Format>> {
 		this.ensureOpen();
 		const { as, ...requestOptions } = options ?? {};
-		// Convert ReadInput to ReadArgs eagerly so post-call mutations cannot leak across the async gap.
-		const readArgs: ReadArgs<Format> = {
-			...toAPIReadQuery(input),
-			as,
-			ignore_command_records: input?.ignoreCommandRecords,
-		} as ReadArgs<Format>;
+		const readArgs = this.toReadArgs(input, as);
 		const transport = await this.getTransport();
 		this.ensureOpen(); // Re-check after async gap
 		return await transport.makeReadSession(this.name, readArgs, requestOptions);
+	}
+	/**
+	 * Open a streaming read session yielding whole non-empty {@link Types.ReadBatch}es.
+	 *
+	 * Use the returned session as an async iterable or as a readable stream.
+	 * Each batch contains the records delivered by the server along with any
+	 * reported `tail`; empty heartbeats update session state without being yielded.
+	 * When `as: "bytes"` is provided, bodies and headers are decoded to `Uint8Array`.
+	 * Any `streamConfig` configured on the stream handle via {@link S2Basin.stream}
+	 * or {@link S2Stream.withStreamConfig} is sent whenever the session connects
+	 * (applied only if the read auto-creates the stream; ignored if it already exists).
+	 *
+	 * Once `options.signal` aborts, at any point, the session ends with an
+	 * `S2Error` with code `ABORTED` (status 499) on either transport: a pending
+	 * `readBatchSession()` rejects with it, and reading the session throws it. An
+	 * abort is never retried.
+	 */
+	public async readBatchSession<Format extends "string" | "bytes" = "string">(
+		input?: Types.ReadInput,
+		options?: S2RequestOptions & { as?: Format },
+	): Promise<ReadBatchSession<Format>> {
+		this.ensureOpen();
+		const { as, ...requestOptions } = options ?? {};
+		const readArgs = this.toReadArgs(input, as);
+		const transport = await this.getTransport();
+		this.ensureOpen(); // Re-check after async gap
+		return await transport.makeReadBatchSession(
+			this.name,
+			readArgs,
+			requestOptions,
+		);
 	}
 	/**
 	 * Create an append session that guarantees ordering of submissions.

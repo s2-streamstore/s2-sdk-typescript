@@ -26,6 +26,7 @@ import type { AppendResult, CloseResult } from "../../../result.js";
 import { err, errClose, ok, okClose } from "../../../result.js";
 import {
 	RetryAppendSession as AppendSessionImpl,
+	RetryReadBatchSession as ReadBatchSessionImpl,
 	RetryReadSession as ReadSessionImpl,
 } from "../../../retry.js";
 import {
@@ -40,6 +41,7 @@ import type {
 	AppendSessionOptions,
 	ReadArgs,
 	ReadBatch,
+	ReadBatchSession,
 	ReadRecord,
 	ReadSession,
 	SessionTransport,
@@ -644,6 +646,17 @@ export class FetchTransport implements SessionTransport {
 		);
 	}
 
+	private readSessionGenerator<Format extends "string" | "bytes">(
+		stream: string,
+		options?: S2RequestOptions,
+	) {
+		return (myArgs: ReadArgs<Format>, signal: AbortSignal) =>
+			FetchReadSession.create(this.client, stream, myArgs, {
+				...options,
+				signal,
+			});
+	}
+
 	async makeReadSession<Format extends "string" | "bytes" = "string">(
 		stream: string,
 		args?: ReadArgs<Format>,
@@ -651,12 +664,21 @@ export class FetchTransport implements SessionTransport {
 	): Promise<ReadSession<Format>> {
 		const snapshotArgs = args ? ({ ...args } as ReadArgs<Format>) : undefined;
 		return ReadSessionImpl.create(
-			(myArgs, signal) => {
-				return FetchReadSession.create(this.client, stream, myArgs, {
-					...options,
-					signal,
-				});
-			},
+			this.readSessionGenerator<Format>(stream, options),
+			snapshotArgs,
+			this.transportConfig.retry,
+			{ signal: options?.signal, sessions: this.sessions },
+		);
+	}
+
+	async makeReadBatchSession<Format extends "string" | "bytes" = "string">(
+		stream: string,
+		args?: ReadArgs<Format>,
+		options?: S2RequestOptions,
+	): Promise<ReadBatchSession<Format>> {
+		const snapshotArgs = args ? ({ ...args } as ReadArgs<Format>) : undefined;
+		return ReadBatchSessionImpl.create(
+			this.readSessionGenerator<Format>(stream, options),
 			snapshotArgs,
 			this.transportConfig.retry,
 			{ signal: options?.signal, sessions: this.sessions },

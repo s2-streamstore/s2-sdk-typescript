@@ -32,6 +32,7 @@ import type {
 	AppendSessionOptions,
 	AppendSession as AppendSessionType,
 	ReadArgs,
+	ReadBatchSession as ReadBatchSessionType,
 	ReadRecord,
 	ReadSession as ReadSessionType,
 	TransportAppendSession,
@@ -471,10 +472,230 @@ type BufferedBatch<Format extends "string" | "bytes"> = {
 	boundary?: CaughtUpBoundary;
 };
 
-export class RetryReadSession<Format extends "string" | "bytes" = "string">
-	extends ReadableStream<Types.ReadRecord<Format>>
-	implements ReadSessionType<Format>
-{
+type BatchDeliveryCallbacks<Format extends "string" | "bytes"> = {
+	applyTail: (tail: API.StreamPosition | null | undefined) => void;
+	advanceRecord: (record: ReadRecord<Format>) => void;
+	isFiltered: (record: ReadRecord<Format>) => boolean;
+	format: Format;
+};
+
+type BatchDeliveryAdapter<Item, Format extends "string" | "bytes"> = {
+	load(
+		records: ReadRecord<Format>[],
+		tail: API.StreamPosition | undefined,
+		boundary: CaughtUpBoundary | undefined,
+	): void;
+	deliverNext(callbacks: BatchDeliveryCallbacks<Format>): Item | undefined;
+	hasPending(): boolean;
+	clear(): void;
+};
+
+function createRecordDeliveryAdapter<
+	Format extends "string" | "bytes",
+>(): BatchDeliveryAdapter<Types.ReadRecord<Format>, Format> {
+	let buffered: BufferedBatch<Format> | undefined;
+
+	return {
+		load(records, tail, boundary) {
+			buffered = {
+				records,
+				next: 0,
+				...(tail ? { tail } : {}),
+				tailApplied: false,
+				boundary,
+			};
+		},
+		deliverNext({ applyTail, advanceRecord, isFiltered, format }) {
+			const batch = buffered;
+			if (!batch) {
+				return undefined;
+			}
+
+			if (!batch.tailApplied) {
+				batch.tailApplied = true;
+				applyTail(batch.tail);
+			}
+
+			while (batch.next < batch.records.length) {
+				const record = batch.records[batch.next++]!;
+				advanceRecord(record);
+				if (isFiltered(record)) {
+					continue;
+				}
+
+				let hasMoreVisible = false;
+				for (let i = batch.next; i < batch.records.length; i++) {
+					if (!isFiltered(batch.records[i]!)) {
+						hasMoreVisible = true;
+						break;
+					}
+				}
+				if (!hasMoreVisible) {
+					while (batch.next < batch.records.length) {
+						advanceRecord(batch.records[batch.next++]!);
+					}
+					buffered = undefined;
+					batch.boundary?.markDelivered();
+				}
+
+				return toSDKReadRecord(record, format);
+			}
+
+			buffered = undefined;
+			batch.boundary?.markDelivered();
+			return undefined;
+		},
+		hasPending() {
+			return buffered !== undefined;
+		},
+		clear() {
+			buffered = undefined;
+		},
+	};
+}
+
+function createBatchDeliveryAdapter<
+	Format extends "string" | "bytes",
+>(): BatchDeliveryAdapter<Types.ReadBatch<Format>, Format> {
+	let pending:
+		| {
+				records: ReadRecord<Format>[];
+				tail?: API.StreamPosition;
+				boundary?: CaughtUpBoundary;
+		  }
+		| undefined;
+
+	return {
+		load(records, tail, boundary) {
+			pending = {
+				records,
+				...(tail ? { tail } : {}),
+				boundary,
+			};
+		},
+		deliverNext({ applyTail, advanceRecord, isFiltered, format }) {
+			const batch = pending;
+			if (!batch) {
+				return undefined;
+			}
+			pending = undefined;
+
+			applyTail(batch.tail);
+			const visibleRecords: Types.ReadRecord<Format>[] = [];
+			for (const record of batch.records) {
+				advanceRecord(record);
+				if (!isFiltered(record)) {
+					visibleRecords.push(toSDKReadRecord(record, format));
+				}
+			}
+			batch.boundary?.markDelivered();
+
+			if (visibleRecords.length === 0) {
+				return undefined;
+			}
+
+			return {
+				records: visibleRecords,
+				...(batch.tail ? { tail: toSDKStreamPosition(batch.tail) } : {}),
+			};
+		},
+		hasPending() {
+			return pending !== undefined;
+		},
+		clear() {
+			pending = undefined;
+		},
+	};
+}
+
+/**
+ * Eagerly open the initial transport read session with retry and abort handling,
+ * constructing the session synchronously right after the final abort check so
+ * no microtask gap exists before the abort listener is attached.
+ */
+async function openInitialTransportSession<
+	Session,
+	Format extends "string" | "bytes",
+>(
+	generator: ReadSessionGenerator<Format>,
+	args: ReadArgs<Format>,
+	config: RetryConfig | undefined,
+	options: SessionOptions | undefined,
+	construct: (
+		session: TransportReadSession<Format>,
+		abort: AbortController,
+		release: () => void,
+	) => Session,
+): Promise<Session> {
+	const retryConfig = {
+		...DEFAULT_RETRY_CONFIG,
+		...config,
+	};
+
+	// Ends this session. Transport attempts get its signal so an abort
+	// also cancels a request that is still connecting.
+	const abort = new AbortController();
+	const release = attachSession(options, () => abort.abort());
+
+	try {
+		let attempt = 0;
+		while (true) {
+			if (abort.signal.aborted) {
+				throw abortedError();
+			}
+			let session: TransportReadSession<Format>;
+			try {
+				session = await generator(args, abort.signal);
+			} catch (err) {
+				if (abort.signal.aborted) {
+					throw abortedError();
+				}
+				const error = s2Error(err);
+				const draining = isServerDraining(error);
+
+				const effectiveMax = Math.max(1, retryConfig.maxAttempts);
+				if (isRetryable(error) && (draining || attempt < effectiveMax - 1)) {
+					const delay = draining
+						? 0
+						: Math.max(
+								calculateDelay(
+									attempt,
+									retryConfig.minBaseDelayMillis,
+									retryConfig.maxBaseDelayMillis,
+								),
+								retryAfterMillis(error) ?? 0,
+							);
+					debugRead(
+						"connection error in create, will retry after %dms, status=%s",
+						delay,
+						error.status,
+					);
+					await sleep(delay, abort.signal);
+					if (!draining) {
+						attempt++;
+					}
+					continue;
+				}
+
+				// Not retryable or attempts exhausted
+				throw error;
+			}
+			if (abort.signal.aborted) {
+				await session.cancel("aborted").catch(() => {});
+				throw abortedError();
+			}
+			return construct(session, abort, release);
+		}
+	} catch (err) {
+		release();
+		throw err;
+	}
+}
+
+abstract class BaseRetryReadSession<
+	Item,
+	Format extends "string" | "bytes" = "string",
+> extends ReadableStream<Item> {
 	private _nextReadPosition: API.StreamPosition | undefined = undefined;
 	private _lastObservedTail: API.StreamPosition | undefined = undefined;
 	private _lastTailAtMs: number | undefined = undefined;
@@ -485,97 +706,14 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 	private readonly caughtUpTracker: CaughtUpTracker;
 	private readonly abortController: AbortController;
 
-	/**
-	 * Open a read session. The transport session is created eagerly, so
-	 * `create` rejects if it cannot connect.
-	 *
-	 * Once `options.signal` aborts, at any point, the session ends with
-	 * {@link abortedError}: `create` rejects with it, or reads throw it.
-	 * An abort is never retried. Closing `options.sessions` aborts the
-	 * session the same way.
-	 */
-	static async create<Format extends "string" | "bytes" = "string">(
-		generator: ReadSessionGenerator<Format>,
-		args: ReadArgs<Format> = {},
-		config?: RetryConfig,
-		options?: SessionOptions,
-	) {
-		const retryConfig = {
-			...DEFAULT_RETRY_CONFIG,
-			...config,
-		};
-
-		// Ends this session. Transport attempts get its signal so an abort
-		// also cancels a request that is still connecting.
-		const abort = new AbortController();
-		const release = attachSession(options, () => abort.abort());
-
-		try {
-			let attempt = 0;
-			while (true) {
-				if (abort.signal.aborted) {
-					throw abortedError();
-				}
-				let session: TransportReadSession<Format>;
-				try {
-					session = await generator(args, abort.signal);
-				} catch (err) {
-					if (abort.signal.aborted) {
-						throw abortedError();
-					}
-					const error = s2Error(err);
-					const draining = isServerDraining(error);
-
-					const effectiveMax = Math.max(1, retryConfig.maxAttempts);
-					if (isRetryable(error) && (draining || attempt < effectiveMax - 1)) {
-						const delay = draining
-							? 0
-							: calculateDelay(
-									attempt,
-									retryConfig.minBaseDelayMillis,
-									retryConfig.maxBaseDelayMillis,
-								);
-						debugRead(
-							"connection error in create, will retry after %dms, status=%s",
-							delay,
-							error.status,
-						);
-						await sleep(delay, abort.signal);
-						if (!draining) {
-							attempt++;
-						}
-						continue;
-					}
-
-					// Not retryable or attempts exhausted
-					throw error;
-				}
-				if (abort.signal.aborted) {
-					await session.cancel("aborted").catch(() => {});
-					throw abortedError();
-				}
-				return new RetryReadSession<Format>(
-					args,
-					generator,
-					config,
-					session,
-					abort,
-					release,
-				);
-			}
-		} catch (err) {
-			release();
-			throw err;
-		}
-	}
-
-	private constructor(
+	protected constructor(
 		args: ReadArgs<Format>,
 		generator: ReadSessionGenerator<Format>,
 		config: RetryConfig | undefined,
 		initialSession: TransportReadSession<Format>,
 		abort: AbortController,
 		release: () => void,
+		delivery: BatchDeliveryAdapter<Item, Format>,
 	) {
 		const abortSignal = abort.signal;
 		const retryConfig = {
@@ -589,12 +727,9 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 		let currentReader:
 			| ReadableStreamDefaultReader<TransportReadEvent<Format>>
 			| undefined;
-		let streamController:
-			| ReadableStreamDefaultController<Types.ReadRecord<Format>>
-			| undefined;
+		let streamController: ReadableStreamDefaultController<Item> | undefined;
 		let cancelled = false;
 		let terminal = false;
-		let buffered: BufferedBatch<Format> | undefined;
 
 		const nextArgs = { ...args } as ReadArgs<Format>;
 		const baselineCount = args?.count;
@@ -603,6 +738,14 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 		let attempt = 0;
 
 		const stopped = () => cancelled || abortSignal.aborted;
+
+		const limitsReached = () =>
+			(baselineCount !== undefined &&
+				baselineCount > 0 &&
+				this._recordsRead >= baselineCount) ||
+			(baselineBytes !== undefined &&
+				baselineBytes > 0 &&
+				this._bytesRead >= baselineBytes);
 
 		const cancelTransport = async (reason: unknown) => {
 			const reader = currentReader;
@@ -650,84 +793,76 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 		const isFiltered = (record: ReadRecord<Format>) =>
 			Boolean(args?.ignore_command_records && isCommandRecord(record));
 
-		const deliverNextFromBuffer = (): Types.ReadRecord<Format> | undefined => {
-			const batch = buffered;
-			if (!batch) {
-				return undefined;
-			}
-
-			if (!batch.tailApplied) {
-				batch.tailApplied = true;
-				applyTail(batch.tail);
-			}
-
-			while (batch.next < batch.records.length) {
-				const record = batch.records[batch.next++]!;
-				advanceRecord(record);
-				if (isFiltered(record)) {
-					continue;
-				}
-
-				let hasMoreVisible = false;
-				for (let i = batch.next; i < batch.records.length; i++) {
-					if (!isFiltered(batch.records[i]!)) {
-						hasMoreVisible = true;
-						break;
-					}
-				}
-				if (!hasMoreVisible) {
-					while (batch.next < batch.records.length) {
-						advanceRecord(batch.records[batch.next++]!);
-					}
-					buffered = undefined;
-					batch.boundary?.markDelivered();
-				}
-
-				return toSDKReadRecord(record, format);
-			}
-
-			buffered = undefined;
-			batch.boundary?.markDelivered();
-			return undefined;
+		const deliveryCallbacks: BatchDeliveryCallbacks<Format> = {
+			applyTail,
+			advanceRecord,
+			isFiltered,
+			format,
 		};
 
-		const failTerminal = (
-			error: S2Error,
-			controller?: ReadableStreamDefaultController<Types.ReadRecord<Format>>,
-		) => {
-			if (terminal) {
-				return;
-			}
-			terminal = true;
-			buffered = undefined;
-			caughtUpTracker.end(error);
-			stopController.abort();
-			release();
-			try {
-				(controller ?? streamController)?.error(error);
-			} catch {}
-		};
-
-		const finishClean = (
-			controller: ReadableStreamDefaultController<Types.ReadRecord<Format>>,
-		) => {
-			if (terminal) {
-				return;
-			}
-			terminal = true;
-			caughtUpTracker.end();
-			stopController.abort();
-			release();
-			controller.close();
-		};
-
-		abortSignal.addEventListener("abort", () => {
+		const onAbort = () => {
 			if (cancelled || terminal) {
 				return;
 			}
 			failTerminal(abortedError());
 			void cancelTransport("aborted").catch(() => {});
-		});
+		};
+
+		const detach = () => {
+			abortSignal.removeEventListener("abort", onAbort);
+			release();
+		};
+
+		const failTerminal = (
+			error: S2Error,
+			controller?: ReadableStreamDefaultController<Item>,
+		) => {
+			if (terminal) {
+				return;
+			}
+			terminal = true;
+			delivery.clear();
+			caughtUpTracker.end(error);
+			stopController.abort();
+			detach();
+			try {
+				(controller ?? streamController)?.error(error);
+			} catch {}
+		};
+
+		const finishClean = (controller: ReadableStreamDefaultController<Item>) => {
+			if (terminal) {
+				return;
+			}
+			terminal = true;
+			delivery.clear();
+			caughtUpTracker.end();
+			stopController.abort();
+			detach();
+			try {
+				controller.close();
+			} catch {}
+		};
+
+		const finishCleanAfterCancel = async (
+			controller: ReadableStreamDefaultController<Item>,
+			reason: string,
+		) => {
+			if (terminal) {
+				return;
+			}
+			terminal = true;
+			delivery.clear();
+			caughtUpTracker.end();
+			stopController.abort();
+			detach();
+			await cancelTransport(reason).catch(() => {});
+			try {
+				controller.close();
+			} catch {}
+		};
+
+		abortSignal.addEventListener("abort", onAbort, { once: true });
 
 		super(
 			{
@@ -744,9 +879,16 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 							return;
 						}
 
-						const nextRecord = deliverNextFromBuffer();
-						if (nextRecord !== undefined) {
-							controller.enqueue(nextRecord);
+						const nextItem = delivery.deliverNext(deliveryCallbacks);
+						if (nextItem !== undefined) {
+							controller.enqueue(nextItem);
+							if (!delivery.hasPending() && limitsReached()) {
+								await finishCleanAfterCancel(controller, "limits reached");
+							}
+							return;
+						}
+						if (!delivery.hasPending() && limitsReached()) {
+							await finishCleanAfterCancel(controller, "limits reached");
 							return;
 						}
 
@@ -780,10 +922,13 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 								) {
 									const delay = draining
 										? 0
-										: calculateDelay(
-												attempt,
-												retryConfig.minBaseDelayMillis,
-												retryConfig.maxBaseDelayMillis,
+										: Math.max(
+												calculateDelay(
+													attempt,
+													retryConfig.minBaseDelayMillis,
+													retryConfig.maxBaseDelayMillis,
+												),
+												retryAfterMillis(error) ?? 0,
 											);
 									debugRead(
 										"connection error, will retry after %dms, status=%s",
@@ -845,6 +990,13 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 							currentReader = undefined;
 							const error = result.error;
 
+							// Avoid a useless reconnect if limits were already satisfied.
+							if (limitsReached()) {
+								debugRead("read limits already reached");
+								await finishCleanAfterCancel(controller, "limits reached");
+								return;
+							}
+
 							// Planned drain handoffs do not consume retry attempts.
 							const draining =
 								error.code === RECONNECT_ADVISED_CODE ||
@@ -858,16 +1010,21 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 									this._nextReadPosition?.seq_num ?? nextArgs.seq_num;
 								if (this._nextReadPosition) {
 									nextArgs.seq_num = this._nextReadPosition.seq_num;
-									// Only one start position may be set.
+									// Only one start position may be set, and clamp is never
+									// re-evaluated once resolved.
 									delete nextArgs.timestamp;
 									delete nextArgs.tail_offset;
+									delete nextArgs.clamp;
 								}
 								const delay = draining
 									? 0
-									: calculateDelay(
-											attempt,
-											retryConfig.minBaseDelayMillis,
-											retryConfig.maxBaseDelayMillis,
+									: Math.max(
+											calculateDelay(
+												attempt,
+												retryConfig.minBaseDelayMillis,
+												retryConfig.maxBaseDelayMillis,
+											),
+											retryAfterMillis(error) ?? 0,
 										);
 								if (baselineCount !== undefined) {
 									nextArgs.count = Math.max(
@@ -877,20 +1034,6 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 								}
 								if (baselineBytes !== undefined) {
 									nextArgs.bytes = Math.max(0, baselineBytes - this._bytesRead);
-								}
-								// Avoid a useless reconnect for a read that was already
-								// satisfied when the advice arrived.
-								if (
-									draining &&
-									(nextArgs.count === 0 || nextArgs.bytes === 0)
-								) {
-									debugRead("read limits reached on server advice");
-									try {
-										await session.cancel?.("limits reached");
-									} catch {}
-									session = undefined;
-									finishClean(controller);
-									return;
 								}
 								// After observing a tail, subtract elapsed time and retry delay.
 								if (baselineWait !== undefined) {
@@ -909,10 +1052,11 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 								}
 								caughtUpTracker.reconnect();
 
-								try {
-									await session.cancel?.("retry");
-								} catch {}
+								const activeSession = session;
 								session = undefined;
+								try {
+									await activeSession?.cancel?.("retry");
+								} catch {}
 
 								if (draining) {
 									debugRead(
@@ -940,17 +1084,37 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 							}
 
 							debugRead("error in retry loop: %s", error);
-							try {
-								await session.cancel?.("error");
-							} catch {}
+							const activeSession = session;
 							session = undefined;
+							try {
+								await activeSession?.cancel?.("error");
+							} catch {}
 							failTerminal(error, controller);
 							return;
 						}
 
-						const { records, tail } = result.batch;
-						// Any batch — records or an empty heartbeat tail — proves the
-						// session is healthy and restores the retry budget.
+						const records = result.batch.records;
+						const tail = result.batch.tail ?? undefined;
+						if (records.length === 0 && !tail) {
+							const protocolError = new S2Error({
+								message: "Read batch was empty with no tail",
+								code: "INVALID_RESPONSE",
+								status: 0,
+								origin: "sdk",
+							});
+							reader.releaseLock();
+							currentReader = undefined;
+							const activeSession = session;
+							session = undefined;
+							try {
+								await activeSession?.cancel?.("protocol error");
+							} catch {}
+							failTerminal(protocolError, controller);
+							return;
+						}
+
+						// Any valid batch — records or an empty heartbeat tail — proves
+						// the session is healthy and restores the retry budget.
 						attempt = 0;
 						const lastRecord = records.at(-1);
 						const boundary = caughtUpTracker.observeBatch({
@@ -959,7 +1123,7 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 							tail: tail ? toSDKStreamPosition(tail) : undefined,
 						});
 						if (records.length === 0) {
-							// An empty batch with a tail still resolves a timestamp or
+							// An empty heartbeat with a tail still resolves a timestamp or
 							// tail-relative start. Anchoring here keeps a reconnect from
 							// evaluating the original start against a newer tail and
 							// skipping or re-reading records appended in between.
@@ -974,22 +1138,16 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 							continue;
 						}
 
-						buffered = {
-							records,
-							next: 0,
-							...(tail ? { tail } : {}),
-							tailApplied: false,
-							boundary,
-						};
+						delivery.load(records, tail, boundary);
 					}
 				},
 				cancel: async (reason) => {
 					cancelled = true;
 					terminal = true;
-					buffered = undefined;
+					delivery.clear();
 					caughtUpTracker.end();
 					stopController.abort();
-					release();
+					detach();
 					await cancelTransport(reason);
 				},
 			},
@@ -1009,10 +1167,9 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 	}
 
 	// Polyfill for older browsers / Node.js environments
-	[Symbol.asyncIterator](): AsyncIterableIterator<Types.ReadRecord<Format>> {
-		const proto = ReadableStream.prototype as ReadableStreamWithAsyncIterator<
-			Types.ReadRecord<Format>
-		>;
+	[Symbol.asyncIterator](): AsyncIterableIterator<Item> {
+		const proto =
+			ReadableStream.prototype as ReadableStreamWithAsyncIterator<Item>;
 		const fn = proto[Symbol.asyncIterator];
 		if (typeof fn === "function") {
 			try {
@@ -1074,6 +1231,119 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 
 	caughtUp(): Promise<Types.StreamPosition> {
 		return this.caughtUpTracker.caughtUp();
+	}
+}
+
+export class RetryReadSession<Format extends "string" | "bytes" = "string">
+	extends BaseRetryReadSession<Types.ReadRecord<Format>, Format>
+	implements ReadSessionType<Format>
+{
+	/**
+	 * Open a per-record read session. The transport session is created eagerly, so
+	 * `create` rejects if it cannot connect.
+	 *
+	 * Once `options.signal` aborts, at any point, the session ends with
+	 * {@link abortedError}: `create` rejects with it, or reads throw it.
+	 * An abort is never retried. Closing `options.sessions` aborts the
+	 * session the same way.
+	 */
+	static create<Format extends "string" | "bytes" = "string">(
+		generator: ReadSessionGenerator<Format>,
+		args: ReadArgs<Format> = {},
+		config?: RetryConfig,
+		options?: SessionOptions,
+	): Promise<RetryReadSession<Format>> {
+		return openInitialTransportSession(
+			generator,
+			args,
+			config,
+			options,
+			(session, abort, release) =>
+				new RetryReadSession<Format>(
+					args,
+					generator,
+					config,
+					session,
+					abort,
+					release,
+				),
+		);
+	}
+
+	private constructor(
+		args: ReadArgs<Format>,
+		generator: ReadSessionGenerator<Format>,
+		config: RetryConfig | undefined,
+		initialSession: TransportReadSession<Format>,
+		abort: AbortController,
+		release: () => void,
+	) {
+		super(
+			args,
+			generator,
+			config,
+			initialSession,
+			abort,
+			release,
+			createRecordDeliveryAdapter<Format>(),
+		);
+	}
+}
+
+export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
+	extends BaseRetryReadSession<Types.ReadBatch<Format>, Format>
+	implements ReadBatchSessionType<Format>
+{
+	/**
+	 * Open a batch read session yielding whole non-empty batches as delivered by
+	 * the server. The transport session is created eagerly, so `create` rejects
+	 * if it cannot connect.
+	 *
+	 * Once `options.signal` aborts, at any point, the session ends with
+	 * {@link abortedError}: `create` rejects with it, or reads throw it.
+	 * An abort is never retried. Closing `options.sessions` aborts the
+	 * session the same way.
+	 */
+	static create<Format extends "string" | "bytes" = "string">(
+		generator: ReadSessionGenerator<Format>,
+		args: ReadArgs<Format> = {},
+		config?: RetryConfig,
+		options?: SessionOptions,
+	): Promise<RetryReadBatchSession<Format>> {
+		return openInitialTransportSession(
+			generator,
+			args,
+			config,
+			options,
+			(session, abort, release) =>
+				new RetryReadBatchSession<Format>(
+					args,
+					generator,
+					config,
+					session,
+					abort,
+					release,
+				),
+		);
+	}
+
+	private constructor(
+		args: ReadArgs<Format>,
+		generator: ReadSessionGenerator<Format>,
+		config: RetryConfig | undefined,
+		initialSession: TransportReadSession<Format>,
+		abort: AbortController,
+		release: () => void,
+	) {
+		super(
+			args,
+			generator,
+			config,
+			initialSession,
+			abort,
+			release,
+			createBatchDeliveryAdapter<Format>(),
+		);
 	}
 }
 

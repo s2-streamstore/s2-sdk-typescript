@@ -278,7 +278,7 @@ await stream.close();
 
 ### Read sessions
 
-Read operations, similarly, can be done via individual `read` calls, or via a `readSession`.
+Read operations, similarly, can be done via individual `read` calls, via `readSession` (yielding individual records), or via `readBatchSession` (yielding whole non-empty `ReadBatch`es as delivered by the server).
 
 Use a session whenever you want:
 - to read more than a single response batch (responses larger than 1 MiB),
@@ -299,7 +299,7 @@ for await (const record of readSession) {
 
 ### Ending sessions
 
-To stop a read session early, break out of its loop, or abort the `signal` passed to `readSession()`. An aborted session throws an `S2Error` with code `ABORTED`.
+To stop a read session early, break out of its loop, or abort the `signal` passed to `readSession()` or `readBatchSession()`. An aborted session throws an `S2Error` with code `ABORTED`.
 
 To stop an append session, abort the `signal` passed to `appendSession()`: appends that may have reached the server reject with code `ABORTED`. Once an append session fails, appends it never sent and later ones reject with code `SESSION_CLOSED`, as do unsent `Producer` records. The error's `cause`, or `failureCause()`, gives the reason.
 
