@@ -609,19 +609,24 @@ function createBatchDeliveryAdapter<
 }
 
 /**
- * Eagerly open the initial transport read session with retry and abort handling.
- * Shared by both per-record and per-batch read sessions.
+ * Eagerly open the initial transport read session with retry and abort handling,
+ * constructing the session synchronously right after the final abort check so
+ * no microtask gap exists before the abort listener is attached.
  */
-async function openInitialTransportSession<Format extends "string" | "bytes">(
+async function openInitialTransportSession<
+	Session,
+	Format extends "string" | "bytes",
+>(
 	generator: ReadSessionGenerator<Format>,
 	args: ReadArgs<Format>,
 	config: RetryConfig | undefined,
 	options: SessionOptions | undefined,
-): Promise<{
-	session: TransportReadSession<Format>;
-	abort: AbortController;
-	release: () => void;
-}> {
+	construct: (
+		session: TransportReadSession<Format>,
+		abort: AbortController,
+		release: () => void,
+	) => Session,
+): Promise<Session> {
 	const retryConfig = {
 		...DEFAULT_RETRY_CONFIG,
 		...config,
@@ -679,7 +684,7 @@ async function openInitialTransportSession<Format extends "string" | "bytes">(
 				await session.cancel("aborted").catch(() => {});
 				throw abortedError();
 			}
-			return { session, abort, release };
+			return construct(session, abort, release);
 		}
 	} catch (err) {
 		release();
@@ -1242,25 +1247,26 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 	 * An abort is never retried. Closing `options.sessions` aborts the
 	 * session the same way.
 	 */
-	static async create<Format extends "string" | "bytes" = "string">(
+	static create<Format extends "string" | "bytes" = "string">(
 		generator: ReadSessionGenerator<Format>,
 		args: ReadArgs<Format> = {},
 		config?: RetryConfig,
 		options?: SessionOptions,
 	): Promise<RetryReadSession<Format>> {
-		const { session, abort, release } = await openInitialTransportSession(
+		return openInitialTransportSession(
 			generator,
 			args,
 			config,
 			options,
-		);
-		return new RetryReadSession<Format>(
-			args,
-			generator,
-			config,
-			session,
-			abort,
-			release,
+			(session, abort, release) =>
+				new RetryReadSession<Format>(
+					args,
+					generator,
+					config,
+					session,
+					abort,
+					release,
+				),
 		);
 	}
 
@@ -1298,25 +1304,26 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 	 * An abort is never retried. Closing `options.sessions` aborts the
 	 * session the same way.
 	 */
-	static async create<Format extends "string" | "bytes" = "string">(
+	static create<Format extends "string" | "bytes" = "string">(
 		generator: ReadSessionGenerator<Format>,
 		args: ReadArgs<Format> = {},
 		config?: RetryConfig,
 		options?: SessionOptions,
 	): Promise<RetryReadBatchSession<Format>> {
-		const { session, abort, release } = await openInitialTransportSession(
+		return openInitialTransportSession(
 			generator,
 			args,
 			config,
 			options,
-		);
-		return new RetryReadBatchSession<Format>(
-			args,
-			generator,
-			config,
-			session,
-			abort,
-			release,
+			(session, abort, release) =>
+				new RetryReadBatchSession<Format>(
+					args,
+					generator,
+					config,
+					session,
+					abort,
+					release,
+				),
 		);
 	}
 
