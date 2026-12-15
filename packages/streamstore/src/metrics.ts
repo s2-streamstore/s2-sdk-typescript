@@ -20,6 +20,7 @@ export function fromAPIMetricSetResponse(
 	// Convert timeseries timestamps from seconds to Date
 	return {
 		values: response.values.map((metric) => {
+			if (typeof metric === "string") return unknownVariant(metric);
 			if ("accumulation" in metric) {
 				return {
 					accumulation: {

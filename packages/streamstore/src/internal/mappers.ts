@@ -265,13 +265,13 @@ export function toAPIRetentionPolicy(
 ): API.RetentionPolicy | null | undefined {
 	if (policy === null) return null;
 	if (policy === undefined) return undefined;
-	const variants = Object.entries(policy).filter(
-		([, value]) => value !== undefined,
-	);
-	if (variants.length === 1) {
-		const [tag, value] = variants[0]!;
-		if (tag === "ageSecs") return { age: integer("ageSecs", value) };
-		if (tag === "infinite") return { infinite: value };
+	if (typeof policy === "object" && !("unknown" in policy)) {
+		const ageSecs = "ageSecs" in policy ? policy.ageSecs : undefined;
+		const infinite = "infinite" in policy ? policy.infinite : undefined;
+		if (ageSecs !== undefined && infinite === undefined) {
+			return { age: integer("ageSecs", ageSecs) };
+		}
+		if (infinite !== undefined && ageSecs === undefined) return { infinite };
 	}
 	throw new ValidationError(
 		"Invalid retentionPolicy: expected either ageSecs or infinite",
@@ -284,6 +284,7 @@ function toSDKRetentionPolicy(
 ): Types.RetentionPolicy | null | undefined {
 	if (policy === null) return null;
 	if (policy === undefined) return undefined;
+	if (typeof policy === "string") return unknownVariant(policy);
 	if ("age" in policy) {
 		return { ageSecs: responseInteger("retention_policy.age", policy.age) };
 	}

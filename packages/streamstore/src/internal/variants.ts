@@ -1,7 +1,8 @@
 import { ProtocolError, ValidationError } from "../error.js";
 import { toCamelCase } from "./case-transform.js";
 
-export function unknownVariant(value: object) {
+export function unknownVariant(value: object | string) {
+	if (typeof value === "string") return { unknown: value };
 	const [tag] = Object.keys(value);
 	if (tag === undefined)
 		throw new ProtocolError("Missing variant name in response");
