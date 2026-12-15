@@ -1,5 +1,6 @@
 import { ValidationError } from "./error.js";
 import { integer } from "./internal/numbers.js";
+import { scheduleTimeout } from "./internal/timer.js";
 import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
 	type AppendInput,
@@ -55,7 +56,7 @@ export type BatchOutput = AppendInput;
 export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 	private currentBatch: AppendRecord[] = [];
 	private currentBatchSize: number = 0;
-	private lingerTimer: ReturnType<typeof setTimeout> | null = null;
+	private cancelLingerTimer?: () => void;
 	private controller: TransformStreamDefaultController<BatchOutput> | null =
 		null;
 	private readonly maxBatchRecords: number;
@@ -71,7 +72,7 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 		);
 		const discard = () => {
 			writes.clear();
-			this.cancelLingerTimer();
+			this.cancelLingerTimer?.();
 			this.currentBatch = [];
 			this.currentBatchSize = 0;
 		};
@@ -196,7 +197,8 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 	}
 
 	private flushCurrentBatch(): void {
-		this.cancelLingerTimer();
+		this.cancelLingerTimer?.();
+		this.cancelLingerTimer = undefined;
 
 		if (this.currentBatch.length === 0) {
 			return;
@@ -225,10 +227,10 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 	}
 
 	private startLingerTimer(): void {
-		this.cancelLingerTimer();
+		this.cancelLingerTimer?.();
 
-		this.lingerTimer = setTimeout(() => {
-			this.lingerTimer = null;
+		this.cancelLingerTimer = scheduleTimeout(() => {
+			this.cancelLingerTimer = undefined;
 			if (this.currentBatch.length > 0) {
 				try {
 					this.flushCurrentBatch();
@@ -247,12 +249,5 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 				}
 			}
 		}, this.lingerDuration);
-	}
-
-	private cancelLingerTimer(): void {
-		if (this.lingerTimer) {
-			clearTimeout(this.lingerTimer);
-			this.lingerTimer = null;
-		}
 	}
 }

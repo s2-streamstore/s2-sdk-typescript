@@ -608,6 +608,36 @@ describe("Producer", () => {
 			return { transport, sent, closeCalls, ackNext };
 		}
 
+		it("keeps long linger and ack deadlines across timer boundaries", async () => {
+			vi.useFakeTimers();
+			try {
+				const delay = 2 ** 31 + 1000;
+				const { transport, sent, ackNext } = createControllableTransport();
+				const session = await RetryAppendSession.create(
+					async () => transport,
+					{},
+					{ maxAttempts: 1, requestTimeoutMillis: delay },
+				);
+				const producer = new Producer(
+					new BatchTransform({ lingerDurationMillis: delay }),
+					session,
+				);
+				const ticket = await producer.submit(
+					AppendRecord.string({ body: "a" }),
+				);
+				await vi.advanceTimersByTimeAsync(delay - 1);
+				expect(sent).toHaveLength(0);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(sent).toHaveLength(1);
+				await vi.advanceTimersByTimeAsync(delay - 1);
+				ackNext(0);
+				await ticket.ack();
+				await producer.close();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
 		it("writer.abort() under backpressure drops parked and blocked records and cancels inflight retries", async () => {
 			const { transport, sent, closeCalls, ackNext } =
 				createControllableTransport();

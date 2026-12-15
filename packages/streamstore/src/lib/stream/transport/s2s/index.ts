@@ -8,6 +8,7 @@
 import type { OutgoingHttpHeaders } from "node:http";
 import type { ClientHttp2Stream } from "node:http2";
 import createDebug from "debug";
+import { scheduleTimeout } from "../../../../internal/timer.js";
 
 /** Type for ReadableStream with optional async iterator support. */
 type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
@@ -579,14 +580,11 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		let controllerClosed = false;
 		// Track timeout for detecting when server stops sending data
 		const TAIL_TIMEOUT_MS = 20000; // 20 seconds
-		let timeoutTimer: NodeJS.Timeout | undefined;
+		let cancelTimeout: (() => void) | undefined;
 		const markControllerClosed = (rstCode?: number) => {
 			if (controllerClosed) return false;
 			controllerClosed = true;
-			if (timeoutTimer) {
-				clearTimeout(timeoutTimer);
-				timeoutTimer = undefined;
-			}
+			cancelTimeout?.();
 			// An ended session can't be cancelled later, so release the stream
 			// now: a graceful close of its connection waits for it.
 			if (http2Stream && !http2Stream.closed) {
@@ -650,10 +648,8 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 
 				// Handshake & non-2xx error body deadline.
 				const startRequestTimeoutTimer = () => {
-					if (timeoutTimer) {
-						clearTimeout(timeoutTimer);
-					}
-					timeoutTimer = setTimeout(() => {
+					cancelTimeout?.();
+					cancelTimeout = scheduleTimeout(() => {
 						if (controllerClosed) {
 							return;
 						}
@@ -673,10 +669,8 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 
 				// Heartbeat/tail deadline once HTTP 200 session is established.
 				const resetTimeoutTimer = () => {
-					if (timeoutTimer) {
-						clearTimeout(timeoutTimer);
-					}
-					timeoutTimer = setTimeout(() => {
+					cancelTimeout?.();
+					cancelTimeout = scheduleTimeout(() => {
 						if (controllerClosed) {
 							return;
 						}

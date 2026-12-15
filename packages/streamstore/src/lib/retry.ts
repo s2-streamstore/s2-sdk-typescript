@@ -19,6 +19,7 @@ import type * as API from "../generated/index.js";
 import { validateAppendAck } from "../internal/ack.js";
 import { fromAPIStreamPosition } from "../internal/mappers.js";
 import { integer, responseInteger } from "../internal/numbers.js";
+import { scheduleTimeout } from "../internal/timer.js";
 import * as Types from "../types.js";
 import { isCommandRecord, meteredBytes } from "../utils.js";
 import type { ApiClient } from "./client.js";
@@ -135,8 +136,6 @@ export function calculateDelay(
 	return Math.floor(baseDelay + jitter);
 }
 
-const MAX_TIMEOUT_MILLIS = 0x7fffffff;
-
 /**
  * Sleeps for the specified duration, or until `signal` aborts.
  */
@@ -147,23 +146,11 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 			return;
 		}
 		const wake = () => {
-			clearTimeout(timer);
+			cancelTimer();
 			signal?.removeEventListener("abort", wake);
 			resolve();
 		};
-		// setTimeout fires after 1ms for a delay over 2^31-1 ms, so a longer
-		// wait is taken in chunks.
-		const tick = () => {
-			// Written so that a NaN delay still ends in a timer.
-			if (!(ms > MAX_TIMEOUT_MILLIS)) {
-				timer = setTimeout(wake, ms);
-				return;
-			}
-			ms -= MAX_TIMEOUT_MILLIS;
-			timer = setTimeout(tick, MAX_TIMEOUT_MILLIS);
-		};
-		let timer: ReturnType<typeof setTimeout>;
-		tick();
+		const cancelTimer = scheduleTimeout(wake, ms);
 		signal?.addEventListener("abort", wake);
 	});
 }
@@ -189,7 +176,7 @@ function createAttemptTimeout(
 	const controller = new AbortController();
 	const error = requestTimeoutError(timeoutMillis);
 	let timedOut = false;
-	let timer: ReturnType<typeof setTimeout> | undefined;
+	let cancelTimer: (() => void) | undefined;
 	let settled = false;
 
 	let rejectAttempt!: (err: S2Error) => void;
@@ -200,10 +187,7 @@ function createAttemptTimeout(
 	abortPromise.catch(() => {});
 
 	const onCallerAbort = () => {
-		if (timer !== undefined) {
-			clearTimeout(timer);
-			timer = undefined;
-		}
+		cancelTimer?.();
 		if (!controller.signal.aborted) {
 			controller.abort(callerSignal?.reason);
 		}
@@ -218,32 +202,16 @@ function createAttemptTimeout(
 		}
 	}
 
-	const schedule = (remainingMs: number) => {
-		if (settled || controller.signal.aborted) {
-			return;
-		}
-		if (remainingMs > MAX_TIMEOUT_MILLIS) {
-			timer = setTimeout(
-				() => schedule(remainingMs - MAX_TIMEOUT_MILLIS),
-				MAX_TIMEOUT_MILLIS,
-			);
-			return;
-		}
-		timer = setTimeout(
+	if (Number.isFinite(timeoutMillis) && !controller.signal.aborted) {
+		cancelTimer = scheduleTimeout(
 			() => {
-				if (settled || callerSignal?.aborted) {
-					return;
-				}
+				if (settled || callerSignal?.aborted) return;
 				timedOut = true;
 				controller.abort(error);
 				rejectAttempt(error);
 			},
-			Math.max(0, remainingMs),
+			Math.max(0, timeoutMillis),
 		);
-	};
-
-	if (Number.isFinite(timeoutMillis) && !controller.signal.aborted) {
-		schedule(Math.max(0, timeoutMillis));
 	}
 
 	return {
@@ -253,10 +221,7 @@ function createAttemptTimeout(
 		error,
 		cleanup: () => {
 			settled = true;
-			if (timer !== undefined) {
-				clearTimeout(timer);
-				timer = undefined;
-			}
+			cancelTimer?.();
 			callerSignal?.removeEventListener("abort", onCallerAbort);
 		},
 	};
@@ -2067,11 +2032,14 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			const finish = (result: HeadResult) => {
 				if (done) return;
 				done = true;
-				clearTimeout(timer);
+				cancelTimer();
 				this.pumpWakeup = undefined;
 				resolve(result);
 			};
-			const timer = setTimeout(() => finish({ kind: "timeout" }), remaining);
+			const cancelTimer = scheduleTimeout(
+				() => finish({ kind: "timeout" }),
+				remaining,
+			);
 			void head.innerPromise.then((value) =>
 				finish({ kind: "settled", value }),
 			);
