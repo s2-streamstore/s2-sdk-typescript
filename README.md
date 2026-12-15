@@ -299,7 +299,9 @@ The first read starts the request. Handle server errors in the loop. To read thr
 
 To stop a read session early, break out of its loop, or abort the `signal` passed to `readSession()` or `readBatchSession()`. An aborted session throws `AbortedError`.
 
-To stop an append session, abort the `signal` passed to `appendSession()`: appends that may have reached the server reject with `AbortedError`. Once an append session fails, appends it never sent and later ones reject with `SessionClosedError`, as do unsent `Producer` records. The error's `failure` (and `cause`), or `failureCause()`, gives the reason.
+If you use `ticket.ack()`, you can leave the acknowledgment stream untouched. To receive every acknowledgment on a stream, access `session.acks()`, `session.readable`, or `producer.readable` before the first write. Only acknowledgments that arrive after that first access are buffered.
+
+Canceling the acknowledgment reader closes the session or producer and waits for accepted writes to finish. To stop immediately, abort the writable or the `signal` passed to `appendSession()`. An idle session closes cleanly. With pending work, appends that may have reached the server reject with `AbortedError`. Unsent and later appends reject with `SessionClosedError`, as do unsent `Producer` records. The error's `failure` (and `cause`), or `failureCause()`, gives the reason.
 
 `stream.close()` ends every session opened from that handle, then releases its connection: read sessions throw `AbortedError`, and append sessions finish their inflight appends, as `appendSession.close()` does.
 

@@ -117,8 +117,8 @@ export class BatchSubmitTicket {
  *
  * Typical lifecycle:
  * 1. Call {@link S2Stream.appendSession} to create a session (optionally tuning {@link AppendSessionOptions}).
- * 2. Submit batches with {@link AppendSession.submit} or pipe `AppendInput` objects into {@link AppendSession.writable}.
- * 3. Observe acknowledgements via {@link AppendSession.readable} / {@link AppendSession.acks}.
+ * 2. To stream acknowledgements, access {@link AppendSession.readable} before submitting.
+ * 3. Submit batches with {@link AppendSession.submit} or pipe `AppendInput` objects into {@link AppendSession.writable}.
  * 4. Call {@link AppendSession.close} to flush and surface any fatal errors.
  *
  * @example
@@ -133,7 +133,8 @@ export class BatchSubmitTicket {
  */
 export interface AppendSession extends AsyncDisposable {
 	/**
-	 * Readable stream of acknowledgements for appends.
+	 * Yields acknowledgements from first access. Canceling the reader closes
+	 * the session and waits for accepted batches to settle.
 	 */
 	readonly readable: ReadableStream<Types.AppendAck>;
 	/**
@@ -155,7 +156,7 @@ export interface AppendSession extends AsyncDisposable {
 	 */
 	close(): Promise<void>;
 	/**
-	 * Get a stream of acknowledgements for appends.
+	 * Returns the same stream as {@link AppendSession.readable}.
 	 */
 	acks(): AcksStream;
 	/**
