@@ -95,11 +95,12 @@ export class S2Metrics {
 		}));
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					accountMetrics({
 						client: this.client,
 						query,
+						headers,
 						signal,
 					}),
 				);
@@ -135,12 +136,13 @@ export class S2Metrics {
 		});
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					basinMetrics({
 						client: this.client,
 						path: { basin },
 						query,
+						headers,
 						signal,
 					}),
 				);
@@ -178,12 +180,13 @@ export class S2Metrics {
 		});
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					streamMetrics({
 						client: this.client,
 						path: { basin, stream },
 						query,
+						headers,
 						signal,
 					}),
 				);

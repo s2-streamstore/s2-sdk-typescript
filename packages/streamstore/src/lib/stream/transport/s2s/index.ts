@@ -891,7 +891,7 @@ class S2SAppendSession implements TransportAppendSession {
 		// Initialization happens lazily on first submit
 	}
 
-	private async initializeStream(): Promise<void> {
+	private async initializeStream(attempt: number): Promise<void> {
 		const url = new URL(this.baseUrl);
 
 		const path = recordsPath(url, this.streamName);
@@ -905,6 +905,7 @@ class S2SAppendSession implements TransportAppendSession {
 			"content-type": "s2s/proto",
 			accept: "application/protobuf",
 			"accept-encoding": acceptEncodingHeader(this.compression),
+			"s2-attempt": String(attempt),
 			...(this.basinName ? { "s2-basin": this.basinName } : {}),
 			...(this.encryptionKey
 				? {
@@ -1281,6 +1282,7 @@ class S2SAppendSession implements TransportAppendSession {
 	async submit(
 		input: Types.AppendInput,
 		onSend: () => void,
+		attempt: number,
 	): Promise<AppendResult> {
 		// Validate closed state
 		if (this.closed) {
@@ -1289,7 +1291,7 @@ class S2SAppendSession implements TransportAppendSession {
 
 		// Lazy initialize HTTP/2 stream on first submit
 		if (!this.initPromise) {
-			this.initPromise = this.initializeStream();
+			this.initPromise = this.initializeStream(attempt);
 		}
 
 		try {

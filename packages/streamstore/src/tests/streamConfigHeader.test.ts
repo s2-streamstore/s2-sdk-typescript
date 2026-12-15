@@ -106,6 +106,7 @@ describe("s2-stream-config header", () => {
 
 		const checkTailCall = client.get.mock.calls[0]?.[0];
 		expect(checkTailCall?.headers).toEqual({
+			"s2-attempt": "1",
 			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
 		});
 		expect(checkTailCall?.headers).not.toHaveProperty("s2-encryption-key");
@@ -114,6 +115,7 @@ describe("s2-stream-config header", () => {
 			(vi.mocked(SharedTransport.streamAppend).mock.calls[0]?.[3] as any)
 				?.headers,
 		).toEqual({
+			"s2-attempt": "1",
 			"s2-encryption-key": KEY_B64,
 			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
 		});
@@ -141,11 +143,13 @@ describe("s2-stream-config header", () => {
 			AppendInput.create([AppendRecord.string({ body: "b" })]),
 		);
 		await baseStream.read();
-		expect(client.get.mock.calls[1]?.[0]?.headers).toBeUndefined();
+		expect(client.get.mock.calls[1]?.[0]?.headers).toEqual({
+			"s2-attempt": "1",
+		});
 		expect(
 			(vi.mocked(SharedTransport.streamAppend).mock.calls[1]?.[3] as any)
 				?.headers,
-		).toBeUndefined();
+		).toEqual({ "s2-attempt": "1" });
 		expect(
 			(vi.mocked(SharedTransport.streamRead).mock.calls[1]?.[3] as any)
 				?.headers,
@@ -171,6 +175,7 @@ describe("s2-stream-config header", () => {
 
 		await stream.checkTail();
 		expect(client.get.mock.calls[0]?.[0]?.headers).toEqual({
+			"s2-attempt": "1",
 			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
 		});
 
