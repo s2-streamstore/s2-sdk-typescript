@@ -846,6 +846,7 @@ class S2SAppendSession implements TransportAppendSession {
 	private rejecting = false;
 	private terminalError?: S2Error;
 	onIdleProtocolError?: (error: S2Error) => void;
+	onTimeoutReset?: () => void;
 	private stalledHttpErrorFn?: () => S2Error | undefined;
 
 	static async create(
@@ -887,6 +888,10 @@ class S2SAppendSession implements TransportAppendSession {
 		// Initialization happens lazily on first submit
 	}
 
+	get connecting(): boolean {
+		return !this.http2Stream;
+	}
+
 	private async initializeStream(attempt: number): Promise<void> {
 		const url = new URL(this.baseUrl);
 
@@ -912,6 +917,7 @@ class S2SAppendSession implements TransportAppendSession {
 		});
 
 		this.http2Stream = stream;
+		this.onTimeoutReset?.();
 		this.isUnprocessedByGoaway = isUnprocessedByGoaway;
 
 		let responseCode: number | undefined;
@@ -999,6 +1005,8 @@ class S2SAppendSession implements TransportAppendSession {
 						new ProtocolError("Unexpected HTTP encoding on s2s response"),
 					);
 					stream.close(NGHTTP2_CANCEL);
+				} else {
+					this.onTimeoutReset?.();
 				}
 				return;
 			}

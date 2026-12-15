@@ -71,6 +71,10 @@ export interface AcksStream
 export interface TransportAppendSession {
 	/** Wait for ack validation before starting the next request. */
 	readonly singleFlight?: boolean;
+	/** The connection pool enforces its own timeout until the request opens. */
+	readonly connecting?: boolean;
+	/** Start timing the request when it opens, then the first ack on HTTP 200. */
+	onTimeoutReset?: () => void;
 	/** A malformed or unsolicited frame can arrive with no pending submit. */
 	onIdleProtocolError?: (error: S2Error) => void;
 	/**
