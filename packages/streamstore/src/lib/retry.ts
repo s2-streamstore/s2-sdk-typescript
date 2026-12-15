@@ -1110,24 +1110,6 @@ type InflightEntry = {
 
 export const DEFAULT_MAX_UNACKED_BYTES = 5 * 1024 * 1024;
 
-function unackedByteLimit(options: AppendSessionOptions = {}): number {
-	const { maxUnackedBytes, maxInflightBytes } = options;
-	if (
-		maxInflightBytes !== undefined &&
-		maxUnackedBytes !== undefined &&
-		maxInflightBytes !== maxUnackedBytes
-	) {
-		throw new ValidationError(
-			"maxUnackedBytes and maxInflightBytes must agree",
-		);
-	}
-	if (maxInflightBytes !== undefined)
-		return integer("maxInflightBytes", maxInflightBytes, MAX_APPEND_BYTES);
-	return maxUnackedBytes === undefined
-		? DEFAULT_MAX_UNACKED_BYTES
-		: integer("maxUnackedBytes", maxUnackedBytes, MAX_APPEND_BYTES);
-}
-
 /** How waiting for the head entry ends. */
 type HeadResult =
 	| { kind: "settled"; value: AppendResult }
@@ -1233,7 +1215,13 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		};
 		this.requestTimeoutMillis = this.retryConfig.requestTimeoutMillis;
 		try {
-			this.maxUnackedBytes = unackedByteLimit(sessionOptions);
+			const { maxUnackedBytes = DEFAULT_MAX_UNACKED_BYTES } =
+				sessionOptions ?? {};
+			this.maxUnackedBytes = integer(
+				"maxUnackedBytes",
+				maxUnackedBytes,
+				MAX_APPEND_BYTES,
+			);
 			const batches = this.sessionOptions?.maxInflightBatches;
 			this.maxInflightBatches =
 				batches === undefined

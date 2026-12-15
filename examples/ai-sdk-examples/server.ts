@@ -5,8 +5,7 @@ import { dirname, join } from "node:path";
 import { openai } from "@ai-sdk/openai";
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
+	type Producer,
 	S2,
 	S2Environment,
 } from "@s2-dev/streamstore";
@@ -170,10 +169,7 @@ function messagePreview(msg: ModelMessage): string {
 async function initChat() {
 	const streamName = "ai-sdk-demo/chat";
 	chatStream = basin.stream(streamName);
-	chatProducer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 10 }),
-		await chatStream.appendSession(),
-	);
+	chatProducer = await chatStream.producer({ lingerDurationMillis: 10 });
 
 	const { tail } = await chatStream.checkTail();
 	if (tail.seqNum > 0) {
@@ -490,10 +486,7 @@ async function handleAgentRun(req: Request): Promise<Response> {
 	const streamName = `ai-sdk-demo/agent/run-${runId}`;
 
 	const streamClient = basin.stream(streamName);
-	const producer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 10 }),
-		await streamClient.appendSession(),
-	);
+	const producer = await streamClient.producer({ lingerDurationMillis: 10 });
 
 	const runState: AgentRunState = {
 		clients: new Set<SSEClient>(),
@@ -717,10 +710,7 @@ let dinnerRecords: { seq: number; stream: string; type: string; preview: string 
 async function initDinnerGuest(guest: Guest): Promise<DinnerGuestState> {
 	const streamName = `${DINNER_PREFIX}/guest/${guest.name.toLowerCase().replace(/\s+/g, "-")}`;
 	const stream = basin.stream(streamName);
-	const producer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 10 }),
-		await stream.appendSession(),
-	);
+	const producer = await stream.producer({ lingerDurationMillis: 10 });
 
 	const messages: ModelMessage[] = [];
 	let lastBusSeqNum = -1;
@@ -849,10 +839,7 @@ async function dinnerSaveReasoning(
 async function initDinner() {
 	const busStreamName = `${DINNER_PREFIX}/bus`;
 	dinnerBusStream = basin.stream(busStreamName);
-	dinnerBusProducer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 10 }),
-		await dinnerBusStream.appendSession(),
-	);
+	dinnerBusProducer = await dinnerBusStream.producer({ lingerDurationMillis: 10 });
 
 	dinnerGuestStates = [];
 	for (const guest of guests) {

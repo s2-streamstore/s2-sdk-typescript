@@ -637,7 +637,7 @@ describe("Producer", () => {
 			const { transport, sent, ackNext } = createControllableTransport();
 			const limit = 1024 * 1024;
 			const session = await RetryAppendSession.create(async () => transport, {
-				maxInflightBytes: limit,
+				maxUnackedBytes: limit,
 			});
 			const producer = new Producer(
 				new BatchTransform({
@@ -701,7 +701,7 @@ describe("Producer", () => {
 		it("rejects an undersized producer budget before locking the batcher", async () => {
 			const { transport } = createControllableTransport();
 			const session = await RetryAppendSession.create(async () => transport, {
-				maxInflightBytes: 1024 * 1024,
+				maxUnackedBytes: 1024 * 1024,
 			});
 			const batcher = new BatchTransform({ maxBatchBytes: 512 * 1024 + 1 });
 			expect(() => new Producer(batcher, session)).toThrow(ValidationError);

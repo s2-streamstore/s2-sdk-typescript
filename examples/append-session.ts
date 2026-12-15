@@ -32,7 +32,7 @@ await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
 
 const stream = basin.stream(streamName);
 const session = await stream.appendSession({
-	maxInflightBytes: 2 * 1024 * 1024,
+	maxUnackedBytes: 2 * 1024 * 1024,
 });
 
 try {

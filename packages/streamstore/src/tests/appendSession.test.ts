@@ -212,7 +212,7 @@ describe("AppendSession", () => {
 		const ONE_MIB = 1024 * 1024;
 		// Create a session with the minimum allowed max inflight bytes (1 MiB)
 		const session = await stream.appendSession({
-			maxInflightBytes: ONE_MIB,
+			maxUnackedBytes: ONE_MIB,
 		});
 
 		// Control when appends resolve

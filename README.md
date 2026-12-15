@@ -196,11 +196,9 @@ Use an `AppendSession` when you want higher throughput and ordering guarantees:
 
 <!-- snippet:start data-plane-append-session -->
 ```ts
-console.log("Opening appendSession with maxInflightBytes=1MiB.");
+console.log("Opening appendSession with maxUnackedBytes=1MiB.");
 const appendSession = await stream.appendSession({
-	// This determines the maximum amount of unacknowledged, pending appends,
-	// which can be outstanding at any given time. This is used to apply backpressure.
-	maxInflightBytes: 1024 * 1024,
+	maxUnackedBytes: 1024 * 1024,
 });
 
 const startSeq = mixedAck.end.seqNum;

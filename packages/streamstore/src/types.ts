@@ -455,8 +455,6 @@ export interface TailResponse {
 export interface AppendSessionOptions {
 	/** Maximum unacknowledged metered bytes. Minimum 1 MiB, default 5 MiB. */
 	readonly maxUnackedBytes?: number;
-	/** @deprecated Use maxUnackedBytes. */
-	readonly maxInflightBytes?: number;
 	/** Maximum in-flight batches. Must be a positive safe integer. */
 	readonly maxInflightBatches?: number;
 }

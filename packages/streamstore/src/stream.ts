@@ -460,7 +460,6 @@ export class S2Stream {
 		const snapshotOptions = sessionOptions
 			? {
 					maxUnackedBytes: sessionOptions.maxUnackedBytes,
-					maxInflightBytes: sessionOptions.maxInflightBytes,
 					maxInflightBatches: sessionOptions.maxInflightBatches,
 				}
 			: undefined;

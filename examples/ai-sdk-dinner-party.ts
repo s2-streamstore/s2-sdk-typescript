@@ -24,8 +24,7 @@ import * as readline from "node:readline";
 import { openai } from "@ai-sdk/openai";
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
+	type Producer,
 	S2,
 	S2Environment,
 } from "@s2-dev/streamstore";
@@ -157,10 +156,7 @@ async function createGuestState(guest: Guest): Promise<GuestState> {
 	const streamName = `${prefix}/guest/${guest.name.toLowerCase().replace(/\s+/g, "-")}`;
 	const stream = basin.stream(streamName);
 
-	const producer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 10 }),
-		await stream.appendSession(),
-	);
+	const producer = await stream.producer({ lingerDurationMillis: 10 });
 
 	// Restore from the guest's memory stream.
 	const messages: ModelMessage[] = [];
@@ -225,10 +221,7 @@ async function createGuestState(guest: Guest): Promise<GuestState> {
 const busStreamName = `${prefix}/bus`;
 const busStream = basin.stream(busStreamName);
 
-const busProducer = new Producer(
-	new BatchTransform({ lingerDurationMillis: 10 }),
-	await busStream.appendSession(),
-);
+const busProducer = await busStream.producer({ lingerDurationMillis: 10 });
 
 /** Append a message to the shared bus. Returns the bus seqNum. */
 async function postToBus(msg: BusMessage): Promise<number> {

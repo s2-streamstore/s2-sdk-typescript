@@ -2,8 +2,6 @@ import { createWriteStream } from "node:fs";
 
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	type ReadRecord,
 	S2,
 	S2Environment,
@@ -71,15 +69,10 @@ await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
 const stream = basin.stream(streamName);
 const startAt = await stream.checkTail();
 
-const producer = new Producer(
-	new BatchTransform({
-		lingerDurationMillis: 100,
-		matchSeqNum: startAt.tail.seqNum,
-	}),
-	await stream.appendSession({
-		maxInflightBytes: 5 * 1024 * 1024,
-	}),
-);
+const producer = await stream.producer({
+	lingerDurationMillis: 100,
+	matchSeqNum: startAt.tail.seqNum,
+});
 
 // Fetch an image stream from the web.
 let image = await fetch(
