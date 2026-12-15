@@ -8,7 +8,7 @@
  * from "./generated/types.gen.js" as the `API` namespace.
  */
 
-import { S2Error } from "./error.js";
+import { S2Error, ValidationError } from "./error.js";
 import type * as API from "./generated/types.gen.js";
 import type { EncryptionAlgorithm } from "./lib/encryption.js";
 import type { ListAllArgs } from "./lib/paginate.js";
@@ -99,65 +99,93 @@ function validateTimestamp(timestamp: number | Date | null | undefined): void {
 	}
 }
 
-/**
- * Check a record that may have been built by hand rather than with
- * {@link AppendRecord.string} or {@link AppendRecord.bytes}.
- *
- * @internal
- * @throws {S2Error} If `meteredBytes` is not a non-negative safe integer, or `timestamp` is invalid
- */
-export function validateAppendRecord(record: AppendRecord): void {
-	if (!Number.isSafeInteger(record.meteredBytes) || record.meteredBytes < 0) {
-		throw new S2Error({
-			message:
-				"record meteredBytes must be a non-negative safe integer; create records with AppendRecord.string() or AppendRecord.bytes()",
-			origin: "sdk",
-		});
-	}
-	validateTimestamp(record.timestamp);
+function copyTimestamp(
+	timestamp: number | Date | undefined,
+): number | Date | undefined {
+	const value =
+		typeof timestamp === "object" && timestamp !== null
+			? new Date(Date.prototype.getTime.call(timestamp))
+			: timestamp;
+	validateTimestamp(value);
+	return value;
 }
 
-/**
- * Check a hand-built {@link AppendInput}'s batch limits, records, and
- * conditions before queueing or encoding. Returns the summed record metered
- * bytes.
- *
- * @internal
- * @throws {S2Error} If the batch is empty, exceeds record/byte limits, has an invalid record, or has an invalid `fencingToken` / `matchSeqNum`
- */
-export function validateAppendInput(input: {
-	readonly records: ReadonlyArray<AppendRecord>;
-	readonly matchSeqNum?: number;
-	readonly fencingToken?: string;
-}): number {
-	const { records } = input;
-	if (records.length === 0) {
-		throw new S2Error({
-			message: "AppendInput must contain at least one record",
-			origin: "sdk",
-		});
+function copyField<T extends string | Uint8Array>(field: T): T {
+	if (typeof field === "string") return field;
+	if (
+		!ArrayBuffer.isView(field) ||
+		Object.prototype.toString.call(field) !== "[object Uint8Array]"
+	) {
+		throw new ValidationError("Expected a string or Uint8Array");
 	}
+	// Buffer.slice() would still share the caller's memory.
+	return new Uint8Array(field) as T;
+}
 
-	if (records.length > MAX_APPEND_RECORDS) {
-		throw new S2Error({
-			message: `AppendInput cannot contain more than ${MAX_APPEND_RECORDS} records (got ${records.length})`,
-			origin: "sdk",
-		});
-	}
+/** @internal */
+export function snapshotAppendRecord(record: AppendRecord): AppendRecord {
+	if (!record || typeof record !== "object")
+		throw new ValidationError("Expected an append record");
+	const { body, headers, timestamp } = record;
+	if (headers !== undefined && !Array.isArray(headers))
+		throw new ValidationError("Expected an array of headers");
+	if (
+		body?.length > MAX_APPEND_BYTES ||
+		(headers?.length ?? 0) > MAX_APPEND_BYTES / 2
+	)
+		throw new ValidationError("Record exceeds maximum batch size");
+	const copy =
+		typeof body === "string"
+			? AppendRecord.string({
+					body,
+					headers: headers as StringAppendRecord["headers"],
+					timestamp,
+				})
+			: AppendRecord.bytes({ body, headers, timestamp });
+	if (copy.meteredBytes > MAX_APPEND_BYTES)
+		throw new ValidationError("Record exceeds maximum batch size");
+	return copy;
+}
 
+/** @internal */
+export function snapshotAppendInput(
+	input: Omit<AppendInput, "meteredBytes">,
+): AppendInput {
+	const { records, matchSeqNum, fencingToken } = input;
+	if (!Array.isArray(records))
+		throw new ValidationError("Expected an array of records");
+	const count = records.length;
+	if (count > MAX_APPEND_RECORDS)
+		throw new ValidationError(
+			`AppendInput cannot contain more than ${MAX_APPEND_RECORDS} records (got ${count})`,
+		);
 	let totalBytes = 0;
-	for (const record of records) {
-		validateAppendRecord(record);
-		totalBytes += record.meteredBytes;
+	const owned: AppendRecord[] = [];
+	for (let i = 0; i < count; i++) {
+		const copy = snapshotAppendRecord(records[i]!);
+		owned.push(copy);
+		totalBytes += copy.meteredBytes;
+		if (totalBytes > MAX_APPEND_BYTES) {
+			throw new ValidationError(
+				`AppendInput exceeds maximum of ${MAX_APPEND_BYTES} bytes (got ${totalBytes} bytes)`,
+			);
+		}
 	}
-	if (totalBytes > MAX_APPEND_BYTES) {
-		throw new S2Error({
-			message: `AppendInput exceeds maximum of ${MAX_APPEND_BYTES} bytes (got ${totalBytes} bytes)`,
-			origin: "sdk",
-		});
-	}
+	return batchFromOwnedRecords(owned, totalBytes, matchSeqNum, fencingToken);
+}
 
-	if (input.fencingToken != null && utf8ByteLength(input.fencingToken) > 36) {
+/** @internal The batcher already copied and measured these records on write. */
+export function batchFromOwnedRecords(
+	records: AppendRecord[],
+	meteredBytes: number,
+	matchSeqNum?: number,
+	fencingToken?: string,
+): AppendInput {
+	if (!records.length)
+		throw new ValidationError("AppendInput must contain at least one record");
+	if (records.length > MAX_APPEND_RECORDS || meteredBytes > MAX_APPEND_BYTES)
+		throw new ValidationError("AppendInput exceeds the batch limits");
+	if (fencingToken != null && utf8ByteLength(fencingToken) > 36) {
 		throw new S2Error({
 			message: "fencing token must not exceed 36 bytes in length",
 			origin: "sdk",
@@ -166,8 +194,8 @@ export function validateAppendInput(input: {
 	}
 
 	if (
-		input.matchSeqNum !== undefined &&
-		(!Number.isSafeInteger(input.matchSeqNum) || input.matchSeqNum < 0)
+		matchSeqNum !== undefined &&
+		(!Number.isSafeInteger(matchSeqNum) || matchSeqNum < 0)
 	) {
 		throw new S2Error({
 			message: "matchSeqNum must be a non-negative safe integer",
@@ -175,7 +203,7 @@ export function validateAppendInput(input: {
 		});
 	}
 
-	return totalBytes;
+	return { records, matchSeqNum, fencingToken, meteredBytes };
 }
 
 /**
@@ -190,18 +218,15 @@ export namespace AppendRecord {
 		readonly headers?: ReadonlyArray<readonly [string, string]>;
 		readonly timestamp?: number | Date;
 	}): StringAppendRecord {
-		validateTimestamp(params.timestamp);
-		// Create record with placeholder, then calculate actual size
-		const record: StringAppendRecord = {
-			body: params.body,
-			headers: params.headers,
-			timestamp: params.timestamp,
-			meteredBytes: 0,
+		const { body, headers, timestamp } = params;
+		const record = {
+			body,
+			headers: headers?.map(
+				([name, value]) => [copyField(name), copyField(value)] as const,
+			),
+			timestamp: copyTimestamp(timestamp),
 		};
-		// Safe to cast: we're setting a readonly property during construction
-		(record as { meteredBytes: number }).meteredBytes =
-			calculateMeteredBytes(record);
-		return record;
+		return { ...record, meteredBytes: calculateMeteredBytes(record) };
 	}
 
 	/**
@@ -215,25 +240,17 @@ export namespace AppendRecord {
 		>;
 		readonly timestamp?: number | Date;
 	}): BytesAppendRecord {
-		validateTimestamp(params.timestamp);
-		const headers = params.headers?.map(
-			([name, value]) =>
-				[
-					typeof name === "string" ? textEncoder.encode(name) : name,
-					typeof value === "string" ? textEncoder.encode(value) : value,
-				] as const,
-		);
-		// Create record with placeholder, then calculate actual size
-		const record: BytesAppendRecord = {
-			body: params.body,
-			headers,
-			timestamp: params.timestamp,
-			meteredBytes: 0,
+		const { body, headers, timestamp } = params;
+		const encode = (field: string | Uint8Array) =>
+			typeof field === "string" ? textEncoder.encode(field) : copyField(field);
+		const record = {
+			body: copyField(body),
+			headers: headers?.map(
+				([name, value]) => [encode(name), encode(value)] as const,
+			),
+			timestamp: copyTimestamp(timestamp),
 		};
-		// Safe to cast: we're setting a readonly property during construction
-		(record as { meteredBytes: number }).meteredBytes =
-			calculateMeteredBytes(record);
-		return record;
+		return { ...record, meteredBytes: calculateMeteredBytes(record) };
 	}
 
 	/**
@@ -348,7 +365,7 @@ export namespace AppendInput {
 	 * Create an AppendInput with validation.
 	 * A batch may contain both string and bytes records.
 	 *
-	 * @throws {S2Error} If validation fails (empty, too many records, too large, or a record has an invalid `meteredBytes` or `timestamp`)
+	 * @throws {S2Error} If validation fails (empty, too many records, too large, or a record has an invalid `timestamp`)
 	 */
 	export function create(
 		records: ReadonlyArray<AppendRecord>,
@@ -357,18 +374,11 @@ export namespace AppendInput {
 			readonly fencingToken?: string;
 		},
 	): AppendInput {
-		const totalBytes = validateAppendInput({
+		return snapshotAppendInput({
 			records,
 			matchSeqNum: options?.matchSeqNum,
 			fencingToken: options?.fencingToken,
 		});
-
-		return {
-			records,
-			matchSeqNum: options?.matchSeqNum,
-			fencingToken: options?.fencingToken,
-			meteredBytes: totalBytes,
-		};
 	}
 }
 

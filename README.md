@@ -299,6 +299,14 @@ To stop an append session, abort the `signal` passed to `appendSession()`: appen
 
 `stream.close()` ends every session opened from that handle, then releases its connection: read sessions throw `ABORTED`, and append sessions finish their inflight appends, as `appendSession.close()` does.
 
+Call `s2.close()` to abort active requests and sessions, including append sessions
+that are still draining. It returns immediately. Later requests on the client
+or any of its handles fail with `ClientClosedError`. To finish pending writes,
+await `appendSession.close()` or `producer.close()` first.
+
+The SDK copies inputs when you call a method or write to a stream. You can reuse
+buffers immediately, even when an append is waiting for capacity or retrying.
+
 ## Client configuration
 
 ### Retries and append retry policy
@@ -379,13 +387,14 @@ const stream = basin.stream(streamName, {
 
 ### HTTP/2 flow control
 
-The `s2s` transport pools HTTP/2 connections per endpoint and multiplexes up to
-100 sessions on each connection. Flow-control windows bound how much data the
-server can keep in flight before the client acknowledges it — per session, and
-summed across a connection. Both windows default to 10 MiB, which suits most
-workloads; they become worth raising when high-throughput reads traverse
-high-latency links (bandwidth-delay product exceeding the window), or when many
-concurrent read sessions share one connection:
+Each client pools HTTP/2 connections by endpoint. A connection carries up to
+50 sessions, or fewer if the server advertises a lower limit. The SDK closes
+idle connections after 90 seconds.
+
+The stream receive window defaults to 10 MiB. The connection window defaults
+to 50 stream windows, capped at 2³¹ − 1 bytes. A smaller connection window
+reduces the number of sessions sharing that connection so a paused reader
+cannot block other sessions.
 
 <!-- snippet:start h2-flow-control -->
 ```ts
@@ -397,15 +406,14 @@ const s2 = new S2({
 	http2: {
 		// Per read session (HTTP/2 stream); S2 read batches are up to 1 MiB.
 		initialStreamWindowSize: 32 * 1024 * 1024,
-		// Per connection, shared by up to 100 sessions multiplexed on it.
+		// Room for two concurrent sessions per connection.
 		connectionWindowSize: 64 * 1024 * 1024,
 	},
 });
 ```
 <!-- snippet:end h2-flow-control -->
 
-Clients configured with different `http2` settings do not share pooled
-connections. These settings have no effect on the `fetch` transport.
+These settings have no effect on the `fetch` transport.
 
 ## Patterns
 

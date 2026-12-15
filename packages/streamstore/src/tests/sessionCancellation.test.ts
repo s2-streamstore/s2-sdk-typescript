@@ -261,6 +261,86 @@ async function startH1Server(
 	return { ...server, requests: () => requests, release: () => held?.() };
 }
 
+it.each(TRANSPORTS)(
+	"client close aborts a pending read and a draining append on %s",
+	async (transport) => {
+		const server = await startSessionServer(transport, { appends: "hold" });
+		const client = new S2({
+			accessToken: "test",
+			endpoints: { account: server.origin, basin: server.origin },
+		});
+		cleanup(async () => client.close());
+		const stream = client
+			.basin("test-basin")
+			.stream("events", { forceTransport: transport });
+		const session = await stream.appendSession();
+		const ticket = await session.submit(
+			AppendInput.create([AppendRecord.string({ body: "x" })]),
+		);
+		const reader = (
+			await stream.withStreamConfig({}).readBatchSession(FROM_START)
+		).getReader();
+		await withinDeadline(reader.read());
+		const next = rejectionOf(reader.read());
+		await waitFor(() => server.requests() === 2);
+		const writer = session.writable.getWriter();
+		const writerClosed = rejectionOf(writer.closed);
+		const closing = rejectionOf(session.close());
+		const ack = rejectionOf(ticket.ack());
+		client.close();
+		client.close();
+		for (const failure of [next, closing, ack, writerClosed]) {
+			expect(await withinDeadline(failure)).toMatchObject({
+				name: "AbortedError",
+			});
+		}
+		const later = await rejectionOf(
+			session.submit(AppendInput.create([AppendRecord.string({ body: "y" })])),
+		);
+		expect(later).toMatchObject({
+			name: "SessionClosedError",
+			failure: session.failureCause(),
+		});
+		expect(later?.rootCause()).toBe(session.failureCause());
+		expect(later?.hasNoSideEffects()).toBe(true);
+		expect(later?.isRetryable()).toBe(false);
+		await waitFor(() => server.open() === 0);
+		await expect(stream.appendSession()).rejects.toMatchObject({
+			name: "ClientClosedError",
+		});
+		expect(server.requests()).toBe(2);
+	},
+	TEST_TIMEOUT_MS,
+);
+
+it("client close rejects producer records still waiting for the linger timer", async () => {
+	const client = new S2({ accessToken: "test" });
+	const stream = client
+		.basin("test-basin")
+		.stream("events", { forceTransport: "fetch" });
+	const producer = new Producer(
+		new BatchTransform({ lingerDurationMillis: 60_000 }),
+		await stream.appendSession(),
+	);
+	const ticket = await producer.submit(
+		AppendRecord.string({ body: "waiting" }),
+	);
+	client.close();
+	await expect(withinDeadline(ticket.ack())).rejects.toMatchObject({
+		code: "SESSION_CLOSED",
+		cause: { name: "AbortedError" },
+	});
+	await expect(
+		producer.submit(AppendRecord.string({ body: "later" })),
+	).rejects.toMatchObject({
+		name: "SessionClosedError",
+		failure: { name: "AbortedError" },
+	});
+	await expect(withinDeadline(producer.close())).rejects.toMatchObject({
+		name: "AbortedError",
+	});
+});
+
 const CASES = [
 	{ when: "before readSession()", requests: 0 },
 	{ when: "right after readSession() is called", requests: 0 },

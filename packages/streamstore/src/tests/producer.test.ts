@@ -280,6 +280,25 @@ describe("Producer", () => {
 		);
 	});
 
+	it("takes each record at submit or write, before the batch flushes", async () => {
+		const session = new MockAppendSession();
+		const producer = new Producer(
+			new BatchTransform({ lingerDurationMillis: 60_000 }),
+			session,
+		);
+		const record = { body: "one", meteredBytes: 1 };
+		const first = producer.submit(record);
+		record.body = "two";
+		await first;
+		const writer = producer.writable.getWriter();
+		const second = writer.write(record);
+		record.body = "three";
+		const third = writer.write(record);
+		record.body = "reused";
+		await withinDeadline(Promise.all([second, third, writer.close()]));
+		expect(session.getValues()).toEqual(["one", "two", "three"]);
+	});
+
 	it("rejects only the submit of an invalid hand-built record", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
@@ -289,7 +308,11 @@ describe("Producer", () => {
 
 		await producer.submit(AppendRecord.string({ body: "a" }));
 		await expect(
-			producer.submit({ body: "bad" } as AppendRecordType),
+			producer.submit({
+				body: "bad",
+				timestamp: Number.NaN,
+				meteredBytes: 11,
+			} as AppendRecordType),
 		).rejects.toBeInstanceOf(S2Error);
 		await producer.submit(AppendRecord.string({ body: "b" }));
 		await withinDeadline(producer.close());

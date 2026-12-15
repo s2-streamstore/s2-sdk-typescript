@@ -2,6 +2,7 @@ import type { RetryConfig, S2RequestOptions } from "../../common.js";
 import { S2Error } from "../../error.js";
 import type * as API from "../../generated/index.js";
 import type * as Types from "../../types.js";
+import type { ClientLifecycle } from "../lifecycle.js";
 import type * as Redacted from "../redacted.js";
 import type * as Result from "../result.js";
 import type { CompressionType } from "./transport/s2s/framing.js";
@@ -335,8 +336,7 @@ export type SessionTransports = "fetch" | "s2s";
  * HTTP/2 flow-control settings for the s2s transport.
  *
  * Only applies where sessions run over `s2s` (HTTP/2); the fetch transport
- * ignores these. Connections are pooled per endpoint, and clients configured
- * with different settings do not share connections.
+ * ignores these. Each client owns a separate pool per endpoint.
  */
 export interface Http2Settings {
 	/**
@@ -352,18 +352,17 @@ export interface Http2Settings {
 	 */
 	initialStreamWindowSize?: number;
 	/**
-	 * Flow-control receive window for each HTTP/2 connection, in bytes.
-	 *
-	 * Bounds in-flight data summed across all sessions multiplexed on one
-	 * connection (up to 100 streams per connection).
+	 * Receive window for each HTTP/2 connection, in bytes.
+	 * Defaults to 50 stream windows, capped at 2^31 - 1. Smaller windows
+	 * reduce the number of sessions that share a connection.
 	 *
 	 * Must be an integer between 65,535 and 2^31 - 1.
-	 * @default 10_485_760 (10 MiB)
 	 */
 	connectionWindowSize?: number;
 }
 
 export interface TransportConfig {
+	lifecycle?: ClientLifecycle;
 	baseUrl: string;
 	accessToken: Redacted.Redacted;
 	/**

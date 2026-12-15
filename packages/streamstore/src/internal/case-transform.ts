@@ -155,10 +155,11 @@ export function toSnakeCase<T>(obj: unknown): SnakeCaseKeys<T> {
 		return obj as SnakeCaseKeys<T>;
 	}
 
-	// Don't transform non-plain objects (Date, Map, Set, custom classes, etc.)
-	const proto = Object.getPrototypeOf(obj);
-	if (proto !== Object.prototype && proto !== null) {
-		return obj as SnakeCaseKeys<T>;
+	// Materialize class-based request inputs before a retry can observe changes.
+	if (obj instanceof Date) return new Date(obj.getTime()) as SnakeCaseKeys<T>;
+	if ("toJSON" in obj && typeof obj.toJSON === "function") {
+		const json = obj.toJSON();
+		if (json !== obj) return toSnakeCase(json);
 	}
 
 	const result: Record<string, unknown> = {};

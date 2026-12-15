@@ -652,8 +652,9 @@ export class FetchAppendSession implements TransportAppendSession {
 export class FetchTransport implements SessionTransport {
 	private readonly client: Client;
 	private readonly transportConfig: TransportConfig;
-	private readonly sessions = new OpenSessions();
+	private readonly sessions: OpenSessions;
 	constructor(config: TransportConfig) {
+		this.sessions = new OpenSessions(config.lifecycle);
 		const { streamConfig: rawStreamConfig, ...restConfig } = config;
 		const streamConfig = resolveStreamConfig(rawStreamConfig);
 		const headers: Record<string, string> = {};

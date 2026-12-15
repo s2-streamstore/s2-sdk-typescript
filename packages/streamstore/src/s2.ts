@@ -11,6 +11,7 @@ import { S2Endpoints } from "./endpoints.js";
 import { makeServerError, ValidationError } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { createApiClient } from "./lib/client.js";
+import { ClientLifecycle } from "./lib/lifecycle.js";
 import * as Redacted from "./lib/redacted.js";
 import { DEFAULT_RETRY_CONFIG } from "./lib/retry.js";
 import { resolveHttp2Settings } from "./lib/stream/http2-settings.js";
@@ -100,6 +101,7 @@ function validateCompression(compression: S2Compression): void {
 export class S2 {
 	private readonly accessToken: Redacted.Redacted;
 	private readonly client: Client;
+	private readonly lifecycle = new ClientLifecycle();
 	private readonly endpoints: S2Endpoints;
 	private readonly retryConfig: RetryConfig;
 	private readonly compression: S2Compression;
@@ -146,8 +148,11 @@ export class S2 {
 		}
 		this.accessToken = Redacted.make(accessToken);
 		this.retryConfig = resolveRetryConfig(options);
-		this.endpoints =
-			endpoints instanceof S2Endpoints ? endpoints : new S2Endpoints(endpoints);
+		this.endpoints = new S2Endpoints(
+			endpoints instanceof S2Endpoints
+				? { account: endpoints.account.raw, basin: endpoints.basin.raw }
+				: endpoints,
+		);
 		validateCompression(compression);
 		this.compression = compression;
 		this.http2 = resolveHttp2Settings(http2);
@@ -156,6 +161,7 @@ export class S2 {
 			() => Redacted.value(this.accessToken),
 			{},
 			this.compression,
+			this.lifecycle,
 		);
 
 		this.client.interceptors.error.use((err, res) => {
@@ -169,6 +175,11 @@ export class S2 {
 		this.metrics = new S2Metrics(this.client, this.retryConfig);
 	}
 
+	/** Abort outstanding calls and sessions and release this client's connections. */
+	public close(): void {
+		this.lifecycle.close();
+	}
+
 	/**
 	 * Create a basin-scoped client bound to a specific basin name.
 	 *
@@ -179,6 +190,7 @@ export class S2 {
 		validateBasinName(name);
 		return new S2Basin(name, {
 			accessToken: this.accessToken,
+			lifecycle: this.lifecycle,
 			baseUrl: this.endpoints.basinBaseUrl(name),
 			includeBasinHeader: this.endpoints.includeBasinHeader,
 			retryConfig: this.retryConfig,

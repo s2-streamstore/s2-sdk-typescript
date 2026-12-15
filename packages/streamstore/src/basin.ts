@@ -4,6 +4,7 @@ import type { Client } from "./generated/client/types.gen.js";
 import { createApiClient } from "./lib/client.js";
 import type { EncryptionKeyInput } from "./lib/encryption.js";
 import { resolveEncryptionKey } from "./lib/encryption.js";
+import type { ClientLifecycle } from "./lib/lifecycle.js";
 import * as Redacted from "./lib/redacted.js";
 import type {
 	Http2Settings,
@@ -33,6 +34,7 @@ export class S2Basin {
 		name: string,
 		options: {
 			accessToken: Redacted.Redacted;
+			lifecycle?: ClientLifecycle;
 			baseUrl: string;
 			includeBasinHeader: boolean;
 			retryConfig?: RetryConfig;
@@ -42,16 +44,17 @@ export class S2Basin {
 	) {
 		validateBasinName(name);
 		this.name = name;
-		this.retryConfig = options.retryConfig;
+		this.retryConfig = options.retryConfig && { ...options.retryConfig };
 		this.transportConfig = {
 			baseUrl: options.baseUrl,
 			accessToken: options.accessToken,
 			basinName: options.includeBasinHeader ? name : undefined,
 			connectionTimeoutMillis: options.retryConfig?.connectionTimeoutMillis,
 			requestTimeoutMillis: options.retryConfig?.requestTimeoutMillis,
-			retry: options.retryConfig,
+			retry: this.retryConfig,
+			lifecycle: options.lifecycle,
 			compression: options.compression,
-			http2: options.http2,
+			http2: options.http2 && { ...options.http2 },
 		};
 		const headers: Record<string, string> = {};
 		if (options.includeBasinHeader) {
@@ -62,6 +65,7 @@ export class S2Basin {
 			() => Redacted.value(this.transportConfig.accessToken),
 			headers,
 			options.compression,
+			options.lifecycle,
 		);
 
 		this.streams = new S2Streams(this.client, this.retryConfig);

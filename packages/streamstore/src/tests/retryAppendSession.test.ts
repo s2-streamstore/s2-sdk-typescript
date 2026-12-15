@@ -322,13 +322,14 @@ describe("AppendSessionImpl (unit)", () => {
 			AppendInput.create([AppendRecord.string({ body })]);
 
 		// The second waits for capacity, which the third would fit in.
+		const first = session.submit(batch("a".repeat(600 * 1024)));
+		const record = { body: "b".repeat(600 * 1024), meteredBytes: 8 };
+		const second = session.submit({ records: [record], meteredBytes: 8 });
+		record.body = "reused";
 		const tickets = await withinDeadline(
-			Promise.all([
-				session.submit(batch("a".repeat(600 * 1024))),
-				session.submit(batch("b".repeat(600 * 1024))),
-				session.submit(batch("c")),
-			]),
+			Promise.all([first, second, session.submit(batch("c"))]),
 		);
+		expect(tickets[1].bytes).toBe(600 * 1024 + 8);
 		await withinDeadline(Promise.all(tickets.map((ticket) => ticket.ack())));
 		expect(
 			transport.writes.map(({ records }) => String(records[0]!.body)[0]),

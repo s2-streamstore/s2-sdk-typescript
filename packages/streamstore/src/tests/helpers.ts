@@ -10,6 +10,7 @@ import {
 	type IncomingHttpHeaders,
 	type ServerHttp2Session,
 	type ServerHttp2Stream,
+	type Settings,
 } from "node:http2";
 import {
 	type AddressInfo,
@@ -154,6 +155,7 @@ function listen(server: Server | Http2Server | NetServer): Promise<string> {
  */
 export async function serveHttp2(
 	onStream: (stream: ServerHttp2Stream, headers: IncomingHttpHeaders) => void,
+	settings?: Settings,
 ): Promise<
 	LocalServer & {
 		/** Sessions opened so far, closed or not. */
@@ -161,7 +163,7 @@ export async function serveHttp2(
 		openSessions: Set<ServerHttp2Session>;
 	}
 > {
-	const server = createHttp2Server();
+	const server = createHttp2Server({ settings });
 	const openSessions = new Set<ServerHttp2Session>();
 	let sessionCount = 0;
 	let open = 0;

@@ -248,6 +248,23 @@ export class S2Error extends Error {
 		this.name = "S2Error";
 	}
 
+	/** Whether another attempt might succeed. */
+	isRetryable(): boolean {
+		return (
+			[408, 429, 500, 502, 503, 504].includes(this.status) ||
+			(this.status === 409 && this.code === "transaction_conflict")
+		);
+	}
+
+	/** The underlying session or append failure, if this error wraps one. */
+	rootCause(): S2Error {
+		if (this instanceof SessionClosedError && this.failure)
+			return this.failure.rootCause();
+		if (this instanceof AppendIndefiniteFailureError)
+			return this.finalAttemptError.rootCause();
+		return this;
+	}
+
 	/**
 	 * Returns true if the error guarantees that no mutation occurred.
 	 *
@@ -384,21 +401,32 @@ export function requestTimeoutError(timeoutMillis: number): S2Error {
 	});
 }
 
-/** Helper: construct an aborted/cancelled error (499). */
+/** An operation was started after the client closed. */
+export class ClientClosedError extends S2Error {
+	constructor() {
+		super({ message: "Client is closed", code: "CLIENT_CLOSED" });
+		this.name = "ClientClosedError";
+	}
+
+	override hasNoSideEffects(): boolean {
+		return true;
+	}
+}
+
+/** An operation was cancelled before its outcome was known. */
+export class AbortedError extends S2Error {
+	constructor(message = "Request cancelled", cause?: unknown) {
+		super({ message, code: "ABORTED", status: 499 });
+		this.name = "AbortedError";
+		if (cause !== undefined) this.cause = cause;
+	}
+}
+
 export function abortedError(
 	message: string = "Request cancelled",
 	cause?: unknown,
-): S2Error {
-	const error = new S2Error({
-		message,
-		code: "ABORTED",
-		status: 499,
-		origin: "sdk",
-	});
-	if (cause !== undefined) {
-		error.cause = cause;
-	}
-	return error;
+): AbortedError {
+	return new AbortedError(message, cause);
 }
 
 /**
@@ -421,22 +449,19 @@ export function abortedFromReason(prefix: string, reason: unknown): S2Error {
 	return abortedError(detail ? `${prefix}: ${detail}` : prefix, reason);
 }
 
-/**
- * For an append on a closed append session. A failed session is closed to all
- * but the appends that may have reached the server, which get its own error.
- * `cause` is that error.
- */
-export function appendSessionClosedError(cause?: S2Error): S2Error {
-	const error = new S2Error({
-		message: "AppendSession is closed",
-		code: "SESSION_CLOSED",
-	});
-	// Why the session closed, not another closed-session error.
-	const reason = cause?.code === "SESSION_CLOSED" ? cause.cause : cause;
-	if (reason) {
-		error.cause = reason;
+/** The session closed before it could send this append. */
+export class SessionClosedError extends S2Error {
+	constructor(readonly failure?: S2Error) {
+		super({ message: "AppendSession is closed", code: "SESSION_CLOSED" });
+		this.name = "SessionClosedError";
+		if (failure) this.cause = failure;
 	}
-	return error;
+}
+
+export function appendSessionClosedError(cause?: S2Error): SessionClosedError {
+	return new SessionClosedError(
+		cause instanceof SessionClosedError ? cause.failure : cause,
+	);
 }
 
 /** Error code for a session interrupted by server reconnect advice. */
