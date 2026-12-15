@@ -175,7 +175,7 @@ return new Response(stream.pipeThrough(new TextEncoderStream()), {
 | `compression` | Optional request/response compression (`"gzip"`, `"zstd"`, or `"none"`). |
 | `s2` | Existing `S2` client to reuse. The caller owns its lifecycle. |
 | `batchSize` | Max records per S2 append batch. Defaults to `S2_BATCH_SIZE` or `10`. |
-| `lingerDuration` | Max wait in ms before flushing a batch. Defaults to `S2_LINGER_DURATION_MS` or `500`. |
+| `lingerDuration` | Max wait in ms before flushing a batch. Defaults to `S2_LINGER_DURATION_MS` or `50`. |
 | `onPersistError` | Called when background persistence fails. Defaults to `console.error`. |
 
 `ResumableStreamContext` methods:
@@ -183,7 +183,7 @@ return new Response(stream.pipeThrough(new TextEncoderStream()), {
 | Method | Description |
 | --- | --- |
 | `createNewResumableStream(streamId, makeStream, skipCharacters?)` | Claims a new stream and persists `makeStream()` directly to S2 without `.tee()`. Returns a lazy S2 reader (opens no read session if discarded, as in AI SDK `consumeSseStream`), or `null` if the stream already exists. |
-| `resumableStream(streamId, makeStream, skipCharacters?)` | Creates a new resumable stream, resumes it if already active, or returns `null` if already completed. |
+| `resumableStream(streamId, makeStream, skipCharacters?)` | Creates a new resumable stream (without `.tee()`, returning a lazy S2 reader), resumes it if already active, or returns `null` if already completed. |
 | `resumeExistingStream(streamId, skipCharacters?)` | Resumes an active stream from S2, or returns `null` if missing or already completed. |
 | `hasExistingStream(streamId)` | Probes stream state from the tail without reading payloads: `null` (missing), `true` (active), or `"DONE"` (completed). |
 | `resumeStream(streamId, skipCharacters?)` | Tails an S2 stream from `seqNum: 0`, replaying records even after completion. |
@@ -194,7 +194,7 @@ return new Response(stream.pipeThrough(new TextEncoderStream()), {
 
 ### Creation
 1. The context claims ownership of the S2 stream by appending an initial fence command with a unique session token (`matchSeqNum: 0` for `createNewResumableStream`), preventing concurrent writer races. S2 creates the stream on first append.
-2. `createNewResumableStream` persists directly from `makeStream()` and returns a lazy reader (`highWaterMark: 0`) that only opens an S2 read session if consumed. `resumableStream` tees the source stream so one branch streams immediately to the caller while the other persists asynchronously.
+2. Both `createNewResumableStream` and `resumableStream` persist directly from `makeStream()` without `.tee()` and return a lazy reader (`highWaterMark: 0`) that only opens an S2 read session if consumed.
 3. Chunks larger than S2's 1 MiB record limit are automatically split on UTF-8 code-point boundaries into multipart records (`["part", "first" | "more" | "last"]`), batched, and flushed to S2.
 4. When the input stream completes (or errors), a terminal fence command (`end-...` / `error-...`) marks the stream done.
 
@@ -424,7 +424,7 @@ Server fields:
 | `mode` | Storage layout: `single-use`, `shared`, or `session`. Use `session` for multi-turn chats and multi-tab replay. |
 | `batchSize` | Maximum number of chunks to append to S2 at once. Defaults to `10`. |
 | `lingerDuration` | Maximum batching delay in milliseconds. Defaults to `50`. |
-| `leaseDurationMs` | `shared` and `session` mode takeover window for stale active generations. Defaults to `5000`. |
+| `leaseDurationMs` | `shared` and `session` mode takeover window for stale active generations. Defaults to `60000`. |
 | `onError` | Maps upstream errors to the stored/rendered error message. |
 | `onPersistError` | Called when persisting a generation fails. Defaults to `console.error`. |
 

@@ -38,7 +38,7 @@ export type { SseFrame } from "./shared.js";
 
 const DEFAULT_BATCH_SIZE = 10;
 const DEFAULT_LINGER_DURATION = 50;
-const DEFAULT_LEASE_DURATION_MS = 5 * 1000;
+const DEFAULT_LEASE_DURATION_MS = 60 * 1000;
 const STOP_POLL_MS = 1000;
 
 export const DEFAULT_ERROR_TEXT = "An error occurred.";
@@ -71,7 +71,7 @@ interface ResumableChatBaseConfig {
 	/**
 	 * Applies to `shared` and `session`. If an active generation hasn't written
 	 * a record for this many milliseconds, the next claim takes it over.
-	 * Defaults to 5000.
+	 * Defaults to 60000.
 	 */
 	leaseDurationMs?: number;
 	/**
@@ -224,8 +224,10 @@ async function replayResponse(
 		});
 	}
 
+	let started = false;
 	return tailAsSse(
 		(async function* () {
+			started = true;
 			try {
 				yield first.value;
 				while (true) {
@@ -239,7 +241,12 @@ async function replayResponse(
 			}
 		})(),
 		options,
-		cancelRead,
+		async () => {
+			await Promise.all([
+				cancelRead?.(),
+				started ? undefined : iterator.return?.(),
+			]);
+		},
 	);
 }
 

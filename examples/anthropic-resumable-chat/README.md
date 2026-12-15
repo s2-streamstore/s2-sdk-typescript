@@ -49,7 +49,7 @@ export S2_ACCOUNT_ENDPOINT="http://localhost:8080"
 export S2_BASIN_ENDPOINT="http://localhost:8080"
 export S2_ACCESS_TOKEN="ignored"
 
-s2 create-basin my-basin --create-stream-on-append --create-stream-on-read
+s2 create-basin my-basin --create-stream-on-append
 
 export S2_BASIN="my-basin"
 export ANTHROPIC_API_KEY="..."
@@ -62,7 +62,7 @@ Open [http://localhost:3458](http://localhost:3458), send a message, hit `F5` mi
 
 ```bash
 export S2_ACCESS_TOKEN="..."
-export S2_BASIN="my-basin"   # createStreamOnAppend + createStreamOnRead
+export S2_BASIN="my-basin"   # createStreamOnAppend must be enabled
 export ANTHROPIC_API_KEY="..."
 bun run examples/anthropic-resumable-chat/server.ts
 ```

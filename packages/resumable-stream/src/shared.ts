@@ -60,10 +60,12 @@ export function tailAsSse(
 ): Response {
 	const iterator = source[Symbol.asyncIterator]();
 	const encoder = new TextEncoder();
+	let cancelled = false;
 	const body = new ReadableStream<Uint8Array>({
 		async pull(controller) {
 			try {
 				const next = await iterator.next();
+				if (cancelled) return;
 				if (next.done) {
 					if (sseTerminator) controller.enqueue(encoder.encode(sseTerminator));
 					controller.close();
@@ -73,14 +75,18 @@ export function tailAsSse(
 					encoder.encode(`${sseLines(next.value, formatSseFrame)}\n\n`),
 				);
 			} catch (err) {
-				controller.error(err);
-				await iterator.return?.();
+				if (!cancelled) controller.error(err);
+				await Promise.resolve(iterator.return?.()).catch(() => {});
 			}
 		},
 		async cancel() {
+			cancelled = true;
 			// Generator.return() alone queues behind an idle read's pending next().
-			const cancelled = cancelRead?.();
-			await Promise.all([cancelled, iterator.return?.()]);
+			const cancelledRead = Promise.resolve(cancelRead?.()).catch(() => {});
+			await Promise.all([
+				cancelledRead,
+				Promise.resolve(iterator.return?.()).catch(() => {}),
+			]);
 		},
 	});
 	return new Response(body, { headers: responseHeaders });
@@ -113,7 +119,7 @@ async function* readStringRecords(
 			signal?.removeEventListener("abort", cancel);
 			await reader.cancel().catch(() => {});
 			reader.releaseLock();
-			await session[Symbol.asyncDispose]?.();
+			await Promise.resolve(session[Symbol.asyncDispose]?.()).catch(() => {});
 		}
 	} catch (error) {
 		if (delivered || !isMissingStreamError(error)) throw error;
@@ -432,7 +438,7 @@ export async function readLastFence(
 					}
 				}
 			} finally {
-				await session[Symbol.asyncDispose]?.();
+				await Promise.resolve(session[Symbol.asyncDispose]?.()).catch(() => {});
 			}
 		} catch (error: unknown) {
 			if (
@@ -477,7 +483,11 @@ export async function* replayActiveGenerationStringRecords(
 
 /** A cursor past the tail is from a deleted and recreated stream: start over. */
 function cursorWithin(fromSeqNum: number, nextSeqNum: number): number {
-	return fromSeqNum > nextSeqNum ? 0 : fromSeqNum;
+	return !Number.isSafeInteger(fromSeqNum) ||
+		fromSeqNum < 0 ||
+		fromSeqNum > nextSeqNum
+		? 0
+		: fromSeqNum;
 }
 
 export async function* tailStringRecords(

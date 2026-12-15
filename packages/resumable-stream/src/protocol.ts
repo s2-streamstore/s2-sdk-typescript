@@ -16,6 +16,12 @@ import {
 const PART_HEADER = "part";
 const MAX_PLAIN_BODY_BYTES = AppendRecord.maxBodyBytes();
 const MAX_PART_BODY_BYTES = AppendRecord.maxBodyBytes([[PART_HEADER, "first"]]);
+// FetchTransport sends string-only batches as JSON, where escapes (\", \\, \u001b)
+// can expand up to 6x and hit the server's 2 MiB body limit. Records above this
+// threshold (and all multipart parts) use UTF-8 bytes so FetchTransport sends
+// application/protobuf instead.
+const BINARY_RECORD_BYTES = 32 * 1024;
+const textEncoder = new TextEncoder();
 
 export function isFenceRecord(
 	record: Pick<ReadRecord<"string">, "headers">,
@@ -101,74 +107,42 @@ export async function appendTrimCommand(
 	);
 }
 
-function splitUtf8(text: string, maxBytes: number): string[] {
-	const parts: string[] = [];
-	let start = 0;
-	let bytes = 0;
-	for (let i = 0; i < text.length; ) {
-		const code = text.charCodeAt(i);
-		let size: number;
-		let step = 1;
-		if (code <= 0x7f) {
-			size = 1;
-		} else if (code <= 0x7ff) {
-			size = 2;
-		} else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-			const next = text.charCodeAt(i + 1);
-			if (next >= 0xdc00 && next <= 0xdfff) {
-				size = 4;
-				step = 2;
-			} else {
-				size = 3;
-			}
-		} else {
-			size = 3;
-		}
-		if (bytes + size > maxBytes) {
-			parts.push(text.slice(start, i));
-			start = i;
-			bytes = 0;
-		}
-		bytes += size;
-		i += step;
-	}
-	parts.push(text.slice(start));
-	return parts;
-}
-
 export function dataRecords(body: string): AppendRecord[] {
 	// Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs
-	// take 2 code units for 4 bytes), so short strings never need a full scan.
-	if (body.length * 3 <= MAX_PLAIN_BODY_BYTES) {
+	// take 2 code units for 4 bytes), so small strings never need a full scan.
+	if (body.length * 3 <= BINARY_RECORD_BYTES) {
 		return [AppendRecord.string({ body })];
 	}
 	const byteLength = utf8ByteLength(body);
-	if (byteLength <= MAX_PLAIN_BODY_BYTES) {
+	if (byteLength <= BINARY_RECORD_BYTES) {
 		return [AppendRecord.string({ body })];
 	}
-	// Since utf8ByteLength(s) >= s.length for all JS strings, equality means
-	// pure ASCII and we can slice directly in O(parts) instead of scanning.
-	const parts =
-		byteLength === body.length
-			? (() => {
-					const out: string[] = [];
-					for (let i = 0; i < body.length; i += MAX_PART_BODY_BYTES) {
-						out.push(body.slice(i, i + MAX_PART_BODY_BYTES));
-					}
-					return out;
-				})()
-			: splitUtf8(body, MAX_PART_BODY_BYTES);
-	return parts.map((part, i) =>
-		AppendRecord.string({
-			body: part,
-			headers: [
-				[
-					PART_HEADER,
-					i === 0 ? "first" : i === parts.length - 1 ? "last" : "more",
-				],
-			],
-		}),
-	);
+	if (byteLength <= MAX_PLAIN_BODY_BYTES) {
+		return [AppendRecord.bytes({ body: textEncoder.encode(body) })];
+	}
+	// TextEncoder.encodeInto never splits a UTF-8 code point or surrogate pair;
+	// AppendRecord.bytes copies each subarray before the next iteration reuses partBuf.
+	const partBuf = new Uint8Array(MAX_PART_BODY_BYTES);
+	const records: AppendRecord[] = [];
+	for (let offset = 0; offset < body.length; ) {
+		const { read, written } = textEncoder.encodeInto(
+			offset === 0 ? body : body.slice(offset),
+			partBuf,
+		);
+		if (read === 0) {
+			throw new RangeError("Failed to encode UTF-8 chunk within record limit");
+		}
+		const isFirst = offset === 0;
+		offset += read;
+		const isLast = offset >= body.length;
+		records.push(
+			AppendRecord.bytes({
+				body: partBuf.subarray(0, written),
+				headers: [[PART_HEADER, isFirst ? "first" : isLast ? "last" : "more"]],
+			}),
+		);
+	}
+	return records;
 }
 
 export interface PartAssembler {

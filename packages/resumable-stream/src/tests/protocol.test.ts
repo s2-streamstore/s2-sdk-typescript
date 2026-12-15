@@ -261,7 +261,18 @@ describe("multipart chunking and reassembly", () => {
 		const asciiParts = dataRecords(tenMiB);
 		expect(asciiParts.length).toBe(11);
 		for (const record of asciiParts) {
+			expect(record.body).toBeInstanceOf(Uint8Array);
 			expect(record.meteredBytes).toBeLessThanOrEqual(MAX_APPEND_BYTES);
+		}
+
+		// Payloads >32 KiB with heavy JSON escaping must emit bytes so a full
+		// FetchTransport batch uses protobuf instead of exceeding the 2 MiB JSON limit.
+		for (const size of [40 * 1024, 512 * 1024]) {
+			const escaped = "\u001b".repeat(size);
+			const escapedRecords = dataRecords(escaped);
+			expect(escapedRecords).toHaveLength(1);
+			expect(escapedRecords[0]!.body).toBeInstanceOf(Uint8Array);
+			expect(toText(escapedRecords[0]!.body)).toBe(escaped);
 		}
 
 		// 4-byte emoji straddling the 1 MiB record boundary must never split a surrogate pair.

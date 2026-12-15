@@ -56,16 +56,15 @@ it("PR #398: history reload and its replay cursor preserve multipart snapshots",
 	});
 	const large = snapshot("😀".repeat(300_000));
 	const encoded = dataRecords(JSON.stringify(large));
+	const toText = (value: string | Uint8Array) =>
+		typeof value === "string" ? value : new TextDecoder().decode(value);
 	const append = (records: AppendRecord[]) => {
 		for (const record of records) {
 			state.records.push({
 				seqNum: state.records.length,
 				timestamp: Date.now(),
-				headers: record.headers ?? [],
-				body:
-					typeof record.body === "string"
-						? record.body
-						: new TextDecoder().decode(record.body),
+				headers: (record.headers ?? []).map(([k, v]) => [toText(k), toText(v)]),
+				body: toText(record.body),
 			});
 		}
 	};

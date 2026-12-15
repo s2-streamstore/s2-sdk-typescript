@@ -44,7 +44,7 @@ interface S2Config {
 	readonly batchSize: number;
 	/**
 	 * Maximum time to wait before flushing a batch (in milliseconds).
-	 * Defaults to 500 if not set.
+	 * Defaults to 50 if not set.
 	 */
 	readonly lingerDuration: number;
 	/**
@@ -58,30 +58,43 @@ interface S2Config {
 	readonly compression?: S2Compression;
 }
 
-export interface CreateResumableStreamContextOptions {
+interface CreateResumableStreamContextBaseOptions {
 	/**
 	 * Keeps S2 persistence alive after the response returns, for example `after`
 	 * from `next/server`, `waitUntil` from `@vercel/functions`, or `waitUntil`
 	 * from `cloudflare:workers`. Pass `null` on long-running servers.
 	 */
 	waitUntil: ((promise: Promise<unknown>) => void) | null;
-	/** S2 access token. Defaults to `process.env.S2_ACCESS_TOKEN`. */
-	accessToken?: string;
 	/** Basin used for resumable streams. Defaults to `process.env.S2_BASIN`. */
 	basin?: string;
-	/** Optional endpoint overrides. Defaults to `S2Environment.parse().endpoints`. */
-	endpoints?: S2Endpoints | S2EndpointsInit;
-	/** Optional request/response compression (e.g. `"gzip"` or `"zstd"`). */
-	compression?: S2Compression;
-	/** Existing S2 client to reuse. The caller owns its lifecycle. */
-	s2?: S2;
 	/** Number of records to batch together when appending. Defaults to `S2_BATCH_SIZE` or 10. */
 	batchSize?: number;
-	/** Maximum time to wait before flushing a batch (ms). Defaults to `S2_LINGER_DURATION_MS` or 500. */
+	/** Maximum time to wait before flushing a batch (ms). Defaults to `S2_LINGER_DURATION_MS` or 50. */
 	lingerDuration?: number;
 	/** Called when background persistence fails. */
 	onPersistError?: (error: unknown) => void;
 }
+
+export type CreateResumableStreamContextOptions =
+	CreateResumableStreamContextBaseOptions &
+		(
+			| {
+					/** Existing S2 client to reuse. The caller owns its lifecycle. */
+					s2: S2;
+					accessToken?: never;
+					endpoints?: never;
+					compression?: never;
+			  }
+			| {
+					s2?: never;
+					/** S2 access token. Defaults to `process.env.S2_ACCESS_TOKEN`. */
+					accessToken?: string;
+					/** Optional endpoint overrides. Defaults to `S2Environment.parse().endpoints`. */
+					endpoints?: S2Endpoints | S2EndpointsInit;
+					/** Optional request/response compression (e.g. `"gzip"` or `"zstd"`). */
+					compression?: S2Compression;
+			  }
+		);
 
 interface CreateResumableStreamContext {
 	waitUntil: ((promise: Promise<unknown>) => void) | null;
@@ -168,33 +181,28 @@ function generateFencingToken(): string {
 	return randomToken(6);
 }
 
-function getS2Config(
-	options?: Pick<
-		CreateResumableStreamContextOptions,
-		| "accessToken"
-		| "basin"
-		| "endpoints"
-		| "compression"
-		| "s2"
-		| "batchSize"
-		| "lingerDuration"
-	>,
-): S2Config {
-	const accessToken = options?.accessToken ?? process.env.S2_ACCESS_TOKEN;
-	const basin = options?.basin ?? process.env.S2_BASIN;
+function getEnv(): Record<string, string | undefined> | undefined {
+	return typeof process !== "undefined" ? process.env : undefined;
+}
+
+function getS2Config(options?: CreateResumableStreamContextOptions): S2Config {
+	const env = getEnv();
+	const accessToken = options?.accessToken ?? env?.S2_ACCESS_TOKEN;
+	const basin = options?.basin ?? env?.S2_BASIN;
 	const batchSize =
-		options?.batchSize ??
-		Number.parseInt(process.env.S2_BATCH_SIZE ?? "10", 10);
+		options?.batchSize ?? Number.parseInt(env?.S2_BATCH_SIZE ?? "10", 10);
 	const lingerDuration =
 		options?.lingerDuration ??
-		Number.parseInt(process.env.S2_LINGER_DURATION_MS ?? "500", 10);
+		Number.parseInt(env?.S2_LINGER_DURATION_MS ?? "50", 10);
 
 	if (!options?.s2 && !accessToken) {
 		throw new Error("S2_ACCESS_TOKEN is not set");
 	}
 	if (!basin) throw new Error("S2_BASIN is not set");
 
-	const endpoints = options?.endpoints ?? S2Environment.parse().endpoints;
+	const endpoints = options?.s2
+		? undefined
+		: (options?.endpoints ?? S2Environment.parse().endpoints);
 	return {
 		accessToken,
 		basin,
@@ -272,33 +280,13 @@ async function* chunkedStringRecords(
 	}
 }
 
-function skipCharactersTransform(
-	skipCharacters: number,
-): TransformStream<string, string> {
-	let remaining = skipCharacters;
-	return new TransformStream<string, string>({
-		transform(chunk, controller) {
-			if (remaining <= 0) {
-				controller.enqueue(chunk);
-				return;
-			}
-			if (chunk.length <= remaining) {
-				remaining -= chunk.length;
-				return;
-			}
-			const sliced = chunk.slice(remaining);
-			remaining = 0;
-			controller.enqueue(sliced);
-		},
-	});
-}
-
 function createLazyTailStream(
 	s2: S2,
 	basin: string,
 	streamId: string,
 	fromSeqNum: number,
 	skipCharacters?: number,
+	onClose?: () => void,
 ): ReadableStream<string> {
 	let remainingSkip =
 		skipCharacters !== undefined && skipCharacters > 0 ? skipCharacters : 0;
@@ -318,6 +306,7 @@ function createLazyTailStream(
 			} finally {
 				reader?.releaseLock();
 				await handle?.close?.();
+				onClose?.();
 			}
 		})();
 		return cleanupPromise;
@@ -346,13 +335,13 @@ function createLazyTailStream(
 					while (true) {
 						if (cancelled) return;
 						const { done, value: record } = await reader.read();
+						if (cancelled) return;
 						if (done) {
 							sessionDone = true;
 							controller.close();
 							await cleanup();
 							return;
 						}
-						if (cancelled) return;
 						if (isFenceRecord(record)) {
 							assembler.reset();
 							if (isTerminalFence(record)) {
@@ -510,7 +499,11 @@ async function createNewStream(
 			debugLog("Stream already exists:", streamId, error);
 			return null;
 		}
-		debugLog("Error initializing stream:", error);
+		console.error(
+			"[resumable-stream] Error initializing stream:",
+			streamId,
+			error,
+		);
 		return null;
 	} finally {
 		await handle.close?.();
@@ -593,7 +586,11 @@ export async function createResumableStream(
 		if (error instanceof ReadUnwrittenError || isMissingStreamError(error)) {
 			debugLog("Got ReadUnwrittenError:", error);
 		} else {
-			debugLog("Error checking stream status:", error);
+			console.error(
+				"[resumable-stream] Error checking stream status:",
+				streamId,
+				error,
+			);
 			await ownedS2?.close();
 			return null;
 		}
@@ -602,9 +599,11 @@ export async function createResumableStream(
 	}
 
 	// in case of multiple writers, only one with the given fencing token will succeed
+	let matchSeqNumStart = 1;
 	const claimHandle = s2.basin(basin).stream(streamId);
 	try {
-		await appendFenceCommand(claimHandle, "", sessionFencingToken);
+		const ack = await appendFenceCommand(claimHandle, "", sessionFencingToken);
+		matchSeqNumStart = ack.end.seqNum;
 	} catch (error: unknown) {
 		if (isFencingOrSeqConflict(error)) {
 			debugLog(
@@ -614,25 +613,38 @@ export async function createResumableStream(
 			);
 			return await resumeStream(streamId, skipCharacters, s2, config, ownedS2);
 		}
-		debugLog("Error initializing stream:", error);
+		console.error(
+			"[resumable-stream] Error initializing stream:",
+			streamId,
+			error,
+		);
 		await ownedS2?.close();
 		return null;
 	} finally {
 		await claimHandle.close?.();
 	}
 
-	// Created only after validation so the early returns above don't leak
-	// the teed branches. Release the fence if makeStream() or tee() throws so
-	// subsequent resumers don't hang waiting on a dead generation.
-	let persistentStream: ReadableStream<string>;
-	let rawClientStream: ReadableStream<string>;
+	// Created only after validation; persist directly to S2 without `.tee()`
+	// and release the fence if makeStream() throws so readers do not hang.
+	let inputStream: ReadableStream<string>;
 	try {
-		[persistentStream, rawClientStream] = makeStream().tee();
+		inputStream = makeStream();
+		if (!inputStream || typeof inputStream.getReader !== "function") {
+			throw new TypeError("makeStream() must return a ReadableStream");
+		}
 	} catch (error) {
 		await appendErrorFenceBestEffort(s2, basin, streamId, sessionFencingToken);
 		await ownedS2?.close();
 		throw error;
 	}
+
+	let persistDone = false;
+	let readerDone = false;
+	const closeOwnedIfDone = () => {
+		if (ownedS2 && persistDone && readerDone) {
+			ownedS2.close();
+		}
+	};
 
 	const persistStream = async () => {
 		try {
@@ -641,11 +653,12 @@ export async function createResumableStream(
 				basin,
 				stream: streamId,
 				source: chunkedStringRecords(
-					readableStreamToAsyncIterable(persistentStream),
+					readableStreamToAsyncIterable(inputStream),
 				),
 				fencingToken: sessionFencingToken,
 				batchSize,
 				lingerDuration,
+				matchSeqNumStart,
 				toRecord: (record) => record,
 				finalRecords: (sourceError) => [
 					AppendRecord.fence(
@@ -659,16 +672,27 @@ export async function createResumableStream(
 		} catch (error) {
 			reportPersistError(ctx, streamId, error);
 		} finally {
-			await ownedS2?.close();
+			persistDone = true;
+			closeOwnedIfDone();
 		}
 	};
 
 	const persistPromise = persistStream();
 	ctx.waitUntil?.(persistPromise);
 
-	return skipCharacters && skipCharacters > 0
-		? rawClientStream.pipeThrough(skipCharactersTransform(skipCharacters))
-		: rawClientStream;
+	return createLazyTailStream(
+		s2,
+		basin,
+		streamId,
+		matchSeqNumStart,
+		skipCharacters,
+		ownedS2
+			? () => {
+					readerDone = true;
+					closeOwnedIfDone();
+				}
+			: undefined,
+	);
 }
 
 async function resumeStream(
@@ -702,12 +726,14 @@ async function resumeStream(
 		const reader = session.getReader();
 		// A missing stream must resolve to null before we return a response.
 		const first = reader.read();
+		first.catch(() => {});
 		if (session.caughtUp) {
 			const caughtUp = session.caughtUp();
 			caughtUp.catch(() => {});
 			try {
 				await Promise.race([first, caughtUp]);
 			} catch (error) {
+				await reader.cancel().catch(() => {});
 				reader.releaseLock();
 				throw error;
 			}
@@ -798,7 +824,15 @@ async function resumeStream(
 			},
 		});
 	} catch (error: unknown) {
-		debugLog("Error reading stream:", error);
+		if (isMissingStreamError(error)) {
+			debugLog("Stream not found:", streamId);
+		} else {
+			console.error(
+				"[resumable-stream] Error reading stream:",
+				streamId,
+				error,
+			);
+		}
 		await handle.close?.();
 		await ownedS2?.close();
 		return null;
@@ -867,7 +901,8 @@ export async function* readableStreamToAsyncIterable(
 }
 
 function debugLog(...messages: unknown[]) {
-	if (process.env.DEBUG || process.env.NODE_ENV === "test") {
+	const env = getEnv();
+	if (env?.DEBUG || env?.NODE_ENV === "test") {
 		console.log(...messages);
 	}
 }

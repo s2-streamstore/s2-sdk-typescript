@@ -1,5 +1,5 @@
 ---
-"@s2-dev/resumable-stream": minor
+"@s2-dev/resumable-stream": major
 ---
 
 Vercel `resumable-stream` parity, automatic > 1 MiB payload chunking, chat stop, abortable sources, request rejoin, and durability fixes.
@@ -25,6 +25,8 @@ Vercel `resumable-stream` parity, automatic > 1 MiB payload chunking, chat stop,
 - Fix: trims could truncate a lagging reader.
 - Fix: replay of long `session` streams slowed down as they grew.
 - Fix: a `fromSeqNum` past the tail failed instead of replaying from the start.
+- **Breaking:** `resumableStream` / `createResumableStream` no longer call `.tee()` — they write directly to S2 and return a lazy `pull()`-based S2 tail reader (matching `createNewResumableStream`).
+- **Breaking:** default `leaseDurationMs` on chat adapters increased from `5000` to `60000`, and default `lingerDuration` on `createResumableStreamContext` lowered from `500` to `50`.
 - **Breaking:** `waitUntil` is a required `createResumableChat` config field (`fn | null`), no longer a `makeResumable` option, and `createResumableStreamContext` requires it as Vercel's does. `delivery: "replay"` no longer holds the POST open when `waitUntil` is absent; pass `null` on long-running servers.
 - **Breaking:** the `waitUntil` promise no longer rejects; use `onPersistError`.
 - **Breaking:** requires `@s2-dev/streamstore` >= 0.34.0.
