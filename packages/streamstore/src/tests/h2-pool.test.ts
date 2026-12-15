@@ -288,8 +288,7 @@ describe("Http2ConnectionPool", () => {
 					http2.initialStreamWindowSize,
 			);
 			await waitFor(
-				() =>
-					session.state.remoteWindowSize === 50 * http2.initialStreamWindowSize,
+				() => session.state.remoteWindowSize === http2.connectionWindowSize,
 			);
 
 			stream.close();

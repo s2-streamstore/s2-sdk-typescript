@@ -352,12 +352,11 @@ export interface Http2Settings {
 	 */
 	initialStreamWindowSize?: number;
 	/**
-	 * Minimum receive window for each HTTP/2 connection, in bytes.
-	 * The SDK raises it to fit one window per concurrent stream so a paused
-	 * reader cannot block other streams on the connection.
+	 * Receive window for each HTTP/2 connection, in bytes.
+	 * Defaults to 50 stream windows, capped at 2^31 - 1. Smaller windows
+	 * reduce the number of sessions that share a connection.
 	 *
 	 * Must be an integer between 65,535 and 2^31 - 1.
-	 * @default 10_485_760 (10 MiB)
 	 */
 	connectionWindowSize?: number;
 }

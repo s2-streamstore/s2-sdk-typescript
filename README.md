@@ -391,10 +391,10 @@ Each client pools HTTP/2 connections by endpoint. A connection carries up to
 50 sessions, or fewer if the server advertises a lower limit. The SDK closes
 idle connections after 90 seconds.
 
-The stream receive window defaults to 10 MiB. The connection window is at
-least the configured minimum and large enough for one window per concurrent
-stream. This keeps a paused reader from blocking other sessions. For
-high-throughput reads over high-latency links, increase the stream window.
+The stream receive window defaults to 10 MiB. The connection window defaults
+to 50 stream windows, capped at 2³¹ − 1 bytes. A smaller connection window
+reduces the number of sessions sharing that connection so a paused reader
+cannot block other sessions.
 
 <!-- snippet:start h2-flow-control -->
 ```ts
@@ -406,8 +406,8 @@ const s2 = new S2({
 	http2: {
 		// Per read session (HTTP/2 stream); S2 read batches are up to 1 MiB.
 		initialStreamWindowSize: 32 * 1024 * 1024,
-		// Minimum across all streams on the connection.
-		connectionWindowSize: 1600 * 1024 * 1024,
+		// Room for two concurrent sessions per connection.
+		connectionWindowSize: 64 * 1024 * 1024,
 	},
 });
 ```

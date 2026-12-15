@@ -12,6 +12,7 @@ import type { ClientHttp2Session, ClientHttp2Stream } from "node:http2";
 import createDebug from "debug";
 import { ClientClosedError, S2Error } from "../../../../error.js";
 import {
+	DEFAULT_CONCURRENT_STREAMS,
 	type ResolvedHttp2Settings,
 	resolveHttp2Settings,
 } from "../../http2-settings.js";
@@ -19,8 +20,6 @@ import type { Http2Settings } from "../../types.js";
 
 const debug = createDebug("s2:s2s:pool");
 
-const DEFAULT_CONCURRENT_STREAMS = 50;
-const MAX_WINDOW = 2 ** 31 - 1;
 const DEFAULT_CONNECTION_TIMEOUT_MS = 3000;
 // Matches the Rust SDK's `http2_keep_alive_interval` / `_timeout`.
 const DEFAULT_KEEP_ALIVE_INTERVAL_MS = 20_000;
@@ -328,13 +327,10 @@ export class Http2ConnectionPool {
 		const http2 = await loadHttp2();
 		if (this.destroyed) throw new ClientClosedError();
 		// A paused reader can hold its entire window. Leave room for every sibling.
+		const windowSize = settings.connectionWindowSize;
 		let limit = Math.min(
 			this.maxStreamsPerConnection,
-			Math.floor(MAX_WINDOW / settings.initialStreamWindowSize),
-		);
-		const windowSize = Math.max(
-			settings.connectionWindowSize,
-			limit * settings.initialStreamWindowSize,
+			Math.max(1, Math.floor(windowSize / settings.initialStreamWindowSize)),
 		);
 		const session = http2.connect(origin, {
 			// Headroom above the flow-control windows so Node's session memory
