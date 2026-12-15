@@ -104,6 +104,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 		args?: ReadArgs<Format>,
 		options?: S2RequestOptions,
 		attempt = 1,
+		abortRequest?: () => void,
 	) {
 		debug("FetchReadSession.create stream=%s args=%o", name, args);
 		const { as, ignore_command_records, retry_policy, ...queryParams } =
@@ -127,6 +128,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			throw readResponseError(response.response, response.error);
 		}
 		if (response.response.status !== 200) {
+			abortRequest?.();
 			void response.response.body?.cancel().catch(() => {});
 			throw new ProtocolError(
 				`Expected 200 OK for SSE read session, got ${response.response.status}`,
@@ -136,7 +138,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			throw new ProtocolError("No body in SSE response");
 		}
 		const format = (args?.as ?? "string") as Format;
-		return new FetchReadSession(response.response.body, format);
+		return new FetchReadSession(response.response.body, format, abortRequest);
 	}
 
 	/** @internal */
@@ -149,7 +151,11 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 
 	private _lastObservedTail: API.StreamPosition | undefined = undefined;
 
-	private constructor(stream: ReadableStream<Uint8Array>, format: Format) {
+	private constructor(
+		stream: ReadableStream<Uint8Array>,
+		format: Format,
+		abortRequest?: () => void,
+	) {
 		let parserError: S2Error | null = null;
 		let receivedDone = false;
 
@@ -221,12 +227,18 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 		const reader = eventStream.getReader();
 		let ended = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		const end = () => {
+			ended = true;
+			clearTimeout(timer);
+			// Canceling the body alone can leave the fetch connection open.
+			abortRequest?.();
+		};
 		super(
 			{
 				async pull(controller) {
 					const fail = (error: S2Error) => {
 						if (ended) return;
-						ended = true;
+						end();
 						controller.enqueue({ ok: false, error });
 						controller.close();
 						void reader.cancel(error).catch(() => {});
@@ -248,7 +260,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 								),
 							);
 						else {
-							ended = true;
+							end();
 							controller.close();
 						}
 					} catch (error) {
@@ -258,8 +270,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 					}
 				},
 				cancel(reason) {
-					ended = true;
-					clearTimeout(timer);
+					end();
 					return reader.cancel(reason).catch(() => {});
 				},
 			},
@@ -659,6 +670,7 @@ export class FetchTransport implements SessionTransport {
 				myArgs,
 				{ ...options, signal: deadline.signal },
 				attempt,
+				deadline.abort,
 			);
 			try {
 				return await Promise.race([opening, deadline.abortPromise]);

@@ -171,6 +171,7 @@ type AttemptTimeout = {
 	signal: AbortSignal;
 	abortPromise: Promise<never>;
 	didTimeout: () => boolean;
+	abort: () => void;
 	error: TimeoutError;
 	cleanup: () => void;
 };
@@ -245,6 +246,7 @@ export function createAttemptTimeout(
 		signal: controller.signal,
 		abortPromise,
 		didTimeout: () => timedOut,
+		abort: () => controller.abort(),
 		error,
 		cleanup: () => {
 			settled = true;

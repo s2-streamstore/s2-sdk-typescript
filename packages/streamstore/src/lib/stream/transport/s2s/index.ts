@@ -661,6 +661,15 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 				} else end();
 			};
 			active.on("error", finish);
+			active.on("end", () => {
+				// A reset can end the readable side without a later close event.
+				if (
+					active.rstCode ||
+					opened.isUnprocessedByGoaway() ||
+					(responseCode !== undefined && responseCode >= 300)
+				)
+					finish();
+			});
 			active.on("close", () => finish());
 			// Bun leaves the request open for a GET unless explicitly ended.
 			if (!active.writableEnded) active.end();
