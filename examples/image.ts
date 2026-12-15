@@ -7,7 +7,7 @@ import {
 	type ReadRecord,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -61,7 +61,7 @@ const basin = s2.basin(basinName);
 
 // Create the image stream if it doesn't already exist.
 await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
-	if (error instanceof S2Error && error.status === 409) {
+	if (error instanceof ServerError && error.status === 409) {
 		console.log(`Stream ${streamName} already exists.`);
 		return undefined;
 	}

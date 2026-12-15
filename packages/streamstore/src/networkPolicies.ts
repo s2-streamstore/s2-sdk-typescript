@@ -61,7 +61,11 @@ export class S2NetworkPolicies {
 					}),
 				);
 			},
-			{ client: this.client, signal: options?.signal },
+			{
+				client: this.client,
+				signal: options?.signal,
+				op: { operation: "listNetworkPolicies", readOnly: true },
+			},
 		);
 		return {
 			networkPolicies: response.network_policies.map(transformPolicyInfo),
@@ -113,7 +117,11 @@ export class S2NetworkPolicies {
 					}),
 				);
 			},
-			{ client: this.client, signal: options?.signal },
+			{
+				client: this.client,
+				signal: options?.signal,
+				op: { operation: "createNetworkPolicy", readOnly: false },
+			},
 			// Non-idempotent without a request token: only retry errors guaranteed to have no side effects.
 			(_config, error) => error.hasNoSideEffects(),
 		);
@@ -141,7 +149,11 @@ export class S2NetworkPolicies {
 					}),
 				);
 			},
-			{ client: this.client, signal: options?.signal },
+			{
+				client: this.client,
+				signal: options?.signal,
+				op: { operation: "getNetworkPolicy", readOnly: true },
+			},
 		);
 		return transformPolicyInfo(response);
 	}
@@ -167,7 +179,11 @@ export class S2NetworkPolicies {
 					}),
 				);
 			},
-			{ client: this.client, signal: options?.signal },
+			{
+				client: this.client,
+				signal: options?.signal,
+				op: { operation: "deleteNetworkPolicy", readOnly: false },
+			},
 		);
 	}
 }

@@ -68,7 +68,7 @@ export function frameMessage(opts: {
 	const length = 1 + body.length;
 
 	if (length > MAX_FRAME_BYTES) {
-		throw new Error(
+		throw new ProtocolError(
 			`Message too large: ${length} bytes (max ${MAX_FRAME_BYTES} bytes)`,
 		);
 	}

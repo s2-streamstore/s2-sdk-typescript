@@ -8,9 +8,13 @@ type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 import type { S2RequestOptions } from "../../../../common.js";
 import {
 	appendSessionClosedError,
+	ConnectionLostError,
+	decodeServerErrorText,
 	ProtocolError,
 	S2Error,
 	s2Error,
+	TimeoutError,
+	ValidationError,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
 import type * as API from "../../../../generated/index.js";
@@ -54,6 +58,40 @@ import { readResponseError, streamAppend } from "./shared.js";
 
 const debug = createDebug("s2:fetch");
 
+/**
+ * Parse an SSE `error` event payload.
+ *
+ * A valid SSE `error` event carries a JSON object with an integer `status` in
+ * `300`–`599` (producing a {@link ServerError}); any other payload or status
+ * fails with {@link ProtocolError}.
+ */
+function parseSseErrorEvent(data: string | undefined): S2Error {
+	if (!data) {
+		return new ProtocolError("SSE error event missing payload");
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(data);
+	} catch (cause) {
+		return new ProtocolError("Invalid JSON in SSE error event", { cause });
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		return new ProtocolError("SSE error event payload must be a JSON object");
+	}
+	const status = (parsed as { status?: unknown }).status;
+	if (
+		typeof status !== "number" ||
+		!Number.isInteger(status) ||
+		status < 300 ||
+		status >= 600
+	) {
+		return new ProtocolError(
+			`Unexpected status code in SSE error event: ${String(status)}`,
+		);
+	}
+	return decodeServerErrorText(status, data);
+}
+
 export class FetchReadSession<Format extends "string" | "bytes" = "string">
 	extends ReadableStream<TransportReadEvent<Format>>
 	implements TransportReadSession<Format>
@@ -89,12 +127,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			);
 		}
 		if (!response.response.body) {
-			throw new S2Error({
-				message: "No body in SSE response",
-				code: "INVALID_RESPONSE",
-				status: 502,
-				origin: "sdk",
-			});
+			throw new ProtocolError("No body in SSE response");
 		}
 		const format = (args?.as ?? "string") as Format;
 		return new FetchReadSession(response.response.body, format);
@@ -163,13 +196,8 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 					return { done: false, value: { ok: true, batch } };
 				}
 				if (msg.event === "error") {
-					// Treat server error events as retryable.
 					debug("parse event error");
-					parserError = new S2Error({
-						message: msg.data ?? "Unknown error",
-						status: 503,
-						origin: "server",
-					});
+					parserError = parseSseErrorEvent(msg.data);
 					return { done: true };
 				}
 				if (msg.event === "ping") {
@@ -278,17 +306,13 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 
 						if (result.type === "timeout") {
 							const elapsed = performance.now() - lastPingTimeMs;
-							const timeoutError = new S2Error({
-								message: `No ping received for ${Math.floor(elapsed / 1000)}s (timeout: ${PING_TIMEOUT_MS / 1000}s)`,
-								status: 408,
-								code: "TIMEOUT",
-							});
+							const timeoutError = new TimeoutError(
+								`No ping received for ${Math.floor(elapsed / 1000)}s (timeout: ${PING_TIMEOUT_MS / 1000}s)`,
+							);
 							debug(
-								"read session timeout elapsed_ms=%d timeout_ms=%d status=%d code=%s",
+								"read session timeout elapsed_ms=%d timeout_ms=%d",
 								Math.floor(elapsed),
 								PING_TIMEOUT_MS,
-								timeoutError.status,
-								timeoutError.code,
 							);
 							controller.enqueue({ ok: false, error: timeoutError });
 							done = true;
@@ -308,12 +332,9 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 							} else if (!receivedDone) {
 								controller.enqueue({
 									ok: false,
-									error: new S2Error({
-										message: "SSE stream closed before [DONE] event",
-										status: 502,
-										code: "STREAM_CLOSED_PREMATURELY",
-										origin: "sdk",
-									}),
+									error: new ConnectionLostError(
+										"SSE stream closed before [DONE] event",
+									),
 								});
 							}
 							controller.close();
@@ -328,10 +349,8 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 						// Convert unexpected errors to S2Error and emit as error result
 						const readError = s2Error(error);
 						debug(
-							"read session body error status=%d code=%s origin=%s message=%s",
-							readError.status,
-							readError.code,
-							readError.origin,
+							"read session body error name=%s message=%s",
+							readError.name,
 							readError.message,
 						);
 						controller.enqueue({ ok: false, error: readError });
@@ -510,7 +529,7 @@ export class FetchAppendSession implements TransportAppendSession {
 			return Promise.resolve(err(this.endedWith));
 		}
 
-		// Validate batch size limits (non-retryable 400-level error)
+		// Validate batch size limits
 		// Note: This should already be validated by AppendInput.create(), but we check defensively
 		if (input.records.length > 1000) {
 			debug(
@@ -520,11 +539,9 @@ export class FetchAppendSession implements TransportAppendSession {
 			);
 			return Promise.resolve(
 				err(
-					new S2Error({
-						message: `Batch of ${input.records.length} exceeds maximum batch size of 1000 records`,
-						status: 400,
-						code: "INVALID_ARGUMENT",
-					}),
+					new ValidationError(
+						`Batch of ${input.records.length} exceeds maximum batch size of 1000 records`,
+					),
 				),
 			);
 		}
@@ -540,11 +557,9 @@ export class FetchAppendSession implements TransportAppendSession {
 			);
 			return Promise.resolve(
 				err(
-					new S2Error({
-						message: `Batch size ${batchMeteredSize} bytes exceeds maximum of 1 MiB (1048576 bytes)`,
-						status: 400,
-						code: "INVALID_ARGUMENT",
-					}),
+					new ValidationError(
+						`Batch size ${batchMeteredSize} bytes exceeds maximum of 1 MiB (1048576 bytes)`,
+					),
 				),
 			);
 		}
@@ -617,9 +632,9 @@ export class FetchAppendSession implements TransportAppendSession {
 				const s2Err = s2Error(error);
 
 				debug(
-					"[%s] FetchAppendSession.processLoop: error, status=%s, message=%s",
+					"[%s] FetchAppendSession.processLoop: error, name=%s, message=%s",
 					this.stream,
-					s2Err.status,
+					s2Err.name,
 					s2Err.message,
 				);
 
@@ -689,7 +704,16 @@ export class FetchTransport implements SessionTransport {
 			snapshotOptions,
 			this.transportConfig.retry,
 			stream, // Pass stream name for debug context
-			{ signal: requestOptions?.signal, sessions: this.sessions },
+			{
+				signal: requestOptions?.signal,
+				sessions: this.sessions,
+				op: {
+					operation: "appendSession",
+					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
+					stream,
+					readOnly: false,
+				},
+			},
 		);
 	}
 
@@ -714,7 +738,16 @@ export class FetchTransport implements SessionTransport {
 			this.readSessionGenerator<Format>(stream, options),
 			snapshotArgs,
 			this.transportConfig.retry,
-			{ signal: options?.signal, sessions: this.sessions },
+			{
+				signal: options?.signal,
+				sessions: this.sessions,
+				op: {
+					operation: "readSession",
+					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
+					stream,
+					readOnly: true,
+				},
+			},
 		);
 	}
 
@@ -728,7 +761,16 @@ export class FetchTransport implements SessionTransport {
 			this.readSessionGenerator<Format>(stream, options),
 			snapshotArgs,
 			this.transportConfig.retry,
-			{ signal: options?.signal, sessions: this.sessions },
+			{
+				signal: options?.signal,
+				sessions: this.sessions,
+				op: {
+					operation: "readBatchSession",
+					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
+					stream,
+					readOnly: true,
+				},
+			},
 		);
 	}
 

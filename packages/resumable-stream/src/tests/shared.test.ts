@@ -2,7 +2,7 @@ import {
 	type AppendAck,
 	type AppendInput,
 	type ReadRecord,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 import { describe, expect, it } from "vitest";
 import {
@@ -92,7 +92,7 @@ class MissingStreamHandle extends MockStreamHandle {
 	}
 
 	async readSession(): Promise<MockSession> {
-		throw new S2Error({
+		throw new ServerError({
 			message: "stream not found",
 			status: 404,
 			code: "stream_not_found",

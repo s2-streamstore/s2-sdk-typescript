@@ -99,7 +99,7 @@ it("preserves a redirect status on unary append", async () => {
 		.append(AppendInput.create([AppendRecord.string({ body: "a" })]))
 		.catch((e) => e);
 	expect(error).toBeInstanceOf(ServerError);
-	expect(error.message).toBe(redirect.expect.message);
+	expect(error.serverMessage).toBe(redirect.expect.message);
 	expect(error.status).toBe(redirect.expect.status);
 	expect(error.code ?? null).toBe(redirect.expect.code);
 	expect(isRetryable(error)).toBe(redirect.expect.is_retryable);

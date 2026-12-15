@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { S2Error } from "../../error.js";
+import { ValidationError } from "../../error.js";
 import type { AppendResult, CloseResult } from "../../lib/result.js";
 import { RetryAppendSession } from "../../lib/retry.js";
 import type { TransportAppendSession } from "../../lib/stream/types.js";
@@ -33,13 +33,13 @@ function createMockTransport(): TransportAppendSession {
 	};
 }
 
-describe("Issue #129: maxInflightBytes below 1 MiB should throw S2Error", () => {
+describe("Issue #129: maxInflightBytes below 1 MiB should throw ValidationError", () => {
 	it("rejects maxInflightBytes of 0", async () => {
 		await expect(
 			RetryAppendSession.create(async () => createMockTransport(), {
 				maxInflightBytes: 0,
 			}),
-		).rejects.toThrow(S2Error);
+		).rejects.toThrow(ValidationError);
 	});
 
 	it("rejects maxInflightBytes below 1 MiB", async () => {
@@ -48,7 +48,7 @@ describe("Issue #129: maxInflightBytes below 1 MiB should throw S2Error", () => 
 				async () => createMockTransport(),
 				{ maxInflightBytes: 512 * 1024 }, // 512 KiB
 			),
-		).rejects.toThrow(S2Error);
+		).rejects.toThrow(ValidationError);
 	});
 
 	it("rejects maxInflightBytes of exactly 1 byte below 1 MiB", async () => {
@@ -57,19 +57,20 @@ describe("Issue #129: maxInflightBytes below 1 MiB should throw S2Error", () => 
 			RetryAppendSession.create(async () => createMockTransport(), {
 				maxInflightBytes: oneMiB - 1,
 			}),
-		).rejects.toThrow(S2Error);
+		).rejects.toThrow(ValidationError);
 	});
 
-	it("error has origin 'sdk' and descriptive message", async () => {
+	it("error is ValidationError with descriptive message", async () => {
 		try {
 			await RetryAppendSession.create(async () => createMockTransport(), {
 				maxInflightBytes: 100,
 			});
 			expect.unreachable("should have thrown");
 		} catch (err) {
-			expect(err).toBeInstanceOf(S2Error);
-			const s2err = err as S2Error;
-			expect(s2err.origin).toBe("sdk");
+			expect(err).toBeInstanceOf(ValidationError);
+			const s2err = err as ValidationError;
+			expect(s2err.hasNoSideEffects()).toBe(true);
+			expect(s2err.isRetryable()).toBe(false);
 			expect(s2err.message).toMatch(/maxInflightBytes/i);
 			expect(s2err.message).toMatch(/1048576/);
 		}
@@ -109,7 +110,7 @@ describe("Issue #129: maxInflightBytes below 1 MiB should throw S2Error", () => 
 			RetryAppendSession.create(async () => createMockTransport(), {
 				maxInflightBytes: -1,
 			}),
-		).rejects.toThrow(S2Error);
+		).rejects.toThrow(ValidationError);
 	});
 
 	it("rejects NaN maxInflightBytes", async () => {
@@ -117,7 +118,7 @@ describe("Issue #129: maxInflightBytes below 1 MiB should throw S2Error", () => 
 			RetryAppendSession.create(async () => createMockTransport(), {
 				maxInflightBytes: Number.NaN,
 			}),
-		).rejects.toThrow(S2Error);
+		).rejects.toThrow(ValidationError);
 	});
 
 	it("rejects Infinity maxInflightBytes", async () => {
@@ -125,6 +126,6 @@ describe("Issue #129: maxInflightBytes below 1 MiB should throw S2Error", () => 
 			RetryAppendSession.create(async () => createMockTransport(), {
 				maxInflightBytes: Number.POSITIVE_INFINITY,
 			}),
-		).rejects.toThrow(S2Error);
+		).rejects.toThrow(ValidationError);
 	});
 });

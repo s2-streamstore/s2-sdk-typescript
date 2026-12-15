@@ -1,19 +1,28 @@
 import createDebug from "debug";
 import type { RetryConfig } from "../common.js";
 import {
+	AbortedError,
 	abortedError,
 	abortedFromReason,
 	appendSessionClosedError,
+	attachErrorContext,
+	ClientClosedError,
+	ConnectError,
+	ConnectionLostError,
+	isReconnectAdvised,
 	isServerDraining,
 	isUnprocessedHttp2StreamError,
+	type OpScope,
 	ProtocolError,
-	RECONNECT_ADVISED_CODE,
 	requestTimeoutError,
 	retryAfterMillis,
 	S2Error,
+	ServerError,
 	s2Error,
+	TimeoutError,
+	takeStalledHttpError,
+	ValidationError,
 	withPriorUncertainty,
-	withS2Error,
 } from "../error.js";
 import type * as API from "../generated/index.js";
 import { validateAppendAck } from "../internal/ack.js";
@@ -23,6 +32,7 @@ import { scheduleTimeout } from "../internal/timer.js";
 import * as Types from "../types.js";
 import { isCommandRecord, meteredBytes } from "../utils.js";
 import type { ApiClient } from "./client.js";
+import { CLIENT_CLOSE_ABORT } from "./lifecycle.js";
 import { FifoQueue } from "./queue.js";
 import type { AppendResult, CloseResult } from "./result.js";
 import { err, errClose, ok, okClose } from "./result.js";
@@ -159,7 +169,7 @@ type AttemptTimeout = {
 	signal: AbortSignal;
 	abortPromise: Promise<never>;
 	didTimeout: () => boolean;
-	error: S2Error;
+	error: TimeoutError;
 	cleanup: () => void;
 };
 
@@ -169,6 +179,21 @@ type AttemptTimeout = {
  * than `AbortSignal.any` so it works on all Node >= 20 runtimes and removes
  * its listener from `callerSignal` deterministically in `cleanup()`.
  */
+function abortFromSignal(signal: AbortSignal | undefined): AbortedError {
+	if (signal?.reason === CLIENT_CLOSE_ABORT) {
+		return abortedError("Client closed");
+	}
+	return abortedError("Request cancelled", signal?.reason);
+}
+
+function isOutOfBandError(error: S2Error): boolean {
+	return (
+		error instanceof ValidationError ||
+		error instanceof ClientClosedError ||
+		error instanceof AbortedError
+	);
+}
+
 function createAttemptTimeout(
 	timeoutMillis: number,
 	callerSignal?: AbortSignal,
@@ -191,7 +216,7 @@ function createAttemptTimeout(
 		if (!controller.signal.aborted) {
 			controller.abort(callerSignal?.reason);
 		}
-		rejectAttempt(abortedError());
+		rejectAttempt(abortFromSignal(callerSignal));
 	};
 
 	if (callerSignal) {
@@ -246,29 +271,40 @@ function createAttemptTimeout(
 export async function withRetries<T>(
 	retryConfig: RetryConfig | undefined,
 	fn: (signal: AbortSignal) => Promise<T>,
-	request?: { client: ApiClient; signal?: AbortSignal },
+	request?: { client?: ApiClient; signal?: AbortSignal; op?: OpScope },
 	isPolicyCompliant: (config: RetryConfig, error: S2Error) => boolean = () =>
 		true,
 	trackAppendUncertainty: boolean = false,
 	extraTimeoutMillis: number = 0,
 ): Promise<T> {
-	const run = (signal?: AbortSignal) =>
+	const { client, signal, op } = request ?? {};
+	const run = (activeSignal?: AbortSignal) =>
 		runAttempts(
 			retryConfig,
 			fn,
-			signal,
+			activeSignal,
+			op,
 			isPolicyCompliant,
 			trackAppendUncertainty,
 			extraTimeoutMillis,
 		);
-	const { client, signal } = request ?? {};
-	return client?.lifecycle ? client.lifecycle.run(run, signal) : run(signal);
+	try {
+		return client?.lifecycle
+			? await client.lifecycle.run(run, signal)
+			: await run(signal);
+	} catch (error) {
+		if (error instanceof S2Error) {
+			throw attachErrorContext(error, op, 1);
+		}
+		throw error;
+	}
 }
 
 async function runAttempts<T>(
 	retryConfig: RetryConfig | undefined,
 	fn: (signal: AbortSignal) => Promise<T>,
 	signal: AbortSignal | undefined,
+	op: OpScope | undefined,
 	isPolicyCompliant: (config: RetryConfig, error: S2Error) => boolean,
 	trackAppendUncertainty: boolean,
 	extraTimeoutMillis: number,
@@ -295,12 +331,19 @@ async function runAttempts<T>(
 	const timeoutMillis = baseTimeoutMillis + validExtraTimeoutMillis;
 
 	let lastError: S2Error | undefined = undefined;
+	let lastAttemptNo = 1;
 	let priorUncertainty = false;
+
+	const fail = (error: S2Error, attempts: number): never => {
+		const effectiveAttempts = isOutOfBandError(error) ? 1 : attempts;
+		const wrapped = withPriorUncertainty(error, priorUncertainty);
+		throw attachErrorContext(wrapped, op, effectiveAttempts);
+	};
 
 	// attemptNo is 1-based: 1..maxAttempts
 	for (let attemptNo = 1; attemptNo <= config.maxAttempts; attemptNo++) {
 		if (signal?.aborted) {
-			throw withPriorUncertainty(abortedError(), priorUncertainty);
+			fail(abortFromSignal(signal), 1);
 		}
 
 		const attempt = createAttemptTimeout(timeoutMillis, signal);
@@ -319,7 +362,9 @@ async function runAttempts<T>(
 			attempt.cleanup();
 		}
 
-		if (signal?.aborted) throw abortedError("Request cancelled", signal.reason);
+		if (signal?.aborted) {
+			fail(abortFromSignal(signal), 1);
+		}
 		if (outcome.ok) {
 			if (attemptNo > 1) {
 				debugWith("succeeded after %d retries", attemptNo - 1);
@@ -328,11 +373,8 @@ async function runAttempts<T>(
 		}
 
 		let error: unknown = outcome.error;
-		if (
-			outcome.timedOut &&
-			!(error instanceof S2Error && error.origin === "server")
-		) {
-			error = attempt.error;
+		if (outcome.timedOut && !(error instanceof ServerError)) {
+			error = takeStalledHttpError(attempt.error) ?? attempt.error;
 		}
 
 		// withRetry only handles S2Errors (withS2Error should be called first)
@@ -342,6 +384,7 @@ async function runAttempts<T>(
 		}
 
 		lastError = error;
+		lastAttemptNo = attemptNo;
 
 		// Don't retry if this is the last attempt
 		if (attemptNo === config.maxAttempts) {
@@ -352,7 +395,7 @@ async function runAttempts<T>(
 		// Check if error is retryable
 		if (!isPolicyCompliant(config, lastError) || !isRetryable(lastError)) {
 			debugWith("error not retryable, throwing immediately");
-			throw withPriorUncertainty(error, priorUncertainty);
+			fail(error, attemptNo);
 		}
 
 		if (trackAppendUncertainty && !error.hasNoSideEffects()) {
@@ -370,43 +413,58 @@ async function runAttempts<T>(
 			retryAfterMillis(error) ?? 0,
 		);
 		debugWith(
-			"retryable error, backing off for %dms, status=%s",
+			"retryable error, backing off for %dms, error=%s",
 			delay,
-			error.status,
+			error.name,
 		);
 		await sleep(delay, signal);
 		if (signal?.aborted) {
-			throw withPriorUncertainty(abortedError(), priorUncertainty);
+			fail(abortFromSignal(signal), 1);
 		}
 	}
 
 	if (lastError !== undefined) {
-		throw withPriorUncertainty(lastError, priorUncertainty);
+		fail(lastError, lastAttemptNo);
 	}
 	throw lastError;
 }
 
 /** What ends a session early: its caller's signal, or its transport closing. */
-type SessionOptions = { signal?: AbortSignal; sessions?: OpenSessions };
+type SessionOptions = {
+	signal?: AbortSignal;
+	sessions?: OpenSessions;
+	op?: OpScope;
+};
 
 /**
- * Calls `onAbort` when `options.signal` aborts, or throws {@link abortedError}
- * if it already has, and `onClose` when `options.sessions` close. Returns a
- * function that detaches both.
+ * Calls `onAbort` when `options.signal` aborts (or when the client closes), or
+ * throws {@link abortedError} if the signal has already aborted, and `onClose`
+ * when `options.sessions` close. Returns a function that detaches both.
  */
 function attachSession(
 	options: SessionOptions | undefined,
-	onAbort: () => void,
-	onClose: () => unknown = onAbort,
+	onAbort: (error: AbortedError) => void,
+	onClose: () => unknown = () => onAbort(abortedError("Client closed")),
 ): () => void {
 	const signal = options?.signal;
+	const op = options?.op;
 	if (signal?.aborted) {
-		throw abortedError();
+		throw attachErrorContext(abortFromSignal(signal), op, 1);
 	}
-	const unregister = options?.sessions?.register(onClose, onAbort);
-	signal?.addEventListener("abort", onAbort);
+	const onSignalAbort = () => onAbort(abortFromSignal(signal));
+	const onLifecycleAbort = () => onAbort(abortedError("Client closed"));
+	let unregister: (() => void) | undefined;
+	try {
+		unregister = options?.sessions?.register(onClose, onLifecycleAbort);
+	} catch (error) {
+		if (error instanceof S2Error) {
+			throw attachErrorContext(error, op, 1);
+		}
+		throw error;
+	}
+	signal?.addEventListener("abort", onSignalAbort);
 	return () => {
-		signal?.removeEventListener("abort", onAbort);
+		signal?.removeEventListener("abort", onSignalAbort);
 		unregister?.();
 	};
 }
@@ -578,30 +636,40 @@ async function openInitialTransportSession<
 		session: TransportReadSession<Format>,
 		abort: AbortController,
 		release: () => void,
+		op: OpScope | undefined,
 	) => Session,
 ): Promise<Session> {
 	const retryConfig = {
 		...DEFAULT_RETRY_CONFIG,
 		...config,
 	};
+	const op = options?.op;
 
 	// Ends this session. Transport attempts get its signal so an abort
 	// also cancels a request that is still connecting.
 	const abort = new AbortController();
-	const release = attachSession(options, () => abort.abort());
+	let abortErr: AbortedError | undefined;
+	const triggerAbort = (error: AbortedError) => {
+		abortErr ??= error;
+		abort.abort(error);
+	};
+	const release = attachSession(options, triggerAbort);
+
+	const getAbortError = () =>
+		attachErrorContext(abortErr ?? abortedError(), op, 1);
 
 	try {
 		let attempt = 0;
 		while (true) {
 			if (abort.signal.aborted) {
-				throw abortedError();
+				throw getAbortError();
 			}
 			let session: TransportReadSession<Format>;
 			try {
 				session = await generator(args, abort.signal);
 			} catch (err) {
 				if (abort.signal.aborted) {
-					throw abortedError();
+					throw getAbortError();
 				}
 				const error = s2Error(err);
 				const draining = isServerDraining(error);
@@ -619,9 +687,9 @@ async function openInitialTransportSession<
 								retryAfterMillis(error) ?? 0,
 							);
 					debugRead(
-						"connection error in create, will retry after %dms, status=%s",
+						"connection error in create, will retry after %dms, error=%s",
 						delay,
-						error.status,
+						error.name,
 					);
 					await sleep(delay, abort.signal);
 					if (!draining) {
@@ -631,13 +699,17 @@ async function openInitialTransportSession<
 				}
 
 				// Not retryable or attempts exhausted
-				throw error;
+				throw attachErrorContext(
+					error,
+					op,
+					isOutOfBandError(error) ? 1 : attempt + 1,
+				);
 			}
 			if (abort.signal.aborted) {
 				await session.cancel("aborted").catch(() => {});
-				throw abortedError();
+				throw getAbortError();
 			}
-			return construct(session, abort, release);
+			return construct(session, abort, release, op);
 		}
 	} catch (err) {
 		release();
@@ -667,8 +739,18 @@ abstract class BaseRetryReadSession<
 		abort: AbortController,
 		release: () => void,
 		delivery: BatchDeliveryAdapter<Item, Format>,
+		op?: OpScope,
 	) {
 		const abortSignal = abort.signal;
+		const readOp: OpScope = op ?? {
+			operation: "readSession",
+			readOnly: true,
+		};
+		const getAbortError = (): S2Error => {
+			const reason = abortSignal.reason;
+			const err = reason instanceof AbortedError ? reason : abortedError();
+			return attachErrorContext(err, readOp, 1);
+		};
 		const retryConfig = {
 			...DEFAULT_RETRY_CONFIG,
 			...config,
@@ -762,7 +844,7 @@ abstract class BaseRetryReadSession<
 			if (cancelled || terminal) {
 				return;
 			}
-			failTerminal(abortedError());
+			failTerminal(getAbortError());
 			void cancelTransport("aborted").catch(() => {});
 		};
 
@@ -830,7 +912,7 @@ abstract class BaseRetryReadSession<
 				pull: async (controller) => {
 					while (true) {
 						if (abortSignal.aborted) {
-							failTerminal(abortedError(), controller);
+							failTerminal(getAbortError(), controller);
 							return;
 						}
 						if (cancelled || terminal) {
@@ -859,7 +941,7 @@ abstract class BaseRetryReadSession<
 										await opened.cancel?.("cancelled");
 									} catch {}
 									if (abortSignal.aborted) {
-										failTerminal(abortedError(), controller);
+										failTerminal(getAbortError(), controller);
 									}
 									return;
 								}
@@ -867,7 +949,7 @@ abstract class BaseRetryReadSession<
 							} catch (err) {
 								if (stopped() || terminal) {
 									if (abortSignal.aborted) {
-										failTerminal(abortedError(), controller);
+										failTerminal(getAbortError(), controller);
 									}
 									return;
 								}
@@ -889,9 +971,9 @@ abstract class BaseRetryReadSession<
 												retryAfterMillis(error) ?? 0,
 											);
 									debugRead(
-										"connection error, will retry after %dms, status=%s",
+										"connection error, will retry after %dms, error=%s",
 										delay,
-										error.status,
+										error.name,
 									);
 									await sleep(delay, stopController.signal);
 									if (!draining) {
@@ -901,7 +983,14 @@ abstract class BaseRetryReadSession<
 								}
 
 								debugRead("connection error not retryable: %s", error);
-								failTerminal(error, controller);
+								failTerminal(
+									attachErrorContext(
+										error,
+										readOp,
+										isOutOfBandError(error) ? 1 : attempt + 1,
+									),
+									controller,
+								);
 								return;
 							}
 						}
@@ -914,10 +1003,8 @@ abstract class BaseRetryReadSession<
 						} catch (err) {
 							const error = s2Error(err);
 							debugRead(
-								"transport stream threw, normalized status=%d code=%s origin=%s message=%s",
-								error.status,
-								error.code,
-								error.origin,
+								"transport stream threw, normalized name=%s message=%s",
+								error.name,
 								error.message,
 							);
 							read = {
@@ -927,7 +1014,7 @@ abstract class BaseRetryReadSession<
 						}
 
 						if (abortSignal.aborted) {
-							failTerminal(abortedError(), controller);
+							failTerminal(getAbortError(), controller);
 							return;
 						}
 						if (cancelled || terminal) {
@@ -945,13 +1032,9 @@ abstract class BaseRetryReadSession<
 							}
 							result = {
 								ok: false,
-								error: new S2Error({
-									message:
-										"Read stream closed unexpectedly without a stop condition",
-									status: 502,
-									code: "STREAM_CLOSED_PREMATURELY",
-									origin: "sdk",
-								}),
+								error: new ConnectionLostError(
+									"Read stream closed unexpectedly without a stop condition",
+								),
 							};
 						} else {
 							result = read.value;
@@ -971,8 +1054,7 @@ abstract class BaseRetryReadSession<
 
 							// Planned drain handoffs do not consume retry attempts.
 							const draining =
-								error.code === RECONNECT_ADVISED_CODE ||
-								isServerDraining(error);
+								isReconnectAdvised(error) || isServerDraining(error);
 							const effectiveMax = Math.max(1, retryConfig.maxAttempts);
 							if (
 								isRetryable(error) &&
@@ -1038,10 +1120,9 @@ abstract class BaseRetryReadSession<
 									);
 								} else {
 									debugRead(
-										"will retry after %dms, status=%s code=%s attempt=%d/%d next_seq_num=%s records_read=%d",
+										"will retry after %dms, error=%s attempt=%d/%d next_seq_num=%s records_read=%d",
 										delay,
-										error.status,
-										error.code,
+										error.name,
 										attempt + 1,
 										effectiveMax - 1,
 										retryFromSeqNum ?? "unknown",
@@ -1061,7 +1142,14 @@ abstract class BaseRetryReadSession<
 							try {
 								await activeSession?.cancel?.("error");
 							} catch {}
-							failTerminal(error, controller);
+							failTerminal(
+								attachErrorContext(
+									error,
+									readOp,
+									isOutOfBandError(error) ? 1 : attempt + 1,
+								),
+								controller,
+							);
 							return;
 						}
 
@@ -1080,7 +1168,11 @@ abstract class BaseRetryReadSession<
 								responseInteger("timestamp", record.timestamp);
 							}
 						} catch (error) {
-							const protocolError = s2Error(error);
+							const protocolError = attachErrorContext(
+								s2Error(error),
+								readOp,
+								attempt + 1,
+							);
 							reader.releaseLock();
 							currentReader = undefined;
 							const activeSession = session;
@@ -1237,7 +1329,7 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 			args,
 			config,
 			options,
-			(session, abort, release) =>
+			(session, abort, release, op) =>
 				new RetryReadSession<Format>(
 					args,
 					generator,
@@ -1245,6 +1337,7 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 					session,
 					abort,
 					release,
+					op,
 				),
 		);
 	}
@@ -1256,6 +1349,7 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 		initialSession: TransportReadSession<Format>,
 		abort: AbortController,
 		release: () => void,
+		op?: OpScope,
 	) {
 		super(
 			args,
@@ -1265,6 +1359,7 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 			abort,
 			release,
 			createRecordDeliveryAdapter<Format>(),
+			op,
 		);
 	}
 }
@@ -1294,7 +1389,7 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 			args,
 			config,
 			options,
-			(session, abort, release) =>
+			(session, abort, release, op) =>
 				new RetryReadBatchSession<Format>(
 					args,
 					generator,
@@ -1302,6 +1397,7 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 					session,
 					abort,
 					release,
+					op,
 				),
 		);
 	}
@@ -1313,6 +1409,7 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 		initialSession: TransportReadSession<Format>,
 		abort: AbortController,
 		release: () => void,
+		op?: OpScope,
 	) {
 		super(
 			args,
@@ -1322,6 +1419,7 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 			abort,
 			release,
 			createBatchDeliveryAdapter<Format>(),
+			op,
 		);
 	}
 }
@@ -1401,6 +1499,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	private readonly capacityWaiters = new FifoQueue<CapacityWaiter>();
 
 	private session?: TransportAppendSession;
+	private lastSessionError?: S2Error;
 	private queuedBytes = 0;
 	private consecutiveFailures = 0;
 	private currentAttempt = 0;
@@ -1425,6 +1524,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	public readonly writable: WritableStream<Types.AppendInput>;
 
 	private readonly streamName: string;
+	private readonly op: OpScope;
 
 	private get pumpStopped(): boolean {
 		return this.stopped.signal.aborted;
@@ -1432,7 +1532,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 
 	/**
 	 * The error the session failed with, as the acks stream and `close()`
-	 * report it, or undefined. It is an {@link AppendIndefiniteFailureError} if
+	 * report it, or undefined. It is an {@link IndefiniteAppendError} if
 	 * an earlier attempt may have applied an inflight append.
 	 */
 	failureCause(): S2Error | undefined {
@@ -1458,21 +1558,33 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		options?: SessionOptions,
 	) {
 		this.streamName = streamName ?? "unknown";
+		this.op = options?.op ?? {
+			operation: "appendSession",
+			stream: streamName,
+			readOnly: false,
+		};
 		this.retryConfig = {
 			...DEFAULT_RETRY_CONFIG,
 			...config,
 		};
 		this.requestTimeoutMillis = this.retryConfig.requestTimeoutMillis;
-		this.maxQueuedBytes = integer(
-			"maxInflightBytes",
-			this.sessionOptions?.maxInflightBytes ?? DEFAULT_MAX_INFLIGHT_BYTES,
-			MIN_MAX_INFLIGHT_BYTES,
-		);
-		const batches = this.sessionOptions?.maxInflightBatches;
-		this.maxInflightBatches =
-			batches === undefined
-				? undefined
-				: integer("maxInflightBatches", batches, 1);
+		try {
+			this.maxQueuedBytes = integer(
+				"maxInflightBytes",
+				this.sessionOptions?.maxInflightBytes ?? DEFAULT_MAX_INFLIGHT_BYTES,
+				MIN_MAX_INFLIGHT_BYTES,
+			);
+			const batches = this.sessionOptions?.maxInflightBatches;
+			this.maxInflightBatches =
+				batches === undefined
+					? undefined
+					: integer("maxInflightBatches", batches, 1);
+		} catch (error) {
+			if (error instanceof S2Error) {
+				throw attachErrorContext(error, this.op, 1);
+			}
+			throw error;
+		}
 
 		this.readable = new ReadableStream<Types.AppendAck>({
 			start: (controller) => {
@@ -1528,10 +1640,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 
 		this.release = attachSession(
 			options,
-			() =>
-				void this.abort(
-					abortedError("Request cancelled", options?.signal?.reason),
-				),
+			(error) => void this.abort(error),
 			() => this.close(),
 		);
 	}
@@ -1569,16 +1678,31 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	 */
 	async submit(input: Types.AppendInput): Promise<BatchSubmitTicket> {
 		if (this.fatalError || this.closing) {
-			throw appendSessionClosedError(this.fatalError);
+			throw attachErrorContext(
+				appendSessionClosedError(this.fatalError),
+				this.op,
+				1,
+			);
 		}
-		return this.submitOwned(Types.snapshotAppendInput(input));
+		try {
+			return await this.submitOwned(Types.snapshotAppendInput(input));
+		} catch (error) {
+			if (error instanceof S2Error) {
+				throw attachErrorContext(error, this.op, 1);
+			}
+			throw error;
+		}
 	}
 
 	private async submitOwned(
 		input: Types.AppendInput,
 	): Promise<BatchSubmitTicket> {
 		if (this.fatalError || this.closing)
-			throw appendSessionClosedError(this.fatalError);
+			throw attachErrorContext(
+				appendSessionClosedError(this.fatalError),
+				this.op,
+				1,
+			);
 		// This needs to happen in the sync path.
 		this.ensurePump();
 
@@ -1672,7 +1796,11 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		if (this.capacityWaiters.length === 0) {
 			return;
 		}
-		const error = appendSessionClosedError(this.fatalError);
+		const error = attachErrorContext(
+			appendSessionClosedError(this.fatalError),
+			this.op,
+			1,
+		);
 		for (const waiter of this.capacityWaiters) {
 			waiter.reject(error);
 		}
@@ -1767,31 +1895,42 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				return;
 			}
 			if (!this.session) {
-				// Session creation failed - check max attempts before retrying
+				// Session creation failed - check retryability and max attempts before retrying
+				const sessionError =
+					this.lastSessionError ??
+					new ConnectError("Failed to establish append session");
 				const effectiveMax = Math.max(1, this.retryConfig.maxAttempts);
 				const allowedRetries = effectiveMax - 1;
-				if (this.currentAttempt >= allowedRetries) {
+				const draining = isServerDraining(sessionError);
+				if (
+					!isRetryable(sessionError) ||
+					(!draining && this.currentAttempt >= allowedRetries)
+				) {
 					debugSession(
-						"[%s] [PUMP] session creation failed, max attempts reached (%d), aborting",
+						"[%s] [PUMP] session creation failed (attempt %d/%d), aborting: %s",
 						this.streamName,
+						this.currentAttempt + 1,
 						effectiveMax,
+						sessionError.message,
 					);
-					const wrappedError = new S2Error({
-						message: `Max attempts (${effectiveMax}) exhausted: connection failed`,
-						status: 502,
-						code: "connection_failed",
-					});
-					await this.abort(wrappedError);
+					await this.abort(sessionError, this.currentAttempt + 1);
 					return;
 				}
 
-				this.consecutiveFailures++;
-				this.currentAttempt++;
-				const delay = calculateDelay(
-					this.consecutiveFailures - 1,
-					this.retryConfig.minBaseDelayMillis,
-					this.retryConfig.maxBaseDelayMillis,
-				);
+				if (!draining) {
+					this.consecutiveFailures++;
+					this.currentAttempt++;
+				}
+				const delay = draining
+					? 0
+					: Math.max(
+							calculateDelay(
+								this.consecutiveFailures - 1,
+								this.retryConfig.minBaseDelayMillis,
+								this.retryConfig.maxBaseDelayMillis,
+							),
+							retryAfterMillis(sessionError) ?? 0,
+						);
 				debugSession(
 					"[%s] [PUMP] session creation failed, backing off for %dms (retry %d/%d)",
 					this.streamName,
@@ -1828,9 +1967,9 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				const stalledHttpError = this.session?.takeStalledHttpError?.();
 				if (stalledHttpError) {
 					debugSession(
-						"[%s] non-2xx response body timed out for head entry: status=%d",
+						"[%s] non-2xx response body timed out for head entry: %s",
 						this.streamName,
-						stalledHttpError.status,
+						stalledHttpError.message,
 					);
 					appendResult = err(stalledHttpError);
 				} else {
@@ -1839,14 +1978,11 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 						head.attemptStartedMonotonicMs != null
 							? Math.round(performance.now() - head.attemptStartedMonotonicMs)
 							: undefined;
-					const error = new S2Error({
-						message: `Request timeout after ${attemptElapsed ?? "unknown"}ms (${
+					const error = new TimeoutError(
+						`Request timeout after ${attemptElapsed ?? "unknown"}ms (${
 							head.expectedCount
 						} records, ${head.input.meteredBytes} bytes)`,
-						status: 408,
-						code: "REQUEST_TIMEOUT",
-						origin: "sdk",
-					});
+					);
 					debugSession(
 						"[%s] ack timeout for head entry: %s",
 						this.streamName,
@@ -1861,10 +1997,16 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 
 			if (appendResult.ok) {
 				const ack = appendResult.value;
+				debugSession(
+					"[%s] [PUMP] success, got ack: seq_num=%d-%d",
+					this.streamName,
+					ack.start.seqNum,
+					ack.end.seqNum,
+				);
 				try {
 					validateAppendAck(ack, head.input, this._lastAckedPosition);
 				} catch (error) {
-					await this.abort(s2Error(error));
+					await this.abort(s2Error(error), this.currentAttempt + 1);
 					return;
 				}
 
@@ -1898,16 +2040,16 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				// Error result
 				const error = appendResult.error;
 				debugSession(
-					"[%s] [PUMP] error: status=%s, message=%s",
+					"[%s] [PUMP] error: name=%s, message=%s",
 					this.streamName,
-					error.status,
+					error.name,
 					error.message,
 				);
 
 				// Check if retryable
 				if (!isRetryable(error)) {
 					debugSession("[%s] error not retryable, aborting", this.streamName);
-					await this.abort(error);
+					await this.abort(error, this.currentAttempt + 1);
 					return;
 				}
 
@@ -1918,8 +2060,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				// registered. If the server's drain window lapses instead, the
 				// connection drops without `server_draining` and the ordinary
 				// ambiguous-disconnect handling below applies.
-				const draining =
-					error.code === RECONNECT_ADVISED_CODE || isServerDraining(error);
+				const draining = isReconnectAdvised(error) || isServerDraining(error);
 
 				// Check policy compliance: under noSideEffects, only retry when
 				// we can determine no mutation occurred. This is true if either:
@@ -1934,7 +2075,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 						"[%s] error not policy-compliant (noSideEffects), aborting",
 						this.streamName,
 					);
-					await this.abort(error);
+					await this.abort(error, this.currentAttempt + 1);
 					return;
 				}
 
@@ -1958,7 +2099,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 							"[%s] non-idempotent pipelined entries already sent, aborting under noSideEffects",
 							this.streamName,
 						);
-						await this.abort(error);
+						await this.abort(error, this.currentAttempt + 1);
 						return;
 					}
 				}
@@ -1977,9 +2118,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 						this.streamName,
 						effectiveMax,
 					);
-					// Keep the final error's type and retry-after hint.
-					error.message = `Max attempts (${effectiveMax}) exhausted: ${error.message}`;
-					await this.abort(error);
+					await this.abort(error, this.currentAttempt + 1);
 					return;
 				}
 
@@ -2173,6 +2312,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				return;
 			}
 			this.session = session;
+			this.lastSessionError = undefined;
 			session.onIdleProtocolError = (error) => {
 				if (this.session !== session || this.pumpStopped) return;
 				this.idleProtocolError = error;
@@ -2181,19 +2321,20 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			debugSession("[%s] transport session created", this.streamName);
 		} catch (e) {
 			const error = s2Error(e);
+			this.lastSessionError = error;
 			debugSession(
 				"[%s] failed to create session: %s",
 				this.streamName,
 				error.message,
 			);
-			// Don't set this.session - will retry later
+			// Don't set this.session - runPump handles retry or terminal abort
 		}
 	}
 
 	/**
 	 * Abort the session with a fatal error.
 	 */
-	private abort(error: S2Error): Promise<void> {
+	private abort(rawError: S2Error, attempts: number = 1): Promise<void> {
 		if (this.abortPromise) {
 			return this.abortPromise;
 		}
@@ -2201,11 +2342,18 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			return Promise.resolve(); // Already closed or aborted
 		}
 
+		const effectiveAttempts = isOutOfBandError(rawError) ? 1 : attempts;
+		const error = attachErrorContext(rawError, this.op, effectiveAttempts);
+
 		debugSession("[%s] aborting session: %s", this.streamName, error.message);
 		this.release();
 
 		const anyUncertain = this.inflight.some((entry) => entry.priorUncertainty);
-		const sessionError = withPriorUncertainty(error, anyUncertain);
+		const sessionError = attachErrorContext(
+			withPriorUncertainty(error, anyUncertain),
+			this.op,
+			effectiveAttempts,
+		);
 		this.fatalError = sessionError;
 		this.stopped.abort();
 
@@ -2221,12 +2369,20 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			this.inflight.length,
 		);
 		// Only appends that may have reached the server get the session's error.
-		const unsent = appendSessionClosedError(sessionError);
+		const unsent = attachErrorContext(
+			appendSessionClosedError(sessionError),
+			this.op,
+			1,
+		);
 		for (const entry of this.inflight) {
 			entry.settle(
 				err(
 					entry.sent || entry.priorUncertainty
-						? withPriorUncertainty(error, entry.priorUncertainty)
+						? attachErrorContext(
+								withPriorUncertainty(error, entry.priorUncertainty),
+								this.op,
+								effectiveAttempts,
+							)
 						: unsent,
 				),
 			);

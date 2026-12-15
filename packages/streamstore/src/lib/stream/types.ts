@@ -139,9 +139,9 @@ export interface AppendSession extends AsyncDisposable {
 	 * Returns a promise that resolves to a submit ticket once the batch is enqueued (has capacity).
 	 * Call ticket.ack() to get a promise for the AppendAck once the batch is durable.
 	 * This method applies backpressure and will block if capacity limits are reached.
-	 * Rejects with code `SESSION_CLOSED` once the session has closed or failed.
+	 * Rejects with {@link SessionClosedError} once the session has closed or failed.
 	 * If the session fails, the ticket's ack() rejects with its error if the
-	 * batch may have reached the server, and otherwise with `SESSION_CLOSED`.
+	 * batch may have reached the server, and otherwise with {@link SessionClosedError}.
 	 */
 	submit(input: Types.AppendInput): Promise<BatchSubmitTicket>;
 	/**
@@ -231,7 +231,7 @@ export interface ReadSession<Format extends "string" | "bytes" = "string">
 	 * Continue reading records while the promise is pending.
 	 *
 	 * Resolves with the tail captured for that state.
-	 * Rejects with the read error or `SESSION_CLOSED` if the session ends first.
+	 * Rejects with the read error or {@link SessionClosedError} if the session ends first.
 	 */
 	caughtUp(): Promise<Types.StreamPosition>;
 }
@@ -293,7 +293,7 @@ export interface ReadBatchSession<Format extends "string" | "bytes" = "string">
 	 * Continue reading batches while the promise is pending.
 	 *
 	 * Resolves with the tail captured for that state.
-	 * Rejects with the read error or `SESSION_CLOSED` if the session ends first.
+	 * Rejects with the read error or {@link SessionClosedError} if the session ends first.
 	 */
 	caughtUp(): Promise<Types.StreamPosition>;
 }
@@ -384,6 +384,11 @@ export interface TransportConfig {
 	 * Basin name to include in s2-basin header when using account endpoint
 	 */
 	basinName?: string;
+	/**
+	 * Basin name for diagnostic context in error messages (set even when the
+	 * basin is encoded in the hostname instead of the `s2-basin` header).
+	 */
+	basin?: string;
 	/**
 	 * Timeout in milliseconds for requests.
 	 */

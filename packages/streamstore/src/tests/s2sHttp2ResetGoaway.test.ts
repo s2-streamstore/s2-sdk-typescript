@@ -1,7 +1,12 @@
 import { constants as h2Constants } from "node:http2";
 import net, { type AddressInfo, type Socket } from "node:net";
 import { describe, expect, it } from "vitest";
-import { S2Error, s2Error } from "../error.js";
+import {
+	ConnectionLostError,
+	isUnprocessedHttp2StreamError,
+	S2Error,
+	s2Error,
+} from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
 import * as Redacted from "../lib/redacted.js";
 import { isRetryable } from "../lib/retry.js";
@@ -121,13 +126,10 @@ describe("HTTP/2 error classification", () => {
 				"Stream closed with error code NGHTTP2_INTERNAL_ERROR",
 			),
 		);
-		expect(internal).toMatchObject({
-			status: 502,
-			origin: "sdk",
-			code: "ERR_HTTP2_STREAM_ERROR",
-		});
+		expect(internal).toBeInstanceOf(ConnectionLostError);
 		expect(isRetryable(internal)).toBe(true);
 		expect(internal.hasNoSideEffects()).toBe(false);
+		expect(isUnprocessedHttp2StreamError(internal)).toBe(false);
 
 		const refused = s2Error(
 			makeH2Err(
@@ -135,22 +137,15 @@ describe("HTTP/2 error classification", () => {
 				"Stream closed with error code NGHTTP2_REFUSED_STREAM",
 			),
 		);
-		expect(refused).toMatchObject({
-			status: 502,
-			origin: "sdk",
-			code: "NGHTTP2_REFUSED_STREAM",
-		});
+		expect(refused).toBeInstanceOf(ConnectionLostError);
 		expect(isRetryable(refused)).toBe(true);
 		expect(refused.hasNoSideEffects()).toBe(true);
+		expect(isUnprocessedHttp2StreamError(refused)).toBe(true);
 
 		const sessionErr = s2Error(
 			makeH2Err("ERR_HTTP2_SESSION_ERROR", "Session closed with error code 2"),
 		);
-		expect(sessionErr).toMatchObject({
-			status: 502,
-			origin: "sdk",
-			code: "ERR_HTTP2_SESSION_ERROR",
-		});
+		expect(sessionErr).toBeInstanceOf(ConnectionLostError);
 		expect(isRetryable(sessionErr)).toBe(true);
 		expect(sessionErr.hasNoSideEffects()).toBe(false);
 
@@ -160,13 +155,10 @@ describe("HTTP/2 error classification", () => {
 				"New streams cannot be created after receiving a GOAWAY",
 			),
 		);
-		expect(goawayErr).toMatchObject({
-			status: 502,
-			origin: "sdk",
-			code: "ERR_HTTP2_GOAWAY_SESSION",
-		});
+		expect(goawayErr).toBeInstanceOf(ConnectionLostError);
 		expect(isRetryable(goawayErr)).toBe(true);
 		expect(goawayErr.hasNoSideEffects()).toBe(true);
+		expect(isUnprocessedHttp2StreamError(goawayErr)).toBe(true);
 	});
 });
 
@@ -273,10 +265,10 @@ describe("S2SReadSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 				})(),
 				5_000,
 			).catch((e) => e);
-			expect(err).toBeInstanceOf(S2Error);
-			expect(err.code).toBe(expectedCode);
+			expect(err).toBeInstanceOf(ConnectionLostError);
 			expect(isRetryable(err)).toBe(true);
-			expect(err.hasNoSideEffects()).toBe(expectedNoSideEffects);
+			expect(err.hasNoSideEffects()).toBe(true);
+			expect(isUnprocessedHttp2StreamError(err)).toBe(expectedNoSideEffects);
 			expect(attempts).toBe(1);
 		},
 		TEST_TIMEOUT_MS,
@@ -637,8 +629,8 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 				(await definiteNoRetrySession.submit(batch("a"))).ack(),
 				5_000,
 			).catch((e) => e);
-			expect(definiteErr).toBeInstanceOf(S2Error);
-			expect(definiteErr.code).toBe("ERR_HTTP2_GOAWAY_SESSION");
+			expect(definiteErr).toBeInstanceOf(ConnectionLostError);
+			expect(isUnprocessedHttp2StreamError(definiteErr)).toBe(true);
 			expect(definiteErr.hasNoSideEffects()).toBe(true);
 			expect(postAttempts).toBe(1);
 

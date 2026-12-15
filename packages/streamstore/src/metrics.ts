@@ -1,6 +1,6 @@
 import { validateBasinName } from "./basins.js";
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { withS2Data } from "./error.js";
+import { withOpScope, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	accountMetrics,
@@ -103,7 +103,11 @@ export class S2Metrics {
 					}),
 				);
 			},
-			{ client: this.client, signal: options?.signal },
+			{
+				client: this.client,
+				signal: options?.signal,
+				op: { operation: "accountMetrics", readOnly: true },
+			},
 		);
 		return fromAPIMetricSetResponse(response);
 	}
@@ -122,7 +126,8 @@ export class S2Metrics {
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
 		const basin = args?.basin;
-		validateBasinName(basin);
+		const op = { operation: "basinMetrics", basin, readOnly: true };
+		withOpScope(op, () => validateBasinName(basin));
 		const query = {
 			set: args.set,
 			start: metricSeconds(args.start),
@@ -141,7 +146,7 @@ export class S2Metrics {
 					}),
 				);
 			},
-			{ client: this.client, signal: options?.signal },
+			{ client: this.client, signal: options?.signal, op },
 		);
 		return fromAPIMetricSetResponse(response);
 	}
@@ -161,14 +166,15 @@ export class S2Metrics {
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
 		const basin = args?.basin;
-		validateBasinName(basin);
+		const stream = args.stream;
+		const op = { operation: "streamMetrics", basin, stream, readOnly: true };
+		withOpScope(op, () => validateBasinName(basin));
 		const query = {
 			set: args.set,
 			start: metricSeconds(args.start),
 			end: metricSeconds(args.end),
 			interval: args.interval,
 		};
-		const stream = args.stream;
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
@@ -181,7 +187,7 @@ export class S2Metrics {
 					}),
 				);
 			},
-			{ client: this.client, signal: options?.signal },
+			{ client: this.client, signal: options?.signal, op },
 		);
 		return fromAPIMetricSetResponse(response);
 	}

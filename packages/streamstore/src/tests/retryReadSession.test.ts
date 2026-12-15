@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { reconnectAdvisedError, S2Error } from "../error.js";
+import { reconnectAdvisedError, S2Error, ServerError } from "../error.js";
 import type { StreamPosition } from "../generated/index.js";
 import { RetryReadSession } from "../lib/retry.js";
 import type {
@@ -52,7 +52,8 @@ class FakeReadSession<Format extends "string" | "bytes" = "string">
 					// Emit error result instead of throwing
 					controller.enqueue(
 						readError<Format>(
-							behavior.error ?? new S2Error({ message: "boom", status: 500 }),
+							behavior.error ??
+								new ServerError({ message: "boom", status: 500 }),
 						),
 					);
 					controller.close();
@@ -75,7 +76,8 @@ class FakeReadSession<Format extends "string" | "bytes" = "string">
 						// Emit error result instead of throwing
 						controller.enqueue(
 							readError<Format>(
-								behavior.error ?? new S2Error({ message: "boom", status: 500 }),
+								behavior.error ??
+									new ServerError({ message: "boom", status: 500 }),
 							),
 						);
 						controller.close();
@@ -429,9 +431,9 @@ describe("ReadSession caught-up signal (unit)", () => {
 		}
 		expect(results).toHaveLength(1);
 
-		await expect(pending).rejects.toMatchObject({ code: "SESSION_CLOSED" });
+		await expect(pending).rejects.toMatchObject({ name: "SessionClosedError" });
 		await expect(session.caughtUp()).rejects.toMatchObject({
-			code: "SESSION_CLOSED",
+			name: "SessionClosedError",
 		});
 	});
 
@@ -445,7 +447,7 @@ describe("ReadSession caught-up signal (unit)", () => {
 
 		const pending = session.caughtUp();
 		transport.push(
-			readError(new S2Error({ message: "bad request", status: 400 })),
+			readError(new ServerError({ message: "bad request", status: 400 })),
 		);
 
 		const reader = session.getReader();
@@ -475,7 +477,7 @@ describe("ReadSession caught-up signal (unit)", () => {
 		const read = reader.read();
 
 		transports[0]!.push(
-			readError(new S2Error({ message: "transient", status: 503 })),
+			readError(new ServerError({ message: "transient", status: 503 })),
 		);
 
 		await vi.waitFor(() => {
@@ -634,7 +636,7 @@ describe("ReadSession buffered delivery and heartbeat retries", () => {
 		const caughtUp = session.caughtUp();
 		transport.push(readBatch([record(0), record(1)], tailAt(10)));
 		transport.push(
-			readError(new S2Error({ message: "bad request", status: 400 })),
+			readError(new ServerError({ message: "bad request", status: 400 })),
 		);
 
 		const delivered: number[] = [];
@@ -666,7 +668,7 @@ describe("ReadSession buffered delivery and heartbeat retries", () => {
 		const caughtUp = session.caughtUp();
 		transport.push(readBatch([record(0), record(1)], tailAt(10)));
 		transport.push(
-			readError(new S2Error({ message: "bad request", status: 400 })),
+			readError(new ServerError({ message: "bad request", status: 400 })),
 		);
 
 		const reader = session.getReader();
@@ -674,8 +676,8 @@ describe("ReadSession buffered delivery and heartbeat retries", () => {
 		expect(session.nextReadPosition()?.seqNum).toBe(1);
 
 		controller.abort();
-		await expect(reader.read()).rejects.toMatchObject({ code: "ABORTED" });
-		await expect(caughtUp).rejects.toMatchObject({ code: "ABORTED" });
+		await expect(reader.read()).rejects.toMatchObject({ name: "AbortedError" });
+		await expect(caughtUp).rejects.toMatchObject({ name: "AbortedError" });
 		expect(session.nextReadPosition()?.seqNum).toBe(1);
 		reader.releaseLock();
 	});
@@ -705,7 +707,7 @@ describe("ReadSession buffered delivery and heartbeat retries", () => {
 
 		transports[0]!.push(readBatch([], tailAt(10)));
 		transports[0]!.push(
-			readError(new S2Error({ message: "transient 1", status: 503 })),
+			readError(new ServerError({ message: "transient 1", status: 503 })),
 		);
 
 		await vi.waitFor(() => {
@@ -714,7 +716,7 @@ describe("ReadSession buffered delivery and heartbeat retries", () => {
 
 		transports[1]!.push(readBatch([], tailAt(10)));
 		transports[1]!.push(
-			readError(new S2Error({ message: "transient 2", status: 503 })),
+			readError(new ServerError({ message: "transient 2", status: 503 })),
 		);
 
 		await vi.waitFor(() => {
@@ -751,7 +753,7 @@ describe("ReadSession (unit)", () => {
 					return new FakeReadSession({
 						records,
 						errorAfterRecords: 3,
-						error: new S2Error({ message: "transient error", status: 500 }),
+						error: new ServerError({ message: "transient error", status: 500 }),
 					});
 				}
 				// Second call: emit remaining records (none in this case, but succeed)
@@ -795,7 +797,7 @@ describe("ReadSession (unit)", () => {
 					return new FakeReadSession({
 						records,
 						errorAfterRecords: 2,
-						error: new S2Error({ message: "transient error", status: 500 }),
+						error: new ServerError({ message: "transient error", status: 500 }),
 					});
 				}
 				// Second call: succeed
@@ -840,7 +842,7 @@ describe("ReadSession (unit)", () => {
 					return new FakeReadSession({
 						records,
 						errorAfterRecords: 1,
-						error: new S2Error({ message: "transient error", status: 500 }),
+						error: new ServerError({ message: "transient error", status: 500 }),
 						tail,
 					});
 				}
@@ -887,7 +889,7 @@ describe("ReadSession (unit)", () => {
 					return new FakeReadSession({
 						records,
 						errorAfterRecords: 3,
-						error: new S2Error({ message: "transient error", status: 500 }),
+						error: new ServerError({ message: "transient error", status: 500 }),
 					});
 				}
 				// Second call: succeed
@@ -965,7 +967,7 @@ describe("ReadSession (unit)", () => {
 					return new FakeReadSession({
 						records,
 						errorAfterRecords: 2,
-						error: new S2Error({ message: "transient error", status: 500 }),
+						error: new ServerError({ message: "transient error", status: 500 }),
 					});
 				}
 				// Second call: succeed
@@ -1009,7 +1011,7 @@ describe("ReadSession (unit)", () => {
 					return new FakeReadSession({
 						records,
 						errorAfterRecords: 2,
-						error: new S2Error({ message: "transient error", status: 500 }),
+						error: new ServerError({ message: "transient error", status: 500 }),
 						tail,
 					});
 				}
@@ -1066,7 +1068,7 @@ describe("ReadSession (unit)", () => {
 				return new FakeReadSession({
 					records: [],
 					errorAfterRecords: 0,
-					error: new S2Error({ message: "persistent error", status: 500 }),
+					error: new ServerError({ message: "persistent error", status: 500 }),
 				});
 			},
 			{ count: 10 },
@@ -1109,14 +1111,14 @@ describe("ReadSession (unit)", () => {
 					return new FakeReadSession({
 						records: records1,
 						errorAfterRecords: 30,
-						error: new S2Error({ message: "transient", status: 500 }),
+						error: new ServerError({ message: "transient", status: 500 }),
 					});
 				} else if (call === 2) {
 					// Second call: 40 records then error
 					return new FakeReadSession({
 						records: records2,
 						errorAfterRecords: 40,
-						error: new S2Error({ message: "transient", status: 500 }),
+						error: new ServerError({ message: "transient", status: 500 }),
 					});
 				}
 				// Third call: success (no more records to emit; just close)

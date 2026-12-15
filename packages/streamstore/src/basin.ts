@@ -49,6 +49,7 @@ export class S2Basin {
 			baseUrl: options.baseUrl,
 			accessToken: options.accessToken,
 			basinName: options.includeBasinHeader ? name : undefined,
+			basin: name,
 			connectionTimeoutMillis: options.retryConfig?.connectionTimeoutMillis,
 			requestTimeoutMillis: options.retryConfig?.requestTimeoutMillis,
 			retry: this.retryConfig,
@@ -68,13 +69,13 @@ export class S2Basin {
 			options.lifecycle,
 		);
 
-		this.streams = new S2Streams(this.client, this.retryConfig);
+		this.streams = new S2Streams(this.client, this.retryConfig, name);
 	}
 
 	/**
 	 * Create a stream-scoped helper bound to `this` basin.
 	 * @param name Stream name (1-512 bytes, no NUL bytes)
-	 * @throws {S2Error} If the stream name, `encryptionKey`, or `streamConfig` is invalid.
+	 * @throws {ValidationError} If the stream name, `encryptionKey`, or `streamConfig` is invalid.
 	 */
 	public stream(name: string, options?: StreamOptions) {
 		validateStreamName(name);

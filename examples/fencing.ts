@@ -67,8 +67,8 @@ try {
 } catch (error: unknown) {
 	if (error instanceof FencingTokenMismatchError) {
 		console.log(
-			"Competing writer rejected. Expected fence:",
-			error.expectedFencingToken,
+			"Competing writer rejected. Current fence:",
+			error.currentFencingToken,
 		);
 	} else {
 		throw error;

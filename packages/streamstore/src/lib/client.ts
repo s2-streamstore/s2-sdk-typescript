@@ -1,16 +1,19 @@
 import type { S2Compression } from "../common.js";
 import {
+	abortedError,
+	decodeServerError,
 	isConnectionError,
-	makeServerError,
 	ProtocolError,
 	S2Error,
+	setStalledHttpError,
+	TimeoutError,
 } from "../error.js";
 import {
 	type Client,
 	createClient,
 	createConfig,
 } from "../generated/client/index.js";
-import type { ClientLifecycle } from "./lifecycle.js";
+import { CLIENT_CLOSE_ABORT, type ClientLifecycle } from "./lifecycle.js";
 import {
 	canSetUserAgentHeader,
 	DEFAULT_USER_AGENT,
@@ -64,23 +67,93 @@ function decodeBody(
 	);
 }
 
-function checkResponse(
+function isCallerAbort(signal: AbortSignal | undefined): boolean {
+	return Boolean(signal?.aborted && !(signal.reason instanceof TimeoutError));
+}
+
+function abortErrorFromSignal(signal: AbortSignal): S2Error {
+	if (signal.reason instanceof TimeoutError) {
+		return signal.reason;
+	}
+	if (signal.reason === CLIENT_CLOSE_ABORT) {
+		return abortedError("Client closed");
+	}
+	return abortedError("Request cancelled", signal.reason);
+}
+
+async function readNonOkError(
 	response: Response,
 	compression: S2Compression,
-): Response {
-	const { status, body } = response;
+	signal: AbortSignal | undefined,
+): Promise<S2Error> {
+	const { status, body, headers } = response;
 	if (response.type === "opaqueredirect" || (status >= 300 && status < 400)) {
 		void body?.cancel().catch(() => {});
-		if (!status) throw new ProtocolError("Unexpected opaque HTTP redirect");
-		throw makeServerError(response, String(status));
+		if (!status) return new ProtocolError("Unexpected opaque HTTP redirect");
+		return decodeServerError(status, undefined, headers);
 	}
+
+	const encoding = headers.get("content-encoding");
+	let targetResponse = response;
+	if (encoding !== null && detectRuntime() !== "browser") {
+		const steps = decodingSteps(encoding, compression);
+		if (steps === undefined) {
+			void body?.cancel().catch(() => {});
+			return decodeServerError(status, undefined, headers);
+		}
+		if (steps > 0 && body && needsDecoder(encoding, compression)) {
+			let decoded: ReadableStream<Uint8Array> = body;
+			for (let i = 0; i < steps; i++)
+				decoded = decodeBody(decoded, compression);
+			targetResponse = new Response(decoded, response);
+		}
+	}
+
+	const fallback = decodeServerError(status, undefined, headers);
+	const onAbort = () => {
+		if (signal?.reason instanceof TimeoutError) {
+			setStalledHttpError(signal.reason, fallback);
+		}
+	};
+	if (signal?.aborted) {
+		onAbort();
+	} else {
+		signal?.addEventListener("abort", onAbort, { once: true });
+	}
+	try {
+		const bytes = new Uint8Array(await targetResponse.arrayBuffer());
+		return decodeServerError(status, bytes, headers);
+	} catch {
+		if (isCallerAbort(signal)) {
+			return abortErrorFromSignal(signal!);
+		}
+		// Unreadable, truncated, corrupt-encoding, or timed-out non-2xx body falls
+		// back to a plain ServerError carrying the HTTP status.
+		return fallback;
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
+	}
+}
+
+async function checkResponse(
+	response: Response,
+	compression: S2Compression,
+	signal: AbortSignal | undefined,
+): Promise<Response> {
+	if (
+		response.type === "opaqueredirect" ||
+		!response.ok ||
+		(response.status >= 300 && response.status < 400)
+	) {
+		throw await readNonOkError(response, compression, signal);
+	}
+	const { status, body } = response;
 	const encoding = response.headers.get("content-encoding");
 	if (encoding === null || detectRuntime() === "browser") return response;
 	const steps = decodingSteps(encoding, compression);
 	if (steps === 0) return response;
 	if (steps === undefined) {
 		void body?.cancel().catch(() => {});
-		if (!response.ok) throw makeServerError(response, String(status));
 		throw new ProtocolError("Unexpected response encoding");
 	}
 	if (!body) return response;
@@ -97,14 +170,16 @@ function checkResponse(
 					if (done) controller.close();
 					else controller.enqueue(value);
 				} catch (error) {
-					if (!response.ok) throw makeServerError(response, String(status));
 					if (
 						error instanceof S2Error ||
 						(error instanceof Error && error.name === "AbortError")
 					)
 						throw error;
 					if (isConnectionError(error)) throw error;
-					throw new ProtocolError("Invalid compressed response");
+					throw new ProtocolError(
+						`Invalid compressed response (HTTP ${status})`,
+						error instanceof Error ? { cause: error } : undefined,
+					);
 				}
 			},
 			cancel: (reason) => reader.cancel(reason),
@@ -114,10 +189,8 @@ function checkResponse(
 }
 
 /**
- * `fetch` that rejects with an `AbortError` once its signal has aborted,
- * whatever reason the caller passed to `abort()`, so `s2Error` reports it as
- * `ABORTED`. It maps the rejection rather than relaying the signal: on Bun a
- * request's signal is the caller's own, which may outlive many requests.
+ * `fetch` that normalizes aborts, timeouts, and non-2xx responses while
+ * preserving raw error response bytes before the generated client parses them.
  */
 async function fetchReportingAborts(
 	request: Request,
@@ -151,23 +224,16 @@ async function fetchReportingAborts(
 	} catch (error) {
 		const signal = request.signal;
 		if (signal?.aborted) {
-			if (
-				signal.reason instanceof S2Error &&
-				signal.reason.code === "REQUEST_TIMEOUT" &&
-				signal.reason.origin === "sdk"
-			) {
-				throw signal.reason;
-			}
-			throw new DOMException("Request cancelled", "AbortError");
+			throw abortErrorFromSignal(signal);
 		}
 		throw error;
 	}
-	return checkResponse(response, compression);
+	return await checkResponse(response, compression, request.signal);
 }
 
 export type ApiClient = Client & { readonly lifecycle?: ClientLifecycle };
 
-/** A client for the generated API whose aborted requests fail with `ABORTED`. */
+/** A client for the generated API with normalized errors and abort handling. */
 export function createApiClient(
 	baseUrl: string,
 	auth: () => string,

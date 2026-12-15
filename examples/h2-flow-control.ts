@@ -1,4 +1,4 @@
-import { S2, S2Environment, S2Error } from "@s2-dev/streamstore";
+import { S2, S2Environment, ServerError } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
 if (!accessToken) {
@@ -29,7 +29,7 @@ const s2 = new S2({
 
 const basin = s2.basin(basinName);
 await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
-	if (!(error instanceof S2Error && error.status === 409)) {
+	if (!(error instanceof ServerError && error.status === 409)) {
 		throw error;
 	}
 });

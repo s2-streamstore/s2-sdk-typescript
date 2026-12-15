@@ -186,7 +186,9 @@ async function startBatchReadServer(
 			res.write(sseEventText(event, base64));
 		}
 		if (plan.outcome === "retryable-error") {
-			res.write("event: error\ndata: transient\n\n");
+			res.write(
+				'event: error\ndata: {"status":503,"code":"unavailable","message":"transient"}\n\n',
+			);
 			res.end();
 		} else if (plan.outcome === "clean") {
 			res.write("data: [DONE]\n\n");
@@ -538,8 +540,7 @@ describe.each(TRANSPORTS)("ReadBatchSession (%s)", (transport) => {
 			const pending = reader1.read();
 			controller.abort();
 			await expect(withinDeadline(pending)).rejects.toMatchObject({
-				code: "ABORTED",
-				status: 499,
+				name: "AbortedError",
 			});
 			reader1.releaseLock();
 
@@ -703,8 +704,7 @@ describe("RetryReadBatchSession edge cases (unit)", () => {
 		expect(session.isCaughtUp()).toBe(true);
 
 		await expect(reader.read()).rejects.toMatchObject({
-			code: "INVALID_RESPONSE",
-			status: 0,
+			name: "ProtocolError",
 		});
 		reader.releaseLock();
 

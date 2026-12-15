@@ -1,9 +1,1018 @@
 import type { StreamPosition } from "./types.js";
 
+/**
+ * Known server error codes returned in structured S2 API error responses.
+ *
+ * Newer servers may return additional codes not listed here; {@link ServerError.code}
+ * preserves the raw code string verbatim, while {@link ServerError.knownCode}
+ * returns a value only when recognized and paired with its defined HTTP status.
+ */
+export type ErrorCode = keyof typeof ERROR_CODES;
+
+type ErrorCodeInfo = {
+	readonly status: number;
+	readonly retryable: boolean;
+	readonly noSideEffects: boolean;
+};
+
+/**
+ * Server error-code metadata mapping each recognized code to its defined HTTP
+ * status, retryability, and side-effect guarantee.
+ *
+ * @internal
+ */
+export const ERROR_CODES = {
+	access_token_not_found: {
+		status: 404,
+		retryable: false,
+		noSideEffects: true,
+	},
+	authn: { status: 401, retryable: false, noSideEffects: true },
+	bad_frame: { status: 400, retryable: false, noSideEffects: true },
+	bad_header: { status: 400, retryable: false, noSideEffects: true },
+	bad_json: { status: 400, retryable: false, noSideEffects: true },
+	bad_path: { status: 400, retryable: false, noSideEffects: true },
+	bad_proto: { status: 400, retryable: false, noSideEffects: true },
+	bad_query: { status: 400, retryable: false, noSideEffects: true },
+	basin_deletion_pending: {
+		status: 409,
+		retryable: false,
+		noSideEffects: true,
+	},
+	basin_not_found: { status: 404, retryable: false, noSideEffects: true },
+	client_hangup: { status: 499, retryable: false, noSideEffects: false },
+	decryption_failed: { status: 400, retryable: false, noSideEffects: true },
+	hot_server: { status: 502, retryable: true, noSideEffects: true },
+	invalid: { status: 422, retryable: false, noSideEffects: true },
+	network_policy_denied: { status: 403, retryable: false, noSideEffects: true },
+	network_policy_in_use: { status: 409, retryable: false, noSideEffects: true },
+	network_policy_not_found: {
+		status: 404,
+		retryable: false,
+		noSideEffects: true,
+	},
+	not_implemented: { status: 501, retryable: false, noSideEffects: true },
+	other: { status: 500, retryable: true, noSideEffects: false },
+	permission_denied: { status: 403, retryable: false, noSideEffects: true },
+	quota_exhausted: { status: 403, retryable: false, noSideEffects: true },
+	rate_limited: { status: 429, retryable: true, noSideEffects: true },
+	request_timeout: { status: 408, retryable: true, noSideEffects: false },
+	resource_already_exists: {
+		status: 409,
+		retryable: false,
+		noSideEffects: true,
+	},
+	server_draining: { status: 503, retryable: true, noSideEffects: true },
+	storage: { status: 500, retryable: true, noSideEffects: false },
+	stream_deletion_pending: {
+		status: 409,
+		retryable: false,
+		noSideEffects: true,
+	},
+	stream_not_found: { status: 404, retryable: false, noSideEffects: true },
+	transaction_conflict: { status: 409, retryable: true, noSideEffects: true },
+	unavailable: { status: 503, retryable: true, noSideEffects: false },
+	upstream_timeout: { status: 504, retryable: true, noSideEffects: false },
+} as const satisfies Record<string, ErrorCodeInfo>;
+
+const ERROR_CODE_MAP = new Map<string, ErrorCodeInfo>(
+	Object.entries(ERROR_CODES),
+);
+
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+/** @internal Operation metadata attached to surfaced errors. */
+export interface OpScope {
+	readonly operation: string;
+	readonly basin?: string;
+	readonly stream?: string;
+	readonly readOnly: boolean;
+}
+
+/** @internal Call context attached to surfaced errors. */
+export interface ErrorContext {
+	readonly op: OpScope;
+	readonly attempts: number;
+}
+
+const ERROR_CONTEXT = Symbol("s2.errorContext");
+const NO_SIDE_EFFECTS = Symbol("s2.noSideEffects");
+const UNPROCESSED_H2 = Symbol("s2.unprocessedHttp2Stream");
+const RECONNECT_ADVISED = Symbol("s2.reconnectAdvised");
+
+// Kept off S2Error so the hint stays out of the public type and printed errors.
+const retryAfterHints = new WeakMap<S2Error, number>();
+
+/** The server's `retry-after-ms` hint for `error`, when its response carried one. */
+export function retryAfterMillis(error: S2Error): number | undefined {
+	return retryAfterHints.get(error);
+}
+
+// Tracks a received non-2xx response whose body was still streaming when a
+// per-attempt TimeoutError fired, so the attempt surfaces a plain ServerError.
+const stalledHttpErrors = new WeakMap<TimeoutError, ServerError>();
+
+/** @internal Record a plain ServerError when a TimeoutError aborts a non-2xx body read. */
+export function setStalledHttpError(
+	timeout: TimeoutError,
+	error: ServerError,
+): void {
+	stalledHttpErrors.set(timeout, error);
+}
+
+/** @internal Clear and return any stalled non-2xx ServerError recorded for `timeout`. */
+export function takeStalledHttpError(
+	timeout: TimeoutError,
+): ServerError | undefined {
+	const error = stalledHttpErrors.get(timeout);
+	if (error) stalledHttpErrors.delete(timeout);
+	return error;
+}
+
+function copyRetryAfterHint(from: S2Error, to: S2Error): void {
+	const hint = retryAfterHints.get(from);
+	if (hint !== undefined) {
+		retryAfterHints.set(to, hint);
+	}
+}
+
+function formatContextPrefix(ctx: ErrorContext | undefined): string {
+	if (!ctx || !ctx.op.operation) return "";
+	const { operation, basin, stream } = ctx.op;
+	let prefix = operation;
+	if (basin && stream) {
+		prefix += ` (basin=${basin}, stream=${stream})`;
+	} else if (basin) {
+		prefix += ` (basin=${basin})`;
+	} else if (stream) {
+		prefix += ` (stream=${stream})`;
+	}
+	if (ctx.attempts > 1) {
+		prefix += ` after ${ctx.attempts} attempts`;
+	}
+	return `${prefix}: `;
+}
+
+function messageWithin(
+	inner: S2Error,
+	outerCtx: ErrorContext | undefined,
+): string {
+	const innerCtx = inner[ERROR_CONTEXT];
+	if (
+		!outerCtx ||
+		!innerCtx ||
+		innerCtx.op.operation !== outerCtx.op.operation ||
+		innerCtx.op.basin !== outerCtx.op.basin ||
+		innerCtx.op.stream !== outerCtx.op.stream
+	) {
+		return inner.message;
+	}
+	const hasDifferentAttempts =
+		innerCtx.attempts > 1 && innerCtx.attempts !== outerCtx.attempts;
+	const attemptsPrefix = hasDifferentAttempts
+		? `after ${innerCtx.attempts} attempts: `
+		: "";
+	const nestedCtx: ErrorContext = hasDifferentAttempts
+		? { ...outerCtx, attempts: innerCtx.attempts }
+		: outerCtx;
+	return attemptsPrefix + inner.formatDetail(nestedCtx);
+}
+
+function preserveStack<T extends S2Error>(from: S2Error, to: T): T {
+	if (from.stack !== undefined) {
+		to.stack = from.stack;
+	}
+	copyRetryAfterHint(from, to);
+	return to;
+}
+
+/**
+ * Base class for every error raised by the S2 SDK.
+ *
+ * Catch `S2Error` to handle any SDK failure, or match a specific subclass such
+ * as {@link ServerError}, {@link ValidationError}, {@link ConnectError},
+ * {@link ConnectionLostError}, {@link TimeoutError}, {@link ProtocolError},
+ * {@link ClientClosedError}, {@link SessionClosedError}, {@link AbortedError},
+ * or {@link IndefiniteAppendError}.
+ */
+export class S2Error extends Error {
+	/** @internal */
+	[ERROR_CONTEXT]?: ErrorContext;
+
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "S2Error";
+	}
+
+	/** Whether repeating the operation may succeed. */
+	isRetryable(): boolean {
+		return false;
+	}
+
+	/**
+	 * Whether the failed attempt—and, for retried appends, the entire append—
+	 * certainly had no side effects.
+	 */
+	hasNoSideEffects(): boolean {
+		return false;
+	}
+
+	/**
+	 * Recursively unwrap {@link IndefiniteAppendError} and
+	 * {@link SessionClosedError} wrappers to return the underlying root error.
+	 *
+	 * Stops at a clean {@link SessionClosedError} (`failure === undefined`) or
+	 * any non-wrapper error (including {@link AbortedError}).
+	 *
+	 * Always check {@link hasNoSideEffects} and {@link isRetryable} on the
+	 * outer error rather than the returned root cause.
+	 */
+	rootCause(): S2Error {
+		let err: S2Error = this;
+		while (true) {
+			if (err instanceof IndefiniteAppendError) {
+				err = err.finalAttemptError;
+			} else if (err instanceof SessionClosedError && err.failure) {
+				err = err.failure;
+			} else {
+				return err;
+			}
+		}
+	}
+
+	/** @internal Format this error's detail without its leading call prefix. */
+	formatDetail(_ctx?: ErrorContext): string {
+		return this.message;
+	}
+
+	/** @internal Return a copy of this error with operation context attached. */
+	withContext(ctx: ErrorContext): S2Error {
+		const copy = new S2Error(
+			`${formatContextPrefix(ctx)}${this.formatDetail(ctx)}`,
+			this.cause !== undefined ? { cause: this.cause } : undefined,
+		);
+		copy.name = this.name;
+		copy[ERROR_CONTEXT] = ctx;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * Attach operation context (`operation`, `basin`, `stream`, `attempts`) to an
+ * `S2Error` without mutating the original instance. Errors that already carry
+ * operation context are returned unchanged.
+ *
+ * @internal
+ */
+export function attachErrorContext<T extends S2Error>(
+	error: T,
+	op: OpScope | undefined,
+	attempts: number = 1,
+): T {
+	if (!op || !op.operation) {
+		return error;
+	}
+	if (error[ERROR_CONTEXT]?.op.operation) {
+		return error;
+	}
+	return error.withContext({ op, attempts }) as T;
+}
+
+/**
+ * Execute `fn`, attaching `op` to any thrown `S2Error`.
+ *
+ * @internal
+ */
+export function withOpScope<T>(op: OpScope, fn: () => T): T {
+	try {
+		return fn();
+	} catch (error) {
+		if (error instanceof S2Error) {
+			throw attachErrorContext(error, op, 1);
+		}
+		throw error;
+	}
+}
+
+/**
+ * An unsuccessful HTTP response or session terminal error returned by S2.
+ *
+ * `status` and `code` are the programmatic contract; `serverMessage` and
+ * `message` are for diagnostics and should not be parsed.
+ */
+export class ServerError extends S2Error {
+	/** HTTP status code returned by the server. */
+	public readonly status: number;
+	/** Server error code when the response carried an API error object. */
+	public readonly code?: string;
+	/**
+	 * Verbatim message from the server: the JSON `message` field for structured
+	 * error responses, the response body text otherwise, or the decimal HTTP
+	 * status when the body is empty, non-UTF-8, or unreadable.
+	 */
+	public readonly serverMessage: string;
+	/** @internal */
+	[NO_SIDE_EFFECTS]: boolean;
+
+	constructor(options: {
+		status: number;
+		message: string;
+		code?: string;
+		noSideEffects?: boolean;
+		cause?: unknown;
+	}) {
+		super(
+			options.message,
+			options.cause !== undefined ? { cause: options.cause } : undefined,
+		);
+		this.name = "ServerError";
+		this.status = options.status;
+		this.code = options.code;
+		this.serverMessage = options.message;
+		this[NO_SIDE_EFFECTS] = options.noSideEffects ?? false;
+	}
+
+	/**
+	 * Return the recognized {@link ErrorCode} when `code` is known to this SDK
+	 * and arrived with its defined HTTP status; otherwise `undefined`.
+	 */
+	knownCode(): ErrorCode | undefined {
+		if (this.code === undefined) return undefined;
+		const info = ERROR_CODE_MAP.get(this.code);
+		return info && info.status === this.status
+			? (this.code as ErrorCode)
+			: undefined;
+	}
+
+	/**
+	 * Whether this error matches the given recognized {@link ErrorCode} paired
+	 * with its defined HTTP status.
+	 */
+	hasErrorCode(code: ErrorCode): boolean {
+		return this.knownCode() === code;
+	}
+
+	override isRetryable(): boolean {
+		if (this.code !== undefined) {
+			const info = ERROR_CODE_MAP.get(this.code);
+			if (info && info.status === this.status) {
+				return info.retryable;
+			}
+		}
+		return RETRYABLE_HTTP_STATUSES.has(this.status);
+	}
+
+	override hasNoSideEffects(): boolean {
+		if (this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly) {
+			return true;
+		}
+		if (this.status === 412) {
+			return true;
+		}
+		if (this.code !== undefined) {
+			const info = ERROR_CODE_MAP.get(this.code);
+			if (info && info.status === this.status) {
+				return info.noSideEffects;
+			}
+		}
+		return false;
+	}
+
+	override formatDetail(): string {
+		if (this.code !== undefined) {
+			return `${this.code} (HTTP ${this.status}): ${this.serverMessage}`;
+		}
+		if (this.serverMessage === String(this.status)) {
+			return `HTTP ${this.status}`;
+		}
+		return `HTTP ${this.status}: ${this.serverMessage}`;
+	}
+
+	override withContext(ctx: ErrorContext): ServerError {
+		const copy = new ServerError({
+			status: this.status,
+			message: this.serverMessage,
+			code: this.code,
+			noSideEffects: this[NO_SIDE_EFFECTS],
+			cause: this.cause,
+		});
+		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this.formatDetail()}`;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * Thrown when an append fails with HTTP 412 because `matchSeqNum` did not match
+ * the stream's next assignable sequence number.
+ */
+export class SeqNumMismatchError extends ServerError {
+	/** The sequence number the stream will assign next. */
+	public readonly assignableSeqNum: number;
+
+	constructor({
+		assignableSeqNum,
+		message,
+		status = 412,
+	}: {
+		assignableSeqNum: number;
+		message?: string;
+		status?: number;
+	}) {
+		const serverMessage =
+			message ??
+			`sequence number mismatch (assignableSeqNum=${assignableSeqNum})`;
+		super({
+			status,
+			message: serverMessage,
+		});
+		this.name = "SeqNumMismatchError";
+		this.assignableSeqNum = assignableSeqNum;
+	}
+
+	override isRetryable(): boolean {
+		return false;
+	}
+
+	override hasNoSideEffects(): boolean {
+		return true;
+	}
+
+	override formatDetail(): string {
+		return `sequence number mismatch (assignableSeqNum=${this.assignableSeqNum})`;
+	}
+
+	override withContext(ctx: ErrorContext): SeqNumMismatchError {
+		const copy = new SeqNumMismatchError({
+			assignableSeqNum: this.assignableSeqNum,
+			message: this.serverMessage,
+			status: this.status,
+		});
+		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this.formatDetail()}`;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * Thrown when an append fails with HTTP 412 because `fencingToken` did not
+ * match the stream's current fencing token.
+ */
+export class FencingTokenMismatchError extends ServerError {
+	/** The stream's current fencing token. */
+	public readonly currentFencingToken: string;
+
+	constructor({
+		currentFencingToken,
+		message,
+		status = 412,
+	}: {
+		currentFencingToken: string;
+		message?: string;
+		status?: number;
+	}) {
+		const serverMessage =
+			message ??
+			`fencing token mismatch (currentFencingToken=${JSON.stringify(currentFencingToken)})`;
+		super({
+			status,
+			message: serverMessage,
+		});
+		this.name = "FencingTokenMismatchError";
+		this.currentFencingToken = currentFencingToken;
+	}
+
+	override isRetryable(): boolean {
+		return false;
+	}
+
+	override hasNoSideEffects(): boolean {
+		return true;
+	}
+
+	override formatDetail(): string {
+		return `fencing token mismatch (currentFencingToken=${JSON.stringify(this.currentFencingToken)})`;
+	}
+
+	override withContext(ctx: ErrorContext): FencingTokenMismatchError {
+		const copy = new FencingTokenMismatchError({
+			currentFencingToken: this.currentFencingToken,
+			message: this.serverMessage,
+			status: this.status,
+		});
+		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this.formatDetail()}`;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * Thrown when a read fails with HTTP 416 because the requested starting
+ * position has not been written.
+ */
+export class ReadUnwrittenError extends ServerError {
+	/** The stream's current tail position. */
+	public readonly tail: StreamPosition;
+
+	constructor({
+		tail,
+		message,
+		status = 416,
+	}: {
+		tail: StreamPosition;
+		message?: string;
+		status?: number;
+	}) {
+		const serverMessage =
+			message ?? `read from unwritten position (tail seqNum=${tail.seqNum})`;
+		super({
+			status,
+			message: serverMessage,
+			noSideEffects: true,
+		});
+		this.name = "ReadUnwrittenError";
+		this.tail = tail;
+	}
+
+	override isRetryable(): boolean {
+		return false;
+	}
+
+	override hasNoSideEffects(): boolean {
+		return true;
+	}
+
+	override formatDetail(): string {
+		return `read from unwritten position (tail seqNum=${this.tail.seqNum})`;
+	}
+
+	override withContext(ctx: ErrorContext): ReadUnwrittenError {
+		const copy = new ReadUnwrittenError({
+			tail: this.tail,
+			message: this.serverMessage,
+			status: this.status,
+		});
+		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this.formatDetail()}`;
+		return preserveStack(this, copy);
+	}
+}
+
+/** Invalid input or configuration rejected before sending a request. */
+export class ValidationError extends S2Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "ValidationError";
+	}
+
+	override hasNoSideEffects(): boolean {
+		return true;
+	}
+
+	override withContext(ctx: ErrorContext): ValidationError {
+		const copy = new ValidationError(
+			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
+			this.cause !== undefined ? { cause: this.cause } : undefined,
+		);
+		copy.name = this.name;
+		copy[ERROR_CONTEXT] = ctx;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * A connection could not be established, or the connection timeout elapsed.
+ * No request bytes were sent.
+ */
+export class ConnectError extends S2Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "ConnectError";
+	}
+
+	override isRetryable(): boolean {
+		return true;
+	}
+
+	override hasNoSideEffects(): boolean {
+		return true;
+	}
+
+	override withContext(ctx: ErrorContext): ConnectError {
+		const copy = new ConnectError(
+			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
+			this.cause !== undefined ? { cause: this.cause } : undefined,
+		);
+		copy[ERROR_CONTEXT] = ctx;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * A request or connection broke, or a response ended prematurely.
+ */
+export class ConnectionLostError extends S2Error {
+	/** @internal */
+	[NO_SIDE_EFFECTS]: boolean;
+	/** @internal */
+	[UNPROCESSED_H2]?: boolean;
+	/** @internal */
+	[RECONNECT_ADVISED]?: boolean;
+
+	constructor(
+		message: string,
+		options?: ErrorOptions & { noSideEffects?: boolean },
+	) {
+		super(
+			message,
+			options?.cause !== undefined ? { cause: options.cause } : undefined,
+		);
+		this.name = "ConnectionLostError";
+		this[NO_SIDE_EFFECTS] = options?.noSideEffects ?? false;
+	}
+
+	override isRetryable(): boolean {
+		return true;
+	}
+
+	override hasNoSideEffects(): boolean {
+		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
+	}
+
+	override withContext(ctx: ErrorContext): ConnectionLostError {
+		const copy = new ConnectionLostError(
+			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
+			{
+				cause: this.cause,
+				noSideEffects: this[NO_SIDE_EFFECTS],
+			},
+		);
+		copy[ERROR_CONTEXT] = ctx;
+		if (this[UNPROCESSED_H2]) copy[UNPROCESSED_H2] = true;
+		if (this[RECONNECT_ADVISED]) copy[RECONNECT_ADVISED] = true;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * A request, append acknowledgement, or read-session heartbeat timed out.
+ */
+export class TimeoutError extends S2Error {
+	/** @internal */
+	[NO_SIDE_EFFECTS]: boolean;
+
+	constructor(
+		message: string,
+		options?: ErrorOptions & { noSideEffects?: boolean },
+	) {
+		super(
+			message,
+			options?.cause !== undefined ? { cause: options.cause } : undefined,
+		);
+		this.name = "TimeoutError";
+		this[NO_SIDE_EFFECTS] = options?.noSideEffects ?? false;
+	}
+
+	override isRetryable(): boolean {
+		return true;
+	}
+
+	override hasNoSideEffects(): boolean {
+		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
+	}
+
+	override withContext(ctx: ErrorContext): TimeoutError {
+		const copy = new TimeoutError(
+			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
+			{
+				cause: this.cause,
+				noSideEffects: this[NO_SIDE_EFFECTS],
+			},
+		);
+		copy[ERROR_CONTEXT] = ctx;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * A response or session message could not be decoded, was malformed, or
+ * violated an SDK check.
+ */
+export class ProtocolError extends S2Error {
+	/** @internal */
+	[NO_SIDE_EFFECTS]: boolean;
+
+	constructor(
+		message: string,
+		options?: ErrorOptions & { noSideEffects?: boolean },
+	) {
+		super(
+			message,
+			options?.cause !== undefined ? { cause: options.cause } : undefined,
+		);
+		this.name = "ProtocolError";
+		this[NO_SIDE_EFFECTS] = options?.noSideEffects ?? false;
+	}
+
+	override hasNoSideEffects(): boolean {
+		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
+	}
+
+	override withContext(ctx: ErrorContext): ProtocolError {
+		const copy = new ProtocolError(
+			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
+			{
+				cause: this.cause,
+				noSideEffects: this[NO_SIDE_EFFECTS],
+			},
+		);
+		copy[ERROR_CONTEXT] = ctx;
+		return preserveStack(this, copy);
+	}
+}
+
+/** An operation was started after the client closed. */
+export class ClientClosedError extends S2Error {
+	constructor(message = "Client is closed") {
+		super(message);
+		this.name = "ClientClosedError";
+	}
+
+	override hasNoSideEffects(): boolean {
+		return true;
+	}
+
+	override withContext(ctx: ErrorContext): ClientClosedError {
+		const copy = new ClientClosedError(
+			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
+		);
+		copy[ERROR_CONTEXT] = ctx;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * A session was aborted, a call was canceled, or a unary call was in flight
+ * when the client closed.
+ */
+export class AbortedError extends S2Error {
+	/** @internal */
+	[NO_SIDE_EFFECTS]: boolean;
+
+	constructor(
+		message = "Request cancelled",
+		options?: ErrorOptions & { noSideEffects?: boolean },
+	) {
+		super(
+			message,
+			options?.cause !== undefined ? { cause: options.cause } : undefined,
+		);
+		this.name = "AbortedError";
+		this[NO_SIDE_EFFECTS] = options?.noSideEffects ?? false;
+	}
+
+	override hasNoSideEffects(): boolean {
+		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
+	}
+
+	override withContext(ctx: ErrorContext): AbortedError {
+		const copy = new AbortedError(
+			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
+			{
+				cause: this.cause,
+				noSideEffects: this[NO_SIDE_EFFECTS],
+			},
+		);
+		copy[ERROR_CONTEXT] = ctx;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * The session closed or began closing before handling the requested operation.
+ *
+ * `failure` exposes the underlying session failure if one existed when this
+ * error was created, or `undefined` after a clean close.
+ */
+export class SessionClosedError extends S2Error {
+	/** The session's failure when this error was created, if any. */
+	public readonly failure?: S2Error;
+
+	constructor(failure?: S2Error) {
+		const inner =
+			failure instanceof SessionClosedError ? failure.failure : failure;
+		super(
+			inner ? `session closed: ${inner.message}` : "session closed",
+			inner !== undefined ? { cause: inner } : undefined,
+		);
+		this.name = "SessionClosedError";
+		this.failure = inner;
+	}
+
+	override hasNoSideEffects(): boolean {
+		return true;
+	}
+
+	override formatDetail(ctx?: ErrorContext): string {
+		if (this.failure) {
+			return `session closed: ${messageWithin(this.failure, ctx)}`;
+		}
+		return "session closed";
+	}
+
+	override withContext(ctx: ErrorContext): SessionClosedError {
+		const copy = new SessionClosedError(this.failure);
+		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${copy.formatDetail(ctx)}`;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * The final append attempt failed with a definite error, but an earlier
+ * attempt may have taken effect, making the overall append indeterminate.
+ *
+ * This wrapper is distinct from {@link finalAttemptError} so type checks for a
+ * definite error (such as {@link SeqNumMismatchError}) do not match an append
+ * that may already have been written.
+ */
+export class IndefiniteAppendError extends S2Error {
+	/** The definite error returned by the final attempt. */
+	public readonly finalAttemptError: S2Error;
+
+	constructor(finalAttemptError: S2Error) {
+		super(
+			`append may have taken effect in an earlier attempt; final attempt failed: ${finalAttemptError.message}`,
+			{ cause: finalAttemptError },
+		);
+		this.name = "IndefiniteAppendError";
+		this.finalAttemptError = finalAttemptError;
+	}
+
+	override isRetryable(): boolean {
+		return this.finalAttemptError.isRetryable();
+	}
+
+	override hasNoSideEffects(): boolean {
+		return false;
+	}
+
+	override formatDetail(ctx?: ErrorContext): string {
+		return `append may have taken effect in an earlier attempt; final attempt failed: ${messageWithin(this.finalAttemptError, ctx)}`;
+	}
+
+	override withContext(ctx: ErrorContext): IndefiniteAppendError {
+		const inner = this.finalAttemptError[ERROR_CONTEXT]?.op.operation
+			? this.finalAttemptError
+			: this.finalAttemptError.withContext(ctx);
+		const copy = new IndefiniteAppendError(inner);
+		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${copy.formatDetail(ctx)}`;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * Wrap a definite final error if an earlier attempt may have taken effect.
+ * Already indefinite errors and {@link SessionClosedError} are returned
+ * unchanged.
+ *
+ * @internal
+ */
+export function withPriorUncertainty(
+	error: S2Error,
+	priorUncertainty: boolean,
+): S2Error {
+	if (
+		priorUncertainty &&
+		error.hasNoSideEffects() &&
+		!(error instanceof SessionClosedError)
+	) {
+		return new IndefiniteAppendError(error);
+	}
+	return error;
+}
+
+/** @internal Construct a request timeout error. */
+export function requestTimeoutError(timeoutMillis: number): TimeoutError {
+	return new TimeoutError(`Request timed out after ${timeoutMillis}ms`);
+}
+
+/** @internal Construct an aborted error. */
+export function abortedError(
+	message: string = "Request cancelled",
+	cause?: unknown,
+	options?: { noSideEffects?: boolean },
+): AbortedError {
+	return new AbortedError(message, {
+		cause,
+		noSideEffects: options?.noSideEffects,
+	});
+}
+
+/**
+ * Construct an {@link AbortedError} from an arbitrary abort reason without
+ * throwing on values that fail string coercion (such as a Symbol or a
+ * null-prototype object).
+ *
+ * @internal
+ */
+export function abortedFromReason(
+	prefix: string,
+	reason: unknown,
+): AbortedError {
+	if (reason instanceof AbortedError) {
+		return reason;
+	}
+	let detail: string | undefined;
+	if (reason !== undefined) {
+		try {
+			detail = String(reason);
+		} catch {
+			detail = undefined;
+		}
+	}
+	return abortedError(detail ? `${prefix}: ${detail}` : prefix, reason);
+}
+
+/** @internal Construct a {@link SessionClosedError} carrying an optional session failure. */
+export function appendSessionClosedError(cause?: S2Error): SessionClosedError {
+	return new SessionClosedError(cause);
+}
+
+/** @internal Construct a definite {@link ConnectionLostError} for an unprocessed HTTP/2 stream. */
+export function unprocessedHttp2StreamError(
+	message: string,
+	cause?: unknown,
+): ConnectionLostError {
+	const error = new ConnectionLostError(message, {
+		cause,
+		noSideEffects: true,
+	});
+	error[UNPROCESSED_H2] = true;
+	return error;
+}
+
+/** @internal Whether the server confirmed the HTTP/2 stream was not processed. */
+export function isUnprocessedHttp2StreamError(error: S2Error): boolean {
+	return error instanceof ConnectionLostError && Boolean(error[UNPROCESSED_H2]);
+}
+
+/** @internal Construct a reconnect-advised handover error. */
+export function reconnectAdvisedError(): ConnectionLostError {
+	const error = new ConnectionLostError(
+		"Server advised the session to reconnect",
+		{ noSideEffects: true },
+	);
+	error[RECONNECT_ADVISED] = true;
+	return error;
+}
+
+/** @internal Whether an error represents server reconnect advice. */
+export function isReconnectAdvised(error: S2Error): boolean {
+	return (
+		error instanceof ConnectionLostError && Boolean(error[RECONNECT_ADVISED])
+	);
+}
+
+/** @internal Whether `error` is a `503 server_draining` server error. */
+export function isServerDraining(error: S2Error): boolean {
+	return error instanceof ServerError && error.hasErrorCode("server_draining");
+}
+
+/** @internal Whether `error` is a `502 hot_server` server error. */
+export function isHotServer(error: S2Error): boolean {
+	return error instanceof ServerError && error.hasErrorCode("hot_server");
+}
+
 type ErrorWithCode = Error & {
 	code?: unknown;
 	cause?: unknown;
 };
+
+const PRE_CONNECT_CODES = new Set([
+	"ECONNREFUSED",
+	"ENOTFOUND",
+	"EAI_AGAIN",
+	"ENETUNREACH",
+	"EHOSTUNREACH",
+	"UND_ERR_CONNECT_TIMEOUT",
+]);
+
+const TIMEOUT_CODES = new Set([
+	"UND_ERR_HEADERS_TIMEOUT",
+	"UND_ERR_BODY_TIMEOUT",
+]);
+
+const CONNECTION_LOST_CODES = new Set([
+	"ETIMEDOUT",
+	"ECONNRESET",
+	"EPIPE",
+	"UND_ERR_SOCKET",
+	"ERR_HTTP2_STREAM_ERROR",
+	"ERR_HTTP2_SESSION_ERROR",
+	"ERR_HTTP2_GOAWAY_SESSION",
+]);
 
 function getErrorCode(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
@@ -12,38 +1021,51 @@ function getErrorCode(error: unknown): string | undefined {
 	if (typeof err.code === "string") return err.code;
 
 	if (err.cause && typeof err.cause === "object") {
-		const cause = err.cause as { code?: unknown };
+		const cause = err.cause as { code?: unknown; errors?: unknown };
 		if (typeof cause.code === "string") {
 			return cause.code;
+		}
+		// Node's Happy Eyeballs (autoSelectFamily) wraps multiple dial errors in AggregateError.
+		if (Array.isArray(cause.errors) && cause.errors.length > 0) {
+			const subCodes = cause.errors
+				.map((sub) =>
+					sub &&
+					typeof sub === "object" &&
+					typeof (sub as { code?: unknown }).code === "string"
+						? (sub as { code: string }).code
+						: undefined,
+				)
+				.filter((c): c is string => c !== undefined);
+			if (
+				subCodes.length === cause.errors.length &&
+				subCodes.every((c) => PRE_CONNECT_CODES.has(c))
+			) {
+				return subCodes[0];
+			}
 		}
 	}
 
 	return undefined;
 }
 
+const KNOWN_CONNECTION_MESSAGES = new Set([
+	"fetch failed",
+	"failed to fetch",
+	"networkerror when attempting to fetch resource",
+	"network error",
+	"load failed",
+	// undici SocketError: peer closed the connection
+	"other side closed",
+]);
+
+/** @internal Whether an unknown thrown value is a network/transport failure. */
 export function isConnectionError(error: unknown): boolean {
 	if (!(error instanceof Error)) {
 		return false;
 	}
 
-	// Node.js: "fetch failed"
-	// Chrome: "Failed to fetch"
-	// Firefox: "NetworkError when attempting to fetch resource"
-	// Safari: "Load failed"
-	// Some browser body-stream failures: "network error"
-	// Normalize: lowercase, strip trailing punctuation/whitespace
 	const msg = error.message.toLowerCase().replace(/[\s.!]+$/, "");
-	const knownConnectionMessages = [
-		"fetch failed",
-		"failed to fetch",
-		"networkerror when attempting to fetch resource",
-		"network error",
-		"load failed",
-		// undici SocketError: peer closed the connection
-		"other side closed",
-	];
-
-	if (knownConnectionMessages.includes(msg)) {
+	if (KNOWN_CONNECTION_MESSAGES.has(msg)) {
 		return true;
 	}
 
@@ -53,31 +1075,17 @@ export function isConnectionError(error: unknown): boolean {
 
 	// undici reports a response body destroyed mid-stream as
 	// TypeError("terminated"). Restrict this generic message to TypeError so an
-	// unrelated application Error("terminated") is not made retryable.
+	// unrelated application Error("terminated") is not treated as a network error.
 	if (error instanceof TypeError && msg === "terminated") {
 		return true;
 	}
 
-	// Common connection error codes from Node.js net/http2 modules and undici
-	const connectionErrorCodes = [
-		"ECONNREFUSED", // Connection refused
-		"ENOTFOUND", // DNS lookup failed
-		"EAI_AGAIN", // Temporary DNS resolution failure
-		"ETIMEDOUT", // Connection timeout
-		"ENETUNREACH", // Network unreachable
-		"EHOSTUNREACH", // Host unreachable
-		"ECONNRESET", // Connection reset by peer
-		"EPIPE", // Broken pipe
-		"UND_ERR_SOCKET", // undici: socket closed mid-request/response
-		"UND_ERR_CONNECT_TIMEOUT", // undici: connect timeout
-		"UND_ERR_HEADERS_TIMEOUT", // undici: headers timeout
-		"UND_ERR_BODY_TIMEOUT", // undici: body timeout
-		"ERR_HTTP2_STREAM_ERROR", // node:http2: stream closed with non-zero RST_STREAM code
-		"ERR_HTTP2_SESSION_ERROR", // node:http2: session closed with non-zero HTTP/2 error code
-		"ERR_HTTP2_GOAWAY_SESSION", // node:http2: new streams cannot be created after GOAWAY
-	];
-
-	return typeof code === "string" && connectionErrorCodes.includes(code);
+	return (
+		typeof code === "string" &&
+		(PRE_CONNECT_CODES.has(code) ||
+			TIMEOUT_CODES.has(code) ||
+			CONNECTION_LOST_CODES.has(code))
+	);
 }
 
 function isRefusedStreamError(error: unknown): boolean {
@@ -89,60 +1097,58 @@ function isRefusedStreamError(error: unknown): boolean {
 	);
 }
 
-export function s2Error(error: any): S2Error {
+/** @internal Normalize an unknown thrown error into a typed {@link S2Error}. */
+export function s2Error(error: unknown): S2Error {
 	if (error instanceof S2Error) {
 		return error;
 	}
 
-	// Connection error?
 	if (isConnectionError(error)) {
-		const code = getErrorCode(error) ?? "NETWORK_ERROR";
+		const code = getErrorCode(error);
 
-		// DNS failures are typically not transient - don't retry
-		if (code === "ENOTFOUND") {
-			return new S2Error({
-				message: `DNS resolution failed (ENOTFOUND)`,
-				code,
-				status: 400, // Client error - not retryable
-				origin: "sdk",
-			});
+		if (code && PRE_CONNECT_CODES.has(code)) {
+			return new ConnectError(`Connection failed: ${code}`, { cause: error });
 		}
 
-		// HTTP/2 REFUSED_STREAM guarantees the server performed no application
-		// processing on the stream (RFC 9113 §8.7), so preserve that distinction
-		// for hasNoSideEffects().
-		if (code === "ERR_HTTP2_STREAM_ERROR" && isRefusedStreamError(error)) {
-			return new S2Error({
-				message: "Connection failed: NGHTTP2_REFUSED_STREAM",
-				code: "NGHTTP2_REFUSED_STREAM",
-				status: 502,
-				origin: "sdk",
-			});
+		if (code && TIMEOUT_CODES.has(code)) {
+			return new TimeoutError(`Request timed out: ${code}`, { cause: error });
 		}
 
-		// Other connection errors are transient - retryable
-		return new S2Error({
-			message: `Connection failed: ${code}`,
-			code,
-			status: 502, // Bad Gateway for upstream/network issues
-			origin: "sdk",
+		if (
+			code === "ERR_HTTP2_GOAWAY_SESSION" ||
+			(code === "ERR_HTTP2_STREAM_ERROR" && isRefusedStreamError(error))
+		) {
+			const label =
+				code === "ERR_HTTP2_GOAWAY_SESSION"
+					? "ERR_HTTP2_GOAWAY_SESSION"
+					: "NGHTTP2_REFUSED_STREAM";
+			return unprocessedHttp2StreamError(`Connection failed: ${label}`, error);
+		}
+
+		return new ConnectionLostError(
+			`Connection lost: ${code ?? (error instanceof Error ? error.message : "network error")}`,
+			{ cause: error },
+		);
+	}
+
+	// Cancelled through a signal.
+	if (error instanceof Error && error.name === "AbortError") {
+		return abortedError("Request cancelled", error);
+	}
+
+	if (error instanceof SyntaxError) {
+		return new ProtocolError(`Invalid JSON response: ${error.message}`, {
+			cause: error,
 		});
 	}
 
-	// Cancelled through a signal. `createApiClient` turns any abort before the
-	// response arrives into an `AbortError`, whatever reason was given.
-	if (error instanceof Error && error.name === "AbortError") {
-		return abortedError();
-	}
-
-	// Other unknown errors
-	return new S2Error({
-		message: error instanceof Error ? error.message : "Unknown error",
-		status: 0, // Non-HTTP/internal error sentinel
-		origin: "sdk",
-	});
+	return new ProtocolError(
+		error instanceof Error ? error.message : "Unknown error",
+		error instanceof Error ? { cause: error } : undefined,
+	);
 }
 
+/** @internal */
 export async function withS2Error<T>(fn: () => Promise<T>): Promise<T> {
 	try {
 		const result: any = await fn();
@@ -160,15 +1166,16 @@ export async function withS2Error<T>(fn: () => Promise<T>): Promise<T> {
 
 		return result as T;
 	} catch (error) {
-		// Network and other thrown errors
 		throw s2Error(error);
 	}
 }
 
 /**
  * Execute a generated client call and return its `data` on success.
- * Throws S2Error when the response contains `error`, or when the
- * response has no `data` and is not a 204 No Content.
+ * Throws a typed {@link S2Error} when the response contains `error`, or when
+ * the response has no `data` and is not a 204 No Content.
+ *
+ * @internal
  */
 export async function withS2Data<T>(
 	fn: () => Promise<
@@ -193,430 +1200,14 @@ export async function withS2Data<T>(
 			if (res.error) {
 				throw makeServerError(res.response ?? {}, res.error);
 			}
-			// No error
 			if (typeof res.data !== "undefined") return res.data as T;
-			// Treat 204 as success for void endpoints
 			if (status === 204) return undefined as T;
-			throw new S2Error({
-				message: "Empty response",
-				status,
-				origin: "server",
-			});
+			throw new ProtocolError(`Empty response (HTTP ${status})`);
 		}
-		// Not a generated client response; return as-is
 		return res as T;
 	} catch (error) {
 		throw s2Error(error);
 	}
-}
-
-/**
- * Rich error type used by the SDK to surface HTTP and protocol errors.
- *
- * - `code` is the service error code when available.
- * - `status` is the HTTP status code.
- * - `data` may include structured error details (e.g. for conditional failures).
- */
-export class S2Error extends Error {
-	public readonly code?: string;
-	/** HTTP status code. 0 for non-HTTP/internal errors. */
-	public readonly status: number;
-	/** Optional structured error details for diagnostics. */
-	public readonly data?: unknown;
-	/** Origin of the error: server (HTTP response) or sdk (local). */
-	public readonly origin: "server" | "sdk";
-
-	constructor({
-		message,
-		code,
-		status,
-		data,
-		origin,
-	}: {
-		message: string;
-		code?: string;
-		status?: number;
-		data?: unknown;
-		origin?: "server" | "sdk";
-	}) {
-		super(message);
-		this.code = code;
-		// Ensure status is always a number (0 for non-HTTP/internal errors)
-		this.status = typeof status === "number" ? status : 0;
-		this.data = data;
-		this.origin = origin ?? "sdk";
-		this.name = "S2Error";
-	}
-
-	/** Whether another attempt might succeed. */
-	isRetryable(): boolean {
-		return (
-			[408, 429, 500, 502, 503, 504].includes(this.status) ||
-			(this.status === 409 && this.code === "transaction_conflict")
-		);
-	}
-
-	/** The underlying session or append failure, if this error wraps one. */
-	rootCause(): S2Error {
-		if (this instanceof SessionClosedError && this.failure)
-			return this.failure.rootCause();
-		if (this instanceof AppendIndefiniteFailureError)
-			return this.finalAttemptError.rootCause();
-		return this;
-	}
-
-	/**
-	 * Returns true if the error guarantees that no mutation occurred.
-	 *
-	 * Certain server errors (`rate_limited`, `hot_server`, `server_draining`),
-	 * pre-connection client errors (`ECONNREFUSED`, `EAI_AGAIN`,
-	 * `UND_ERR_CONNECT_TIMEOUT`), server-confirmed unprocessed HTTP/2 streams
-	 * (`NGHTTP2_REFUSED_STREAM`, `ERR_HTTP2_GOAWAY_SESSION`), and
-	 * `SESSION_CLOSED`, for an append a session never sent, are safe to retry
-	 * since they guarantee no side effects.
-	 *
-	 * A draining server acknowledges every input it accepted before ending the
-	 * session with `server_draining`, so anything still unacknowledged was never
-	 * registered and can be resubmitted.
-	 */
-	hasNoSideEffects(): boolean {
-		if (this.origin === "server") {
-			return (
-				this.status === 412 ||
-				(this.status === 429 && this.code === "rate_limited") ||
-				(this.status === 502 && this.code === "hot_server") ||
-				(this.status === 503 && this.code === RECONNECT_ADVISED_CODE) ||
-				isServerDraining(this)
-			);
-		}
-		if (this.origin === "sdk") {
-			// Pre-connection errors (TCP handshake never completed) and
-			// server-confirmed unprocessed HTTP/2 streams guarantee no
-			// mutation occurred.
-			return [
-				"ECONNREFUSED",
-				"EAI_AGAIN",
-				"UND_ERR_CONNECT_TIMEOUT",
-				"SESSION_CLOSED",
-				"NGHTTP2_REFUSED_STREAM",
-				"ERR_HTTP2_GOAWAY_SESSION",
-			].includes(this.code as string);
-		}
-		return false;
-	}
-}
-
-/** The server sent a response the SDK cannot interpret. */
-export class ProtocolError extends S2Error {
-	constructor(message: string) {
-		super({ message, code: "INVALID_RESPONSE" });
-		this.name = "ProtocolError";
-	}
-}
-
-/** An unsuccessful HTTP response or session error from S2. */
-export class ServerError extends S2Error {
-	constructor(options: { status: number; message: string; code?: string }) {
-		super({ ...options, origin: "server" });
-		this.name = "ServerError";
-	}
-}
-
-/** Invalid input rejected before sending a request. */
-export class ValidationError extends S2Error {
-	constructor(message: string) {
-		super({ message });
-		this.name = "ValidationError";
-	}
-
-	override hasNoSideEffects(): boolean {
-		return true;
-	}
-}
-
-/**
- * The final append attempt failed definitively, but an earlier attempt may have
- * taken effect, so the entire append operation is indefinite.
- *
- * `status` and `code` mirror `finalAttemptError` so retryability checks reflect
- * why retries stopped, while {@link hasNoSideEffects} is always `false`.
- */
-export class AppendIndefiniteFailureError extends S2Error {
-	/** The definite error returned by the final attempt. */
-	public readonly finalAttemptError: S2Error;
-
-	constructor(finalAttemptError: S2Error) {
-		super({
-			message: `append may have taken effect in an earlier attempt; final attempt failed: ${finalAttemptError.message}`,
-			code: finalAttemptError.code,
-			status: finalAttemptError.status,
-			data: finalAttemptError.data,
-			origin: finalAttemptError.origin,
-		});
-		this.name = "AppendIndefiniteFailureError";
-		this.finalAttemptError = finalAttemptError;
-		this.cause = finalAttemptError;
-	}
-
-	override hasNoSideEffects(): boolean {
-		return false;
-	}
-}
-
-/**
- * Wrap a definite final error if an earlier attempt may have taken effect.
- * Already indefinite errors are returned unchanged.
- */
-export function withPriorUncertainty(
-	error: S2Error,
-	priorUncertainty: boolean,
-): S2Error {
-	if (priorUncertainty && error.hasNoSideEffects()) {
-		return new AppendIndefiniteFailureError(error);
-	}
-	return error;
-}
-
-/** Helper: construct a client-side request timeout error (408, retryable). */
-export function requestTimeoutError(timeoutMillis: number): S2Error {
-	return new S2Error({
-		message: `Request timed out after ${timeoutMillis}ms`,
-		code: "REQUEST_TIMEOUT",
-		status: 408,
-		origin: "sdk",
-	});
-}
-
-/** An operation was started after the client closed. */
-export class ClientClosedError extends S2Error {
-	constructor() {
-		super({ message: "Client is closed", code: "CLIENT_CLOSED" });
-		this.name = "ClientClosedError";
-	}
-
-	override hasNoSideEffects(): boolean {
-		return true;
-	}
-}
-
-/** An operation was cancelled before its outcome was known. */
-export class AbortedError extends S2Error {
-	constructor(message = "Request cancelled", cause?: unknown) {
-		super({ message, code: "ABORTED", status: 499 });
-		this.name = "AbortedError";
-		if (cause !== undefined) this.cause = cause;
-	}
-}
-
-export function abortedError(
-	message: string = "Request cancelled",
-	cause?: unknown,
-): AbortedError {
-	return new AbortedError(message, cause);
-}
-
-/**
- * Construct an `ABORTED` error from an arbitrary abort reason without throwing
- * on values that fail string coercion (e.g. a Symbol in a template literal or
- * a null-prototype object).
- */
-export function abortedFromReason(prefix: string, reason: unknown): S2Error {
-	if (reason instanceof S2Error && reason.code === "ABORTED") {
-		return reason;
-	}
-	let detail: string | undefined;
-	if (reason !== undefined) {
-		try {
-			detail = String(reason);
-		} catch {
-			detail = undefined;
-		}
-	}
-	return abortedError(detail ? `${prefix}: ${detail}` : prefix, reason);
-}
-
-/** The session closed before it could send this append. */
-export class SessionClosedError extends S2Error {
-	constructor(readonly failure?: S2Error) {
-		super({ message: "AppendSession is closed", code: "SESSION_CLOSED" });
-		this.name = "SessionClosedError";
-		if (failure) this.cause = failure;
-	}
-}
-
-export function appendSessionClosedError(cause?: S2Error): SessionClosedError {
-	return new SessionClosedError(
-		cause instanceof SessionClosedError ? cause.failure : cause,
-	);
-}
-
-/** Error code for a session interrupted by server reconnect advice. */
-export const RECONNECT_ADVISED_CODE = "reconnect_advised";
-
-export function isServerDraining(error: S2Error): boolean {
-	return error.status === 503 && error.code === "server_draining";
-}
-
-export function isHotServer(error: S2Error): boolean {
-	return error.status === 502 && error.code === "hot_server";
-}
-
-/**
- * Returns true when an HTTP/2 error guarantees that the entire stream (and
- * therefore every pipelined batch sent on it) was not processed by the server.
- */
-export function isUnprocessedHttp2StreamError(error: S2Error): boolean {
-	return (
-		error.origin === "sdk" &&
-		(error.code === "NGHTTP2_REFUSED_STREAM" ||
-			error.code === "ERR_HTTP2_GOAWAY_SESSION")
-	);
-}
-
-/**
- * Helper: construct a reconnect-advised error (503, retryable).
- *
- * Raised when a draining server flags session frames with reconnect advice.
- * The session ended cleanly at a frame boundary, so retrying on a fresh
- * connection cannot duplicate a mutation.
- */
-export function reconnectAdvisedError(): S2Error {
-	return new S2Error({
-		message: "Server advised the session to reconnect",
-		code: RECONNECT_ADVISED_CODE,
-		status: 503,
-		origin: "server",
-	});
-}
-
-/**
- * Thrown when an append operation fails due to a sequence number mismatch.
- *
- * This occurs when you specify a `matchSeqNum` condition in your append request,
- * but the current tail sequence number of the stream doesn't match.
- *
- * The `expectedSeqNum` property contains the actual next sequence number
- * that should be used for a successful append.
- */
-export class SeqNumMismatchError extends ServerError {
-	/** The expected next sequence number for the stream. */
-	public readonly expectedSeqNum: number;
-
-	constructor({
-		message,
-		code,
-		status = 412,
-		expectedSeqNum,
-	}: {
-		message: string;
-		code?: string;
-		status?: number;
-		expectedSeqNum: number;
-	}) {
-		super({
-			message: `${message}\nExpected sequence number: ${expectedSeqNum}`,
-			code,
-			status,
-		});
-		this.name = "SeqNumMismatchError";
-		this.expectedSeqNum = expectedSeqNum;
-	}
-}
-
-/**
- * Thrown when an append operation fails due to a fencing token mismatch.
- *
- * This occurs when you specify a `fencingToken` condition in your append request,
- * but the current fencing token of the stream doesn't match.
- *
- * The `expectedFencingToken` property contains the actual fencing token
- * that should be used for a successful append.
- */
-export class FencingTokenMismatchError extends ServerError {
-	/** The expected fencing token for the stream. */
-	public readonly expectedFencingToken: string;
-
-	constructor({
-		message,
-		code,
-		status = 412,
-		expectedFencingToken,
-	}: {
-		message: string;
-		code?: string;
-		status?: number;
-		expectedFencingToken: string;
-	}) {
-		super({
-			message: `${message}\nExpected fencing token: ${expectedFencingToken}`,
-			code,
-			status,
-		});
-		this.name = "FencingTokenMismatchError";
-		this.expectedFencingToken = expectedFencingToken;
-	}
-}
-
-/**
- * Thrown when a read operation fails because the requested starting point is out of range
- * (HTTP 416 Range Not Satisfiable).
- *
- * The `tail` property contains the current tail position of the stream when available.
- *
- * @see https://s2.dev/docs/api/records/read#starting-point-out-of-range
- */
-export class RangeNotSatisfiableError extends ServerError {
-	/** The current tail position of the stream. */
-	public readonly tail?: StreamPosition;
-
-	constructor({
-		code,
-		status = 416,
-		tail,
-	}: {
-		code?: string;
-		status?: number;
-		tail?: StreamPosition;
-	} = {}) {
-		const message = tail
-			? `Range not satisfiable: starting point is out of range (tail seqNum=${tail.seqNum}).`
-			: "Range not satisfiable: starting point is out of range.";
-		super({
-			message,
-			code,
-			status,
-		});
-		this.name = "RangeNotSatisfiableError";
-		this.tail = tail;
-	}
-}
-
-/**
- * Build a generic S2Error from HTTP status and optional payload.
- * If the payload contains a structured { message, code }, those are preferred.
- */
-export function makeServerError(
-	response: {
-		status?: number;
-		statusText?: string;
-		headers?: { get(name: string): string | null };
-	},
-	payload?: unknown,
-): S2Error {
-	const error = serverError(response, payload);
-	const hint = parseRetryAfterMillis(response.headers?.get("retry-after-ms"));
-	if (hint !== undefined) {
-		retryAfterHints.set(error, hint);
-	}
-	return error;
-}
-
-// Kept off S2Error so the hint stays out of the public type and printed errors.
-const retryAfterHints = new WeakMap<S2Error, number>();
-
-/** The server's `retry-after-ms` hint for `error`, when its response carried one. */
-export function retryAfterMillis(error: S2Error): number | undefined {
-	return retryAfterHints.get(error);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -627,6 +1218,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Verify a parsed JSON number is a representable non-negative safe integer.
  * In IEEE-754 binary64, both `2^53 - 1` (`MAX_SAFE_INTEGER`) and `2^53` are exact,
  * so any JSON integer `>= 2^53` parses to `>= 2^53` and fails `Number.isSafeInteger`.
+ *
+ * @internal
  */
 export function isRepresentableJsonUint(value: unknown): value is number {
 	return (
@@ -637,41 +1230,7 @@ export function isRepresentableJsonUint(value: unknown): value is number {
 	);
 }
 
-function serverError(
-	response: { status?: number; statusText?: string },
-	payload?: unknown,
-): S2Error {
-	const status = typeof response.status === "number" ? response.status : 500;
-	const statusText =
-		response.statusText && response.statusText.trim().length > 0
-			? response.statusText
-			: undefined;
-	const fallbackMessage = statusText ?? `Request failed with status ${status}`;
-	// Pull message/code from structured JSON object payload when present
-	if (isPlainObject(payload) && ("message" in payload || "code" in payload)) {
-		const structured = payload as {
-			message?: unknown;
-			code?: unknown;
-		};
-		return new ServerError({
-			message:
-				typeof structured.message === "string" && structured.message.length > 0
-					? structured.message
-					: fallbackMessage,
-			code: typeof structured.code === "string" ? structured.code : undefined,
-			status,
-		});
-	}
-	// Fallbacks
-	let message: string | undefined = undefined;
-	if (typeof payload === "string" && payload.trim().length > 0) {
-		message = payload;
-	}
-	return new ServerError({
-		message: message ?? fallbackMessage,
-		status,
-	});
-}
+type HeadersLike = { get(name: string): string | null };
 
 const MAX_RETRY_AFTER_MILLIS = 60_000;
 
@@ -692,44 +1251,189 @@ function parseRetryAfterMillis(
 	return Math.min(Number(digits), MAX_RETRY_AFTER_MILLIS);
 }
 
-/**
- * Map 412 Precondition Failed append errors to rich error types when the body
- * carries a valid typed mismatch payload; otherwise fall back to a plain
- * server `S2Error`.
- */
-export function makeAppendPreconditionError(
+function attachRetryAfter(
+	error: ServerError,
+	headers?: HeadersLike,
+): ServerError {
+	const hint = parseRetryAfterMillis(headers?.get("retry-after-ms"));
+	if (hint !== undefined) {
+		retryAfterHints.set(error, hint);
+	}
+	return error;
+}
+
+function decodeStructuredError(
 	status: number,
-	json: unknown,
-	response?: Parameters<typeof makeServerError>[0],
-	rawText?: string,
-): S2Error {
-	if (isPlainObject(json)) {
-		const hasSeq = "seq_num_mismatch" in json;
-		const hasFence = "fencing_token_mismatch" in json;
-		if (hasSeq && !hasFence && isRepresentableJsonUint(json.seq_num_mismatch)) {
+	parsed: Record<string, unknown>,
+	rawText: string,
+): ServerError | undefined {
+	if (status === 412) {
+		const hasSeq =
+			parsed.seq_num_mismatch !== undefined && parsed.seq_num_mismatch !== null;
+		const hasFence =
+			parsed.fencing_token_mismatch !== undefined &&
+			parsed.fencing_token_mismatch !== null;
+		if (
+			hasSeq &&
+			!hasFence &&
+			isRepresentableJsonUint(parsed.seq_num_mismatch)
+		) {
 			return new SeqNumMismatchError({
-				message: "Append condition failed: sequence number mismatch",
-				code: "APPEND_CONDITION_FAILED",
+				assignableSeqNum: parsed.seq_num_mismatch,
 				status,
-				expectedSeqNum: json.seq_num_mismatch,
+				message: rawText,
 			});
 		}
 		if (
 			hasFence &&
 			!hasSeq &&
-			typeof json.fencing_token_mismatch === "string"
+			typeof parsed.fencing_token_mismatch === "string"
 		) {
 			return new FencingTokenMismatchError({
-				message: "Append condition failed: fencing token mismatch",
-				code: "APPEND_CONDITION_FAILED",
+				currentFencingToken: parsed.fencing_token_mismatch,
 				status,
-				expectedFencingToken: json.fencing_token_mismatch,
+				message: rawText,
 			});
 		}
 	}
-	const fallbackPayload =
-		isPlainObject(json) && ("message" in json || "code" in json)
-			? json
-			: (rawText ?? json);
-	return makeServerError({ ...response, status }, fallbackPayload);
+
+	if (status === 416) {
+		const tail = parsed.tail;
+		if (
+			isPlainObject(tail) &&
+			isRepresentableJsonUint(tail.seq_num) &&
+			isRepresentableJsonUint(tail.timestamp)
+		) {
+			return new ReadUnwrittenError({
+				tail: {
+					seqNum: tail.seq_num,
+					timestamp: tail.timestamp,
+				},
+				status,
+				message: rawText,
+			});
+		}
+	}
+
+	if (typeof parsed.code === "string" && typeof parsed.message === "string") {
+		return new ServerError({
+			status,
+			code: parsed.code,
+			message: parsed.message,
+		});
+	}
+
+	return undefined;
+}
+
+/**
+ * Decode a non-2xx HTTP response (or session terminal error) from its raw body
+ * bytes into a {@link ServerError} (or typed 412/416 subclass).
+ *
+ * @internal
+ */
+export function decodeServerError(
+	status: number,
+	body?: Uint8Array,
+	headers?: HeadersLike,
+): ServerError {
+	if (!body || body.byteLength === 0) {
+		return attachRetryAfter(
+			new ServerError({ status, message: String(status) }),
+			headers,
+		);
+	}
+	let rawText: string;
+	try {
+		rawText = new TextDecoder("utf-8", { fatal: true }).decode(body);
+	} catch {
+		return attachRetryAfter(
+			new ServerError({ status, message: String(status) }),
+			headers,
+		);
+	}
+	return decodeServerErrorText(status, rawText, headers);
+}
+
+/**
+ * Decode a non-2xx HTTP response (or session terminal error) from a UTF-8 body
+ * string into a {@link ServerError} (or typed 412/416 subclass).
+ *
+ * @internal
+ */
+export function decodeServerErrorText(
+	status: number,
+	rawText: string,
+	headers?: HeadersLike,
+): ServerError {
+	if (rawText.length === 0) {
+		return attachRetryAfter(
+			new ServerError({ status, message: String(status) }),
+			headers,
+		);
+	}
+	try {
+		const parsed: unknown = JSON.parse(rawText);
+		if (isPlainObject(parsed)) {
+			const structured = decodeStructuredError(status, parsed, rawText);
+			if (structured) {
+				return attachRetryAfter(structured, headers);
+			}
+		}
+	} catch {
+		// Non-JSON body text is preserved verbatim in `rawText`.
+	}
+	return attachRetryAfter(
+		new ServerError({ status, message: rawText }),
+		headers,
+	);
+}
+
+/**
+ * Build a {@link ServerError} from a response-like object and optional payload.
+ *
+ * @internal
+ */
+export function makeServerError(
+	response: {
+		status?: number;
+		statusText?: string;
+		headers?: HeadersLike;
+	},
+	payload?: unknown,
+): ServerError {
+	if (payload instanceof ServerError) {
+		return attachRetryAfter(payload, response.headers);
+	}
+	const status = typeof response.status === "number" ? response.status : 500;
+	if (payload instanceof Uint8Array) {
+		return decodeServerError(status, payload, response.headers);
+	}
+	if (typeof payload === "string") {
+		return decodeServerErrorText(status, payload, response.headers);
+	}
+	if (isPlainObject(payload)) {
+		const rawText =
+			Object.keys(payload).length === 0
+				? String(status)
+				: JSON.stringify(payload);
+		const structured = decodeStructuredError(status, payload, rawText);
+		if (structured) {
+			return attachRetryAfter(structured, response.headers);
+		}
+		return attachRetryAfter(
+			new ServerError({ status, message: rawText }),
+			response.headers,
+		);
+	}
+	if (Array.isArray(payload)) {
+		return attachRetryAfter(
+			new ServerError({ status, message: JSON.stringify(payload) }),
+			response.headers,
+		);
+	}
+	return attachRetryAfter(
+		new ServerError({ status, message: String(status) }),
+		response.headers,
+	);
 }

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConnectError, SessionClosedError } from "../../error.js";
 import { AppendInput, AppendRecord } from "../../index.js";
 import { RetryAppendSession as AppendSessionImpl } from "../../lib/retry.js";
 
@@ -15,7 +16,7 @@ describe("Issue #150: RetryAppendSession ignores maxAttempts on connection failu
 		const session = await AppendSessionImpl.create(
 			async () => {
 				createCalls++;
-				throw new Error("connection refused");
+				throw new ConnectError("connection refused");
 			},
 			undefined,
 			{
@@ -35,13 +36,11 @@ describe("Issue #150: RetryAppendSession ignores maxAttempts on connection failu
 			await Promise.resolve();
 		}
 
-		// Never sent, so closed; failureCause() says why.
-		await expect(ticket.ack()).rejects.toMatchObject({
-			code: "SESSION_CLOSED",
-		});
-		expect(session.failureCause()?.message).toContain(
-			"Max attempts (3) exhausted",
-		);
+		// Never sent, so closed; failureCause() preserves the real ConnectError with attempt count.
+		await expect(ticket.ack()).rejects.toBeInstanceOf(SessionClosedError);
+		expect(session.failureCause()).toBeInstanceOf(ConnectError);
+		expect(session.failureCause()?.message).toContain("after 3 attempts");
+		expect(session.failureCause()?.message).toContain("connection refused");
 
 		// With maxAttempts=3, we expect 3 total creation attempts (1 initial + 2 retries)
 		expect(createCalls).toBe(3);
@@ -52,7 +51,7 @@ describe("Issue #150: RetryAppendSession ignores maxAttempts on connection failu
 		const session = await AppendSessionImpl.create(
 			async () => {
 				createCalls++;
-				throw new Error("connection refused");
+				throw new ConnectError("connection refused");
 			},
 			undefined,
 			{
@@ -72,12 +71,9 @@ describe("Issue #150: RetryAppendSession ignores maxAttempts on connection failu
 			await Promise.resolve();
 		}
 
-		await expect(ticket.ack()).rejects.toMatchObject({
-			code: "SESSION_CLOSED",
-		});
-		expect(session.failureCause()?.message).toContain(
-			"Max attempts (1) exhausted",
-		);
+		await expect(ticket.ack()).rejects.toBeInstanceOf(SessionClosedError);
+		expect(session.failureCause()).toBeInstanceOf(ConnectError);
+		expect(session.failureCause()?.message).toContain("connection refused");
 
 		// With maxAttempts=1, only 1 creation attempt (no retries)
 		expect(createCalls).toBe(1);

@@ -1,5 +1,5 @@
 import type { InputType } from "node:zlib";
-import { ProtocolError } from "../../../../error.js";
+import { ProtocolError, ValidationError } from "../../../../error.js";
 import {
 	type CompressionType,
 	MAX_DECOMPRESSED_PAYLOAD_BYTES,
@@ -39,7 +39,7 @@ async function loadZlib(): Promise<CompressionModule> {
 
 function getLoadedZlib(type: CompressionType): CompressionModule {
 	if (!zlibModule) {
-		throw new Error(
+		throw new ProtocolError(
 			`received unexpected ${type}-compressed frame: compression was not negotiated`,
 		);
 	}
@@ -54,7 +54,7 @@ export async function assertCompressionSupported(
 	}
 	const z = await loadZlib();
 	if (type === "zstd" && (!z.zstdCompressSync || !z.zstdDecompressSync)) {
-		throw new Error(
+		throw new ValidationError(
 			"zstd compression requires Node.js v22.15+ (zlib zstd APIs are unavailable in this runtime)",
 		);
 	}
@@ -117,7 +117,7 @@ export function decompressFrameBody(
 ): Uint8Array {
 	function checked(bytes: Uint8Array) {
 		if (bytes.byteLength > maxOutputLength) {
-			throw new Error("payload exceeds decompressed limit");
+			throw new ProtocolError("payload exceeds decompressed limit");
 		}
 		return bytes;
 	}
@@ -129,7 +129,9 @@ export function decompressFrameBody(
 		case "zstd": {
 			const z = getLoadedZlib(type);
 			if (!z.zstdDecompressSync) {
-				throw new Error("zstd decompression requires Node.js v22.15+");
+				throw new ValidationError(
+					"zstd decompression requires Node.js v22.15+",
+				);
 			}
 			return checked(z.zstdDecompressSync(body, { maxOutputLength }));
 		}

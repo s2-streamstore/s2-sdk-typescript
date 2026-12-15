@@ -1,5 +1,5 @@
 import { openai } from "@ai-sdk/openai";
-import { S2, S2Environment, S2Error } from "@s2-dev/streamstore";
+import { S2, S2Environment, ServerError } from "@s2-dev/streamstore";
 import { serialization } from "@s2-dev/streamstore-patterns";
 import { streamText } from "ai";
 
@@ -32,7 +32,7 @@ const s2 = new S2({
 
 const basin = s2.basin(basinName);
 await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
-	if (!(error instanceof S2Error && error.status === 409)) {
+	if (!(error instanceof ServerError && error.status === 409)) {
 		throw error;
 	}
 });

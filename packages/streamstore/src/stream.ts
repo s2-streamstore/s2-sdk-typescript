@@ -1,5 +1,11 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { S2Error, withS2Data } from "./error.js";
+import {
+	attachErrorContext,
+	ClientClosedError,
+	type OpScope,
+	withOpScope,
+	withS2Data,
+} from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { checkTail } from "./generated/index.js";
 import { validateAppendAck } from "./internal/ack.js";
@@ -73,11 +79,24 @@ export class S2Stream {
 		this.retryConfig = retryConfig;
 	}
 
+	private get basinName(): string | undefined {
+		return this.transportConfig.basin ?? this.transportConfig.basinName;
+	}
+
+	private opScope(operation: string, readOnly: boolean): OpScope {
+		return {
+			operation,
+			basin: this.basinName,
+			stream: this.name,
+			readOnly,
+		};
+	}
+
 	/**
 	 * Get or create the transport instance
 	 */
-	private async getTransport(): Promise<SessionTransport> {
-		this.ensureOpen();
+	private async getTransport(op?: OpScope): Promise<SessionTransport> {
+		this.ensureOpen(op);
 		if (!this._transportPromise) {
 			this._transportPromise = createSessionTransport(
 				this.transportConfig,
@@ -89,10 +108,17 @@ export class S2Stream {
 		return this._transportPromise;
 	}
 
-	private ensureOpen(): void {
-		this.transportConfig.lifecycle?.ensureOpen();
-		if (this.closed) {
-			throw new S2Error({ message: "S2Stream is closed" });
+	private ensureOpen(op?: OpScope): void {
+		try {
+			this.transportConfig.lifecycle?.ensureOpen();
+			if (this.closed) {
+				throw new ClientClosedError("S2Stream is closed");
+			}
+		} catch (error) {
+			if (error instanceof ClientClosedError) {
+				throw attachErrorContext(error, op, 1);
+			}
+			throw error;
 		}
 	}
 
@@ -176,7 +202,7 @@ export class S2Stream {
 	 * server if the stream already exists. Preserves any `encryptionKey` set on
 	 * this handle. Sibling handles and already-opened sessions are unaffected.
 	 *
-	 * @throws {S2Error} If `streamConfig` is invalid (for example, contains an
+	 * @throws {ValidationError} If `streamConfig` is invalid (for example, contains an
 	 * unrecognized `retentionPolicy` variant or an invalid whole-second duration).
 	 */
 	public withStreamConfig(streamConfig: Types.StreamConfig): S2Stream {
@@ -204,7 +230,8 @@ export class S2Stream {
 	public async checkTail(
 		options?: S2RequestOptions,
 	): Promise<Types.TailResponse> {
-		this.ensureOpen();
+		const op = this.opScope("checkTail", true);
+		this.ensureOpen(op);
 		const callOptions = this.withStreamConfigHeaders(options);
 		return await withRetries(
 			this.retryConfig,
@@ -221,7 +248,7 @@ export class S2Stream {
 				);
 				return fromAPITailResponse(response);
 			},
-			{ client: this.client, signal: options?.signal },
+			{ client: this.client, signal: options?.signal, op },
 		);
 	}
 
@@ -242,10 +269,11 @@ export class S2Stream {
 		input?: Types.ReadInput,
 		options?: S2RequestOptions & { as?: Format },
 	): Promise<Types.ReadBatch<Format>> {
-		this.ensureOpen();
+		const op = this.opScope("read", true);
+		this.ensureOpen(op);
 		const { as, ...requestOptions } = options ?? {};
 		const callOptions = this.withDataPlaneHeaders(requestOptions);
-		const readQuery = toAPIReadQuery(input);
+		const readQuery = withOpScope(op, () => toAPIReadQuery(input));
 		const waitMillis =
 			typeof readQuery.wait === "number" &&
 			Number.isFinite(readQuery.wait) &&
@@ -279,7 +307,7 @@ export class S2Stream {
 					records: batch.records.filter((r) => !isCommandRecord(r)),
 				};
 			},
-			{ client: this.client, signal: options?.signal },
+			{ client: this.client, signal: options?.signal, op },
 			undefined,
 			false,
 			waitMillis,
@@ -305,8 +333,9 @@ export class S2Stream {
 		input: Types.AppendInput,
 		options?: S2RequestOptions,
 	): Promise<Types.AppendAck> {
-		this.ensureOpen();
-		input = Types.snapshotAppendInput(input);
+		const op = this.opScope("append", false);
+		this.ensureOpen(op);
+		input = withOpScope(op, () => Types.snapshotAppendInput(input));
 		const callOptions = this.withDataPlaneHeaders(options);
 		return await withRetries(
 			this.retryConfig,
@@ -318,7 +347,7 @@ export class S2Stream {
 				validateAppendAck(ack, input);
 				return ack;
 			},
-			{ client: this.client, signal: options?.signal },
+			{ client: this.client, signal: options?.signal, op },
 			(config, error) => {
 				if ((config.appendRetryPolicy ?? "all") === "noSideEffects") {
 					return error.hasNoSideEffects();
@@ -350,19 +379,19 @@ export class S2Stream {
 	 * (applied only if the read auto-creates the stream; ignored if it already exists).
 	 *
 	 * Once `options.signal` aborts, at any point, the session ends with an
-	 * `S2Error` with code `ABORTED` (status 499) on either transport: a pending
-	 * `readSession()` rejects with it, and reading the session throws it. An
-	 * abort is never retried.
+	 * {@link AbortedError} on either transport: a pending `readSession()` rejects
+	 * with it, and reading the session throws it. An abort is never retried.
 	 */
 	public async readSession<Format extends "string" | "bytes" = "string">(
 		input?: Types.ReadInput,
 		options?: S2RequestOptions & { as?: Format },
 	): Promise<ReadSession<Format>> {
-		this.ensureOpen();
+		const op = this.opScope("readSession", true);
+		this.ensureOpen(op);
 		const { as, ...requestOptions } = options ?? {};
-		const readArgs = this.toReadArgs(input, as);
-		const transport = await this.getTransport();
-		this.ensureOpen(); // Re-check after async gap
+		const readArgs = withOpScope(op, () => this.toReadArgs(input, as));
+		const transport = await this.getTransport(op);
+		this.ensureOpen(op); // Re-check after async gap
 		return await transport.makeReadSession(this.name, readArgs, requestOptions);
 	}
 	/**
@@ -377,19 +406,19 @@ export class S2Stream {
 	 * (applied only if the read auto-creates the stream; ignored if it already exists).
 	 *
 	 * Once `options.signal` aborts, at any point, the session ends with an
-	 * `S2Error` with code `ABORTED` (status 499) on either transport: a pending
-	 * `readBatchSession()` rejects with it, and reading the session throws it. An
-	 * abort is never retried.
+	 * {@link AbortedError} on either transport: a pending `readBatchSession()`
+	 * rejects with it, and reading the session throws it. An abort is never retried.
 	 */
 	public async readBatchSession<Format extends "string" | "bytes" = "string">(
 		input?: Types.ReadInput,
 		options?: S2RequestOptions & { as?: Format },
 	): Promise<ReadBatchSession<Format>> {
-		this.ensureOpen();
+		const op = this.opScope("readBatchSession", true);
+		this.ensureOpen(op);
 		const { as, ...requestOptions } = options ?? {};
-		const readArgs = this.toReadArgs(input, as);
-		const transport = await this.getTransport();
-		this.ensureOpen(); // Re-check after async gap
+		const readArgs = withOpScope(op, () => this.toReadArgs(input, as));
+		const transport = await this.getTransport(op);
+		this.ensureOpen(op); // Re-check after async gap
 		return await transport.makeReadBatchSession(
 			this.name,
 			readArgs,
@@ -405,10 +434,10 @@ export class S2Stream {
 	 * or {@link S2Stream.withStreamConfig} is sent whenever the session connects
 	 * (applied only if the append auto-creates the stream; ignored if it already exists).
 	 *
-	 * Aborting `requestOptions.signal` fails the session with code `ABORTED`,
+	 * Aborting `requestOptions.signal` fails the session with {@link AbortedError},
 	 * without retrying: `appendSession()` rejects if it has already aborted, and
 	 * otherwise appends that may have reached the server do. As after any
-	 * failure, other appends reject with code `SESSION_CLOSED`.
+	 * failure, other appends reject with {@link SessionClosedError}.
 	 *
 	 * @param sessionOptions Options that control append session behavior
 	 * @param requestOptions Optional request options
@@ -417,7 +446,8 @@ export class S2Stream {
 		sessionOptions?: Types.AppendSessionOptions,
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
-		this.ensureOpen();
+		const op = this.opScope("appendSession", false);
+		this.ensureOpen(op);
 		const signal = requestOptions?.signal;
 		const snapshotOptions = sessionOptions
 			? {
@@ -425,8 +455,8 @@ export class S2Stream {
 					maxInflightBatches: sessionOptions.maxInflightBatches,
 				}
 			: undefined;
-		const transport = await this.getTransport();
-		this.ensureOpen(); // Re-check after async gap
+		const transport = await this.getTransport(op);
+		this.ensureOpen(op); // Re-check after async gap
 		return await transport.makeAppendSession(
 			this.name,
 			snapshotOptions,
@@ -436,12 +466,12 @@ export class S2Stream {
 	/**
 	 * Close the stream handle and every session opened from it.
 	 *
-	 * Read sessions end with an `S2Error` with code `ABORTED`, as when their
-	 * `signal` aborts. Append sessions close as {@link AppendSession.close}
-	 * does, waiting for inflight appends to settle; their errors surface on
-	 * the sessions, not here. The transport is then released, and `close()`
-	 * resolves whether or not other handles share its connection. Later calls
-	 * on the handle throw.
+	 * Read sessions end with {@link AbortedError}, as when their `signal` aborts.
+	 * Append sessions close as {@link AppendSession.close} does, waiting for
+	 * inflight appends to settle; their errors surface on the sessions, not here.
+	 * The transport is then released, and `close()` resolves whether or not other
+	 * handles share its connection. Later calls on the handle throw
+	 * {@link ClientClosedError}.
 	 */
 	public async close(): Promise<void> {
 		if (this.closePromise) {

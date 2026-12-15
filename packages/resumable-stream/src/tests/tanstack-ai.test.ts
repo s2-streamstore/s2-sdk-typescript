@@ -80,7 +80,7 @@ class FakeStream {
 			throw new SeqNumMismatchError({
 				message: "stream already in use",
 				status: 412,
-				expectedSeqNum: 1,
+				assignableSeqNum: 1,
 			});
 		}
 		this.directAppends.push(input);

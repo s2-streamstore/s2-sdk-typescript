@@ -145,7 +145,7 @@ describe("AppendSession", () => {
 		await expect(
 			session.submit(AppendInput.create([AppendRecord.string({ body: "x" })])),
 		).rejects.toMatchObject({
-			message: expect.stringContaining("AppendSession is closed"),
+			name: "SessionClosedError",
 		});
 	});
 

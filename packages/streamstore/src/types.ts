@@ -8,7 +8,7 @@
  * from "./generated/types.gen.js" as the `API` namespace.
  */
 
-import { S2Error, ValidationError } from "./error.js";
+import { ValidationError } from "./error.js";
 import type * as API from "./generated/types.gen.js";
 import { integer } from "./internal/numbers.js";
 import type { EncryptionAlgorithm } from "./lib/encryption.js";
@@ -156,11 +156,9 @@ export function batchFromOwnedRecords(
 	if (records.length > MAX_APPEND_RECORDS || meteredBytes > MAX_APPEND_BYTES)
 		throw new ValidationError("AppendInput exceeds the batch limits");
 	if (fencingToken != null && utf8ByteLength(fencingToken) > 36) {
-		throw new S2Error({
-			message: "fencing token must not exceed 36 bytes in length",
-			origin: "sdk",
-			status: 422,
-		});
+		throw new ValidationError(
+			"fencing token must not exceed 36 bytes in length",
+		);
 	}
 
 	if (matchSeqNum !== undefined) {
@@ -234,11 +232,9 @@ export namespace AppendRecord {
 	): StringAppendRecord {
 		const tokenBytes = utf8ByteLength(fencingToken);
 		if (tokenBytes > 36) {
-			throw new S2Error({
-				message: "fencing token must not exceed 36 bytes in length",
-				origin: "sdk",
-				status: 422,
-			});
+			throw new ValidationError(
+				"fencing token must not exceed 36 bytes in length",
+			);
 		}
 		return string({
 			body: fencingToken,

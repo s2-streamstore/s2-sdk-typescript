@@ -1,10 +1,7 @@
 import type { S2RequestOptions } from "../../../../common.js";
 import {
-	isRepresentableJsonUint,
-	makeAppendPreconditionError,
 	makeServerError,
 	ProtocolError,
-	RangeNotSatisfiableError,
 	S2Error,
 	s2Error,
 } from "../../../../error.js";
@@ -13,16 +10,11 @@ import type * as API from "../../../../generated/index.js";
 import { append, read } from "../../../../generated/index.js";
 import {
 	fromAPIAppendAck,
-	fromAPIStreamPosition,
 	toAPIAppendRecord,
 } from "../../../../internal/mappers.js";
 import type * as Types from "../../../../types.js";
 import { computeAppendRecordFormat } from "../../../../utils.js";
-import type {
-	AppendRecordForFormat,
-	ReadArgs,
-	ReadBatch,
-} from "../../types.js";
+import type { ReadArgs, ReadBatch } from "../../types.js";
 
 const loadProtoCodec = async () => {
 	try {
@@ -30,11 +22,10 @@ const loadProtoCodec = async () => {
 	} catch (cause) {
 		// Not s2Error: a browser may word a failed import like a failed fetch,
 		// which s2Error would treat as a retryable network error.
-		const error = new S2Error({
-			message: `Failed to load the protobuf codec: ${cause instanceof Error ? cause.message : String(cause)}`,
-		});
-		error.cause = cause;
-		throw error;
+		throw new ProtocolError(
+			`Failed to load the protobuf codec: ${cause instanceof Error ? cause.message : String(cause)}`,
+			{ cause },
+		);
 	}
 };
 
@@ -45,11 +36,10 @@ function decodeProto<T>(label: string, decode: () => T): T {
 		if (cause instanceof S2Error) {
 			throw cause;
 		}
-		const error = new ProtocolError(
-			"Failed to decode " + label + " protobuf response",
+		throw new ProtocolError(
+			`Failed to decode ${label} protobuf response: ${cause instanceof Error ? cause.message : String(cause)}`,
+			{ cause },
 		);
-		error.cause = cause;
-		throw error;
 	}
 }
 
@@ -70,41 +60,16 @@ function mergeHeaders(
 	return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /**
  * The error for a failed read response. A `416` with a valid `tail` object
- * maps to `RangeNotSatisfiableError`; otherwise falls back to a plain `S2Error`.
+ * maps to {@link ReadUnwrittenError}; otherwise falls back to a plain
+ * {@link ServerError}.
  */
 export function readResponseError(
 	response: Parameters<typeof makeServerError>[0] & { status: number },
 	payload: unknown,
-	rawText?: string,
 ): S2Error {
-	if (response.status === 416 && isPlainObject(payload)) {
-		const tail = payload.tail;
-		if (
-			isPlainObject(tail) &&
-			isRepresentableJsonUint(tail.seq_num) &&
-			isRepresentableJsonUint(tail.timestamp)
-		) {
-			return new RangeNotSatisfiableError({
-				status: response.status,
-				code: typeof payload.code === "string" ? payload.code : undefined,
-				tail: fromAPIStreamPosition({
-					seq_num: tail.seq_num,
-					timestamp: tail.timestamp,
-				}),
-			});
-		}
-	}
-	const fallbackPayload =
-		isPlainObject(payload) && ("message" in payload || "code" in payload)
-			? payload
-			: (rawText ?? payload);
-	return makeServerError(response, fallbackPayload);
+	return makeServerError(response, payload);
 }
 
 export async function streamRead<Format extends "string" | "bytes" = "string">(
@@ -209,14 +174,6 @@ export async function streamAppend(
 			throw s2Error(error);
 		}
 		if (response.error || !response.response.ok) {
-			const status = response.response.status;
-			if (status === 412) {
-				throw makeAppendPreconditionError(
-					status,
-					response.error,
-					response.response,
-				);
-			}
 			throw makeServerError(response.response, response.error);
 		}
 
@@ -255,10 +212,6 @@ export async function streamAppend(
 		throw s2Error(error);
 	}
 	if (response.error || !response.response.ok) {
-		const status = response.response.status;
-		if (status === 412) {
-			throw makeAppendPreconditionError(status, response.error);
-		}
 		throw makeServerError(response.response, response.error);
 	}
 	return fromAPIAppendAck(response.data);

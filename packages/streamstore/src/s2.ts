@@ -8,7 +8,7 @@ import {
 	S2Environment,
 } from "./common.js";
 import { S2Endpoints } from "./endpoints.js";
-import { makeServerError, ValidationError } from "./error.js";
+import { ValidationError } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { createApiClient } from "./lib/client.js";
 import { ClientLifecycle } from "./lib/lifecycle.js";
@@ -163,10 +163,6 @@ export class S2 {
 			this.compression,
 			this.lifecycle,
 		);
-
-		this.client.interceptors.error.use((err, res) => {
-			return makeServerError(res, err);
-		});
 
 		this.basins = new S2Basins(this.client, this.retryConfig);
 		this.accessTokens = new S2AccessTokens(this.client, this.retryConfig);

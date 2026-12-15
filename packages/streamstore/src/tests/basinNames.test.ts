@@ -96,10 +96,6 @@ describe("basin name validation (C9)", () => {
 				expect(error, `${label}(${JSON.stringify(bad)})`).toBeInstanceOf(
 					ValidationError,
 				);
-				expect(
-					(error as ValidationError).origin,
-					`${label}(${JSON.stringify(bad)})`,
-				).toBe("sdk");
 			}
 		}
 

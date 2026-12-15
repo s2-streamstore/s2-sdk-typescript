@@ -6,7 +6,7 @@ import type {
 import {
 	AppendRecord,
 	FencingTokenMismatchError,
-	RangeNotSatisfiableError,
+	ReadUnwrittenError,
 	S2,
 	S2Environment,
 } from "@s2-dev/streamstore";
@@ -148,8 +148,8 @@ export async function createResumableStream(
 			return null;
 		}
 	} catch (error: unknown) {
-		if (error instanceof RangeNotSatisfiableError) {
-			debugLog("Got RangeNotSatisfiableError:", error);
+		if (error instanceof ReadUnwrittenError) {
+			debugLog("Got ReadUnwrittenError:", error);
 		} else {
 			debugLog("Error checking stream status:", error);
 			return null;
