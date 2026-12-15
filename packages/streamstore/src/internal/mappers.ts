@@ -312,7 +312,7 @@ export function toAPIStreamConfig(
 		deleteOnEmpty: toAPIDeleteOnEmpty(deleteOnEmpty),
 		storageClass,
 		timestamping:
-			timestamping == null
+			timestamping == null || "toJSON" in timestamping
 				? timestamping
 				: {
 						mode: timestamping.mode,

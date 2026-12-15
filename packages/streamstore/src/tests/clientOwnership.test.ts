@@ -57,7 +57,12 @@ it("keeps nested management settings and a lazy list's original filters", async 
 	const list = sdk.accessTokens.listAll(filters);
 	filters.prefix = "after";
 	class Config {
-		timestamping = { uncapped: true };
+		timestamping = {
+			uncapped: true,
+			toJSON() {
+				return { mode: "arrival", uncapped: this.uncapped };
+			},
+		};
 		get retentionPolicy() {
 			return { infinite: {} };
 		}
@@ -95,7 +100,7 @@ it("keeps nested management settings and a lazy list's original filters", async 
 		config: {
 			retention_policy: { infinite: {} },
 			delete_on_empty: { min_age_secs: 30 },
-			timestamping: { uncapped: true },
+			timestamping: { mode: "arrival", uncapped: true },
 		},
 	});
 	expect(bodies[1]).toEqual(bodies[0]);
