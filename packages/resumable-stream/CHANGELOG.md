@@ -1,5 +1,62 @@
 # @s2-dev/resumable-stream
 
+## 4.0.0
+
+### Major Changes
+
+- 7b2e34b: Vercel `resumable-stream` parity, automatic > 1 MiB payload chunking, chat stop, abortable sources, request rejoin, and durability fixes.
+
+  - Automatic chunking and reassembly for payloads exceeding S2's 1 MiB record limit (such as 10 MiB+ tool outputs or files) across both `@s2-dev/resumable-stream` and all chat adapters (`./aisdk`, `./anthropic`, `./tanstack-ai`).
+  - Vercel `resumable-stream` API parity on `createResumableStreamContext`: added `createNewResumableStream` (streaming directly to S2 without buffering an unread tee branch for AI SDK's `consumeSseStream`), `resumeExistingStream`, `hasExistingStream`, `skipCharacters` support, explicit config (`accessToken`, `basin`, `endpoints`, `compression`, `s2`, `onPersistError`), shared S2 client pooling, and `close()`.
+  - `chat.stop(streamName)` ends the active generation; readers get the adapter's stop events (`{ type: "abort" }` for AI SDK).
+  - `makeResumable` accepts `(signal) => source` (and `ReadableStream` sources), called after the claim; `signal` aborts on stop or takeover.
+  - `requestId`: a retry rejoins the active generation instead of getting 409.
+  - `ResumableChatConfig` accepts `onPersistError`, `compression`, or an existing `s2` client, and `Chat` exposes `close()`.
+  - `readStoredChunks` exported from `./aisdk` and `./tanstack-ai` to read stored chunks with multipart reassembly and safe replay cursors.
+  - `session` mode honors `leaseDurationMs`, so a crashed writer no longer locks the stream.
+  - Tail-first fence lookups and generation-start encoding in terminal fences keep idle replays, stops, and shared-mode claims O(1) without scanning large previous payloads.
+  - Fix shared and session takeovers so they respect intervening writes. Reconnected readers stay within the original generation, and interrupted session clients receive an error before the next turn.
+  - Finish AI SDK responses and replays with the `[DONE]` event. A server-side stop cancels an idle `ReadableStream` source even while a read is pending.
+  - Fix: TanStack stop finishes the persisted active runs, including when called from another server instance.
+  - Fix: disconnecting an idle SSE reader releases its S2 subscription without stopping generation.
+  - Fix: concurrent Anthropic example requests cannot append duplicate user turns before claiming a generation.
+  - Fix: `createResumableStream` and `createNewResumableStream` write a terminal error fence when `makeStream()` throws, and default background persistence failures to `console.error` instead of silently swallowing them behind `debugLog`.
+  - Fix: `subscribe` (`./anthropic/client`) and `createConnection` (`./tanstack-ai/client`) surface errors thrown by user-supplied `url`/`headers` factories instead of retrying forever, and TanStack AI `subscribe()` yields a synthetic `RUN_FINISHED` on a clean empty 200 SSE response.
+  - Fix: chunks over 1 MiB hung the response and replays.
+  - Fix: readers hung when persistence failed.
+  - Fix: trims could truncate a lagging reader.
+  - Fix: replay of long `session` streams slowed down as they grew.
+  - Fix: a `fromSeqNum` past the tail failed instead of replaying from the start.
+  - **Breaking:** `resumableStream` / `createResumableStream` no longer call `.tee()` — they write directly to S2 and return a lazy `pull()`-based S2 tail reader (matching `createNewResumableStream`).
+  - **Breaking:** default `leaseDurationMs` on chat adapters increased from `5000` to `60000`, and default `lingerDuration` on `createResumableStreamContext` lowered from `500` to `50`.
+  - **Breaking:** `waitUntil` is a required `createResumableChat` config field (`fn | null`), no longer a `makeResumable` option, and `createResumableStreamContext` requires it as Vercel's does. `delivery: "replay"` no longer holds the POST open when `waitUntil` is absent; pass `null` on long-running servers.
+  - **Breaking:** the `waitUntil` promise no longer rejects; use `onPersistError`.
+  - **Breaking:** requires `@s2-dev/streamstore` >= 0.34.0.
+
+### Patch Changes
+
+- 7fac092: Check append acknowledgements against the batch and the previous acknowledgement. Inconsistent positions fail the call or session with `ProtocolError` and leave the last valid acknowledgement intact.
+
+  Fix requests in Next.js Edge routes and allow fetch read sessions to be cancelled in Next.js.
+
+  **Breaking:** Record, position, and read timestamps now use integer milliseconds. Replace `new Date()` with `Date.now()` for these inputs and remove `.getTime()` from these outputs. Use a `Date` for token expiry and a `Date` or integer Unix seconds for metrics. Invalid numbers now raise `ValidationError` instead of being rounded or clamped. Omit read count and byte limits for an unbounded read.
+
+- 7c8c640: Introduce dedicated typed error classes extending `S2Error` (`ServerError`, `SeqNumMismatchError`, `FencingTokenMismatchError`, `ReadUnwrittenError`, `ValidationError`, `ConnectError`, `ConnectionLostError`, `TimeoutError`, `ProtocolError`, `ClientClosedError`, `SessionClosedError`, `AbortedError`, `IndefiniteAppendError`) along with public `isRetryable()`, `hasNoSideEffects()`, and `rootCause()` methods on `S2Error`, `knownCode()` and `hasErrorCode()` on `ServerError`, full server error-code classification, and diagnostic operation/basin/stream/attempt context in error messages.
+
+  **Breaking:**
+
+  - `S2Error` no longer carries `status`, `code`, `data`, or `origin`; only `ServerError` exposes `status`, `code`, and `serverMessage`.
+  - `RangeNotSatisfiableError` has been renamed to `ReadUnwrittenError` (with required `tail`), and HTTP 416 responses without a valid `tail` now surface as a plain `ServerError`.
+  - `AppendIndefiniteFailureError` has been renamed to `IndefiniteAppendError` and no longer copies `status` or `code` from `finalAttemptError`.
+  - `SeqNumMismatchError.expectedSeqNum` has been renamed to `assignableSeqNum`, and `FencingTokenMismatchError.expectedFencingToken` has been renamed to `currentFencingToken`. Both leave `code` undefined and preserve the raw response body in `serverMessage`.
+  - SDK-originated errors use typed classes (`ConnectError`, `ConnectionLostError`, `TimeoutError`, `ProtocolError`, `ValidationError`, `ClientClosedError`, `SessionClosedError`, `AbortedError`) instead of synthetic HTTP status codes or error codes.
+  - `SessionClosedError` exposes `failure` (also set as `cause`), and `Producer.submit()` after failure now rejects with `SessionClosedError` wrapping the failure (use `err.rootCause()` to inspect the underlying error).
+  - Final retry exhaustion preserves the last attempt's error directly with attempt context in `message` instead of replacing it with a synthetic "Max attempts exhausted" error.
+
+- 9523041: Read through the current tail with `untilCaughtUp()`, then keep reading on the same session. Use `nextSeqNum()` and `isOpen()` to inspect progress. Reads can opt into `retryPolicy: "unbounded"`.
+
+  **Breaking:** Read sessions send the first request on the first pull. Handle server errors during iteration. Specify at most one start position. Invalid batches fail with `ProtocolError` before any record is delivered.
+
 ## 3.0.2
 
 ### Patch Changes

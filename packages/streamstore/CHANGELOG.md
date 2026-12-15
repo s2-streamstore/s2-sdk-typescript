@@ -1,5 +1,91 @@
 # @s2-dev/streamstore
 
+## 0.34.0
+
+### Minor Changes
+
+- 241d36e: Use `S2.fromEnv()` to create a client from `S2_ACCESS_TOKEN` and optional endpoint settings.
+
+  **Breaking:** Invalid client settings now throw `ValidationError` at construction. Set both endpoints together with the same scheme and no path. A trailing slash keeps `/v1`. Only a basin endpoint can start with `{basin}.`, and only direct endpoints receive the `s2-basin` header.
+
+- 40df35c: Add `S2.close()` to abort active calls and sessions and release client connections. Requests after close fail with `ClientClosedError`. Each client now owns its HTTP/2 pool. Connections carry up to 50 sessions and close after 90 seconds idle.
+
+  **Breaking:** The SDK copies inputs when you submit them and computes batch sizes from the records. Changing buffers or settings afterward no longer changes pending requests. The default HTTP/2 connection window now fits up to 50 stream windows. A smaller configured window limits how many sessions share a connection.
+
+- 7fac092: Check append acknowledgements against the batch and the previous acknowledgement. Inconsistent positions fail the call or session with `ProtocolError` and leave the last valid acknowledgement intact.
+
+  Fix requests in Next.js Edge routes and allow fetch read sessions to be cancelled in Next.js.
+
+  **Breaking:** Record, position, and read timestamps now use integer milliseconds. Replace `new Date()` with `Date.now()` for these inputs and remove `.getTime()` from these outputs. Use a `Date` for token expiry and a `Date` or integer Unix seconds for metrics. Invalid numbers now raise `ValidationError` instead of being rounded or clamped. Omit read count and byte limits for an unbounded read.
+
+- c7d9a9a: **Breaking:** declare Node.js 20 and Bun 1.4.0 as the oldest supported versions in `engines`. Installing on an older Node.js now warns, and fails when the package manager enforces engines (`engine-strict`). Bun does not check `engines`, so the SDK still installs on an older Bun, where `fetch` can resend a request after a dropped connection and store an append twice.
+- 7c8c640: Introduce dedicated typed error classes extending `S2Error` (`ServerError`, `SeqNumMismatchError`, `FencingTokenMismatchError`, `ReadUnwrittenError`, `ValidationError`, `ConnectError`, `ConnectionLostError`, `TimeoutError`, `ProtocolError`, `ClientClosedError`, `SessionClosedError`, `AbortedError`, `IndefiniteAppendError`) along with public `isRetryable()`, `hasNoSideEffects()`, and `rootCause()` methods on `S2Error`, `knownCode()` and `hasErrorCode()` on `ServerError`, full server error-code classification, and diagnostic operation/basin/stream/attempt context in error messages.
+
+  **Breaking:**
+
+  - `S2Error` no longer carries `status`, `code`, `data`, or `origin`; only `ServerError` exposes `status`, `code`, and `serverMessage`.
+  - `RangeNotSatisfiableError` has been renamed to `ReadUnwrittenError` (with required `tail`), and HTTP 416 responses without a valid `tail` now surface as a plain `ServerError`.
+  - `AppendIndefiniteFailureError` has been renamed to `IndefiniteAppendError` and no longer copies `status` or `code` from `finalAttemptError`.
+  - `SeqNumMismatchError.expectedSeqNum` has been renamed to `assignableSeqNum`, and `FencingTokenMismatchError.expectedFencingToken` has been renamed to `currentFencingToken`. Both leave `code` undefined and preserve the raw response body in `serverMessage`.
+  - SDK-originated errors use typed classes (`ConnectError`, `ConnectionLostError`, `TimeoutError`, `ProtocolError`, `ValidationError`, `ClientClosedError`, `SessionClosedError`, `AbortedError`) instead of synthetic HTTP status codes or error codes.
+  - `SessionClosedError` exposes `failure` (also set as `cause`), and `Producer.submit()` after failure now rejects with `SessionClosedError` wrapping the failure (use `err.rootCause()` to inspect the underlying error).
+  - Final retry exhaustion preserves the last attempt's error directly with attempt context in `message` instead of replacing it with a synthetic "Max attempts exhausted" error.
+
+- 9cca3ed: **Breaking:** Handle new server variants with `{ unknown: "original_tag" }` when reading metrics, retention policies, network settings, and token scopes. Update exhaustive checks to handle this case. Sending an unknown variant throws `ValidationError` before the request. New string values pass through unchanged.
+- 4c913c0: **Breaking:** Deleting a missing basin, stream, or network policy and revoking a missing access token now succeed when the service reports that exact resource as missing. Other errors still propagate.
+
+  All four `listAll` methods accept `startAfter`. Lists reject empty pages that claim more results. Iteration rejects a repeated or decreasing cursor before yielding the page. This also applies to the exported `paginate` helper.
+
+  Management requests send `s2-attempt` on each try. Stream and basin reconfiguration accept `deleteOnEmpty.minAgeSecs: null` to restore the default.
+
+  Use the exported `StreamReconfiguration` type for changes to a stream or a basin’s default stream configuration.
+
+- d210f47: Add `S2Stream.readBatchSession()` and the `ReadBatchSession` interface for streaming whole non-empty `ReadBatch`es over both the `fetch` (SSE) and `s2s` (HTTP/2) transports.
+
+  - Yields each server-delivered batch with its `records` and optional `tail`, skipping empty heartbeats while updating `nextReadPosition()`, `lastObservedTail()`, `isCaughtUp()`, and `caughtUp()`.
+  - Shares the pull-driven retry, resume, drain handoff, abort/cancellation, and `count`/`bytes`/`untilTimestamp`/`waitSecs` stop-condition machinery with `ReadSession`.
+
+- 9523041: Read through the current tail with `untilCaughtUp()`, then keep reading on the same session. Use `nextSeqNum()` and `isOpen()` to inspect progress. Reads can opt into `retryPolicy: "unbounded"`.
+
+  **Breaking:** Read sessions send the first request on the first pull. Handle server errors during iteration. Specify at most one start position. Invalid batches fail with `ProtocolError` before any record is delivered.
+
+- 65d54a2: Configure create-on-first-use `streamConfig` on the stream handle instead of individual operations, and defer encryption key length validation to the server:
+
+  - Configure create-on-first-use `streamConfig` on the stream handle via `basin.stream(name, { streamConfig })` (`StreamOptions.streamConfig`) or `S2Stream.withStreamConfig(streamConfig)`. Applied only if a request auto-creates the stream; unset fields inherit the basin's default stream configuration, and the config is ignored if the stream already exists.
+  - Send `s2-stream-config` as compact printable-ASCII JSON on `checkTail()`, unary `append()`/`read()`, `appendSession()`, `readSession()`, and `Producer` sessions (including retries and reconnects), omitting it when unset. `checkTail()` never sends `s2-encryption-key`.
+  - Eagerly validate and deep-snapshot `streamConfig` at handle construction/configuration (rejecting invalid whole-second durations and unrecognized `retentionPolicy` variants, while passing open string enums through by wire name).
+  - Defer non-empty encryption key length validation to the server in `EncryptionKey.from()`, rejecting only empty keys and invalid standard padded base64 since the required key length depends on the stream's cipher.
+
+  **Breaking:**
+
+  - Removed per-call `streamConfig` from `AppendInput` (and `AppendInput.create()` options), `ReadInput`, and `AppendSessionOptions`. Configure `streamConfig` on the stream handle instead via `basin.stream(name, { streamConfig })` or `stream.withStreamConfig(streamConfig)`.
+  - Removed the 44-character upper-bound rejection in `EncryptionKey.from()`; key length validation is now left to the server.
+
+- 43cf2b5: Apply `compression` to unary requests and sessions on Node.js and Bun. Allow HTTP/2 frames up to 2.5 MiB.
+
+  **Breaking:** Unexpected encodings and malformed frames now fail with `ProtocolError` without retrying. Redirects and other HTTP errors use `ServerError`. Both extend `S2Error`.
+
+### Patch Changes
+
+- 7ff8ccf: - Surface classified `S2Error` responses (including `RangeNotSatisfiableError` on 416 with a valid `tail`, `SeqNumMismatchError`/`FencingTokenMismatchError` on 412 with a valid mismatch payload, and plain `S2Error` fallbacks otherwise) for HTTP/2 error responses with empty, multi-chunk, compressed, or stalled bodies on both read and append sessions.
+  - Honor `retry-after-ms` (capped at 60 s) on retrying append sessions, retire pooled connections on `hot_server`, and reject invalid terminal frame statuses or non-200 `2xx` session handshakes as non-retryable protocol errors.
+  - Track explicit `[DONE]` events on SSE read sessions and retry unexpected stream endings as connection-lost errors on both `s2s` and `fetch` transports when a live read session has no stop option (`count`, `bytes`, `until`, or `wait`) or when an SSE stream closes before `[DONE]`, across both `readSession` and `readBatchSession`.
+- 7b2e34b: Preserve leading U+FEFF characters when reading strings over HTTP/2, including at record boundaries inside multipart payloads.
+- 5ba7965: Track `ReadSession` resume position and observed tail per delivered record instead of eagerly advancing them when batches are buffered in the background. `nextReadPosition()` now always reflects the next undelivered record, and reconnects on both `fetch` and `s2s` transports resume strictly after the last delivered record without skipping or duplicating buffered data.
+- 9e5df4b: Export `isCommandRecord`, `MIN_RECORD_BYTES`, and `MAX_FENCING_TOKEN_BYTES`. Allow `meteredBytes` to measure an append batch. Keep server error details out of debug logs and response excerpts out of JSON parse errors. Redact access tokens when printing or serializing the settings returned by `S2Environment.parse()`.
+- f85c613: Send `s2-attempt` on appends, tail checks, and metrics requests. Append sessions restart the count after an acknowledgment.
+- 707ef23: Retry HTTP/2 `RST_STREAM` and `GOAWAY` failures on S2S read and append sessions and classify unprocessed streams as side-effect-free:
+
+  - Prevent `S2SReadSession` from silently ending as a clean EOF on peer `RST_STREAM` or premature stream close; surface retryable errors so `RetryReadSession` resumes from the last delivered position.
+  - Classify `ERR_HTTP2_STREAM_ERROR`, `ERR_HTTP2_SESSION_ERROR`, and `ERR_HTTP2_GOAWAY_SESSION` as retryable SDK connection errors, with `hasNoSideEffects() === true` for `NGHTTP2_REFUSED_STREAM` and streams above a peer `GOAWAY` `lastStreamID`.
+
+- def83b3: Enforce `requestTimeoutMillis` per attempt on all unary API calls (stream `append`, `read`, `checkTail`, and account/basin/stream/access-token/network-policy/location/metrics operations):
+
+  - Bound each unary attempt with `requestTimeoutMillis` (default 5000ms) combined with any caller `AbortSignal`, cleaning up timers and abort listeners when the attempt settles.
+  - Extend the per-attempt deadline by `waitSecs` on long-poll unary `read()` calls.
+  - Report expired deadlines as retryable `S2Error` (`status: 408`, `code: "REQUEST_TIMEOUT"`, `origin: "sdk"`), which retries per the retry configuration and respects `appendRetryPolicy: "noSideEffects"` on appends.
+  - Only retry non-idempotent creation calls (`accessTokens.issue()` and `networkPolicies.create()`) on errors guaranteed to have no side effects, so timed-out creations are not retried into duplicate-ID conflicts.
+
 ## 0.33.1
 
 ### Patch Changes

@@ -62,7 +62,7 @@
       },
       "peerDependencies": {
         "@anthropic-ai/sdk": "*",
-        "@s2-dev/streamstore": ">=0.21.0",
+        "@s2-dev/streamstore": ">=0.34.0",
         "@tanstack/ai": "*",
         "@tanstack/ai-client": "*",
         "ai": ">=5.0.0",
@@ -76,7 +76,7 @@
     },
     "packages/streamstore": {
       "name": "@s2-dev/streamstore",
-      "version": "0.33.0",
+      "version": "0.33.1",
       "dependencies": {
         "@protobuf-ts/runtime": "^2.11.1",
         "debug": "^4.4.3",
