@@ -42,9 +42,9 @@ class MockAppendSession implements AppendSession {
 		}
 
 		const ack: AppendAck = {
-			start: { seqNum: this.seq, timestamp: new Date(0) },
-			end: { seqNum: this.seq + batch.length, timestamp: new Date(0) },
-			tail: { seqNum: this.seq + batch.length, timestamp: new Date(0) },
+			start: { seqNum: this.seq, timestamp: 0 },
+			end: { seqNum: this.seq + batch.length, timestamp: 0 },
+			tail: { seqNum: this.seq + batch.length, timestamp: 0 },
 		};
 
 		this.seq += batch.length;
@@ -116,9 +116,9 @@ class AsyncMockAppendSession implements AppendSession {
 				const ackPromise = new Promise<AppendAck>((ackResolve) => {
 					setTimeout(() => {
 						ackResolve({
-							start: { seqNum: start, timestamp: new Date(0) },
-							end: { seqNum: this.seq, timestamp: new Date(0) },
-							tail: { seqNum: this.seq, timestamp: new Date(0) },
+							start: { seqNum: start, timestamp: 0 },
+							end: { seqNum: this.seq, timestamp: 0 },
+							tail: { seqNum: this.seq, timestamp: 0 },
 						});
 					}, ackDelay);
 				});
@@ -240,9 +240,9 @@ class ControlledAppendSession implements AppendSession {
 
 function makeAck(startSeqNum: number, recordCount: number): AppendAck {
 	return {
-		start: { seqNum: startSeqNum, timestamp: new Date(0) },
-		end: { seqNum: startSeqNum + recordCount, timestamp: new Date(0) },
-		tail: { seqNum: startSeqNum + recordCount, timestamp: new Date(0) },
+		start: { seqNum: startSeqNum, timestamp: 0 },
+		end: { seqNum: startSeqNum + recordCount, timestamp: 0 },
+		tail: { seqNum: startSeqNum + recordCount, timestamp: 0 },
 	};
 }
 
@@ -607,6 +607,36 @@ describe("Producer", () => {
 
 			return { transport, sent, closeCalls, ackNext };
 		}
+
+		it("keeps long linger and ack deadlines across timer boundaries", async () => {
+			vi.useFakeTimers();
+			try {
+				const delay = 2 ** 31 + 1000;
+				const { transport, sent, ackNext } = createControllableTransport();
+				const session = await RetryAppendSession.create(
+					async () => transport,
+					{},
+					{ maxAttempts: 1, requestTimeoutMillis: delay },
+				);
+				const producer = new Producer(
+					new BatchTransform({ lingerDurationMillis: delay }),
+					session,
+				);
+				const ticket = await producer.submit(
+					AppendRecord.string({ body: "a" }),
+				);
+				await vi.advanceTimersByTimeAsync(delay - 1);
+				expect(sent).toHaveLength(0);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(sent).toHaveLength(1);
+				await vi.advanceTimersByTimeAsync(delay - 1);
+				ackNext(0);
+				await ticket.ack();
+				await producer.close();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
 
 		it("writer.abort() under backpressure drops parked and blocked records and cancels inflight retries", async () => {
 			const { transport, sent, closeCalls, ackNext } =

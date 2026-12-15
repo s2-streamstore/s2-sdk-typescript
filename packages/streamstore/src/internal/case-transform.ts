@@ -117,9 +117,9 @@ export function toCamelCase<T>(obj: unknown): CamelCaseKeys<T> {
 		return obj as CamelCaseKeys<T>;
 	}
 
-	// Don't transform non-plain objects (Date, Map, Set, custom classes, etc.)
+	// Next.js Edge can parse JSON in a different realm with its own Object.prototype.
 	const proto = Object.getPrototypeOf(obj);
-	if (proto !== Object.prototype && proto !== null) {
+	if (proto !== null && Object.getPrototypeOf(proto) !== null) {
 		return obj as CamelCaseKeys<T>;
 	}
 

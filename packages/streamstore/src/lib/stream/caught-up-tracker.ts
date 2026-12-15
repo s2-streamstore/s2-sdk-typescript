@@ -36,7 +36,7 @@ type CaughtUpWaiter = {
 function copyPosition(position: StreamPosition): StreamPosition {
 	return {
 		seqNum: position.seqNum,
-		timestamp: new Date(position.timestamp.getTime()),
+		timestamp: position.timestamp,
 	};
 }
 

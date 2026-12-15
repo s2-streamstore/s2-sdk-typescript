@@ -11,6 +11,7 @@ import type { OutgoingHttpHeaders } from "node:http";
 import type { ClientHttp2Session, ClientHttp2Stream } from "node:http2";
 import createDebug from "debug";
 import { ClientClosedError, S2Error } from "../../../../error.js";
+import { scheduleTimeout } from "../../../../internal/timer.js";
 import {
 	DEFAULT_CONCURRENT_STREAMS,
 	type ResolvedHttp2Settings,
@@ -411,9 +412,9 @@ export class Http2ConnectionPool {
 		const connectionTimeout =
 			options?.connectionTimeoutMillis ?? DEFAULT_CONNECTION_TIMEOUT_MS;
 
-		let timeoutId: NodeJS.Timeout | undefined;
+		let cancelTimeout: (() => void) | undefined;
 		const timeoutPromise = new Promise<never>((_, reject) => {
-			timeoutId = setTimeout(() => {
+			cancelTimeout = scheduleTimeout(() => {
 				if (!session.closed && !session.destroyed) {
 					session.destroy();
 				}
@@ -431,9 +432,7 @@ export class Http2ConnectionPool {
 		try {
 			return await Promise.race([connectPromise, timeoutPromise]);
 		} finally {
-			if (timeoutId) {
-				clearTimeout(timeoutId);
-			}
+			cancelTimeout?.();
 		}
 	}
 

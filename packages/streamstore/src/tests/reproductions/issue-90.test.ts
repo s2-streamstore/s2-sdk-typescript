@@ -23,9 +23,9 @@ class MockAppendSession implements AppendSession {
 			? input.records
 			: [input.records];
 		const ack: AppendAck = {
-			start: { seqNum: this.seq, timestamp: new Date(0) },
-			end: { seqNum: this.seq + batch.length, timestamp: new Date(0) },
-			tail: { seqNum: this.seq + batch.length, timestamp: new Date(0) },
+			start: { seqNum: this.seq, timestamp: 0 },
+			end: { seqNum: this.seq + batch.length, timestamp: 0 },
+			tail: { seqNum: this.seq + batch.length, timestamp: 0 },
 		};
 		this.seq += batch.length;
 		return new BatchSubmitTicket(Promise.resolve(ack), 0, batch.length);

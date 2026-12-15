@@ -1,4 +1,6 @@
-import { S2Error } from "./error.js";
+import { ValidationError } from "./error.js";
+import { integer } from "./internal/numbers.js";
+import { scheduleTimeout } from "./internal/timer.js";
 import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
 	type AppendInput,
@@ -10,9 +12,9 @@ import {
 export interface BatchTransformOptions {
 	/** Duration in milliseconds to wait before flushing a batch (default: 5ms) */
 	lingerDurationMillis?: number;
-	/** Maximum number of records in a batch (default: 1000, max: 1000) */
+	/** Maximum records per batch, from 1 to 1000. Defaults to 1000. */
 	maxBatchRecords?: number;
-	/** Maximum batch size in metered bytes (default: 1 MiB, max: 1 MiB) */
+	/** Maximum batch size, from 8 metered bytes to 1 MiB. Defaults to 1 MiB. */
 	maxBatchBytes?: number;
 	/** Optional fencing token to enforce (remains static across batches) */
 	fencingToken?: string;
@@ -31,7 +33,7 @@ export type BatchOutput = AppendInput;
  *
  * @example
  * ```typescript
- * const batcher = new BatchTransform<"string">({
+ * const batcher = new BatchTransform({
  *   lingerDurationMillis: 20,
  *   maxBatchRecords: 100,
  *   maxBatchBytes: 256 * 1024,
@@ -54,7 +56,7 @@ export type BatchOutput = AppendInput;
 export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 	private currentBatch: AppendRecord[] = [];
 	private currentBatchSize: number = 0;
-	private lingerTimer: ReturnType<typeof setTimeout> | null = null;
+	private cancelLingerTimer?: () => void;
 	private controller: TransformStreamDefaultController<BatchOutput> | null =
 		null;
 	private readonly maxBatchRecords: number;
@@ -70,7 +72,7 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 		);
 		const discard = () => {
 			writes.clear();
-			this.cancelLingerTimer();
+			this.cancelLingerTimer?.();
 			this.currentBatch = [];
 			this.currentBatchSize = 0;
 		};
@@ -106,55 +108,43 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 			fencingToken,
 			matchSeqNum,
 		} = args ?? {};
-		// Validate configuration
-		if (
-			!Number.isFinite(maxBatchRecords) ||
-			maxBatchRecords < 1 ||
-			maxBatchRecords > 1000
-		) {
-			throw new S2Error({
-				message: `maxBatchRecords must be a finite number between 1 and 1000 (inclusive); got ${maxBatchRecords}`,
-				status: 400,
-				origin: "sdk",
-			});
-		}
-		const max = 1024 * 1024;
-		if (
-			!Number.isFinite(maxBatchBytes) ||
-			maxBatchBytes < 1 ||
-			maxBatchBytes > max
-		) {
-			throw new S2Error({
-				message: `maxBatchBytes must be a finite number between 1 and ${max} (1 MiB) bytes (inclusive); got ${maxBatchBytes}`,
-				status: 400,
-				origin: "sdk",
-			});
-		}
+		this.maxBatchRecords = integer("maxBatchRecords", maxBatchRecords, 1, 1000);
+		this.maxBatchBytes = integer(
+			"maxBatchBytes",
+			maxBatchBytes,
+			8,
+			1024 * 1024,
+		);
 		if (!Number.isFinite(lingerDurationMillis) || lingerDurationMillis < 0) {
-			throw new S2Error({
-				message: `lingerDurationMillis must be a finite number >= 0; got ${lingerDurationMillis}`,
-				status: 400,
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				"lingerDurationMillis must be finite and non-negative",
+			);
 		}
-
-		this.maxBatchRecords = maxBatchRecords;
-		this.maxBatchBytes = maxBatchBytes;
+		if (matchSeqNum !== undefined) integer("matchSeqNum", matchSeqNum);
 		this.lingerDuration = lingerDurationMillis;
 		this.fencingToken = fencingToken;
 		this.nextMatchSeqNum = matchSeqNum;
 	}
 
-	private handleRecord(record: AppendRecord): void {
+	/** @internal Check before a producer accepts the record. */
+	validateNext(record: AppendRecord): void {
+		if (
+			this.nextMatchSeqNum !== undefined &&
+			this.nextMatchSeqNum >= Number.MAX_SAFE_INTEGER - this.currentBatch.length
+		) {
+			throw new ValidationError("Batch end exceeds the safe integer range");
+		}
 		const recordSize = record.meteredBytes;
 		if (recordSize > this.maxBatchBytes) {
-			throw new S2Error({
-				message: `Record size ${recordSize} bytes exceeds maximum batch size of ${this.maxBatchBytes} bytes`,
-				status: 400,
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				`Record size ${recordSize} bytes exceeds maximum batch size of ${this.maxBatchBytes} bytes`,
+			);
 		}
+	}
 
+	private handleRecord(record: AppendRecord): void {
+		this.validateNext(record);
+		const recordSize = record.meteredBytes;
 		// Start linger timer on first record added to an empty batch
 		if (this.currentBatch.length === 0 && this.lingerDuration >= 0) {
 			this.startLingerTimer();
@@ -207,7 +197,8 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 	}
 
 	private flushCurrentBatch(): void {
-		this.cancelLingerTimer();
+		this.cancelLingerTimer?.();
+		this.cancelLingerTimer = undefined;
 
 		if (this.currentBatch.length === 0) {
 			return;
@@ -236,10 +227,10 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 	}
 
 	private startLingerTimer(): void {
-		this.cancelLingerTimer();
+		this.cancelLingerTimer?.();
 
-		this.lingerTimer = setTimeout(() => {
-			this.lingerTimer = null;
+		this.cancelLingerTimer = scheduleTimeout(() => {
+			this.cancelLingerTimer = undefined;
 			if (this.currentBatch.length > 0) {
 				try {
 					this.flushCurrentBatch();
@@ -258,12 +249,5 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 				}
 			}
 		}, this.lingerDuration);
-	}
-
-	private cancelLingerTimer(): void {
-		if (this.lingerTimer) {
-			clearTimeout(this.lingerTimer);
-			this.lingerTimer = null;
-		}
 	}
 }

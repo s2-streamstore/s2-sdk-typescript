@@ -49,9 +49,9 @@ const makeStream = (client = makeClient()) =>
 	});
 
 const ack = {
-	start: { seqNum: 0, timestamp: new Date(0) },
-	end: { seqNum: 0, timestamp: new Date(0) },
-	tail: { seqNum: 0, timestamp: new Date(0) },
+	start: { seqNum: 0, timestamp: 0 },
+	end: { seqNum: 1, timestamp: 0 },
+	tail: { seqNum: 1, timestamp: 0 },
 };
 
 describe("s2-stream-config header", () => {

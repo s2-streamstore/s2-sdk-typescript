@@ -11,10 +11,10 @@ import { FetchReadSession } from "../lib/stream/transport/fetch/index.js";
 describe("RangeNotSatisfiableError.tail", () => {
 	it("exposes the tail as a camelCase StreamPosition", () => {
 		const err = new RangeNotSatisfiableError({
-			tail: { seqNum: 42, timestamp: new Date(1000) },
+			tail: { seqNum: 42, timestamp: 1000 },
 		});
 
-		expect(err.tail).toEqual({ seqNum: 42, timestamp: new Date(1000) });
+		expect(err.tail).toEqual({ seqNum: 42, timestamp: 1000 });
 		expect(err.tail).not.toHaveProperty("seq_num");
 		expect(err.message).toContain("seqNum=42");
 		expect(err.status).toBe(416);
@@ -23,7 +23,7 @@ describe("RangeNotSatisfiableError.tail", () => {
 	it("maps the wire payload used by transports to the public shape", () => {
 		const tail = fromAPIStreamPosition({ seq_num: 7, timestamp: 456 });
 
-		expect(tail).toEqual({ seqNum: 7, timestamp: new Date(456) });
+		expect(tail).toEqual({ seqNum: 7, timestamp: 456 });
 	});
 
 	it("omits the tail when the payload has none", () => {
@@ -60,7 +60,7 @@ describe("RangeNotSatisfiableError.tail", () => {
 		).rejects.toMatchObject({
 			name: "RangeNotSatisfiableError",
 			status: 416,
-			tail: { seqNum: 3, timestamp: new Date(1234) },
+			tail: { seqNum: 3, timestamp: 1234 },
 		});
 	});
 });

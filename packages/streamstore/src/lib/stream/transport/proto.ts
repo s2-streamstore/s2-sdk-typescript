@@ -1,8 +1,8 @@
-import { S2Error } from "../../../error.js";
+import { ProtocolError } from "../../../error.js";
 import type * as API from "../../../generated/index.js";
 import * as Proto from "../../../generated/proto/s2.js";
+import { fromAPIAppendAck } from "../../../internal/mappers.js";
 import type * as Types from "../../../types.js";
-import { epochMillis } from "../../../utils.js";
 import type { AppendRecord, ReadBatch, ReadRecord } from "../types.js";
 
 const textEncoder = new TextEncoder();
@@ -10,13 +10,10 @@ const textEncoder = new TextEncoder();
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 export function bigintToSafeNumber(value: bigint, field: string): number {
-	if (value > MAX_SAFE_BIGINT) {
-		throw new S2Error({
-			message: `${field} exceeds JavaScript Number.MAX_SAFE_INTEGER (${Number.MAX_SAFE_INTEGER}); use protobuf transport with bigint support or ensure values stay within 53-bit range`,
-			code: "UNSAFE_INTEGER",
-			status: 0,
-			origin: "sdk",
-		});
+	if (value < 0n || value > MAX_SAFE_BIGINT) {
+		throw new ProtocolError(
+			field + " exceeds JavaScript Number.MAX_SAFE_INTEGER or is negative",
+		);
 	}
 	return Number(value);
 }
@@ -44,10 +41,7 @@ const toProtoHeaders = (
 
 const toProtoAppendRecord = (record: AppendRecord): Proto.AppendRecord => {
 	return {
-		timestamp:
-			record.timestamp == null
-				? undefined
-				: BigInt(epochMillis(record.timestamp)),
+		timestamp: record.timestamp == null ? undefined : BigInt(record.timestamp),
 		headers: toProtoHeaders(record.headers),
 		body: toBytes(record.body),
 	};
@@ -61,14 +55,10 @@ const fromProtoPosition = (
 	}
 	return {
 		seq_num: bigintToSafeNumber(position.seqNum, "StreamPosition.seqNum"),
-		timestamp: Number(position.timestamp),
-	};
-};
-
-const toSDKStreamPosition = (pos: API.StreamPosition): Types.StreamPosition => {
-	return {
-		seqNum: pos.seq_num,
-		timestamp: new Date(pos.timestamp),
+		timestamp: bigintToSafeNumber(
+			position.timestamp,
+			"StreamPosition.timestamp",
+		),
 	};
 };
 
@@ -77,7 +67,10 @@ const fromProtoSequencedRecord = (
 ): ReadBatch<"bytes">["records"][number] => {
 	return {
 		seq_num: bigintToSafeNumber(record.seqNum, "SequencedRecord.seqNum"),
-		timestamp: Number(record.timestamp),
+		timestamp: bigintToSafeNumber(
+			record.timestamp,
+			"SequencedRecord.timestamp",
+		),
 		headers:
 			record.headers?.map(
 				(header) => [header.name, header.value] as [Uint8Array, Uint8Array],
@@ -103,12 +96,7 @@ export function convertProtoRecord<
 	textDecoder: TextDecoder = new TextDecoder(),
 ): ReadRecord<Format> {
 	if (record.seqNum === undefined || record.timestamp === undefined) {
-		throw new S2Error({
-			message:
-				"Malformed SequencedRecord: missing required seqNum or timestamp",
-			status: 500,
-			origin: "sdk",
-		});
+		throw new ProtocolError("SequencedRecord missing seqNum or timestamp");
 	}
 	if (format === "bytes") {
 		return {
@@ -179,20 +167,10 @@ export const protoAppendAckToJson = (ack: Proto.AppendAck): Types.AppendAck => {
 	const start = fromProtoPosition(ack.start);
 	const end = fromProtoPosition(ack.end);
 
-	if (!start || !end) {
-		throw new S2Error({
-			message: "AppendAck missing start or end positions",
-			status: 500,
-			origin: "sdk",
-		});
-	}
-
-	const tail = fromProtoPosition(ack.tail) ?? end;
-	return {
-		start: toSDKStreamPosition(start),
-		end: toSDKStreamPosition(end),
-		tail: toSDKStreamPosition(tail),
-	};
+	const tail = fromProtoPosition(ack.tail);
+	if (!start || !end || !tail)
+		throw new ProtocolError("AppendAck missing start, end or tail");
+	return fromAPIAppendAck({ start, end, tail });
 };
 
 export const decodeProtoReadBatch = (

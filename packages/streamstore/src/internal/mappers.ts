@@ -9,7 +9,7 @@ import * as API from "../generated/types.gen.js";
 import { decodeFromBase64, encodeToBase64 } from "../lib/base64.js";
 import type * as InternalTypes from "../lib/stream/types.js";
 import * as Types from "../types.js";
-import { epochMillis } from "../utils.js";
+import { integer, responseInteger, U32_MAX } from "./numbers.js";
 
 // =============================================================================
 // Utilities
@@ -29,18 +29,6 @@ function fromBase64(value: string): Uint8Array {
 	return decodeFromBase64(value);
 }
 
-/** Convert milliseconds to Date. */
-function toDate(ms: number): Date {
-	return new Date(ms);
-}
-
-/** Convert Date or milliseconds to milliseconds. */
-function toEpochMs(
-	value: number | Date | undefined | null,
-): number | undefined {
-	return value == null ? undefined : epochMillis(value);
-}
-
 // =============================================================================
 // Stream Position Mapper
 // =============================================================================
@@ -52,8 +40,8 @@ export function fromAPIStreamPosition(
 	pos: API.StreamPosition,
 ): Types.StreamPosition {
 	return {
-		seqNum: pos.seq_num,
-		timestamp: toDate(pos.timestamp),
+		seqNum: responseInteger("seq_num", pos?.seq_num),
+		timestamp: responseInteger("timestamp", pos.timestamp),
 	};
 }
 
@@ -62,9 +50,9 @@ export function fromAPIStreamPosition(
  */
 export function fromAPIAppendAck(ack: API.AppendAck): Types.AppendAck {
 	return {
-		start: fromAPIStreamPosition(ack.start),
-		end: fromAPIStreamPosition(ack.end),
-		tail: fromAPIStreamPosition(ack.tail),
+		start: fromAPIStreamPosition(ack?.start),
+		end: fromAPIStreamPosition(ack?.end),
+		tail: fromAPIStreamPosition(ack?.tail),
 	};
 }
 
@@ -73,7 +61,7 @@ export function fromAPIAppendAck(ack: API.AppendAck): Types.AppendAck {
  */
 export function fromAPITailResponse(res: API.TailResponse): Types.TailResponse {
 	return {
-		tail: fromAPIStreamPosition(res.tail),
+		tail: fromAPIStreamPosition(res?.tail),
 	};
 }
 
@@ -94,7 +82,7 @@ export function toAPIAppendRecord(
 		return {
 			body: stringRecord.body,
 			headers: stringRecord.headers?.map(([name, value]) => [name, value]),
-			timestamp: toEpochMs(stringRecord.timestamp),
+			timestamp: stringRecord.timestamp,
 		};
 	} else {
 		const bytesRecord = record as Types.BytesAppendRecord;
@@ -104,7 +92,7 @@ export function toAPIAppendRecord(
 				toBase64(name),
 				toBase64(value),
 			]),
-			timestamp: toEpochMs(bytesRecord.timestamp),
+			timestamp: bytesRecord.timestamp,
 		};
 	}
 }
@@ -129,8 +117,8 @@ function fromAPISequencedRecordString(
 	}
 
 	return {
-		seqNum: record.seq_num,
-		timestamp: toDate(record.timestamp),
+		seqNum: responseInteger("seq_num", record?.seq_num),
+		timestamp: responseInteger("timestamp", record.timestamp),
 		body: record.body ?? "",
 		headers,
 	};
@@ -169,8 +157,8 @@ function fromAPISequencedRecordBytes(
 	}
 
 	return {
-		seqNum: record.seq_num,
-		timestamp: toDate(record.timestamp),
+		seqNum: responseInteger("seq_num", record?.seq_num),
+		timestamp: responseInteger("timestamp", record.timestamp),
 		body,
 		headers,
 	};
@@ -241,19 +229,21 @@ export function toAPIReadQuery(input?: Types.ReadInput): {
 	const { count, bytes } = limits ?? {};
 	if (from) {
 		if ("seqNum" in from) {
-			query.seq_num = Math.floor(from.seqNum);
+			query.seq_num = integer("seqNum", from.seqNum);
 		} else if ("timestamp" in from) {
-			query.timestamp = epochMillis(from.timestamp);
+			query.timestamp = integer("timestamp", from.timestamp);
 		} else if ("tailOffset" in from) {
-			query.tail_offset = Math.floor(from.tailOffset);
+			query.tail_offset = integer("tailOffset", from.tailOffset);
 		}
 	}
 
 	if (clamp !== undefined) query.clamp = clamp;
-	if (count !== undefined) query.count = Math.floor(count);
-	if (bytes !== undefined) query.bytes = Math.floor(bytes);
-	if (untilTimestamp !== undefined) query.until = epochMillis(untilTimestamp);
-	if (waitSecs !== undefined) query.wait = Math.max(0, Math.floor(waitSecs));
+	if (count !== undefined) query.count = integer("count", count, 1);
+	if (bytes !== undefined) query.bytes = integer("bytes", bytes, 1);
+	if (untilTimestamp !== undefined)
+		query.until = integer("untilTimestamp", untilTimestamp);
+	if (waitSecs !== undefined)
+		query.wait = integer("waitSecs", waitSecs, 0, U32_MAX);
 
 	return query;
 }
@@ -269,7 +259,7 @@ export function toAPIRetentionPolicy(
 	if (policy === null) return null;
 	if (policy === undefined) return undefined;
 	if ("ageSecs" in policy) {
-		return { age: Math.floor(policy.ageSecs) };
+		return { age: integer("ageSecs", policy.ageSecs) };
 	}
 	return "infinite" in policy ? { infinite: policy.infinite } : policy;
 }
@@ -281,12 +271,12 @@ function toSDKRetentionPolicy(
 	if (policy === null) return null;
 	if (policy === undefined) return undefined;
 	if ("age" in policy) {
-		return { ageSecs: policy.age };
+		return { ageSecs: responseInteger("retention_policy.age", policy.age) };
 	}
 	return policy; // { infinite: ... } passes through
 }
 
-/** Normalize deleteOnEmpty.minAgeSecs (floor and clamp to >= 0). */
+/** Validate the delete-on-empty duration before sending it. */
 export function toAPIDeleteOnEmpty(
 	deleteOnEmpty: Types.DeleteOnEmptyConfig | null | undefined,
 ): any {
@@ -295,9 +285,7 @@ export function toAPIDeleteOnEmpty(
 	return {
 		...rest,
 		minAgeSecs:
-			minAgeSecs === undefined
-				? undefined
-				: Math.max(0, Math.floor(minAgeSecs)),
+			minAgeSecs === undefined ? undefined : integer("minAgeSecs", minAgeSecs),
 	};
 }
 
@@ -323,6 +311,12 @@ export function toAPIStreamConfig(
 
 /** Convert API StreamConfig to SDK format (handles retentionPolicy.age → ageSecs). */
 export function toSDKStreamConfig(config: any): Types.StreamConfig {
+	if (config?.deleteOnEmpty?.minAgeSecs !== undefined) {
+		responseInteger(
+			"delete_on_empty.min_age_secs",
+			config.deleteOnEmpty.minAgeSecs,
+		);
+	}
 	return {
 		...config,
 		retentionPolicy: toSDKRetentionPolicy(config?.retentionPolicy),

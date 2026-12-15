@@ -30,7 +30,7 @@ function createMockReadSession(
 		seqNum: 0,
 		body: r.body,
 		headers: r.headers,
-		timestamp: new Date(),
+		timestamp: 0,
 	}));
 	let queueIndex = 0;
 

@@ -152,10 +152,11 @@ describeIf("Basins spec parity", () => {
 		);
 
 		it(
-			"clamps limit > 1000",
+			"rejects limit > 1000",
 			async () => {
-				const resp = await s2.basins.list({ limit: 1500 });
-				expect(resp.basins.length).toBeLessThanOrEqual(1000);
+				await expect(s2.basins.list({ limit: 1500 })).rejects.toMatchObject({
+					name: "ValidationError",
+				});
 			},
 			TEST_TIMEOUT_MS,
 		);

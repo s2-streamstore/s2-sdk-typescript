@@ -446,6 +446,8 @@ export class Producer implements AsyncDisposable {
 			throw producerClosedError();
 		}
 
+		this.batchTransform.validateNext(record);
+
 		// Create the ack promise (resolved later by pump)
 		let resolveAck!: (ack: IndexedAppendAck) => void;
 		let rejectAck!: (err: S2Error) => void;

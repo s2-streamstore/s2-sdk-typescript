@@ -16,13 +16,15 @@ function client() {
 
 it("retries the original body, headers and timestamp even if a Buffer is reused", async () => {
 	const bytes = Buffer.from([5, 6, 7]);
-	const timestamp = new Date(123);
+	let timestamp = 123;
 	class RecordInput {
 		get body() {
 			return bytes.subarray(1);
 		}
 		headers = [[bytes.subarray(0, 1), bytes]] as const;
-		timestamp = timestamp;
+		get timestamp() {
+			return timestamp;
+		}
 		meteredBytes = 1;
 	}
 	const sent: Proto.AppendInput[] = [];
@@ -31,7 +33,7 @@ it("retries the original body, headers and timestamp even if a Buffer is reused"
 			Proto.AppendInput.fromBinary(new Uint8Array(await request.arrayBuffer())),
 		);
 		bytes.fill(0);
-		timestamp.setTime(999);
+		timestamp = 999;
 		return Response.json(
 			{ code: "rate_limited", message: "slow down" },
 			{ status: 429 },

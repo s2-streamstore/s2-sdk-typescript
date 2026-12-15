@@ -147,10 +147,11 @@ describeIf("Streams spec parity", () => {
 		);
 
 		it(
-			"clamps limit > 1000",
+			"rejects limit > 1000",
 			async () => {
-				const resp = await basin.streams.list({ limit: 1500 });
-				expect(resp.streams.length).toBeLessThanOrEqual(1000);
+				await expect(basin.streams.list({ limit: 1500 })).rejects.toMatchObject(
+					{ name: "ValidationError" },
+				);
 			},
 			TEST_TIMEOUT_MS,
 		);
@@ -831,7 +832,7 @@ describeIf("Streams spec parity", () => {
 				const streamName = await createStream("ts-ts");
 				const stream = basin.stream(streamName);
 				try {
-					const timestamp = new Date();
+					const timestamp = Date.now();
 					await stream.append(
 						AppendInput.create([
 							AppendRecord.string({ body: "record", timestamp }),
@@ -841,9 +842,7 @@ describeIf("Streams spec parity", () => {
 						start: { from: { seqNum: 0 } },
 						stop: { limits: { count: 1 } },
 					});
-					expect(batch.records[0]?.timestamp.getTime()).toBe(
-						timestamp.getTime(),
-					);
+					expect(batch.records[0]?.timestamp).toBe(timestamp);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
@@ -879,7 +878,7 @@ describeIf("Streams spec parity", () => {
 				});
 				const stream = basin.stream(streamName);
 				try {
-					const future = new Date(Date.now() + 60_000);
+					const future = Date.now() + 60_000;
 					await stream.append(
 						AppendInput.create([
 							AppendRecord.string({ body: "record", timestamp: future }),
@@ -889,7 +888,7 @@ describeIf("Streams spec parity", () => {
 						start: { from: { seqNum: 0 } },
 						stop: { limits: { count: 1 } },
 					});
-					expect(batch.records[0]?.timestamp.getTime()).toBe(future.getTime());
+					expect(batch.records[0]?.timestamp).toBe(future);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
@@ -905,7 +904,7 @@ describeIf("Streams spec parity", () => {
 				});
 				const stream = basin.stream(streamName);
 				try {
-					const future = new Date(Date.now() + 60_000);
+					const future = Date.now() + 60_000;
 					const before = Date.now();
 					await stream.append(
 						AppendInput.create([
@@ -916,7 +915,7 @@ describeIf("Streams spec parity", () => {
 						start: { from: { seqNum: 0 } },
 						stop: { limits: { count: 1 } },
 					});
-					const ts = batch.records[0]?.timestamp.getTime() ?? 0;
+					const ts = batch.records[0]?.timestamp ?? 0;
 					expect(ts).toBeLessThanOrEqual(before + 5_000);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
@@ -931,8 +930,8 @@ describeIf("Streams spec parity", () => {
 				const streamName = await createStream("ts-tsmono");
 				const stream = basin.stream(streamName);
 				try {
-					const now = new Date();
-					const past = new Date(now.getTime() - 60_000);
+					const now = Date.now();
+					const past = now - 60_000;
 					await stream.append(
 						AppendInput.create([
 							AppendRecord.string({ body: "first", timestamp: now }),
@@ -947,8 +946,8 @@ describeIf("Streams spec parity", () => {
 						start: { from: { seqNum: 0 } },
 						stop: { limits: { count: 2 } },
 					});
-					const t0 = batch.records[0]?.timestamp.getTime() ?? 0;
-					const t1 = batch.records[1]?.timestamp.getTime() ?? 0;
+					const t0 = batch.records[0]?.timestamp ?? 0;
+					const t1 = batch.records[1]?.timestamp ?? 0;
 					expect(t1).toBeGreaterThanOrEqual(t0);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
@@ -1239,7 +1238,7 @@ describeIf("Streams spec parity", () => {
 				const streamName = await createStream("ts-read-ts");
 				const stream = basin.stream(streamName);
 				try {
-					const ts = new Date();
+					const ts = Date.now();
 					await stream.append(
 						AppendInput.create([
 							AppendRecord.string({ body: "a", timestamp: ts }),
@@ -1250,9 +1249,7 @@ describeIf("Streams spec parity", () => {
 						start: { from: { timestamp: ts } },
 					});
 					expect(batch.records.length).toBeGreaterThan(0);
-					expect(batch.records[0]?.timestamp.getTime()).toBeGreaterThanOrEqual(
-						ts.getTime(),
-					);
+					expect(batch.records[0]?.timestamp).toBeGreaterThanOrEqual(ts);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
@@ -1290,8 +1287,8 @@ describeIf("Streams spec parity", () => {
 				const streamName = await createStream("ts-read-until");
 				const stream = basin.stream(streamName);
 				try {
-					const t1 = new Date();
-					const t2 = new Date(t1.getTime() + 1000);
+					const t1 = Date.now();
+					const t2 = t1 + 1000;
 					await stream.append(
 						AppendInput.create([
 							AppendRecord.string({ body: "a", timestamp: t1 }),
@@ -1303,9 +1300,7 @@ describeIf("Streams spec parity", () => {
 						stop: { untilTimestamp: t2 },
 					});
 					expect(batch.records.length).toBeGreaterThan(0);
-					expect(
-						batch.records.every((r) => r.timestamp.getTime() < t2.getTime()),
-					).toBe(true);
+					expect(batch.records.every((r) => r.timestamp < t2)).toBe(true);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
