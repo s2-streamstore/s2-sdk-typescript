@@ -55,21 +55,13 @@ The `browser` fixture needs `bunx playwright@1.56.1 install chromium firefox web
 Each known failure names the output it must produce. The run fails when a
 known failure starts passing, so its entry gets removed, and when it fails in
 any other way. Fixture installs are never allowed to fail. The entries are in
-`KNOWN_FAILURES` in `run.mjs`, `knownFailures` in `fixtures/nextjs/run.mjs`,
+`KNOWN_FAILURES` in `run.mjs`,
 `KNOWN_FAILURES` in `fixtures/types/check.mjs`, and `bun-1.3.10-failures.json`
 for the Bun 1.3.10 CI job, where the two fault-test entries may also pass because
 they depend on timing.
 
 - **esbuild for a browser:** the build fails because it cannot resolve
   `node:http2`. Vite and webpack only warn.
-- **Next.js Edge route:** every request fails. The SDK calls
-  `fetch(request, { redirect: "manual" })` since 0.33.1, and the Edge runtime
-  that `next start` and `next dev` run locally then sends a `GET` without the
-  request's headers and body. Not checked on Vercel.
-- **Next.js Node.js route, `fetch` transport:** canceling a read session that
-  is tailing does not finish within 30 seconds. `s2s`, which the SDK chooses
-  there, passes, and so does the same test over `fetch` on plain Node. Not
-  diagnosed.
 - **TypeScript 7:** with `skipLibCheck` off, the declarations fail with
   `TS2320`: `ReadSession`, `AcksStream` and `TransportReadSession` extend both
   `ReadableStream` and `AsyncIterable`, which TypeScript 7's DOM types make

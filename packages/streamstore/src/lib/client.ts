@@ -129,10 +129,25 @@ async function fetchReportingAborts(
 			request = await compressRequest(request, compression);
 		request.signal?.throwIfAborted();
 		// Following a redirect could forward the encryption key to another host.
-		response = await fetch(request, {
-			redirect: "manual",
-			...(detectRuntime() === "bun" && { decompress: false }),
-		});
+		if (detectRuntime() === "bun") {
+			const init = { redirect: "manual" as const, decompress: false };
+			response = await fetch(request, init);
+		} else if (
+			request.method === "GET" &&
+			request.headers.get("accept") === "text/event-stream"
+		) {
+			// An explicit signal stops Next.js from sharing the response across reads.
+			response = await fetch(request.url, {
+				headers: request.headers,
+				signal: request.signal,
+				redirect: "manual",
+			});
+		} else {
+			// Next.js Edge drops the method, headers and body if fetch gets a second argument.
+			if (request.redirect !== "manual")
+				request = new Request(request, { redirect: "manual" });
+			response = await fetch(request);
+		}
 	} catch (error) {
 		const signal = request.signal;
 		if (signal?.aborted) {
@@ -164,6 +179,7 @@ export function createApiClient(
 		createConfig({
 			baseUrl,
 			auth,
+			redirect: "manual",
 			headers: !canSetUserAgentHeader()
 				? headers
 				: {
