@@ -3,7 +3,10 @@ import type { RetryConfig } from "../common.js";
 import * as Proto from "../generated/proto/s2.js";
 import * as Redacted from "../lib/redacted.js";
 import { decompressFrameBody } from "../lib/stream/transport/s2s/compression.js";
-import { S2SFrameParser } from "../lib/stream/transport/s2s/framing.js";
+import {
+	frameMessage,
+	S2SFrameParser,
+} from "../lib/stream/transport/s2s/framing.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
@@ -164,12 +167,17 @@ describe("s2s append session", () => {
 			const server = await serveHttp2((stream) => {
 				attempts++;
 				if (attempts === 1) {
-					// Send a retryable HTTP error without ending the response stream
+					// Send a corrupt AppendAck frame without ending the response stream
 					// (stalled server): S2SAppendSession.safeError() clears pendingAcks
 					// while leaving the HTTP/2 stream open.
-					stream.respond({ ":status": 503 });
+					stream.respond({ ":status": 200 });
 					stream.write(
-						JSON.stringify({ code: "unavailable", message: "try again" }),
+						Buffer.from(
+							frameMessage({
+								terminal: false,
+								body: new Uint8Array([0xff, 0xff]),
+							}),
+						),
 					);
 					return;
 				}

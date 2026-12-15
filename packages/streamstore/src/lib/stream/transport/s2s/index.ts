@@ -25,6 +25,7 @@ import {
 	reconnectAdvisedError,
 	S2Error,
 	s2Error,
+	streamClosedPrematurelyError,
 } from "../../../../error.js";
 import type * as API from "../../../../generated/index.js";
 import * as Proto from "../../../../generated/proto/s2.js";
@@ -82,11 +83,147 @@ import { type PooledStream, sharedConnectionPool } from "./pool.js";
 const debug = createDebug("s2:s2s");
 
 const COMPRESSION_THRESHOLD_BYTES = 1024;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 // `http2.constants.NGHTTP2_*`; node:http2 is only imported for types here.
 const NGHTTP2_NO_ERROR = 0x0;
 const NGHTTP2_REFUSED_STREAM = 0x7;
 const NGHTTP2_CANCEL = 0x8;
+
+function singleHeaderValue(
+	headers: Record<string, unknown>,
+	name: string,
+): string | null {
+	const value = headers[name];
+	if (typeof value === "string") {
+		return value;
+	}
+	if (
+		Array.isArray(value) &&
+		value.length === 1 &&
+		typeof value[0] === "string"
+	) {
+		return value[0];
+	}
+	return null;
+}
+
+function h2HeadersAdapter(headers: Record<string, unknown>): {
+	get(name: string): string | null;
+} {
+	return {
+		get: (name: string) => singleHeaderValue(headers, name.toLowerCase()),
+	};
+}
+
+function decodeErrorBodyBytes(
+	body: Uint8Array,
+	contentEncoding?: string | null,
+	configuredCompression: CompressionType = "none",
+): unknown {
+	if (body.byteLength === 0) {
+		return undefined;
+	}
+	let decodedBytes = body;
+	const encoding = contentEncoding?.trim().toLowerCase();
+	if (encoding && encoding !== "identity") {
+		if (encoding !== configuredCompression) {
+			return undefined;
+		}
+		try {
+			decodedBytes = decompressFrameBody(body, configuredCompression);
+		} catch {
+			return undefined;
+		}
+		if (decodedBytes.byteLength > MAX_ERROR_BODY_BYTES) {
+			return undefined;
+		}
+	}
+	const text = new TextDecoder().decode(decodedBytes);
+	if (text.trim().length === 0) {
+		return undefined;
+	}
+	try {
+		return JSON.parse(text);
+	} catch {
+		return text;
+	}
+}
+
+function classifyReadHttpError(
+	status: number,
+	payload: unknown,
+	headers?: { get(name: string): string | null },
+): S2Error {
+	if (status === 416) {
+		const obj =
+			payload && typeof payload === "object"
+				? (payload as { code?: unknown; tail?: API.StreamPosition })
+				: undefined;
+		return new RangeNotSatisfiableError({
+			status,
+			code: typeof obj?.code === "string" ? obj.code : undefined,
+			tail: obj?.tail ? fromAPIStreamPosition(obj.tail) : undefined,
+		});
+	}
+	return makeServerError({ status, statusText: undefined, headers }, payload);
+}
+
+function classifyAppendHttpError(
+	status: number,
+	payload: unknown,
+	headers?: { get(name: string): string | null },
+): S2Error {
+	if (status === 412) {
+		return makeAppendPreconditionError(status, payload);
+	}
+	return makeServerError({ status, statusText: undefined, headers }, payload);
+}
+
+class ErrorBodyBuffer {
+	private chunks: Buffer[] = [];
+	private totalBytes = 0;
+	private overflow = false;
+
+	push(chunk: Buffer): boolean {
+		if (this.overflow) {
+			return false;
+		}
+		if (this.totalBytes + chunk.byteLength > MAX_ERROR_BODY_BYTES) {
+			this.overflow = true;
+			this.chunks.length = 0;
+			return false;
+		}
+		if (chunk.byteLength > 0) {
+			this.chunks.push(chunk);
+			this.totalBytes += chunk.byteLength;
+		}
+		return true;
+	}
+
+	clear(): void {
+		this.chunks.length = 0;
+		this.totalBytes = 0;
+	}
+
+	decode(
+		contentEncoding: string | null | undefined,
+		configuredCompression: CompressionType,
+	): unknown {
+		if (this.overflow || this.chunks.length === 0) {
+			this.clear();
+			return undefined;
+		}
+		const combined =
+			this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks);
+		this.clear();
+		return decodeErrorBodyBytes(
+			combined,
+			contentEncoding,
+			configuredCompression,
+		);
+	}
+}
 
 /**
  * Normalize an HTTP/2 stream failure into a retryable S2Error while preserving
@@ -383,6 +520,9 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		super({
 			start: async (controller) => {
 				let responseCode: number | undefined;
+				let responseHeaders: { get(name: string): string | null } | undefined;
+				const errorBody = new ErrorBodyBuffer();
+				let poisonConnection: (() => void) | undefined;
 
 				const safeClose = () => {
 					if (markControllerClosed()) {
@@ -400,6 +540,25 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						controller.close();
 					}
 				};
+				const handleServerError = (error: S2Error) => {
+					if (isServerDraining(error)) {
+						poisonConnection?.();
+						this.advisedReconnects.record();
+					}
+					safeError(error);
+				};
+				const finalizeHttpError = (status: number, bodyTruncated = false) => {
+					const payload = bodyTruncated
+						? (errorBody.clear(), undefined)
+						: errorBody.decode(
+								responseHeaders?.get("content-encoding"),
+								compression,
+							);
+					debug("error response: status=%d payload=%o", status, payload);
+					handleServerError(
+						classifyReadHttpError(status, payload, responseHeaders),
+					);
+				};
 
 				// Helper to start/reset the timeout timer
 				// Resets on every tail received, fires only if no tail for 20s
@@ -408,6 +567,11 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						clearTimeout(timeoutTimer);
 					}
 					timeoutTimer = setTimeout(() => {
+						if (responseCode !== undefined && responseCode >= 400) {
+							poisonConnection?.();
+							finalizeHttpError(responseCode, true);
+							return;
+						}
 						const timeoutError = new S2Error({
 							message: `No tail received for ${TAIL_TIMEOUT_MS / 1000}s`,
 							status: 408, // Request Timeout
@@ -450,28 +614,23 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					});
 
 					http2Stream = stream;
+					poisonConnection = poison;
 					let declinedAdvice = false;
 					const hasStopOption =
 						args?.count !== undefined ||
 						args?.bytes !== undefined ||
 						args?.until !== undefined ||
 						args?.wait !== undefined;
-					const handleServerError = (error: S2Error) => {
-						if (isServerDraining(error)) {
-							poison();
-							this.advisedReconnects.record();
-						}
-						safeError(error);
-					};
 					if (controllerClosed) {
 						stream.close();
 						return;
 					}
 
 					stream.on("response", (headers) => {
-						// Cache the status.
+						// Cache the status and headers.
 						// This informs whether we should attempt to parse s2s frames in the "data" handler.
 						responseCode = headers[":status"] ?? 500;
+						responseHeaders = h2HeadersAdapter(headers);
 						const redirect = redirectError(responseCode);
 						if (redirect) {
 							safeError(redirect);
@@ -480,51 +639,19 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					});
 
 					stream.on("error", (err) => {
+						if (responseCode !== undefined && responseCode >= 400) {
+							finalizeHttpError(responseCode, true);
+							return;
+						}
 						safeError(http2StreamError(stream, isUnprocessedByGoaway, err));
 					});
 
 					const processChunk = (chunk: Buffer) => {
 						if (controllerClosed) return;
 						try {
-							const status = responseCode ?? 500;
-							if (status >= 400) {
-								const errorText = textDecoder.decode(chunk);
-								debug("error response: status=%d body=%s", status, errorText);
-								if (status === 416) {
-									try {
-										const errorJson = JSON.parse(errorText);
-										safeError(
-											new RangeNotSatisfiableError({
-												status,
-												code: errorJson.code,
-												tail: errorJson.tail
-													? fromAPIStreamPosition(errorJson.tail)
-													: undefined,
-											}),
-										);
-									} catch {
-										safeError(new RangeNotSatisfiableError({ status }));
-									}
-									return;
-								}
-								try {
-									const errorJson = JSON.parse(errorText);
-									handleServerError(
-										new S2Error({
-											message: errorJson.message ?? "Unknown error",
-											code: errorJson.code,
-											status,
-											origin: "server",
-										}),
-									);
-								} catch {
-									handleServerError(
-										new S2Error({
-											message: errorText || "Unknown error",
-											status,
-											origin: "server",
-										}),
-									);
+							if (responseCode !== undefined && responseCode >= 400) {
+								if (!errorBody.push(chunk)) {
+									finalizeHttpError(responseCode, true);
 								}
 								return;
 							}
@@ -535,44 +662,20 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							while (frame) {
 								if (frame.terminal) {
 									if (frame.statusCode && frame.statusCode >= 400) {
-										const errorText = textDecoder.decode(frame.body);
-										try {
-											const errorJson = JSON.parse(errorText);
-											const status = frame.statusCode ?? 500;
-
-											// Map known read errors
-											if (status === 416) {
-												safeError(
-													new RangeNotSatisfiableError({
-														status,
-														code: errorJson.code,
-														tail: errorJson.tail
-															? fromAPIStreamPosition(errorJson.tail)
-															: undefined,
-													}),
-												);
-											} else {
-												handleServerError(
-													makeServerError(
-														{ status, statusText: undefined },
-														errorJson,
-													),
-												);
-											}
-										} catch {
-											handleServerError(
-												makeServerError(
-													{
-														status: frame.statusCode ?? 500,
-														statusText: undefined,
-													},
-													errorText,
-												),
-											);
-										}
+										const payload = decodeErrorBodyBytes(frame.body);
+										handleServerError(
+											classifyReadHttpError(frame.statusCode, payload),
+										);
+									} else if (!hasStopOption) {
+										safeError(
+											streamClosedPrematurelyError(
+												"Stream closed unexpectedly without a stop condition",
+											),
+										);
 									} else {
 										safeClose();
 									}
+									return;
 								} else {
 									try {
 										const batchBytes =
@@ -648,6 +751,10 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					stream.on("data", processChunk);
 
 					stream.on("end", () => {
+						if (responseCode !== undefined && responseCode >= 400) {
+							finalizeHttpError(responseCode);
+							return;
+						}
 						if (
 							isUnprocessedByGoaway() ||
 							stream.rstCode !== NGHTTP2_NO_ERROR
@@ -658,6 +765,17 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					});
 
 					stream.on("close", () => {
+						if (controllerClosed) {
+							return;
+						}
+						if (responseCode !== undefined && responseCode >= 400) {
+							const bodyTruncated =
+								isUnprocessedByGoaway() ||
+								stream.rstCode !== NGHTTP2_NO_ERROR ||
+								!stream.readableEnded;
+							finalizeHttpError(responseCode, bodyTruncated);
+							return;
+						}
 						if (
 							isUnprocessedByGoaway() ||
 							stream.rstCode !== NGHTTP2_NO_ERROR
@@ -675,31 +793,15 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							);
 						} else if (responseCode === undefined) {
 							safeError(
-								new S2Error({
-									message:
-										"Stream closed before response headers were received",
-									status: 502,
-									code: "STREAM_CLOSED_PREMATURELY",
-									origin: "sdk",
-								}),
-							);
-						} else if (responseCode >= 400) {
-							handleServerError(
-								new S2Error({
-									message: `Request failed with status ${responseCode}`,
-									status: responseCode,
-									origin: "server",
-								}),
+								streamClosedPrematurelyError(
+									"Stream closed before response headers were received",
+								),
 							);
 						} else if (!hasStopOption) {
 							safeError(
-								new S2Error({
-									message:
-										"Stream closed unexpectedly without a stop condition",
-									status: 502,
-									code: "STREAM_CLOSED_PREMATURELY",
-									origin: "sdk",
-								}),
+								streamClosedPrematurelyError(
+									"Stream closed unexpectedly without a stop condition",
+								),
 							);
 						} else {
 							safeClose();
@@ -879,8 +981,9 @@ class S2SAppendSession implements TransportAppendSession {
 		this.http2Stream = stream;
 		this.isUnprocessedByGoaway = isUnprocessedByGoaway;
 
-		const textDecoder = new TextDecoder();
 		let responseCode: number | undefined;
+		let responseHeaders: { get(name: string): string | null } | undefined;
+		const errorBody = new ErrorBodyBuffer();
 
 		const safeError = (error: unknown) => {
 			if (this.terminalError) {
@@ -903,10 +1006,33 @@ class S2SAppendSession implements TransportAppendSession {
 			}
 			safeError(error);
 		};
+		const finalizeHttpError = (status: number, bodyTruncated = false) => {
+			const payload = bodyTruncated
+				? (errorBody.clear(), undefined)
+				: errorBody.decode(
+						responseHeaders?.get("content-encoding"),
+						this.compression,
+					);
+			handleServerError(
+				classifyAppendHttpError(status, payload, responseHeaders),
+			);
+			if (!stream.closed) {
+				if (
+					stream.readableEnded &&
+					!stream.writableEnded &&
+					stream.writableLength === 0
+				) {
+					stream.end();
+				} else {
+					stream.close(NGHTTP2_CANCEL);
+				}
+			}
+		};
 
-		// Capture HTTP response status
+		// Capture HTTP response status and headers
 		stream.on("response", (headers) => {
 			responseCode = headers[":status"] ?? 500;
+			responseHeaders = h2HeadersAdapter(headers);
 			const redirect = redirectError(responseCode);
 			if (redirect) {
 				safeError(redirect);
@@ -916,28 +1042,14 @@ class S2SAppendSession implements TransportAppendSession {
 
 		// Handle incoming data (acks or error response)
 		const processChunk = (chunk: Buffer) => {
+			if (this.terminalError) {
+				return;
+			}
 			try {
 				// Check for HTTP-level errors first (before s2s frame parsing)
-				if ((responseCode ?? 200) >= 400) {
-					const errorText = textDecoder.decode(chunk);
-					try {
-						const errorJson = JSON.parse(errorText);
-						handleServerError(
-							new S2Error({
-								message: errorJson.message ?? "Unknown error",
-								code: errorJson.code,
-								status: responseCode,
-								origin: "server",
-							}),
-						);
-					} catch {
-						handleServerError(
-							new S2Error({
-								message: errorText || "Unknown error",
-								status: responseCode,
-								origin: "server",
-							}),
-						);
+				if (responseCode !== undefined && responseCode >= 400) {
+					if (!errorBody.push(chunk)) {
+						finalizeHttpError(responseCode, true);
 					}
 					return;
 				}
@@ -948,27 +1060,13 @@ class S2SAppendSession implements TransportAppendSession {
 				while (frame) {
 					if (frame.terminal) {
 						if (frame.statusCode && frame.statusCode >= 400) {
-							const errorText = textDecoder.decode(frame.body);
-							const status = frame.statusCode ?? 500;
-							try {
-								const errorJson = JSON.parse(errorText);
-								const err =
-									status === 412
-										? makeAppendPreconditionError(status, errorJson)
-										: makeServerError(
-												{ status, statusText: undefined },
-												errorJson,
-											);
-								queueMicrotask(() => handleServerError(err));
-							} catch {
-								const err = makeServerError(
-									{ status, statusText: undefined },
-									errorText,
-								);
-								queueMicrotask(() => handleServerError(err));
-							}
+							const payload = decodeErrorBodyBytes(frame.body);
+							handleServerError(
+								classifyAppendHttpError(frame.statusCode, payload),
+							);
 						}
 						stream.close();
+						return;
 					} else {
 						// The first advice poisons the pooled connection immediately,
 						// so no new stream reuses a connection pinned to the draining
@@ -1029,13 +1127,37 @@ class S2SAppendSession implements TransportAppendSession {
 
 		stream.on("data", processChunk);
 
+		stream.on("end", () => {
+			if (this.closed || this.terminalError) {
+				return;
+			}
+			if (responseCode !== undefined && responseCode >= 400) {
+				finalizeHttpError(responseCode);
+			}
+		});
+
 		stream.on("error", (streamErr: Error) => {
+			if (this.closed || this.terminalError) {
+				return;
+			}
+			if (responseCode !== undefined && responseCode >= 400) {
+				finalizeHttpError(responseCode, true);
+				return;
+			}
 			const error = http2StreamError(stream, isUnprocessedByGoaway, streamErr);
 			queueMicrotask(() => safeError(error));
 		});
 
 		stream.on("close", () => {
-			if (this.closed) {
+			if (this.closed || this.terminalError) {
+				return;
+			}
+			if (responseCode !== undefined && responseCode >= 400) {
+				const bodyTruncated =
+					isUnprocessedByGoaway() ||
+					stream.rstCode !== NGHTTP2_NO_ERROR ||
+					!stream.readableEnded;
+				finalizeHttpError(responseCode, bodyTruncated);
 				return;
 			}
 			// Stream closed - resolve any remaining pending acks with error.

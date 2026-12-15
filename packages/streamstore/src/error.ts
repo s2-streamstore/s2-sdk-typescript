@@ -343,6 +343,19 @@ export function invariantViolation(
 	});
 }
 
+/**
+ * Helper: construct a retryable connection-lost error (502) when a streaming
+ * response ends unexpectedly before its expected terminator or stop condition.
+ */
+export function streamClosedPrematurelyError(message: string): S2Error {
+	return new S2Error({
+		message,
+		status: 502,
+		code: "STREAM_CLOSED_PREMATURELY",
+		origin: "sdk",
+	});
+}
+
 /** Helper: construct a client-side request timeout error (408, retryable). */
 export function requestTimeoutError(timeoutMillis: number): S2Error {
 	return new S2Error({
@@ -581,6 +594,10 @@ function serverError(
 	payload?: unknown,
 ): S2Error {
 	const status = typeof response.status === "number" ? response.status : 500;
+	const statusText =
+		response.statusText && response.statusText.trim().length > 0
+			? response.statusText
+			: undefined;
 	// Pull message/code from structured payload when present
 	if (payload && typeof payload === "object" && "message" in payload) {
 		const structured = payload as {
@@ -591,7 +608,7 @@ function serverError(
 			message:
 				typeof structured.message === "string"
 					? structured.message
-					: (response.statusText ?? "Error"),
+					: (statusText ?? `Request failed with status ${status}`),
 			code: typeof structured.code === "string" ? structured.code : undefined,
 			status,
 			origin: "server",
@@ -603,7 +620,7 @@ function serverError(
 		message = payload;
 	}
 	return new S2Error({
-		message: message ?? response.statusText ?? "Request failed",
+		message: message ?? statusText ?? `Request failed with status ${status}`,
 		status,
 		origin: "server",
 	});

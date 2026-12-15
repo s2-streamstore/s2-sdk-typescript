@@ -10,6 +10,7 @@ import {
 	appendSessionClosedError,
 	S2Error,
 	s2Error,
+	streamClosedPrematurelyError,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
 import type * as API from "../../../../generated/index.js";
@@ -80,7 +81,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			parseAs: "stream",
 			...options,
 		});
-		if (response.error) {
+		if (response.error || !response.response.ok) {
 			throw readResponseError(response.response, response.error);
 		}
 		if (!response.response.body) {
@@ -107,6 +108,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 
 	private constructor(stream: ReadableStream<Uint8Array>, format: Format) {
 		let parserError: S2Error | null = null;
+		let receivedDone = false;
 
 		// Heartbeats can be 15 seconds apart. Allow 10 seconds for delays.
 		let lastPingTimeMs = performance.now();
@@ -117,6 +119,17 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			(msg) => {
 				// Any event confirms the stream is active.
 				lastPingTimeMs = performance.now();
+
+				if (
+					(msg.event === undefined ||
+						msg.event === "message" ||
+						msg.event === "done") &&
+					msg.data === "[DONE]"
+				) {
+					debug("received [DONE]");
+					receivedDone = true;
+					return { done: true };
+				}
 
 				if (msg.event === "batch" && msg.data) {
 					const rawBatch: API.ReadBatch = JSON.parse(msg.data);
@@ -189,6 +202,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			} catch {}
 		};
 		let done = false;
+		let cancelled = false;
 		// Track pending read to reuse across timeout retries
 		type ReaderResult = Awaited<ReturnType<typeof reader.read>>;
 		let pendingRead: Promise<ReaderResult> | null = null;
@@ -203,6 +217,9 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			pull: async (controller) => {
 				// Loop to retry when stale timeouts fire
 				while (true) {
+					if (cancelled) {
+						return;
+					}
 					if (done) {
 						controller.close();
 						return;
@@ -242,6 +259,10 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 							}),
 						]);
 
+						if (cancelled) {
+							return;
+						}
+
 						if (result.type === "stale") {
 							// Loop to create new timeout, reusing pendingRead
 							continue;
@@ -271,9 +292,16 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 						// Got data
 						if (result.value.done) {
 							done = true;
-							// Check if stream ended due to error
+							// Check if stream ended due to error or premature EOF without [DONE]
 							if (parserError) {
 								controller.enqueue({ ok: false, error: parserError });
+							} else if (!receivedDone) {
+								controller.enqueue({
+									ok: false,
+									error: streamClosedPrematurelyError(
+										"SSE stream closed before [DONE] event",
+									),
+								});
 							}
 							controller.close();
 						} else {
@@ -281,6 +309,9 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 						}
 						return;
 					} catch (error) {
+						if (cancelled) {
+							return;
+						}
 						// Convert unexpected errors to S2Error and emit as error result
 						const readError = s2Error(error);
 						debug(
@@ -301,6 +332,8 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 				}
 			},
 			cancel: async () => {
+				cancelled = true;
+				done = true;
 				await cancelReader("cancelled");
 			},
 		});

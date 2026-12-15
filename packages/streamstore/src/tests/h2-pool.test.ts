@@ -486,7 +486,9 @@ describe("S2STransport http2 settings", () => {
 					},
 				});
 
-				const session = await transport.makeReadSession("test-stream");
+				const session = await transport.makeReadSession("test-stream", {
+					wait: 0,
+				});
 				for await (const _record of session) {
 					// terminal frame carries no records
 				}
@@ -574,7 +576,9 @@ describe("S2STransport connection sharing", () => {
 				const transport2 = makeTransport();
 
 				const drain = async (transport: S2STransport) => {
-					const session = await transport.makeReadSession("test-stream");
+					const session = await transport.makeReadSession("test-stream", {
+						wait: 0,
+					});
 					for await (const _record of session) {
 						// terminal frame carries no records
 					}

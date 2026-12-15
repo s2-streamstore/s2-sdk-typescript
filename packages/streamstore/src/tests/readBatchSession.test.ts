@@ -189,6 +189,7 @@ async function startBatchReadServer(
 			res.write("event: error\ndata: transient\n\n");
 			res.end();
 		} else if (plan.outcome === "clean") {
+			res.write("data: [DONE]\n\n");
 			res.end();
 		}
 	});

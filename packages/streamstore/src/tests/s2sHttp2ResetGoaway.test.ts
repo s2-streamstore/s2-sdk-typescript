@@ -473,7 +473,7 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 			cleanup(() => withinDeadline(transport.close()));
 
 			if (fault === "goaway_unprocessed") {
-				const r = await transport.makeReadSession("warmup");
+				const r = await transport.makeReadSession("warmup", { wait: 0 });
 				for await (const _ of r) {
 					// empty terminal frame establishes stream id 1
 				}
@@ -603,7 +603,7 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 			cleanup(server.close);
 
 			const warmup = async (transport: S2STransport) => {
-				const r = await transport.makeReadSession("warmup");
+				const r = await transport.makeReadSession("warmup", { wait: 0 });
 				for await (const _ of r) {
 					// empty terminal frame
 				}

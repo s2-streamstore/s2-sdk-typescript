@@ -12,6 +12,7 @@ import {
 	retryAfterMillis,
 	S2Error,
 	s2Error,
+	streamClosedPrematurelyError,
 	withPriorUncertainty,
 	withS2Error,
 } from "../error.js";
@@ -735,6 +736,11 @@ abstract class BaseRetryReadSession<
 		const baselineCount = args?.count;
 		const baselineBytes = args?.bytes;
 		const baselineWait = args?.wait;
+		const hasStopOption =
+			baselineCount !== undefined ||
+			baselineBytes !== undefined ||
+			args?.until !== undefined ||
+			baselineWait !== undefined;
 		let attempt = 0;
 
 		const stopped = () => cancelled || abortSignal.aborted;
@@ -976,13 +982,23 @@ abstract class BaseRetryReadSession<
 							return;
 						}
 
-						const { done, value: result } = read;
-						if (done) {
-							reader.releaseLock();
-							currentReader = undefined;
-							session = undefined;
-							finishClean(controller);
-							return;
+						let result: TransportReadEvent<Format>;
+						if (read.done) {
+							if (hasStopOption) {
+								reader.releaseLock();
+								currentReader = undefined;
+								session = undefined;
+								finishClean(controller);
+								return;
+							}
+							result = {
+								ok: false,
+								error: streamClosedPrematurelyError(
+									"Read stream closed unexpectedly without a stop condition",
+								),
+							};
+						} else {
+							result = read.value;
 						}
 
 						if (!result.ok) {

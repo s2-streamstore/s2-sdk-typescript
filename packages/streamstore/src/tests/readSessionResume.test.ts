@@ -133,6 +133,7 @@ async function startReadServer(
 			res.write("event: error\ndata: transient\n\n");
 			res.end();
 		} else {
+			res.write("data: [DONE]\n\n");
 			res.end();
 		}
 	});

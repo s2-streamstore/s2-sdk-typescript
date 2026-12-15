@@ -295,9 +295,7 @@ describe("ReadSession caught-up signal (unit)", () => {
 		expect(session.isCaughtUp()).toBe(true);
 		await expect(session.caughtUp()).resolves.toMatchObject({ seqNum: 3 });
 
-		transport.push("close");
-		expect((await reader.read()).done).toBe(true);
-		reader.releaseLock();
+		await reader.cancel();
 	});
 
 	it("orders an empty caught-up batch after pending records", async () => {
@@ -374,9 +372,8 @@ describe("ReadSession caught-up signal (unit)", () => {
 		expect(session.isCaughtUp()).toBe(true);
 		expect(readSettled).not.toHaveBeenCalled();
 
-		transport.push("close");
+		await reader.cancel();
 		expect((await read).done).toBe(true);
-		reader.releaseLock();
 	});
 
 	it("signals caught up when the final record is filtered", async () => {
@@ -418,7 +415,7 @@ describe("ReadSession caught-up signal (unit)", () => {
 		const transport = new ManualReadSession();
 		const session = await RetryReadSession.create(
 			async () => transport,
-			{},
+			{ wait: 0 },
 			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 1 },
 		);
 
@@ -493,9 +490,7 @@ describe("ReadSession caught-up signal (unit)", () => {
 		await expect(pending).resolves.toMatchObject({ seqNum: 1 });
 		expect(session.isCaughtUp()).toBe(true);
 
-		transports[1]!.push("close");
-		expect((await reader.read()).done).toBe(true);
-		reader.releaseLock();
+		await reader.cancel();
 	});
 });
 
@@ -544,9 +539,7 @@ describe("ReadSession drain handoff (unit)", () => {
 		expect((await read).value?.seqNum).toBe(42);
 		expect(session.nextReadPosition()).toMatchObject({ seqNum: 43 });
 
-		transports[1]!.push("close");
-		expect((await reader.read()).done).toBe(true);
-		reader.releaseLock();
+		await reader.cancel();
 	});
 
 	it("reconnects on advice without spending the retry budget", async () => {
@@ -586,9 +579,7 @@ describe("ReadSession drain handoff (unit)", () => {
 		transports[2]!.push(readBatch([record(1)], tailAt(2)));
 		expect((await next).value?.seqNum).toBe(1);
 
-		transports[2]!.push("close");
-		expect((await reader.read()).done).toBe(true);
-		reader.releaseLock();
+		await reader.cancel();
 	});
 
 	it("ends instead of reconnecting when the read is already satisfied", async () => {
@@ -733,9 +724,7 @@ describe("ReadSession buffered delivery and heartbeat retries", () => {
 		transports[2]!.push(readBatch([record(10)], tailAt(11)));
 		expect((await nextRecord).value?.seqNum).toBe(10);
 
-		transports[2]!.push("close");
-		expect((await reader.read()).done).toBe(true);
-		reader.releaseLock();
+		await reader.cancel();
 	});
 });
 
@@ -904,7 +893,7 @@ describe("ReadSession (unit)", () => {
 				// Second call: succeed
 				return new FakeReadSession({ records: [] });
 			},
-			{ seq_num: 100 }, // Start from seq_num 100
+			{ seq_num: 100, wait: 0 }, // Start from seq_num 100
 			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 2 },
 		);
 
@@ -943,7 +932,7 @@ describe("ReadSession (unit)", () => {
 				}
 				return new FakeReadSession({ records: [recoveredRecord] });
 			},
-			{ seq_num: 10 },
+			{ seq_num: 10, wait: 0 },
 			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 2 },
 		);
 
@@ -1165,7 +1154,7 @@ describe("ReadSession (unit)", () => {
 			async (_args) => {
 				return new FakeReadSession({ records });
 			},
-			{ ignore_command_records: true },
+			{ ignore_command_records: true, wait: 0 },
 			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 1 },
 		);
 
@@ -1189,7 +1178,7 @@ describe("ReadSession (unit)", () => {
 			async (_args) => {
 				return new FakeReadSession({ records });
 			},
-			{ as: "string" },
+			{ as: "string", wait: 0 },
 			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 1 },
 		);
 
@@ -1215,7 +1204,7 @@ describe("ReadSession (unit)", () => {
 			async (_args) => {
 				return new FakeReadSession<"bytes">({ records });
 			},
-			{ as: "bytes" },
+			{ as: "bytes", wait: 0 },
 			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 1 },
 		);
 
@@ -1247,7 +1236,7 @@ describe("ReadSession (unit)", () => {
 			async (_args) => {
 				return new FakeReadSession({ records });
 			},
-			{},
+			{ wait: 0 },
 			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 1 },
 		);
 
