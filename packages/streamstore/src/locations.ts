@@ -6,12 +6,18 @@ import {
 	listLocations,
 	setDefaultLocation,
 } from "./generated/index.js";
+import type * as API from "./generated/types.gen.js";
 import { toCamelCase } from "./internal/case-transform.js";
+import { decodeVariant } from "./internal/variants.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
-function transformLocationInfo(location: unknown): Types.LocationInfo {
-	return toCamelCase<Types.LocationInfo>(location);
+function transformLocationInfo(location: API.LocationInfo): Types.LocationInfo {
+	const { private_net, ...rest } = location;
+	return {
+		...toCamelCase<typeof rest>(rest),
+		privateNet: decodeVariant(private_net, "aws"),
+	};
 }
 
 /**

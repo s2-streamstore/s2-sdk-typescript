@@ -3,11 +3,6 @@ import { encodeToBase64 } from "./base64.js";
 import * as Redacted from "./redacted.js";
 
 /**
- * Encryption algorithm for basin-level default stream encryption.
- */
-export type EncryptionAlgorithm = "aegis-256" | "aes-256-gcm";
-
-/**
  * Client-supplied encryption key input for server-side encryption.
  *
  * - `string`: standard padded base64 text (surrounding whitespace is ignored)

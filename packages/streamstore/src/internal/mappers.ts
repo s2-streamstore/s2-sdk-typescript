@@ -10,7 +10,9 @@ import * as API from "../generated/types.gen.js";
 import { decodeFromBase64, encodeToBase64 } from "../lib/base64.js";
 import type * as InternalTypes from "../lib/stream/types.js";
 import * as Types from "../types.js";
+import { toCamelCase } from "./case-transform.js";
 import { integer, responseInteger, U32_MAX } from "./numbers.js";
+import { unknownVariant } from "./variants.js";
 
 // =============================================================================
 // Utilities
@@ -263,10 +265,17 @@ export function toAPIRetentionPolicy(
 ): API.RetentionPolicy | null | undefined {
 	if (policy === null) return null;
 	if (policy === undefined) return undefined;
-	if ("ageSecs" in policy) {
-		return { age: integer("ageSecs", policy.ageSecs) };
+	const variants = Object.entries(policy).filter(
+		([, value]) => value !== undefined,
+	);
+	if (variants.length === 1) {
+		const [tag, value] = variants[0]!;
+		if (tag === "ageSecs") return { age: integer("ageSecs", value) };
+		if (tag === "infinite") return { infinite: value };
 	}
-	return "infinite" in policy ? { infinite: policy.infinite } : policy;
+	throw new ValidationError(
+		"Invalid retentionPolicy: expected either ageSecs or infinite",
+	);
 }
 
 /** Convert API RetentionPolicy (age) to SDK RetentionPolicy (ageSecs). */
@@ -278,7 +287,7 @@ function toSDKRetentionPolicy(
 	if ("age" in policy) {
 		return { ageSecs: responseInteger("retention_policy.age", policy.age) };
 	}
-	return policy; // { infinite: ... } passes through
+	return "infinite" in policy ? policy : unknownVariant(policy);
 }
 
 /** Validate the delete-on-empty duration before sending it. */
@@ -322,15 +331,18 @@ export function toAPIStreamConfig(
 }
 
 /** Convert API StreamConfig to SDK format (handles retentionPolicy.age → ageSecs). */
-export function toSDKStreamConfig(config: any): Types.StreamConfig {
-	if (config?.deleteOnEmpty?.minAgeSecs !== undefined) {
+export function toSDKStreamConfig(
+	config: API.StreamConfig,
+): Types.StreamConfig {
+	const { retention_policy, ...rest } = config;
+	if (config.delete_on_empty?.min_age_secs !== undefined) {
 		responseInteger(
 			"delete_on_empty.min_age_secs",
-			config.deleteOnEmpty.minAgeSecs,
+			config.delete_on_empty.min_age_secs,
 		);
 	}
 	return {
-		...config,
-		retentionPolicy: toSDKRetentionPolicy(config?.retentionPolicy),
+		...toCamelCase<typeof rest>(rest),
+		retentionPolicy: toSDKRetentionPolicy(retention_policy),
 	};
 }

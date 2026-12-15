@@ -1,15 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-	type API,
-	type MetricSetResponse,
-	S2,
-	type TimeseriesInterval,
-} from "../index.js";
+import { type API, type MetricSetResponse, S2 } from "../index.js";
 
 describe("estimated billable usage metrics", () => {
 	it.each([undefined, "hour", "day"] as const)(
 		"supports interval %s and preserves fractional USD values",
-		async (interval: TimeseriesInterval | undefined) => {
+		async (interval) => {
 			const start = new Date("2026-10-01T00:00:00Z");
 			const end = new Date("2026-10-03T00:00:00Z");
 			const timestamp = start.getTime() / 1000;

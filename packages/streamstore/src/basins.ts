@@ -47,13 +47,14 @@ function toAPIBasinConfig(
 }
 
 /** Convert API BasinConfig to SDK format. */
-function toSDKBasinConfig(config: any): Types.BasinConfig {
+function toSDKBasinConfig(config: API.BasinConfig): Types.BasinConfig {
+	const { default_stream_config, ...rest } = config;
 	return {
-		...config,
+		...toCamelCase<typeof rest>(rest),
 		defaultStreamConfig:
-			config.defaultStreamConfig == null
-				? config.defaultStreamConfig
-				: toSDKStreamConfig(config.defaultStreamConfig),
+			default_stream_config == null
+				? default_stream_config
+				: toSDKStreamConfig(default_stream_config),
 	};
 }
 
@@ -215,7 +216,7 @@ export class S2Basins {
 					}),
 				);
 				// Convert API format to SDK (age → ageSecs)
-				return toSDKBasinConfig(toCamelCase(response));
+				return toSDKBasinConfig(response);
 			},
 			{ client: this.client, signal: options?.signal, op },
 		);
@@ -320,7 +321,7 @@ export class S2Basins {
 					}),
 				);
 				// Convert API format to SDK (age → ageSecs)
-				return toSDKBasinConfig(toCamelCase(response));
+				return toSDKBasinConfig(response);
 			},
 			{ client: this.client, signal: options?.signal, op },
 		);

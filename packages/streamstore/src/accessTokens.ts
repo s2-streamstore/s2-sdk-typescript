@@ -6,19 +6,30 @@ import {
 	listAccessTokens,
 	revokeAccessToken,
 } from "./generated/index.js";
+import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { expiration, optionalDate } from "./internal/dates.js";
 import { deleteResource } from "./internal/provisioning.js";
+import { decodeVariant, validateVariant } from "./internal/variants.js";
 import { listing } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 import { utf8ByteLength } from "./utils.js";
 
-/** Transform AccessTokenInfo response: convert expiresAt to Date. */
-function transformTokenInfo(token: any): Types.AccessTokenInfo {
+const resourceTags = ["exact", "prefix"] as const;
+
+function transformTokenInfo(token: API.AccessTokenInfo): Types.AccessTokenInfo {
+	const { scope, expires_at, ...rest } = token;
 	return {
-		...token,
-		expiresAt: optionalDate(token.expiresAt),
+		...toCamelCase<typeof rest>(rest),
+		expiresAt: optionalDate(expires_at),
+		scope: scope && {
+			ops: scope.ops,
+			opGroups: toCamelCase<typeof scope.op_groups>(scope.op_groups),
+			accessTokens: decodeVariant(scope.access_tokens, ...resourceTags),
+			basins: decodeVariant(scope.basins, ...resourceTags),
+			streams: decodeVariant(scope.streams, ...resourceTags),
+		},
 	};
 }
 
@@ -76,7 +87,7 @@ export class S2AccessTokens {
 				return { items: response?.access_tokens, hasMore: response?.has_more };
 			},
 			key: (item) => item?.id,
-			transform: (item) => transformTokenInfo(toCamelCase(item)),
+			transform: transformTokenInfo,
 		});
 	}
 
@@ -117,13 +128,19 @@ export class S2AccessTokens {
 	): Promise<Types.IssueAccessTokenResponse> {
 		const { id, expiresAt, ...rest } = args;
 		const op = { operation: "issueAccessToken", readOnly: false };
-		withOpScope(op, () => validateAccessTokenId(id));
-		const apiArgs = {
-			...rest,
-			id,
-			expiresAt: withOpScope(op, () => expiration(expiresAt)),
-		};
-		const body = toSnakeCase<typeof apiArgs>(apiArgs);
+		const body = withOpScope(op, () => {
+			validateAccessTokenId(id);
+			const request = toSnakeCase<API.IssueAccessTokenRequest>({
+				...rest,
+				id,
+				expiresAt: expiration(expiresAt),
+			});
+			const { scope } = request;
+			validateVariant("accessTokens", scope.access_tokens, ...resourceTags);
+			validateVariant("basins", scope.basins, ...resourceTags);
+			validateVariant("streams", scope.streams, ...resourceTags);
+			return request;
+		});
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {

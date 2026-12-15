@@ -11,22 +11,32 @@
 import { ValidationError } from "./error.js";
 import type * as API from "./generated/types.gen.js";
 import { integer } from "./internal/numbers.js";
-import type { EncryptionAlgorithm } from "./lib/encryption.js";
 import type { ListAllArgs } from "./lib/paginate.js";
 import {
 	meteredBytes as calculateMeteredBytes,
 	utf8ByteLength,
 } from "./utils.js";
 
-export type {
-	EncryptionAlgorithm,
-	EncryptionKeyInput,
-} from "./lib/encryption.js";
+export type { EncryptionKeyInput } from "./lib/encryption.js";
 export {
 	EncryptionKey,
 	EncryptionKeyFormatError,
 	EncryptionKeyLengthError,
 } from "./lib/encryption.js";
+
+// Keep completion for known values while accepting newer server values.
+type OpenString<T extends string> = T | (string & Record<never, never>);
+
+/** A response variant this SDK cannot send. The name is exactly as received. */
+type UnknownVariant = { readonly unknown: string };
+
+export type BasinState = OpenString<API.BasinState>;
+export type EncryptionAlgorithm = OpenString<API.EncryptionAlgorithm>;
+export type Operation = OpenString<API.Operation>;
+export type ResourceSet = API.ResourceSet | UnknownVariant;
+export type TimeseriesInterval = OpenString<API.TimeseriesInterval>;
+export type TimestampingMode = OpenString<API.TimestampingMode>;
+type MetricUnit = OpenString<API.MetricUnit>;
 
 // =============================================================================
 // Stream Position
@@ -584,7 +594,7 @@ export interface TimestampingConfig {
 	 * Timestamping mode for appends that influences how timestamps are handled.
 	 * Server defaults to `"client-prefer"`.
 	 */
-	mode?: API.TimestampingMode | null;
+	mode?: TimestampingMode | null;
 	/**
 	 * Allow client-specified timestamps to exceed the arrival time.
 	 * Server defaults to `false`, capping client timestamps at the arrival time.
@@ -611,7 +621,8 @@ export type RetentionPolicy =
 	| {
 			/** Records are retained indefinitely unless explicitly trimmed. */
 			infinite: API.InfiniteRetention;
-	  };
+	  }
+	| UnknownVariant;
 
 /**
  * Configuration for a stream.
@@ -680,6 +691,8 @@ export interface AwsPrivateNet {
 export interface PrivateNet {
 	/** AWS PrivateLink. Absent for a kind this SDK version does not know. */
 	aws?: AwsPrivateNet;
+	/** Original name of an unrecognized network kind. */
+	unknown?: string;
 }
 
 /**
@@ -904,15 +917,15 @@ export type ListAllAccessTokensInput = ListAccessTokensInput;
  */
 export interface AccessTokenScope {
 	/** Resource set for access tokens. */
-	accessTokens?: API.ResourceSet | null;
+	accessTokens?: ResourceSet | null;
 	/** Resource set for basins. */
-	basins?: API.ResourceSet | null;
+	basins?: ResourceSet | null;
 	/** Permitted operation groups. */
 	opGroups?: API.PermittedOperationGroups | null;
 	/** Operations allowed for the token. */
-	ops?: API.Operation[] | null;
+	ops?: Operation[] | null;
 	/** Resource set for streams. */
-	streams?: API.ResourceSet | null;
+	streams?: ResourceSet | null;
 }
 
 /**
@@ -995,10 +1008,12 @@ export interface IssueAccessTokenResponse {
 /**
  * What a token may be used from over the public path.
  */
-export interface PublicNetPolicy {
-	/** Source addresses that may use the token, in CIDR notation, e.g. `203.0.113.0/24`. Between 1 and 32. */
-	cidrs: string[];
-}
+export type PublicNetPolicy =
+	| UnknownVariant
+	| {
+			/** Source addresses that may use the token, in CIDR notation, e.g. `203.0.113.0/24`. Between 1 and 32. */
+			cidrs: string[];
+	  };
 
 /**
  * AWS PrivateLink restriction.
@@ -1011,10 +1026,12 @@ export interface AwsPrivateNetPolicy {
 /**
  * Private networks a token may be used through.
  */
-export interface PrivateNetPolicy {
-	/** AWS PrivateLink. */
-	aws: AwsPrivateNetPolicy;
-}
+export type PrivateNetPolicy =
+	| UnknownVariant
+	| {
+			/** AWS PrivateLink. */
+			aws: AwsPrivateNetPolicy;
+	  };
 
 /**
  * What a token may be used from, per path.
@@ -1120,7 +1137,7 @@ export interface AccountMetricsInput {
 	/** End timestamp (Date or integer Unix seconds), if applicable for the metric set. */
 	end?: number | Date;
 	/** Interval to aggregate over for timeseries metric sets. */
-	interval?: API.TimeseriesInterval;
+	interval?: TimeseriesInterval;
 	/**
 	 * Access token IDs. Between 1 and 50 are required for the `token-activity` metric set.
 	 * Tokens with no recorded use are omitted from the response.
@@ -1141,7 +1158,7 @@ export interface BasinMetricsInput {
 	/** End timestamp (Date or integer Unix seconds), if applicable for the metric set. */
 	end?: number | Date;
 	/** Interval to aggregate over for timeseries metric sets. */
-	interval?: API.TimeseriesInterval;
+	interval?: TimeseriesInterval;
 }
 
 /**
@@ -1159,7 +1176,7 @@ export interface StreamMetricsInput {
 	/** End timestamp (Date or integer Unix seconds), if applicable for the metric set. */
 	end?: number | Date;
 	/** Interval to aggregate over for timeseries metric sets. */
-	interval?: API.TimeseriesInterval;
+	interval?: TimeseriesInterval;
 }
 
 // =============================================================================
@@ -1173,7 +1190,7 @@ export interface ScalarMetric {
 	/** Metric name. */
 	name: string;
 	/** Unit of the metric. */
-	unit: API.MetricUnit;
+	unit: MetricUnit;
 	/** Metric value. */
 	value: number;
 }
@@ -1183,11 +1200,11 @@ export interface ScalarMetric {
  */
 export interface AccumulationMetric {
 	/** The interval at which data points are accumulated. */
-	interval: API.TimeseriesInterval;
+	interval: TimeseriesInterval;
 	/** Timeseries name. */
 	name: string;
 	/** Unit of the metric. */
-	unit: API.MetricUnit;
+	unit: MetricUnit;
 	/**
 	 * Timeseries values.
 	 * Each element is a pair `[timestamp, value]`.
@@ -1202,7 +1219,7 @@ export interface GaugeMetric {
 	/** Timeseries name. */
 	name: string;
 	/** Unit of the metric. */
-	unit: API.MetricUnit;
+	unit: MetricUnit;
 	/**
 	 * Timeseries values.
 	 * Each element is a pair `[timestamp, value]`.
@@ -1242,7 +1259,8 @@ export type Metric =
 	| { accumulation: AccumulationMetric }
 	| { gauge: GaugeMetric }
 	| { label: LabelMetric }
-	| { record: RecordMetric };
+	| { record: RecordMetric }
+	| UnknownVariant;
 
 /**
  * Response from a metrics query.
