@@ -1100,7 +1100,6 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 type InflightEntry = {
 	input: Types.AppendInput;
 	expectedCount: number;
-	attemptStartedMonotonicMs?: number; // Monotonic timestamp (performance.now) for per-attempt ack timeout anchoring
 	innerPromise: Promise<AppendResult>; // Promise from transport session
 	settle: (result: AppendResult) => void; // Settles the submit() ticket's ack
 	sent: boolean; // May have reached the server in the current attempt
@@ -1113,7 +1112,7 @@ const DEFAULT_MAX_INFLIGHT_BYTES = 3 * 1024 * 1024; // 3 MiB default
 /** How waiting for the head entry ends. */
 type HeadResult =
 	| { kind: "settled"; value: AppendResult }
-	| { kind: "timeout" }
+	| { kind: "timeout"; elapsedMillis: number }
 	| { kind: "stopped" };
 
 type CapacityWaiter = {
@@ -1584,7 +1583,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 
 			// Wait for head with timeout
 			debugSession("[%s] [PUMP] waiting for head result", this.streamName);
-			const result = await this.waitForHead(head);
+			const result = await this.waitForHead(head, this.session);
 			if (this.pumpStopped || result.kind === "stopped") {
 				// abort() may have fired (and reset capacity accounting) while we were
 				// parked here; don't process the now-stale result.
@@ -1610,15 +1609,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					);
 					appendResult = err(stalledHttpError);
 				} else {
-					// Ack timeout - convert to retryable error that flows through retry logic
-					const attemptElapsed =
-						head.attemptStartedMonotonicMs != null
-							? Math.round(performance.now() - head.attemptStartedMonotonicMs)
-							: undefined;
 					const error = new TimeoutError(
-						`Request timeout after ${attemptElapsed ?? "unknown"}ms (${
-							head.expectedCount
-						} records, ${head.input.meteredBytes} bytes)`,
+						`Request timeout after ${result.elapsedMillis}ms (${head.expectedCount} records, ${head.input.meteredBytes} bytes)`,
 					);
 					debugSession(
 						"[%s] ack timeout for head entry: %s",
@@ -1771,36 +1763,37 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		}
 	}
 
-	/**
-	 * Wait for head entry's innerPromise with timeout, sending entries
-	 * submitted meanwhile as they arrive.
-	 *
-	 * Per-attempt ack timeout semantics:
-	 * - The deadline is computed from the current attempt's start time using a
-	 *   monotonic clock (performance.now) to avoid issues with wall clock adjustments.
-	 * - Each retry gets a fresh timeout window (attemptStartedMonotonicMs is reset
-	 *   when the entry is resent).
-	 * - If attempt start is missing (for backward compatibility), we measure
-	 *   from "now" with the full timeout window.
-	 */
-	private waitForHead(head: InflightEntry): Promise<HeadResult> {
-		const attemptStart = head.attemptStartedMonotonicMs ?? performance.now();
-		const deadline = attemptStart + this.requestTimeoutMillis;
-		const remaining = Math.max(0, Math.ceil(deadline - performance.now()));
-
+	/** Only the oldest pending batch is timed. Later submissions never extend its deadline. */
+	private waitForHead(
+		head: InflightEntry,
+		session: TransportAppendSession,
+	): Promise<HeadResult> {
 		return new Promise((resolve) => {
 			let done = false;
+			let cancelTimer: (() => void) | undefined;
 			const finish = (result: HeadResult) => {
 				if (done) return;
 				done = true;
-				cancelTimer();
+				cancelTimer?.();
+				if (session.onTimeoutReset === resetTimer)
+					session.onTimeoutReset = undefined;
 				this.pumpWakeup = undefined;
 				resolve(result);
 			};
-			const cancelTimer = scheduleTimeout(
-				() => finish({ kind: "timeout" }),
-				remaining,
-			);
+			const resetTimer = () => {
+				cancelTimer?.();
+				const started = performance.now();
+				cancelTimer = scheduleTimeout(
+					() =>
+						finish({
+							kind: "timeout",
+							elapsedMillis: Math.round(performance.now() - started),
+						}),
+					this.requestTimeoutMillis,
+				);
+			};
+			if (session.connecting) session.onTimeoutReset = resetTimer;
+			else resetTimer();
 			void head.innerPromise.then((value) =>
 				finish({ kind: "settled", value }),
 			);
@@ -1899,7 +1892,6 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			entry.input.meteredBytes,
 			entry.input.matchSeqNum ?? "none",
 		);
-		entry.attemptStartedMonotonicMs = performance.now();
 		// A transport should return errors, but one that throws or rejects must
 		// fail this attempt, not the pump or the caller of submit().
 		let result: Promise<AppendResult>;

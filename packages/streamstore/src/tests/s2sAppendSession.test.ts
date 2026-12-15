@@ -1,3 +1,4 @@
+import type { ServerHttp2Stream } from "node:http2";
 import { describe, expect, it } from "vitest";
 import type { RetryConfig } from "../common.js";
 import * as Proto from "../generated/proto/s2.js";
@@ -129,22 +130,50 @@ describe("s2s append session", () => {
 		TEST_TIMEOUT_MS,
 	);
 
-	/**
-	 * Issue #364: when an attempt timed out while its HTTP/2 stream was still
-	 * opening, the retry layer resent the batch on a new session, but the old
-	 * one wrote it too once its stream opened.
-	 */
+	// spec: r1 T7b, T7c
+	it("gives the response and each oldest batch a full timeout", async () => {
+		let request!: ServerHttp2Stream;
+		let received = 0;
+		const server = await serveHttp2((stream) => {
+			request = stream;
+			const parser = new S2SFrameParser();
+			stream.on("data", (chunk: Buffer) => {
+				parser.push(chunk);
+				while (parser.parseFrame()) received++;
+			});
+			stream.on("end", () => stream.end());
+		});
+		cleanup(server.close);
+		const transport = new S2STransport({
+			baseUrl: `${server.origin}/v1`,
+			accessToken: Redacted.make("token"),
+			retry: { maxAttempts: 1, requestTimeoutMillis: 500 },
+		});
+		cleanup(() => withinDeadline(transport.close()));
+		const session = await transport.makeAppendSession("events");
+		const first = await session.submit(batch("a"));
+		const second = await session.submit(batch("b"));
+		await waitFor(() => received === 2);
+
+		// Each step fits the timeout, but two consecutive steps exceed it.
+		await sleep(325);
+		request.respond({ ":status": 200 });
+		await sleep(325);
+		request.write(s2sAckFrame(0, 1));
+		expect((await withinDeadline(first.ack())).end.seqNum).toBe(1);
+		await sleep(325);
+		request.write(s2sAckFrame(1, 2));
+		expect((await withinDeadline(second.ack())).end.seqNum).toBe(2);
+	});
+
+	// Issue #364: timing out while opening the stream could send a batch twice.
+	// spec: r1 T7a, T7b
 	it(
-		"does not write a batch whose attempt timed out before its stream opened",
+		"starts the request timeout after the HTTP/2 stream opens",
 		async () => {
 			const { session, bodies } = await sessionOnServer({
 				holdFirstStreamMs: 600,
-				retry: {
-					requestTimeoutMillis: 200,
-					minBaseDelayMillis: 500,
-					maxBaseDelayMillis: 500,
-					appendRetryPolicy: "noSideEffects",
-				},
+				retry: { requestTimeoutMillis: 200, maxAttempts: 1 },
 			});
 
 			const ticket = await session.submit(batch("a"));
