@@ -3,6 +3,7 @@ import {
 	attachErrorContext,
 	ClientClosedError,
 	type OpScope,
+	ValidationError,
 	withOpScope,
 	withS2Data,
 } from "./error.js";
@@ -273,24 +274,19 @@ export class S2Stream {
 		this.ensureOpen(op);
 		const { as, ...requestOptions } = options ?? {};
 		const callOptions = this.withDataPlaneHeaders(requestOptions);
-		const readQuery = withOpScope(op, () => toAPIReadQuery(input));
-		const waitMillis =
-			typeof readQuery.wait === "number" &&
-			Number.isFinite(readQuery.wait) &&
-			readQuery.wait > 0
-				? readQuery.wait * 1000
-				: 0;
-		const ignoreCommandRecords = input?.ignoreCommandRecords;
+		const { retry_policy, ...readArgs } = withOpScope(op, () =>
+			this.toReadArgs(input, as),
+		);
+		const waitMillis = (readArgs.wait ?? 0) * 1000;
+		let attempt = 0;
 		return await withRetries(
-			this.retryConfig,
+			retry_policy === "unbounded"
+				? { ...this.retryConfig, maxAttempts: Infinity }
+				: this.retryConfig,
 			async (signal) => {
-				const readArgs: ReadArgs<Format> = {
-					...readQuery,
-					as,
-					ignore_command_records: ignoreCommandRecords,
-				} as ReadArgs<Format>;
 				const genBatch = await streamRead(this.name, this.client, readArgs, {
 					...callOptions,
+					headers: { ...callOptions?.headers, "s2-attempt": String(++attempt) },
 					signal,
 				});
 				// Convert from API to SDK ReadBatch
@@ -299,7 +295,7 @@ export class S2Stream {
 						? fromAPIReadBatchBytes(genBatch)
 						: fromAPIReadBatchString(genBatch)
 				) as Types.ReadBatch<Format>;
-				if (!ignoreCommandRecords) {
+				if (!readArgs.ignore_command_records) {
 					return batch;
 				}
 				return {
@@ -361,18 +357,27 @@ export class S2Stream {
 		input?: Types.ReadInput,
 		as?: Format,
 	): ReadArgs<Format> {
-		// Convert ReadInput to ReadArgs eagerly so post-call mutations cannot leak across the async gap.
+		const retryPolicy = input?.retryPolicy;
+		if (
+			retryPolicy !== undefined &&
+			retryPolicy !== "budgeted" &&
+			retryPolicy !== "unbounded"
+		)
+			throw new ValidationError(
+				"Expected a budgeted or unbounded read retry policy",
+			);
 		return {
 			...toAPIReadQuery(input),
 			as,
 			ignore_command_records: input?.ignoreCommandRecords,
+			retry_policy: retryPolicy,
 		} as ReadArgs<Format>;
 	}
 
 	/**
 	 * Open a streaming read session yielding individual records.
 	 *
-	 * Use the returned session as an async iterable or as a readable stream.
+	 * The first read starts the request. Connection failures surface during iteration.
 	 * When `as: "bytes"` is provided, bodies and headers are decoded to `Uint8Array`.
 	 * Any `streamConfig` configured on the stream handle via {@link S2Basin.stream}
 	 * or {@link S2Stream.withStreamConfig} is sent whenever the session connects
@@ -397,7 +402,7 @@ export class S2Stream {
 	/**
 	 * Open a streaming read session yielding whole non-empty {@link Types.ReadBatch}es.
 	 *
-	 * Use the returned session as an async iterable or as a readable stream.
+	 * The first read starts the request. Connection failures surface during iteration.
 	 * Each batch contains the records delivered by the server along with any
 	 * reported `tail`; empty heartbeats update session state without being yielded.
 	 * When `as: "bytes"` is provided, bodies and headers are decoded to `Uint8Array`.

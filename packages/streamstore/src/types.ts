@@ -349,9 +349,9 @@ export namespace AppendInput {
  * Starting position for reading from a stream. Timestamps are integer milliseconds.
  */
 export type ReadFrom =
-	| { readonly seqNum: number }
-	| { readonly timestamp: number }
-	| { readonly tailOffset: number };
+	| { readonly seqNum: number; timestamp?: never; tailOffset?: never }
+	| { readonly timestamp: number; seqNum?: never; tailOffset?: never }
+	| { readonly tailOffset: number; seqNum?: never; timestamp?: never };
 
 /**
  * Where to start reading.
@@ -385,6 +385,8 @@ export interface ReadStop {
  * Input for read operations.
  */
 export interface ReadInput {
+	/** Retry within the configured budget (default), or until the read ends or is cancelled. */
+	readonly retryPolicy?: "budgeted" | "unbounded";
 	readonly start?: ReadStart;
 	readonly stop?: ReadStop;
 	readonly ignoreCommandRecords?: boolean;

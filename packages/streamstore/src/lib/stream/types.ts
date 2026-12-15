@@ -36,6 +36,7 @@ export type ReadArgs<Format extends "string" | "bytes" = "string"> =
 	API.ReadData["query"] & {
 		as?: Format;
 		ignore_command_records?: boolean;
+		retry_policy?: Types.ReadInput["retryPolicy"];
 	};
 
 export type AppendHeaders<Format extends "string" | "bytes" = "string"> =
@@ -190,7 +191,7 @@ export interface TransportReadSession<
  * ```ts
  * const session = await stream.readSession({
  *   start: { from: { tailOffset: 50 } },
- *   stop: { wait: 15 },
+ *   stop: { waitSecs: 15 },
  * });
  *
  * for await (const record of session) {
@@ -202,8 +203,14 @@ export interface ReadSession<Format extends "string" | "bytes" = "string">
 	extends ReadableStream<Types.ReadRecord<Format>>,
 		AsyncIterable<Types.ReadRecord<Format>>,
 		AsyncDisposable {
+	/** Whether the session can still deliver records. */
+	isOpen(): boolean;
+	/** Next sequence number, including an explicit unclamped start. */
+	nextSeqNum(): number | undefined;
+	/** Read through the reported tail without closing the session. */
+	untilCaughtUp(): AsyncIterable<Types.ReadRecord<Format>>;
 	/**
-	 * Get the next read position, if known.
+	 * Get the next read position, when the timestamp is known.
 	 *
 	 * This is the position of the next record the session expects: one past the
 	 * last record delivered, or the reported tail once an empty batch shows the
@@ -217,8 +224,8 @@ export interface ReadSession<Format extends "string" | "bytes" = "string">
 	lastObservedTail(): Types.StreamPosition | undefined;
 	/**
 	 * Reports whether the session has read through its latest reported tail.
-	 * Returns false while records remain before the reported tail, after a batch
-	 * without a tail, or after a reconnect.
+	 * Returns false while records remain before the reported tail or after a batch
+	 * without a tail. Reconnecting preserves the last observed state.
 	 * Ignored command records count toward progress.
 	 * Use {@link S2Stream.checkTail} for the current stream tail.
 	 */
@@ -264,8 +271,14 @@ export interface ReadBatchSession<Format extends "string" | "bytes" = "string">
 	extends ReadableStream<Types.ReadBatch<Format>>,
 		AsyncIterable<Types.ReadBatch<Format>>,
 		AsyncDisposable {
+	/** Whether the session can still deliver records. */
+	isOpen(): boolean;
+	/** Next sequence number, including an explicit unclamped start. */
+	nextSeqNum(): number | undefined;
+	/** Read through the reported tail without closing the session. */
+	untilCaughtUp(): AsyncIterable<Types.ReadBatch<Format>>;
 	/**
-	 * Get the next read position, if known.
+	 * Get the next read position, when the timestamp is known.
 	 *
 	 * This is the position of the next record the session expects: one past the
 	 * last record of the last delivered batch, or the reported tail once an empty
@@ -279,8 +292,8 @@ export interface ReadBatchSession<Format extends "string" | "bytes" = "string">
 	lastObservedTail(): Types.StreamPosition | undefined;
 	/**
 	 * Reports whether the session has read through its latest reported tail.
-	 * Returns false while records remain before the reported tail, after a batch
-	 * without a tail, or after a reconnect.
+	 * Returns false while records remain before the reported tail or after a batch
+	 * without a tail. Reconnecting preserves the last observed state.
 	 * Ignored command records count toward progress.
 	 * Use {@link S2Stream.checkTail} for the current stream tail.
 	 */

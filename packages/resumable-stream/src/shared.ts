@@ -69,13 +69,34 @@ export function tailAsSse(
 	return new Response(body, { headers });
 }
 
-async function openStringReadSession(stream: S2Stream, fromSeqNum: number) {
-	return await stream
-		.readSession({ start: { from: { seqNum: fromSeqNum } } }, { as: "string" })
-		.catch((error: unknown) => {
-			if (isMissingStreamError(error)) return null;
-			throw error;
-		});
+async function* readStringRecords(
+	stream: S2Stream,
+	fromSeqNum: number,
+	snapshot = false,
+) {
+	let delivered = false;
+	try {
+		const session = await stream.readSession(
+			{
+				start: {
+					from: { seqNum: fromSeqNum },
+					...(snapshot && { clamp: true }),
+				},
+				...(snapshot && { stop: { waitSecs: 0 } }),
+			},
+			{ as: "string" },
+		);
+		try {
+			for await (const record of session) {
+				delivered = true;
+				yield record;
+			}
+		} finally {
+			await session[Symbol.asyncDispose]?.();
+		}
+	} catch (error) {
+		if (delivered || !isMissingStreamError(error)) throw error;
+	}
 }
 
 async function* tailDataRecords(
@@ -83,25 +104,18 @@ async function* tailDataRecords(
 	fromSeqNum: number,
 	fencePolicy: FencePolicy,
 ): AsyncIterable<TailedStringRecord> {
-	const session = await openStringReadSession(stream, fromSeqNum);
-	if (!session) return;
-
-	try {
-		for await (const record of session) {
-			if (isFenceRecord(record)) {
-				if (
-					fencePolicy === "stop" ||
-					(fencePolicy === "stop-terminal" && isTerminalFence(record))
-				) {
-					break;
-				}
-				continue;
+	for await (const record of readStringRecords(stream, fromSeqNum)) {
+		if (isFenceRecord(record)) {
+			if (
+				fencePolicy === "stop" ||
+				(fencePolicy === "stop-terminal" && isTerminalFence(record))
+			) {
+				break;
 			}
-			if (isTrimRecord(record) || !record.body) continue;
-			yield { body: record.body, nextSeqNum: record.seqNum + 1 };
+			continue;
 		}
-	} finally {
-		await session[Symbol.asyncDispose]?.();
+		if (isTrimRecord(record) || !record.body) continue;
+		yield { body: record.body, nextSeqNum: record.seqNum + 1 };
 	}
 }
 
@@ -110,30 +124,12 @@ async function* readAvailableDataRecords(
 	fromSeqNum: number,
 	untilSeqNum = Number.POSITIVE_INFINITY,
 ): AsyncIterable<TailedStringRecord> {
-	const session = await stream
-		.readSession(
-			{
-				start: { from: { seqNum: fromSeqNum }, clamp: true },
-				stop: { waitSecs: 0 },
-			},
-			{ as: "string" },
-		)
-		.catch((error: unknown) => {
-			if (isMissingStreamError(error)) return null;
-			throw error;
-		});
-	if (!session) return;
-
-	try {
-		for await (const record of session) {
-			if (record.seqNum >= untilSeqNum) break;
-			if (isFenceRecord(record) || isTrimRecord(record) || !record.body) {
-				continue;
-			}
-			yield { body: record.body, nextSeqNum: record.seqNum + 1 };
+	for await (const record of readStringRecords(stream, fromSeqNum, true)) {
+		if (record.seqNum >= untilSeqNum) break;
+		if (isFenceRecord(record) || isTrimRecord(record) || !record.body) {
+			continue;
 		}
-	} finally {
-		await session[Symbol.asyncDispose]?.();
+		yield { body: record.body, nextSeqNum: record.seqNum + 1 };
 	}
 }
 
@@ -184,41 +180,24 @@ export function isMissingStreamError(error: unknown): boolean {
 async function readSharedStreamState(
 	stream: S2Stream,
 ): Promise<SharedStreamState> {
-	const session = await stream
-		.readSession(
-			{
-				start: { from: { seqNum: 0 }, clamp: true },
-				stop: { waitSecs: 0 },
-			},
-			{ as: "string" },
-		)
-		.catch((error: unknown) => {
-			if (isMissingStreamError(error)) return null;
-			throw error;
-		});
-	if (!session) return createEmptySharedStreamState();
-
 	const state = createEmptySharedStreamState();
-	try {
-		for await (const record of session) {
-			state.nextSeqNum = record.seqNum + 1;
-			state.lastRecordTimestamp = Number(record.timestamp);
-			if (!isFenceRecord(record)) {
-				continue;
-			}
-			if (isTerminalFence(record)) {
-				state.hasActiveGeneration = false;
-				state.reusableFenceToken = record.body;
-				continue;
-			}
-			state.activeGenerationStartSeqNum = record.seqNum;
-			state.hasActiveGeneration = true;
-			state.reusableFenceToken = null;
-			state.heldFenceToken = record.body;
+	for await (const record of readStringRecords(stream, 0, true)) {
+		state.nextSeqNum = record.seqNum + 1;
+		state.lastRecordTimestamp = Number(record.timestamp);
+		if (!isFenceRecord(record)) {
+			continue;
 		}
-	} finally {
-		await session[Symbol.asyncDispose]?.();
+		if (isTerminalFence(record)) {
+			state.hasActiveGeneration = false;
+			state.reusableFenceToken = record.body;
+			continue;
+		}
+		state.activeGenerationStartSeqNum = record.seqNum;
+		state.hasActiveGeneration = true;
+		state.reusableFenceToken = null;
+		state.heldFenceToken = record.body;
 	}
+
 	return state;
 }
 

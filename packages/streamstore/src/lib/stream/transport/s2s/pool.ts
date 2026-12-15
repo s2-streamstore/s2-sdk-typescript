@@ -70,6 +70,7 @@ interface Endpoint {
 }
 
 interface RequestStreamOptions {
+	signal?: AbortSignal;
 	connectionTimeoutMillis?: number;
 	http2?: Http2Settings;
 }
@@ -211,6 +212,8 @@ export class Http2ConnectionPool {
 			);
 		let failures = 0;
 		while (failures < 3) {
+			if (options?.signal?.aborted)
+				throw new AbortedError("HTTP/2 request cancelled");
 			if (this.destroyed) throw new ClientClosedError();
 			if (this.endpoints.get(key) !== endpoint)
 				throw new AbortedError("HTTP/2 transport closed");

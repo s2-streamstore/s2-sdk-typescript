@@ -5,6 +5,7 @@
  * Info and metric types are used directly from generated types.
  */
 
+import { ValidationError } from "../error.js";
 import * as API from "../generated/types.gen.js";
 import { decodeFromBase64, encodeToBase64 } from "../lib/base64.js";
 import type * as InternalTypes from "../lib/stream/types.js";
@@ -227,14 +228,18 @@ export function toAPIReadQuery(input?: Types.ReadInput): {
 	const { from, clamp } = input.start ?? {};
 	const { limits, untilTimestamp, waitSecs } = input.stop ?? {};
 	const { count, bytes } = limits ?? {};
-	if (from) {
-		if ("seqNum" in from) {
-			query.seq_num = integer("seqNum", from.seqNum);
-		} else if ("timestamp" in from) {
-			query.timestamp = integer("timestamp", from.timestamp);
-		} else if ("tailOffset" in from) {
-			query.tail_offset = integer("tailOffset", from.tailOffset);
-		}
+	if (from !== undefined) {
+		const { seqNum, timestamp, tailOffset } = from ?? {};
+		if (
+			[seqNum, timestamp, tailOffset].filter((value) => value !== undefined)
+				.length !== 1
+		)
+			throw new ValidationError("Specify one read start position");
+		if (seqNum !== undefined) query.seq_num = integer("seqNum", seqNum);
+		if (timestamp !== undefined)
+			query.timestamp = integer("timestamp", timestamp);
+		if (tailOffset !== undefined)
+			query.tail_offset = integer("tailOffset", tailOffset);
 	}
 
 	if (clamp !== undefined) query.clamp = clamp;

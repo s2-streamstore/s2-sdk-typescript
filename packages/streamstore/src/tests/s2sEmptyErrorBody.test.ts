@@ -383,6 +383,7 @@ describe("empty-body and split HTTP error responses", () => {
 			requests = 0;
 			const err = await transport
 				.makeReadSession("e", { seq_num: 0, count: 1 })
+				.then((session) => session.getReader().read())
 				.catch((e) => e);
 			expect(err).toBeInstanceOf(S2Error);
 			if (s === 416) {
@@ -982,9 +983,12 @@ describe("empty-body and split HTTP error responses", () => {
 			seq_num: 0,
 			count: 1,
 		});
+		const reader = rsCancel.getReader();
+		const pending = reader.read();
 		await withinDeadline(drainingReady, 2_000);
 		await sleep(20);
-		await rsCancel.cancel();
+		await reader.cancel();
+		await pending;
 		releaseDraining?.();
 		await sleep(20);
 		expect(sessions.size).toBe(1);

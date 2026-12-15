@@ -36,7 +36,7 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 		it("cancellation during inner retry backoff stops further session creation", async () => {
 			let generatorCallCount = 0;
 
-			// First call succeeds (so create() returns), subsequent calls fail
+			// First request succeeds, subsequent requests fail.
 			const generator = async (): Promise<TransportReadSession<"string">> => {
 				generatorCallCount++;
 				if (generatorCallCount === 1) {
@@ -93,18 +93,14 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 				},
 			);
 
-			expect(generatorCallCount).toBe(1);
+			expect(generatorCallCount).toBe(0);
 
 			// Read the first record (success)
 			const reader = session.getReader();
 			const first = await reader.read();
 			expect(first.done).toBe(false);
 
-			// Now the inner loop will get the error and enter retry backoff.
-			// Advance time to let the error be processed and backoff sleep to start.
-			// We need to release the reader first so cancel works.
-			reader.releaseLock();
-
+			const pending = reader.read();
 			// Give the retry loop time to process the error, attempt generator
 			// (which fails), and enter sleep.
 			for (let i = 0; i < 5; i++) {
@@ -115,7 +111,8 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 			const countBeforeCancel = generatorCallCount;
 
 			// Cancel the stream during the backoff sleep
-			await session.cancel("test cancel");
+			await reader.cancel("test cancel");
+			await pending;
 
 			// Advance time well past any remaining backoff
 			for (let i = 0; i < 20; i++) {
@@ -125,7 +122,7 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 
 			// With the fix: no more generator calls after cancel
 			// Without the fix: generator keeps being called during retries
-			expect(generatorCallCount).toBeLessThanOrEqual(countBeforeCancel + 1);
+			expect(generatorCallCount).toBe(countBeforeCancel);
 		}, 15000);
 	});
 

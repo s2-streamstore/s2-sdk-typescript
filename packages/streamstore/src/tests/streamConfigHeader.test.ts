@@ -121,6 +121,7 @@ describe("s2-stream-config header", () => {
 			(vi.mocked(SharedTransport.streamRead).mock.calls[0]?.[3] as any)
 				?.headers,
 		).toEqual({
+			"s2-attempt": "1",
 			"s2-encryption-key": KEY_B64,
 			[S2_STREAM_CONFIG_HEADER]: expectedHeader,
 		});
@@ -148,7 +149,7 @@ describe("s2-stream-config header", () => {
 		expect(
 			(vi.mocked(SharedTransport.streamRead).mock.calls[1]?.[3] as any)
 				?.headers,
-		).toBeUndefined();
+		).toEqual({ "s2-attempt": "1" });
 	});
 
 	it("preserves sibling settings across withStreamConfig and withEncryptionKey and snapshots mutations", async () => {
@@ -182,6 +183,7 @@ describe("s2-stream-config header", () => {
 			(vi.mocked(SharedTransport.streamRead).mock.calls[0]?.[3] as any)
 				?.headers,
 		).toEqual({
+			"s2-attempt": "1",
 			"s2-encryption-key": KEY_B64,
 			[S2_STREAM_CONFIG_HEADER]: JSON.stringify({
 				retention_policy: { infinite: {} },

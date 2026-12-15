@@ -293,6 +293,8 @@ for await (const record of readSession) {
 ```
 <!-- snippet:end read-session-core -->
 
+The first read starts the request. Handle server errors in the loop. To read through the reported tail and keep the session open, iterate `readSession.untilCaughtUp()`. You can break early and resume on the same session. `nextSeqNum()` gives the next position when known, and `isOpen()` tells you whether the session is still open.
+
 ### Ending sessions
 
 To stop a read session early, break out of its loop, or abort the `signal` passed to `readSession()` or `readBatchSession()`. An aborted session throws `AbortedError`.

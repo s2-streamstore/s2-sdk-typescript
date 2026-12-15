@@ -122,7 +122,7 @@ export class CaughtUpTracker {
 	/**
 	 * End tracking and settle pending waiters.
 	 *
-	 * A clean end preserves an already caught-up state. An error clears it.
+	 * Retain the last delivered state even after an error.
 	 */
 	end(error?: S2Error): void {
 		if (this.terminal) {
@@ -131,9 +131,6 @@ export class CaughtUpTracker {
 
 		this.revision++;
 		this.terminal = { error };
-		if (error) {
-			this.caughtUpTail = undefined;
-		}
 
 		const waiters = this.waiters.splice(0);
 		const rejection = error ?? sessionClosedError();
