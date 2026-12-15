@@ -48,13 +48,13 @@ The package exposes these entry points:
 
 All entry points automatically split payloads larger than S2's 1 MiB per-record limit (for example, 10 MiB+ files or tool outputs) across multiple S2 records and transparently reassemble them on read.
 
-## Migrating from Vercel `resumable-stream` + Upstash Redis
+## Migrating from `resumable-stream`
 
-If you are moving off Upstash Redis and Vercel's `resumable-stream` (for example, because of Redis request/payload size limits or pub/sub connection issues), you have two options:
+If you already use `resumable-stream`, swap the import for a drop-in change or switch to `@s2-dev/resumable-stream/aisdk` for `useChat`.
 
 ### 1. Drop-in swap (smallest diff)
 
-Replace `REDIS_URL` / `KV_URL` with `S2_ACCESS_TOKEN` and `S2_BASIN` (created with the `s2 create-basin` command above so streams expire automatically after 1 day like Redis's 24h TTL), then swap the package import:
+Set `S2_ACCESS_TOKEN` and `S2_BASIN` (use the `s2 create-basin` flags above for automatic stream expiration, and a basin or stream-name prefix such as `chat-${id}` in place of `keyPrefix`), then swap the package import:
 
 ```diff
 - import { createResumableStreamContext } from "resumable-stream";
@@ -73,18 +73,7 @@ Your existing `consumeSseStream` (`createNewResumableStream`) and resume (`resum
 
 When you are ready to simplify further, the `./aisdk` adapter removes the `activeStreamId` column from your database (`mode: "shared"` reuses one `chat-${id}` stream per chat and returns `204` automatically when idle), adds cross-instance `chat.stop()` that aborts the upstream `streamText` call via `abortSignal`, and lets retry POSTs rejoin with `requestId`. See the [AI SDK section](#ai-sdk) below.
 
-### Upstash Redis vs S2 at a glance
-
-| Concern | Upstash Redis + `resumable-stream` | S2 + `@s2-dev/resumable-stream` |
-| --- | --- | --- |
-| Large chunks (>1 MiB / 10 MiB+) | Fails on Redis/REST payload limits unless you build custom chunking | Automatic transparent splitting across S2 records + reassembly on read; optional `compression: "gzip"` or `"zstd"` |
-| Connections | Separate `publisher` & `subscriber` Redis pub/sub clients | Single shared S2 client over HTTP/2 (`s2s`) or `fetch` |
-| Stream expiration | 24h Redis key TTL | Basin `--retention-policy` and `--delete-on-empty-min-age` |
-| Namespacing | `keyPrefix` option | S2 basin (and/or stream name prefix like `chat-${id}`) |
-| Active stream tracking | `activeStreamId` column in your DB | Same with drop-in, or none with `./aisdk` `mode: "shared"` |
-| Cross-instance stop | Not built in | `stopStream(streamId)` (drop-in) or `chat.stop(streamName)` with upstream `AbortSignal` (`./aisdk`) |
-
-### Generic resumer (Vercel `resumable-stream` drop-in)
+## Generic resumer (Vercel `resumable-stream` drop-in)
 
 ```ts
 import { createResumableStreamContext } from "@s2-dev/resumable-stream";
@@ -128,7 +117,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ stre
 }
 ```
 
-#### Using with the AI SDK's `consumeSseStream`
+### Using with the AI SDK's `consumeSseStream`
 
 If you already follow the [AI SDK resumable streams guide](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams), use `@s2-dev/resumable-stream` to persist the serialized SSE. Use one unique stream ID per generation. The following excerpts use AI SDK 7.
 
