@@ -496,7 +496,7 @@ describe("Http2ConnectionPool", () => {
 				proxy.blackhole();
 
 				await expect(failed).resolves.toMatchObject({
-					code: "KEEP_ALIVE_TIMEOUT",
+					name: "ConnectionLostError",
 				});
 				await waitFor(() => pool.connectionCount(proxy.origin) === 0);
 				await pool.detach(proxy.origin);

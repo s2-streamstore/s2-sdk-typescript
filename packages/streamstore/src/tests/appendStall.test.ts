@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { TimeoutError } from "../error.js";
 import * as Redacted from "../lib/redacted.js";
 import { FetchTransport } from "../lib/stream/transport/fetch/index.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
@@ -55,13 +56,21 @@ async function exercise(transport: SessionTransport, server: StallServer) {
 		AppendInput.create([AppendRecord.string({ body: "a" })]),
 	);
 
-	await expect(withinDeadline(ticket.ack(), DEADLINE_MS)).rejects.toThrow(
-		`Max attempts (${MAX_ATTEMPTS}) exhausted`,
+	const ackErr = await withinDeadline(ticket.ack(), DEADLINE_MS).catch(
+		(e) => e,
+	);
+	expect(ackErr).toBeInstanceOf(TimeoutError);
+	expect((ackErr as TimeoutError).message).toContain(
+		`after ${MAX_ATTEMPTS} attempts`,
 	);
 	expect(server.appends()).toBe(MAX_ATTEMPTS);
 
-	await expect(withinDeadline(session.close(), DEADLINE_MS)).rejects.toThrow(
-		`Max attempts (${MAX_ATTEMPTS}) exhausted`,
+	const closeErr = await withinDeadline(session.close(), DEADLINE_MS).catch(
+		(e) => e,
+	);
+	expect(closeErr).toBeInstanceOf(TimeoutError);
+	expect((closeErr as TimeoutError).message).toContain(
+		`after ${MAX_ATTEMPTS} attempts`,
 	);
 }
 

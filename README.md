@@ -295,11 +295,11 @@ for await (const record of readSession) {
 
 ### Ending sessions
 
-To stop a read session early, break out of its loop, or abort the `signal` passed to `readSession()` or `readBatchSession()`. An aborted session throws an `S2Error` with code `ABORTED`.
+To stop a read session early, break out of its loop, or abort the `signal` passed to `readSession()` or `readBatchSession()`. An aborted session throws `AbortedError`.
 
-To stop an append session, abort the `signal` passed to `appendSession()`: appends that may have reached the server reject with code `ABORTED`. Once an append session fails, appends it never sent and later ones reject with code `SESSION_CLOSED`, as do unsent `Producer` records. The error's `cause`, or `failureCause()`, gives the reason.
+To stop an append session, abort the `signal` passed to `appendSession()`: appends that may have reached the server reject with `AbortedError`. Once an append session fails, appends it never sent and later ones reject with `SessionClosedError`, as do unsent `Producer` records. The error's `failure` (and `cause`), or `failureCause()`, gives the reason.
 
-`stream.close()` ends every session opened from that handle, then releases its connection: read sessions throw `ABORTED`, and append sessions finish their inflight appends, as `appendSession.close()` does.
+`stream.close()` ends every session opened from that handle, then releases its connection: read sessions throw `AbortedError`, and append sessions finish their inflight appends, as `appendSession.close()` does.
 
 Call `s2.close()` to abort active requests and sessions, including append sessions
 that are still draining. It returns immediately. Later requests on the client
@@ -315,7 +315,7 @@ buffers immediately, even when an append is waiting for capacity or retrying.
 
 <!-- snippet:start client-config -->
 ```ts
-import { S2, S2Environment, S2Error } from "@s2-dev/streamstore";
+import { S2, S2Environment, ServerError } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
 if (!accessToken) {
@@ -344,7 +344,7 @@ const s2 = new S2({
 
 const basin = s2.basin(basinName);
 await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
-	if (!(error instanceof S2Error && error.status === 409)) {
+	if (!(error instanceof ServerError && error.status === 409)) {
 		throw error;
 	}
 });

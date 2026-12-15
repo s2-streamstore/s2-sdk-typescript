@@ -5,6 +5,7 @@ import {
 	S2,
 	type S2Endpoints,
 	type S2EndpointsInit,
+	S2Error,
 	type S2Stream,
 	SeqNumMismatchError,
 } from "@s2-dev/streamstore";
@@ -206,14 +207,15 @@ export function createChat<T>(
 	const isShared = mode === "shared" || mode === "session";
 	const isSession = mode === "session";
 	const trimOnTerminalFence = mode === "single-use";
+	const isFencingTakeover = (err: unknown): boolean =>
+		err instanceof S2Error &&
+		err.rootCause() instanceof FencingTokenMismatchError;
 	const isExpectedTakeover = (err: unknown): boolean =>
 		isShared &&
-		(err instanceof FencingTokenMismatchError ||
+		(isFencingTakeover(err) ||
 			(err instanceof AggregateError &&
 				err.errors.length > 0 &&
-				err.errors.every(
-					(error) => error instanceof FencingTokenMismatchError,
-				)));
+				err.errors.every(isFencingTakeover)));
 
 	return {
 		async makeResumable(

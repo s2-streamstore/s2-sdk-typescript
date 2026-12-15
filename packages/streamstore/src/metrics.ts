@@ -1,6 +1,6 @@
 import { validateBasinName } from "./basins.js";
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { withS2Data } from "./error.js";
+import { withOpScope, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	accountMetrics,
@@ -85,27 +85,28 @@ export class S2Metrics {
 		args: Types.AccountMetricsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
-		const query = {
+		const op = { operation: "accountMetrics", readOnly: true };
+		const query = withOpScope(op, () => ({
 			set: args.set,
 			start: metricSeconds(args.start),
 			end: metricSeconds(args.end),
 			interval: args.interval,
 			token_id: args.tokenIds?.slice(),
-		};
-		const response = await withRetries(
+		}));
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					accountMetrics({
 						client: this.client,
 						query,
 						signal,
 					}),
 				);
+				return fromAPIMetricSetResponse(response);
 			},
-			{ client: this.client, signal: options?.signal },
+			{ client: this.client, signal: options?.signal, op },
 		);
-		return fromAPIMetricSetResponse(response);
 	}
 
 	/**
@@ -122,17 +123,20 @@ export class S2Metrics {
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
 		const basin = args?.basin;
-		validateBasinName(basin);
-		const query = {
-			set: args.set,
-			start: metricSeconds(args.start),
-			end: metricSeconds(args.end),
-			interval: args.interval,
-		};
-		const response = await withRetries(
+		const op = { operation: "basinMetrics", basin, readOnly: true };
+		const query = withOpScope(op, () => {
+			validateBasinName(basin);
+			return {
+				set: args.set,
+				start: metricSeconds(args.start),
+				end: metricSeconds(args.end),
+				interval: args.interval,
+			};
+		});
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					basinMetrics({
 						client: this.client,
 						path: { basin },
@@ -140,10 +144,10 @@ export class S2Metrics {
 						signal,
 					}),
 				);
+				return fromAPIMetricSetResponse(response);
 			},
-			{ client: this.client, signal: options?.signal },
+			{ client: this.client, signal: options?.signal, op },
 		);
-		return fromAPIMetricSetResponse(response);
 	}
 
 	/**
@@ -161,18 +165,21 @@ export class S2Metrics {
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
 		const basin = args?.basin;
-		validateBasinName(basin);
-		const query = {
-			set: args.set,
-			start: metricSeconds(args.start),
-			end: metricSeconds(args.end),
-			interval: args.interval,
-		};
 		const stream = args.stream;
-		const response = await withRetries(
+		const op = { operation: "streamMetrics", basin, stream, readOnly: true };
+		const query = withOpScope(op, () => {
+			validateBasinName(basin);
+			return {
+				set: args.set,
+				start: metricSeconds(args.start),
+				end: metricSeconds(args.end),
+				interval: args.interval,
+			};
+		});
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					streamMetrics({
 						client: this.client,
 						path: { basin, stream },
@@ -180,9 +187,9 @@ export class S2Metrics {
 						signal,
 					}),
 				);
+				return fromAPIMetricSetResponse(response);
 			},
-			{ client: this.client, signal: options?.signal },
+			{ client: this.client, signal: options?.signal, op },
 		);
-		return fromAPIMetricSetResponse(response);
 	}
 }

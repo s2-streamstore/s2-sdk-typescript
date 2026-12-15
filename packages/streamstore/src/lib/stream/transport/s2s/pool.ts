@@ -10,7 +10,13 @@
 import type { OutgoingHttpHeaders } from "node:http";
 import type { ClientHttp2Session, ClientHttp2Stream } from "node:http2";
 import createDebug from "debug";
-import { ClientClosedError, S2Error } from "../../../../error.js";
+import {
+	AbortedError,
+	ClientClosedError,
+	ConnectError,
+	ConnectionLostError,
+	ProtocolError,
+} from "../../../../error.js";
 import { scheduleTimeout } from "../../../../internal/timer.js";
 import {
 	DEFAULT_CONCURRENT_STREAMS,
@@ -200,15 +206,14 @@ export class Http2ConnectionPool {
 		const key = endpointKey(origin, resolveHttp2Settings(options?.http2));
 		const endpoint = this.endpoints.get(key);
 		if (!endpoint)
-			throw new S2Error({
-				message: "HTTP/2 connection pool is not attached to " + origin,
-				status: 500,
-			});
+			throw new ProtocolError(
+				"HTTP/2 connection pool is not attached to " + origin,
+			);
 		let failures = 0;
 		while (failures < 3) {
 			if (this.destroyed) throw new ClientClosedError();
 			if (this.endpoints.get(key) !== endpoint)
-				throw new S2Error({ message: "HTTP/2 transport closed" });
+				throw new AbortedError("HTTP/2 transport closed");
 			const usable = endpoint.connections.find(
 				(c) =>
 					!c.dead &&
@@ -254,11 +259,10 @@ export class Http2ConnectionPool {
 				failures++;
 			}
 		}
-		throw new S2Error({
-			message: `No HTTP/2 connection to ${origin} accepted a new stream`,
-			status: 500,
-			origin: "sdk",
-		});
+		throw new ConnectionLostError(
+			`No HTTP/2 connection to ${origin} accepted a new stream`,
+			{ noSideEffects: true },
+		);
 	}
 
 	private pooledStream(
@@ -364,13 +368,7 @@ export class Http2ConnectionPool {
 
 		const connectPromise = new Promise<PooledConnection>((resolve, reject) => {
 			session.once("close", () =>
-				reject(
-					new S2Error({
-						message: "Connection closed during setup",
-						code: "ECONNRESET",
-						status: 502,
-					}),
-				),
+				reject(new ConnectError("Connection closed during setup")),
 			);
 			session.on("remoteSettings", (settings) => {
 				connection.limit = Math.min(
@@ -391,7 +389,12 @@ export class Http2ConnectionPool {
 				this.startKeepAlive(connection);
 			});
 			session.once("error", (err) => {
-				reject(err);
+				reject(
+					new ConnectError(
+						`Failed to connect to ${origin}: ${err instanceof Error ? err.message : String(err)}`,
+						err instanceof Error ? { cause: err } : undefined,
+					),
+				);
 			});
 		});
 
@@ -419,12 +422,7 @@ export class Http2ConnectionPool {
 					session.destroy();
 				}
 				reject(
-					new S2Error({
-						message: `Connection timeout after ${connectionTimeout}ms`,
-						status: 408,
-						code: "CONNECTION_TIMEOUT",
-						origin: "sdk",
-					}),
+					new ConnectError(`Connection timed out after ${connectionTimeout}ms`),
 				);
 			}, connectionTimeout);
 		});
@@ -451,12 +449,9 @@ export class Http2ConnectionPool {
 			pending = setTimeout(() => {
 				debug("keep-alive ping timed out, destroying connection");
 				session.destroy(
-					new S2Error({
-						message: `HTTP/2 keep-alive ping timed out after ${this.keepAliveTimeoutMillis}ms`,
-						status: 502,
-						code: "KEEP_ALIVE_TIMEOUT",
-						origin: "sdk",
-					}),
+					new ConnectionLostError(
+						`HTTP/2 keep-alive ping timed out after ${this.keepAliveTimeoutMillis}ms`,
+					),
 				);
 			}, this.keepAliveTimeoutMillis);
 			pending.unref?.();

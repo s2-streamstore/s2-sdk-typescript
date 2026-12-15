@@ -3,7 +3,7 @@ import {
 	AppendRecord,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -60,7 +60,7 @@ try {
 	});
 	console.dir(batch, { depth: null });
 } catch (error: unknown) {
-	if (error instanceof S2Error && error.status === 403) {
+	if (error instanceof ServerError && error.status === 403) {
 		console.log("Read failed because the token lacked read permission.");
 	} else {
 		throw error;

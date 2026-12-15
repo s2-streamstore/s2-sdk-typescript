@@ -4,7 +4,9 @@ import {
 	AbortedError,
 	abortedFromReason,
 	appendSessionClosedError,
+	ProtocolError,
 	S2Error,
+	SessionClosedError,
 } from "./error.js";
 import { RetryAppendSession } from "./lib/retry.js";
 import type { AppendSession, BatchSubmitTicket } from "./lib/stream/types.js";
@@ -27,19 +29,13 @@ const toS2Error = (err: unknown): S2Error => {
 	} catch {
 		// Keep fallback if err has no string coercion (e.g. null-prototype object).
 	}
-	return new S2Error({
+	return new ProtocolError(
 		message,
-		status: 500,
-		origin: "sdk",
-	});
+		err instanceof Error ? { cause: err } : undefined,
+	);
 };
 
-const producerClosedError = (): S2Error =>
-	new S2Error({
-		message: "Producer is closed",
-		status: 400,
-		origin: "sdk",
-	});
+const producerClosedError = (): SessionClosedError => new SessionClosedError();
 
 export class IndexedAppendAck {
 	constructor(
@@ -275,11 +271,9 @@ export class Producer implements AsyncDisposable {
 				// these.
 				const recordCount = batch.records.length;
 				if (this.inflightRecords.length < recordCount) {
-					throw new S2Error({
-						message: `Internal error: flushed ${recordCount} records but only ${this.inflightRecords.length} inflight entries`,
-						status: 500,
-						origin: "sdk",
-					});
+					throw new ProtocolError(
+						`Internal error: flushed ${recordCount} records but only ${this.inflightRecords.length} inflight entries`,
+					);
 				}
 				const associatedRecords = this.inflightRecords.splice(0, recordCount);
 
@@ -411,12 +405,8 @@ export class Producer implements AsyncDisposable {
 		});
 	}
 
-	// Unsent records are safe after cancellation. Other failures must keep
-	// their type so callers can detect a fencing token mismatch (#236).
-	private submissionError(error: S2Error): S2Error {
-		return error instanceof AbortedError
-			? appendSessionClosedError(error)
-			: error;
+	private submissionError(error: S2Error): SessionClosedError {
+		return appendSessionClosedError(error);
 	}
 
 	private async submitInternal(
@@ -580,15 +570,15 @@ export class Producer implements AsyncDisposable {
 		}
 		const abortError = abortedFromReason("Producer aborted", reason);
 		this.aborted = true;
-		this.fail(abortError, abortError);
+		this.fail(abortError, { reason });
 	}
 
-	private abortSession(error: S2Error): void {
+	private abortSession(reason: unknown): void {
 		if (!this.sessionAbortPromise) {
 			try {
 				if (!this.appendSession.writable.locked) {
 					this.sessionAbortPromise = this.appendSession.writable
-						.abort(error)
+						.abort(reason)
 						.catch(() => {});
 				}
 			} catch {
@@ -616,9 +606,9 @@ export class Producer implements AsyncDisposable {
 		return this.sessionClosePromise;
 	}
 
-	private fail(cause: unknown, abortError?: S2Error): S2Error {
+	private fail(cause: unknown, abort?: { reason: unknown }): S2Error {
 		if (!this.terminalError) {
-			// The session's own error, not the SESSION_CLOSED a later batch gets.
+			// The session's own error, not the SessionClosedError a later batch gets.
 			this.terminalError = toS2Error(
 				this.appendSession.failureCause() ?? cause,
 			);
@@ -642,11 +632,11 @@ export class Producer implements AsyncDisposable {
 		this.readableController = null;
 
 		// Unblock any pump parked in appendSession.submit(). On abort, cancel
-		// in-flight appends and retries immediately with the caller's abortError
+		// in-flight appends and retries immediately with the caller's abort reason
 		// (not a prior local terminalError); on a local failure, close the session
 		// so parked capacity waiters reject while accepted batches still settle.
-		if (abortError) {
-			this.abortSession(abortError);
+		if (abort) {
+			this.abortSession(abort.reason);
 		} else if (!this.appendSession.failureCause()) {
 			this.closeSession();
 		}
@@ -688,13 +678,7 @@ export class Producer implements AsyncDisposable {
 
 		// Reject any remaining inflight records (shouldn't happen in normal operation)
 		if (this.inflightRecords.length > 0) {
-			this.fail(
-				new S2Error({
-					message: "Producer closed with pending records",
-					status: 499,
-					origin: "sdk",
-				}),
-			);
+			this.fail(new AbortedError("Producer closed with pending records"));
 		}
 
 		// Close the readable stream

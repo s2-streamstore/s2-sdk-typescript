@@ -1,5 +1,14 @@
 import { ClientClosedError } from "../error.js";
 
+/**
+ * Sentinel reason passed to `AbortController.abort()` when `S2.close()` aborts
+ * in-flight calls and sessions, so `AbortedError` distinguishes client close
+ * (no `cause`) from caller `AbortSignal` aborts (`cause = signal.reason`).
+ *
+ * @internal
+ */
+export const CLIENT_CLOSE_ABORT = Symbol("s2.clientCloseAbort");
+
 /** Shared by the account client and every handle derived from it. */
 export class ClientLifecycle {
 	private closed = false;
@@ -21,7 +30,7 @@ export class ClientLifecycle {
 	): Promise<T> {
 		const controller = new AbortController();
 		const abort = () => controller.abort(signal?.reason);
-		const detach = this.register(() => controller.abort());
+		const detach = this.register(() => controller.abort(CLIENT_CLOSE_ABORT));
 		if (signal?.aborted) abort();
 		else signal?.addEventListener("abort", abort, { once: true });
 		try {

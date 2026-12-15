@@ -1,148 +1,107 @@
 import { describe, expect, it } from "vitest";
-import { S2Error, s2Error } from "../error.js";
+import {
+	ConnectError,
+	ConnectionLostError,
+	ProtocolError,
+	s2Error,
+	TimeoutError,
+	transportError,
+} from "../error.js";
 import { withRetries } from "../lib/retry.js";
 
 /**
- * Regression tests for issue #117:
- * Browser fetch errors (Chrome, Firefox, Safari) were not recognized as
- * connection errors by isConnectionError(), causing them to be classified
- * as unknown errors (status 0) instead of connection errors (status 502).
+ * Regression tests for issue #117 and network error classification:
+ * Opaque browser/Node fetch errors classify as retryable indefinite
+ * ConnectionLostError; known pre-connect codes classify as definite ConnectError;
+ * undici headers/body timeouts classify as TimeoutError.
  */
 describe("browser network error classification (#117)", () => {
-	it("classifies Chrome 'Failed to fetch' as a connection error (status 502)", () => {
-		const err = s2Error(new TypeError("Failed to fetch"));
+	it.each([
+		["Chrome", "Failed to fetch"],
+		["Firefox", "NetworkError when attempting to fetch resource"],
+		["browser body stream", "network error"],
+		["Safari", "Load failed"],
+		["Node.js", "fetch failed"],
+		["undici terminated", "terminated"],
+	])(
+		"classifies %s '%s' as retryable indefinite ConnectionLostError",
+		(_label, msg) => {
+			const err = transportError(new TypeError(msg));
 
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(502);
-		expect(err.code).toBe("NETWORK_ERROR");
-		expect(err.origin).toBe("sdk");
-	});
+			expect(err).toBeInstanceOf(ConnectionLostError);
+			expect(err.isRetryable()).toBe(true);
+			expect(err.hasNoSideEffects()).toBe(false);
+		},
+	);
 
-	it("classifies Firefox 'NetworkError when attempting to fetch resource' as a connection error (status 502)", () => {
-		const err = s2Error(
-			new TypeError("NetworkError when attempting to fetch resource"),
+	it("does NOT classify unrelated TypeError or non-TypeError 'terminated' as a connection error", () => {
+		const unrelated = s2Error(
+			new TypeError("Cannot read properties of undefined"),
 		);
+		expect(unrelated).toBeInstanceOf(ProtocolError);
+		expect(unrelated.isRetryable()).toBe(false);
+		expect(unrelated.message).toBe("Cannot read properties of undefined");
 
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(502);
-		expect(err.code).toBe("NETWORK_ERROR");
-		expect(err.origin).toBe("sdk");
+		const plainTerminated = s2Error(new Error("terminated"));
+		expect(plainTerminated).toBeInstanceOf(ProtocolError);
+		expect(plainTerminated.isRetryable()).toBe(false);
+		expect(plainTerminated.message).toBe("terminated");
 	});
 
-	it("classifies browser body stream 'network error' as a connection error (status 502)", () => {
-		const err = s2Error(new TypeError("network error"));
-
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(502);
-		expect(err.code).toBe("NETWORK_ERROR");
-		expect(err.origin).toBe("sdk");
-	});
-
-	it("classifies Safari 'Load failed' as a connection error (status 502)", () => {
-		const err = s2Error(new TypeError("Load failed"));
-
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(502);
-		expect(err.code).toBe("NETWORK_ERROR");
-		expect(err.origin).toBe("sdk");
-	});
-
-	it("classifies Node.js 'fetch failed' as a connection error (status 502)", () => {
-		const err = s2Error(new TypeError("fetch failed"));
-
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(502);
-		expect(err.code).toBe("NETWORK_ERROR");
-		expect(err.origin).toBe("sdk");
-	});
-
-	it("does NOT classify unrelated TypeError as a connection error", () => {
-		const err = s2Error(new TypeError("Cannot read properties of undefined"));
-
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(0);
-		expect(err.message).toBe("Cannot read properties of undefined");
-	});
-
-	it("classifies Node.js ECONNREFUSED via error code as a connection error (status 502)", () => {
+	it.each([
+		"ECONNREFUSED",
+		"ENOTFOUND",
+		"EAI_AGAIN",
+		"ENETUNREACH",
+		"EHOSTUNREACH",
+		"UND_ERR_CONNECT_TIMEOUT",
+	])("classifies %s as definite retryable ConnectError", (code) => {
 		const fetchErr = new TypeError("fetch failed");
-		(fetchErr as any).cause = { code: "ECONNREFUSED" };
+		(fetchErr as any).cause = { code };
 		const err = s2Error(fetchErr);
 
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(502);
-		expect(err.code).toBe("ECONNREFUSED");
+		expect(err).toBeInstanceOf(ConnectError);
+		expect(err.isRetryable()).toBe(true);
+		expect(err.hasNoSideEffects()).toBe(true);
 	});
 
-	it("classifies ENOTFOUND as a DNS error (status 400, not retryable)", () => {
-		const fetchErr = new TypeError("fetch failed");
-		(fetchErr as any).cause = { code: "ENOTFOUND" };
-		const err = s2Error(fetchErr);
-
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(400);
-		expect(err.code).toBe("ENOTFOUND");
-	});
-
-	it("classifies undici 'terminated' (body destroyed mid-stream) as a connection error (status 502)", () => {
+	it("classifies undici SocketError and mid-stream termination as indefinite retryable ConnectionLostError", () => {
 		const terminated = new TypeError("terminated");
 		(terminated as any).cause = {
 			name: "SocketError",
 			message: "other side closed",
 			code: "UND_ERR_SOCKET",
 		};
-		const err = s2Error(terminated);
+		const err1 = s2Error(terminated);
+		expect(err1).toBeInstanceOf(ConnectionLostError);
+		expect(err1.isRetryable()).toBe(true);
+		expect(err1.hasNoSideEffects()).toBe(false);
 
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(502);
-		expect(err.code).toBe("UND_ERR_SOCKET");
-	});
-
-	it("classifies undici 'terminated' without a cause as a connection error (status 502)", () => {
-		const err = s2Error(new TypeError("terminated"));
-
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(502);
-		expect(err.code).toBe("NETWORK_ERROR");
-	});
-
-	it("does NOT classify a non-TypeError 'terminated' error as a connection error", () => {
-		const err = s2Error(new Error("terminated"));
-
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(0);
-		expect(err.message).toBe("terminated");
-	});
-
-	it("classifies undici SocketError 'other side closed' as a connection error (status 502)", () => {
 		const socketErr = new Error("other side closed");
 		(socketErr as any).code = "UND_ERR_SOCKET";
-		const err = s2Error(socketErr);
-
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(502);
-		expect(err.code).toBe("UND_ERR_SOCKET");
+		const err2 = s2Error(socketErr);
+		expect(err2).toBeInstanceOf(ConnectionLostError);
+		expect(err2.isRetryable()).toBe(true);
+		expect(err2.hasNoSideEffects()).toBe(false);
 	});
 
-	it.each([
-		"UND_ERR_SOCKET",
-		"UND_ERR_CONNECT_TIMEOUT",
-		"UND_ERR_HEADERS_TIMEOUT",
-		"UND_ERR_BODY_TIMEOUT",
-	])("classifies undici %s as a connection error (status 502)", (code) => {
-		const fetchErr = new TypeError("request failed");
-		(fetchErr as any).cause = { code };
-		const err = s2Error(fetchErr);
+	it.each(["UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"])(
+		"classifies undici %s as retryable indefinite TimeoutError",
+		(code) => {
+			const fetchErr = new TypeError("request failed");
+			(fetchErr as any).cause = { code };
+			const err = s2Error(fetchErr);
 
-		expect(err).toBeInstanceOf(S2Error);
-		expect(err.status).toBe(502);
-		expect(err.code).toBe(code);
-	});
+			expect(err).toBeInstanceOf(TimeoutError);
+			expect(err.isRetryable()).toBe(true);
+			expect(err.hasNoSideEffects()).toBe(false);
+		},
+	);
 
 	/**
 	 * Detail bug_3e6109ec: Bun surfaces transient DNS resolver failures directly
 	 * with `code: "EAI_AGAIN"` (without undici's "fetch failed" wrapper). It must
-	 * be classified as a retryable, side-effect-free connection error.
+	 * be classified as a retryable, side-effect-free ConnectError.
 	 */
 	it("retries Bun-style EAI_AGAIN failures including under noSideEffects", async () => {
 		let attempts = 0;

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { S2Error } from "../../error.js";
+import { ConnectError, s2Error } from "../../error.js";
 import { AppendInput, AppendRecord } from "../../types.js";
 
 vi.mock("../../lib/stream/transport/fetch/shared.js", () => ({
@@ -27,26 +27,17 @@ describe("Issue #327: UND_ERR_CONNECT_TIMEOUT is retryable under noSideEffects",
 	});
 
 	it("classifies UND_ERR_CONNECT_TIMEOUT from sdk as having no side effects", () => {
-		const error = new S2Error({
-			message: "connect timeout",
-			status: 502,
-			code: "UND_ERR_CONNECT_TIMEOUT",
-			origin: "sdk",
-		});
+		const raw = new TypeError("fetch failed");
+		(raw as any).cause = { code: "UND_ERR_CONNECT_TIMEOUT" };
+		const error = s2Error(raw);
+		expect(error).toBeInstanceOf(ConnectError);
 		expect(error.hasNoSideEffects()).toBe(true);
 	});
 
 	it("retries the append under appendRetryPolicy=noSideEffects", async () => {
 		const appendMock = vi.mocked(streamAppend);
 		appendMock
-			.mockRejectedValueOnce(
-				new S2Error({
-					message: "connect timeout",
-					status: 502,
-					code: "UND_ERR_CONNECT_TIMEOUT",
-					origin: "sdk",
-				}),
-			)
+			.mockRejectedValueOnce(new ConnectError("connect timeout"))
 			.mockResolvedValue({
 				start: { seqNum: 0, timestamp: 0 },
 				end: { seqNum: 1, timestamp: 0 },

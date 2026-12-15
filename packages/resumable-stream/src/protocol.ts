@@ -6,6 +6,7 @@ import {
 	Producer,
 	type ReadRecord,
 	S2,
+	S2Error,
 	type S2Stream,
 	SeqNumMismatchError,
 } from "@s2-dev/streamstore";
@@ -112,10 +113,16 @@ function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
  * hence the `AggregateError` case.
  */
 function findSeqNumMismatch(failure: unknown): SeqNumMismatchError | undefined {
-	if (failure instanceof SeqNumMismatchError) return failure;
+	if (failure instanceof S2Error) {
+		const root = failure.rootCause();
+		if (root instanceof SeqNumMismatchError) return root;
+	}
 	if (failure instanceof AggregateError) {
 		for (const error of failure.errors) {
-			if (error instanceof SeqNumMismatchError) return error;
+			if (error instanceof S2Error) {
+				const root = error.rootCause();
+				if (root instanceof SeqNumMismatchError) return root;
+			}
 		}
 	}
 	return undefined;

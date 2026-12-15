@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { S2Error, withS2Data } from "./error.js";
+import { ValidationError, withOpScope, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	issueAccessToken,
@@ -25,15 +25,14 @@ function transformTokenInfo(token: any): Types.AccessTokenInfo {
 /**
  * Validate an access token ID (1-96 bytes, no NUL bytes).
  *
- * @throws {S2Error} If the access token ID is invalid.
+ * @throws {ValidationError} If the access token ID is invalid.
  */
 function validateAccessTokenId(id: string): void {
 	const bytes = utf8ByteLength(id);
 	if (bytes < 1 || bytes > 96 || id.includes("\0")) {
-		throw new S2Error({
-			message: `Invalid access token ID: ${JSON.stringify(id)}. Access token IDs must be 1-96 bytes and must not contain NUL bytes.`,
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			`Invalid access token ID: ${JSON.stringify(id)}. Access token IDs must be 1-96 bytes and must not contain NUL bytes.`,
+		);
 	}
 }
 
@@ -62,26 +61,29 @@ export class S2AccessTokens {
 		args?: Types.ListAccessTokensInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListAccessTokensResponse> {
+		const op = { operation: "listAccessTokens", readOnly: true };
 		const query = toSnakeCase<typeof args>(args);
-		if (query?.limit !== undefined) integer("limit", query.limit, 0, 1000);
-		const response = await withRetries(
+		const limit = query?.limit;
+		if (limit !== undefined)
+			withOpScope(op, () => integer("limit", limit, 0, 1000));
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					listAccessTokens({
 						client: this.client,
 						query,
 						signal,
 					}),
 				);
+				const camelCased = toCamelCase<any>(response);
+				return {
+					...camelCased,
+					accessTokens: camelCased.accessTokens.map(transformTokenInfo),
+				};
 			},
-			{ client: this.client, signal: options?.signal },
+			{ client: this.client, signal: options?.signal, op },
 		);
-		const camelCased = toCamelCase<any>(response);
-		return {
-			...camelCased,
-			accessTokens: camelCased.accessTokens.map(transformTokenInfo),
-		};
 	}
 
 	/**
@@ -127,8 +129,13 @@ export class S2AccessTokens {
 		options?: S2RequestOptions,
 	): Promise<Types.IssueAccessTokenResponse> {
 		const { id, expiresAt, ...rest } = args;
-		validateAccessTokenId(id);
-		const apiArgs = { ...rest, id, expiresAt: expiration(expiresAt) };
+		const op = { operation: "issueAccessToken", readOnly: false };
+		withOpScope(op, () => validateAccessTokenId(id));
+		const apiArgs = {
+			...rest,
+			id,
+			expiresAt: withOpScope(op, () => expiration(expiresAt)),
+		};
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
 			this.retryConfig,
@@ -141,7 +148,7 @@ export class S2AccessTokens {
 					}),
 				);
 			},
-			{ client: this.client, signal: options?.signal },
+			{ client: this.client, signal: options?.signal, op },
 			// Non-idempotent without a request token: only retry errors guaranteed to have no side effects.
 			(_config, error) => error.hasNoSideEffects(),
 		);
@@ -169,7 +176,11 @@ export class S2AccessTokens {
 					}),
 				);
 			},
-			{ client: this.client, signal: options?.signal },
+			{
+				client: this.client,
+				signal: options?.signal,
+				op: { operation: "revokeAccessToken", readOnly: false },
+			},
 		);
 	}
 }

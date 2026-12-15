@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { BatchTransform } from "../../batch-transform.js";
-import { FencingTokenMismatchError } from "../../error.js";
+import {
+	FencingTokenMismatchError,
+	S2Error,
+	SessionClosedError,
+} from "../../error.js";
 import { AppendRecord } from "../../index.js";
 import {
 	type AcksStream,
@@ -55,33 +59,34 @@ function makeProducer(error: FencingTokenMismatchError): Producer {
 	);
 }
 
-describe("Issue #236: submit() preserves the pump error type", () => {
-	it("rethrows the original FencingTokenMismatchError from later submits", async () => {
+describe("Issue #236: submit() preserves the pump error via rootCause()", () => {
+	it("surfaces SessionClosedError wrapping the original FencingTokenMismatchError from later submits", async () => {
 		const fencing = new FencingTokenMismatchError({
 			message: "fencing token mismatch",
-			expectedFencingToken: "other-writer",
+			currentFencingToken: "other-writer",
 		});
 		const producer = makeProducer(fencing);
 
 		// The session rejects the first batch, so its record was never sent.
 		const ticket = await producer.submit(AppendRecord.string({ body: "a" }));
-		await expect(ticket.ack()).rejects.toMatchObject({
-			code: "SESSION_CLOSED",
-		});
+		await expect(ticket.ack()).rejects.toBeInstanceOf(SessionClosedError);
 
-		// Later submits must surface the same error, not a generic wrapper.
-		await expect(
-			producer.submit(AppendRecord.string({ body: "b" })),
-		).rejects.toBe(fencing);
+		// Later submits reject with SessionClosedError exposing the fencing failure.
+		const submitErr = await producer
+			.submit(AppendRecord.string({ body: "b" }))
+			.catch((e) => e);
+		expect(submitErr).toBeInstanceOf(SessionClosedError);
+		expect((submitErr as SessionClosedError).failure).toBe(fencing);
+		expect((submitErr as S2Error).rootCause()).toBe(fencing);
 
-		// close() already rethrew the original; both paths now agree.
+		// close() rethrows the original failure directly.
 		await expect(producer.close()).rejects.toBe(fencing);
 	});
 
-	it("keeps the error recognizable via instanceof across submit and close", async () => {
+	it("keeps the root cause recognizable across submit and close", async () => {
 		const fencing = new FencingTokenMismatchError({
 			message: "fencing token mismatch",
-			expectedFencingToken: "other-writer",
+			currentFencingToken: "other-writer",
 		});
 		const producer = makeProducer(fencing);
 
@@ -101,9 +106,12 @@ describe("Issue #236: submit() preserves the pump error type", () => {
 		}
 
 		expect(errors).toHaveLength(2);
-		// The adapter's takeover predicate must hold for every member.
 		expect(
-			errors.every((err) => err instanceof FencingTokenMismatchError),
+			errors.every(
+				(err) =>
+					err instanceof S2Error &&
+					err.rootCause() instanceof FencingTokenMismatchError,
+			),
 		).toBe(true);
 	});
 });

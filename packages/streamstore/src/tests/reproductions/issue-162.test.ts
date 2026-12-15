@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { S2Error } from "../../error.js";
+import { ServerError } from "../../error.js";
 import { AppendInput, AppendRecord } from "../../index.js";
 import type { AppendResult, CloseResult } from "../../lib/result.js";
 import {
@@ -57,7 +57,7 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 						},
 						{
 							ok: false as const,
-							error: new S2Error({
+							error: new ServerError({
 								message: "server error",
 								status: 503,
 							}),
@@ -77,7 +77,7 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 					}) as any;
 				}
 				// Subsequent calls fail with retryable error
-				throw new S2Error({
+				throw new ServerError({
 					message: "service unavailable",
 					status: 503,
 				});
@@ -194,7 +194,7 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 			// Generator that always fails (simulates connection issues)
 			const generator = async (): Promise<TransportAppendSession> => {
 				sessionCreationCount++;
-				throw new S2Error({
+				throw new ServerError({
 					message: "service unavailable",
 					status: 503,
 				});
@@ -249,7 +249,7 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 						if (thisSessionNum === 1) {
 							return {
 								ok: false,
-								error: new S2Error({
+								error: new ServerError({
 									message: "server error",
 									status: 503,
 								}),

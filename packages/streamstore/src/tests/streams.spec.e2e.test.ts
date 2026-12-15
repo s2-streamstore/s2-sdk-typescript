@@ -6,6 +6,7 @@ import {
 	MAX_APPEND_BYTES,
 	MAX_APPEND_RECORDS,
 	S2,
+	ValidationError,
 } from "../index.js";
 import {
 	isFreeTierLimitation,
@@ -970,7 +971,7 @@ describeIf("Streams spec parity", () => {
 					} catch (caught) {
 						err = caught;
 					}
-					expect(err).toMatchObject({ status: 422 });
+					expect(err).toBeInstanceOf(ValidationError);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}

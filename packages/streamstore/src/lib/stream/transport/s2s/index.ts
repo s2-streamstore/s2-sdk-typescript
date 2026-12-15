@@ -17,24 +17,24 @@ type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 
 import type { S2RequestOptions } from "../../../../common.js";
 import {
+	AbortedError,
 	abortedError,
 	appendSessionClosedError,
+	ConnectionLostError,
+	decodeServerError,
 	isHotServer,
-	isRepresentableJsonUint,
 	isServerDraining,
-	makeAppendPreconditionError,
-	makeServerError,
 	ProtocolError,
-	RangeNotSatisfiableError,
 	reconnectAdvisedError,
 	requestTimeoutError,
 	S2Error,
-	ServerError,
 	s2Error,
+	TimeoutError,
+	unprocessedHttp2StreamError,
+	ValidationError,
 } from "../../../../error.js";
 import type * as API from "../../../../generated/index.js";
 import * as Proto from "../../../../generated/proto/s2.js";
-import { fromAPIStreamPosition } from "../../../../internal/mappers.js";
 import type * as Types from "../../../../types.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
 import type { ClientLifecycle } from "../../../lifecycle.js";
@@ -136,10 +136,6 @@ function validSessionEncoding(headers: Record<string, unknown>): boolean {
 	return value === undefined || value?.trim().toLowerCase() === "identity";
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 // Unreadable error bodies must not hide the HTTP status.
 function decodeErrorBody(
 	body: Uint8Array,
@@ -174,70 +170,24 @@ function decodeErrorBody(
 }
 
 function parseHttpError(
-	kind: "read" | "append",
 	status: number,
 	body: Uint8Array | undefined,
 	headers?: Record<string, unknown>,
 	compression: CompressionType = "none",
 ): S2Error {
-	let rawText: string | undefined;
-	let parsed: unknown;
-	if (body && body.byteLength > 0) {
-		const bytes = decodeErrorBody(body, headers, compression);
-		if (bytes && bytes.byteLength > 0) {
-			try {
-				const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-				if (decoded.trim().length > 0) {
-					rawText = decoded;
-					try {
-						parsed = JSON.parse(decoded);
-					} catch {
-						// Non-JSON body text is preserved in `rawText`.
-					}
-				}
-			} catch {
-				// Invalid UTF-8 falls back to a status-only server error.
-			}
-		}
-	}
+	const decodedBytes =
+		body && body.byteLength > 0
+			? decodeErrorBody(body, headers, compression)
+			: undefined;
 	const retryAfter = singleHeader(headers, "retry-after-ms");
-	const responseLike = {
-		status,
-		headers:
-			typeof retryAfter === "string"
-				? {
-						get: (name: string) =>
-							name.toLowerCase() === "retry-after-ms" ? retryAfter : null,
-					}
-				: undefined,
-	};
-	if (rawText === undefined)
-		return makeServerError(responseLike, String(status));
-	if (kind === "read" && status === 416 && isPlainObject(parsed)) {
-		const tail = parsed.tail;
-		if (
-			isPlainObject(tail) &&
-			isRepresentableJsonUint(tail.seq_num) &&
-			isRepresentableJsonUint(tail.timestamp)
-		) {
-			return new RangeNotSatisfiableError({
-				status,
-				code: typeof parsed.code === "string" ? parsed.code : undefined,
-				tail: fromAPIStreamPosition({
-					seq_num: tail.seq_num,
-					timestamp: tail.timestamp,
-				}),
-			});
-		}
-	}
-	if (kind === "append" && status === 412) {
-		return makeAppendPreconditionError(status, parsed, responseLike, rawText);
-	}
-	const fallbackPayload =
-		isPlainObject(parsed) && ("message" in parsed || "code" in parsed)
-			? parsed
-			: rawText;
-	return makeServerError(responseLike, fallbackPayload);
+	const headersLike =
+		typeof retryAfter === "string"
+			? {
+					get: (name: string) =>
+						name.toLowerCase() === "retry-after-ms" ? retryAfter : null,
+				}
+			: undefined;
+	return decodeServerError(status, decodedBytes, headersLike);
 }
 
 /**
@@ -246,22 +196,18 @@ function parseHttpError(
  * status code is a non-retryable protocol error.
  */
 function parseTerminalFrameError(
-	kind: "read" | "append",
 	statusCode: number | undefined,
 	body: Uint8Array,
 ): S2Error {
 	if (typeof statusCode === "number" && statusCode >= 300 && statusCode < 600) {
-		return parseHttpError(kind, statusCode, body);
+		return parseHttpError(statusCode, body);
 	}
 	return new ProtocolError(
 		`Unexpected status code in terminal frame: ${statusCode}`,
 	);
 }
 
-function createErrorBuffer(
-	kind: "read" | "append",
-	compression: CompressionType,
-) {
+function createErrorBuffer(compression: CompressionType) {
 	const chunks: Buffer[] = [];
 	let bytes = 0;
 	let overflow = false;
@@ -291,7 +237,7 @@ function createErrorBuffer(
 						? chunks[0]
 						: Buffer.concat(chunks);
 			chunks.length = 0;
-			return parseHttpError(kind, status, body, headers, compression);
+			return parseHttpError(status, body, headers, compression);
 		},
 	};
 }
@@ -310,43 +256,27 @@ function http2StreamError(
 		return cause;
 	}
 	if (isUnprocessedByGoaway()) {
-		return new S2Error({
-			message: `HTTP/2 stream ${stream.id} was not processed by server (GOAWAY)`,
-			code: "ERR_HTTP2_GOAWAY_SESSION",
-			status: 502,
-			origin: "sdk",
-		});
+		return unprocessedHttp2StreamError(
+			`HTTP/2 stream ${stream.id} was not processed by server (GOAWAY)`,
+			cause,
+		);
 	}
 	if (stream.rstCode === NGHTTP2_REFUSED_STREAM) {
-		return new S2Error({
-			message: "HTTP/2 stream refused by server (NGHTTP2_REFUSED_STREAM)",
-			code: "NGHTTP2_REFUSED_STREAM",
-			status: 502,
-			origin: "sdk",
-		});
+		return unprocessedHttp2StreamError(
+			"HTTP/2 stream refused by server (NGHTTP2_REFUSED_STREAM)",
+			cause,
+		);
 	}
 	if (cause !== undefined) {
 		const normalized = s2Error(cause);
-		if (normalized.status !== 0 || stream.rstCode === NGHTTP2_NO_ERROR) {
+		if (normalized.isRetryable() || stream.rstCode === NGHTTP2_NO_ERROR) {
 			return normalized;
 		}
 	}
-	return new S2Error({
-		message: `HTTP/2 stream closed with error code ${stream.rstCode}`,
-		code: "ERR_HTTP2_STREAM_ERROR",
-		status: 502,
-		origin: "sdk",
-	});
-}
-
-/** S2 never redirects, so a 3xx response fails the attempt. */
-function redirectError(status: number): S2Error | undefined {
-	if (status >= 300 && status < 400) {
-		return new ServerError({
-			message: String(status),
-			status,
-		});
-	}
+	return new ConnectionLostError(
+		`HTTP/2 stream closed with error code ${stream.rstCode}`,
+		cause instanceof Error ? { cause } : undefined,
+	);
 }
 
 function recordsPath(baseUrl: URL, streamName: string): string {
@@ -424,7 +354,16 @@ export class S2STransport implements SessionTransport {
 			snapshotOptions,
 			this.transportConfig.retry,
 			stream, // Pass stream name for debug context
-			{ signal: requestOptions?.signal, sessions: this.sessions },
+			{
+				signal: requestOptions?.signal,
+				sessions: this.sessions,
+				op: {
+					operation: "appendSession",
+					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
+					stream,
+					readOnly: false,
+				},
+			},
 		);
 	}
 
@@ -467,7 +406,16 @@ export class S2STransport implements SessionTransport {
 			this.readSessionGenerator<Format>(stream, advisedReconnects),
 			snapshotArgs,
 			this.transportConfig.retry,
-			{ signal: options?.signal, sessions: this.sessions },
+			{
+				signal: options?.signal,
+				sessions: this.sessions,
+				op: {
+					operation: "readSession",
+					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
+					stream,
+					readOnly: true,
+				},
+			},
 		);
 	}
 
@@ -483,7 +431,16 @@ export class S2STransport implements SessionTransport {
 			this.readSessionGenerator<Format>(stream, advisedReconnects),
 			snapshotArgs,
 			this.transportConfig.retry,
-			{ signal: options?.signal, sessions: this.sessions },
+			{
+				signal: options?.signal,
+				sessions: this.sessions,
+				op: {
+					operation: "readBatchSession",
+					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
+					stream,
+					readOnly: true,
+				},
+			},
 		);
 	}
 
@@ -491,11 +448,7 @@ export class S2STransport implements SessionTransport {
 	private openH2Stream(headers: OutgoingHttpHeaders) {
 		// Retries may fire after close(); re-attaching then would leak the pool entry.
 		if (this.closed) {
-			throw new S2Error({
-				message: "S2STransport is closed",
-				status: 400,
-				origin: "sdk",
-			});
+			throw new AbortedError("S2STransport is closed");
 		}
 		this.transportConfig.lifecycle?.ensureOpen();
 		if (!this.attached) {
@@ -601,7 +554,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 			start: async (controller) => {
 				let responseCode: number | undefined;
 				let responseHeaders: Record<string, unknown> | undefined;
-				const errorBody = createErrorBuffer("read", compression);
+				const errorBody = createErrorBuffer(compression);
 				let poisonConnection: (() => void) | undefined;
 
 				const safeClose = () => {
@@ -653,7 +606,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						if (controllerClosed) {
 							return;
 						}
-						if (responseCode !== undefined && responseCode >= 400) {
+						if (responseCode !== undefined && responseCode >= 300) {
 							poisonConnection?.();
 							finalizeHttpError(responseCode, true, NGHTTP2_CANCEL);
 							return;
@@ -674,11 +627,9 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						if (controllerClosed) {
 							return;
 						}
-						const timeoutError = new S2Error({
-							message: `No tail received for ${TAIL_TIMEOUT_MS / 1000}s`,
-							status: 408, // Request Timeout
-							code: "TIMEOUT",
-						});
+						const timeoutError = new TimeoutError(
+							`No tail received for ${TAIL_TIMEOUT_MS / 1000}s`,
+						);
 						debug("tail timeout detected");
 						safeError(timeoutError, NGHTTP2_CANCEL);
 					}, TAIL_TIMEOUT_MS);
@@ -745,12 +696,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							resetTimeoutTimer();
 							return;
 						}
-						const redirect = redirectError(responseCode);
-						if (redirect) {
-							safeError(redirect, NGHTTP2_CANCEL);
-							return;
-						}
-						if (responseCode < 400 || responseCode >= 600) {
+						if (responseCode < 300 || responseCode >= 600) {
 							safeError(
 								new ProtocolError(
 									`Expected 200 OK for s2s read session, got ${responseCode}`,
@@ -764,7 +710,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						if (controllerClosed) {
 							return;
 						}
-						if (responseCode !== undefined && responseCode >= 400) {
+						if (responseCode !== undefined && responseCode >= 300) {
 							finalizeHttpError(responseCode, true);
 							return;
 						}
@@ -774,7 +720,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					const processChunk = (chunk: Buffer) => {
 						if (controllerClosed) return;
 						try {
-							if (responseCode !== undefined && responseCode >= 400) {
+							if (responseCode !== undefined && responseCode >= 300) {
 								if (!errorBody.push(chunk)) {
 									finalizeHttpError(responseCode, true, NGHTTP2_CANCEL);
 								}
@@ -787,11 +733,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							while (frame) {
 								if (frame.terminal) {
 									handleServerError(
-										parseTerminalFrameError(
-											"read",
-											frame.statusCode,
-											frame.body,
-										),
+										parseTerminalFrameError(frame.statusCode, frame.body),
 									);
 									return;
 								} else {
@@ -856,7 +798,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						if (controllerClosed) {
 							return;
 						}
-						if (responseCode !== undefined && responseCode >= 400) {
+						if (responseCode !== undefined && responseCode >= 300) {
 							const bodyTruncated =
 								isUnprocessedByGoaway() ||
 								stream.rstCode !== NGHTTP2_NO_ERROR ||
@@ -877,7 +819,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						if (controllerClosed) {
 							return;
 						}
-						if (responseCode !== undefined && responseCode >= 400) {
+						if (responseCode !== undefined && responseCode >= 300) {
 							const bodyTruncated =
 								isUnprocessedByGoaway() ||
 								stream.rstCode !== NGHTTP2_NO_ERROR ||
@@ -894,22 +836,15 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							safeError(http2StreamError(stream, isUnprocessedByGoaway));
 						} else if (parser.hasData()) {
 							safeError(
-								new S2Error({
-									message: "Stream closed with unparsed data remaining",
-									status: 500,
-									code: "STREAM_CLOSED_PREMATURELY",
-									origin: "sdk",
-								}),
+								new ConnectionLostError(
+									"Stream closed with unparsed data remaining",
+								),
 							);
 						} else if (responseCode === undefined) {
 							safeError(
-								new S2Error({
-									message:
-										"Stream closed before response headers were received",
-									status: 502,
-									code: "STREAM_CLOSED_PREMATURELY",
-									origin: "sdk",
-								}),
+								new ConnectionLostError(
+									"Stream closed before response headers were received",
+								),
 							);
 						} else {
 							safeClose();
@@ -1092,7 +1027,7 @@ class S2SAppendSession implements TransportAppendSession {
 
 		let responseCode: number | undefined;
 		let responseHeaders: Record<string, unknown> | undefined;
-		const errorBody = createErrorBuffer("append", this.compression);
+		const errorBody = createErrorBuffer(this.compression);
 
 		const safeError = (error: unknown) => {
 			if (this.terminalError) {
@@ -1149,7 +1084,7 @@ class S2SAppendSession implements TransportAppendSession {
 				this.closed ||
 				this.terminalError ||
 				responseCode === undefined ||
-				responseCode < 400
+				responseCode < 300
 			) {
 				return undefined;
 			}
@@ -1179,13 +1114,7 @@ class S2SAppendSession implements TransportAppendSession {
 				return;
 			}
 			this.rejecting = true;
-			const redirect = redirectError(responseCode);
-			if (redirect) {
-				safeError(redirect);
-				stream.close(NGHTTP2_CANCEL);
-				return;
-			}
-			if (responseCode < 400 || responseCode >= 600) {
+			if (responseCode < 300 || responseCode >= 600) {
 				safeError(
 					new ProtocolError(
 						`Expected 200 OK for s2s append session, got ${responseCode}`,
@@ -1202,7 +1131,7 @@ class S2SAppendSession implements TransportAppendSession {
 			}
 			try {
 				// Check for HTTP-level errors first (before s2s frame parsing)
-				if (responseCode !== undefined && responseCode >= 400) {
+				if (responseCode !== undefined && responseCode >= 300) {
 					if (!errorBody.push(chunk)) {
 						finalizeHttpError(responseCode, true);
 					}
@@ -1215,7 +1144,7 @@ class S2SAppendSession implements TransportAppendSession {
 				while (frame) {
 					if (frame.terminal) {
 						handleServerError(
-							parseTerminalFrameError("append", frame.statusCode, frame.body),
+							parseTerminalFrameError(frame.statusCode, frame.body),
 						);
 						stream.close();
 						return;
@@ -1272,7 +1201,7 @@ class S2SAppendSession implements TransportAppendSession {
 			if (this.closed || this.terminalError) {
 				return;
 			}
-			if (responseCode !== undefined && responseCode >= 400) {
+			if (responseCode !== undefined && responseCode >= 300) {
 				const bodyTruncated =
 					isUnprocessedByGoaway() ||
 					stream.rstCode !== NGHTTP2_NO_ERROR ||
@@ -1285,7 +1214,7 @@ class S2SAppendSession implements TransportAppendSession {
 			if (this.closed || this.terminalError) {
 				return;
 			}
-			if (responseCode !== undefined && responseCode >= 400) {
+			if (responseCode !== undefined && responseCode >= 300) {
 				finalizeHttpError(responseCode, true);
 				return;
 			}
@@ -1297,7 +1226,7 @@ class S2SAppendSession implements TransportAppendSession {
 			if (this.closed || this.terminalError) {
 				return;
 			}
-			if (responseCode !== undefined && responseCode >= 400) {
+			if (responseCode !== undefined && responseCode >= 300) {
 				const bodyTruncated =
 					isUnprocessedByGoaway() ||
 					stream.rstCode !== NGHTTP2_NO_ERROR ||
@@ -1316,11 +1245,7 @@ class S2SAppendSession implements TransportAppendSession {
 				const error =
 					isUnprocessedByGoaway() || stream.rstCode !== NGHTTP2_NO_ERROR
 						? http2StreamError(stream, isUnprocessedByGoaway)
-						: new S2Error({
-								message: "Stream closed with pending acks",
-								status: 502,
-								code: "BAD_GATEWAY",
-							});
+						: new ConnectionLostError("Stream closed with pending acks");
 				queueMicrotask(() => safeError(error));
 			}
 		});
@@ -1358,7 +1283,9 @@ class S2SAppendSession implements TransportAppendSession {
 		}
 		if (!this.http2Stream || this.http2Stream.closed) {
 			return err(
-				new S2Error({ message: "HTTP/2 stream is not open", status: 502 }),
+				new ConnectionLostError("HTTP/2 stream is not open", {
+					noSideEffects: true,
+				}),
 			);
 		}
 
@@ -1479,25 +1406,21 @@ class S2SAppendSession implements TransportAppendSession {
 			return err(s2Error(initErr));
 		}
 
-		// Validate batch size limits (non-retryable 400-level error)
+		// Validate batch size limits
 		// Note: This should already be validated by AppendInput.create(), but we check defensively
 		if (input.records.length > 1000) {
 			return err(
-				new S2Error({
-					message: `Batch of ${input.records.length} exceeds maximum batch size of 1000 records`,
-					status: 400,
-					code: "INVALID_ARGUMENT",
-				}),
+				new ValidationError(
+					`Batch of ${input.records.length} exceeds maximum batch size of 1000 records`,
+				),
 			);
 		}
 
 		if (input.meteredBytes > 1024 * 1024) {
 			return err(
-				new S2Error({
-					message: `Batch size ${input.meteredBytes} bytes exceeds maximum of 1 MiB (1048576 bytes)`,
-					status: 400,
-					code: "INVALID_ARGUMENT",
-				}),
+				new ValidationError(
+					`Batch size ${input.meteredBytes} bytes exceeds maximum of 1 MiB (1048576 bytes)`,
+				),
 			);
 		}
 

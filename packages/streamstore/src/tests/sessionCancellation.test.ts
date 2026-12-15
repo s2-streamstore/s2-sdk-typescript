@@ -2,7 +2,12 @@ import { getEventListeners } from "node:events";
 import { describe, expect, it } from "vitest";
 import { BatchTransform } from "../batch-transform.js";
 import type { RetryConfig } from "../common.js";
-import { AppendIndefiniteFailureError, S2Error } from "../error.js";
+import {
+	AbortedError,
+	IndefiniteAppendError,
+	S2Error,
+	SessionClosedError,
+} from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
@@ -58,10 +63,9 @@ interface SessionServerOptions {
 
 const TRANSPORTS: SessionTransports[] = ["s2s", "fetch"];
 
-const ABORTED = { message: "Request cancelled", code: "ABORTED", status: 499 };
+const ABORTED = { name: "AbortedError" };
 const SESSION_CLOSED = {
-	message: "AppendSession is closed",
-	code: "SESSION_CLOSED",
+	name: "SessionClosedError",
 };
 
 /** The error `promise` rejects with, or undefined if it resolves. */
@@ -327,7 +331,7 @@ it("client close rejects producer records still waiting for the linger timer", a
 	);
 	client.close();
 	await expect(withinDeadline(ticket.ack())).rejects.toMatchObject({
-		code: "SESSION_CLOSED",
+		name: "SessionClosedError",
 		cause: { name: "AbortedError" },
 	});
 	await expect(
@@ -487,11 +491,11 @@ describe.each(TRANSPORTS)(
 				await (await appends.submit(record())).ack();
 
 				await withinDeadline(stream.close());
-				await expect(withinDeadline(records.next())).rejects.toMatchObject({
-					code: "ABORTED",
-				});
-				await expect(appends.submit(record())).rejects.toThrow(
-					"AppendSession is closed",
+				await expect(withinDeadline(records.next())).rejects.toBeInstanceOf(
+					AbortedError,
+				);
+				await expect(appends.submit(record())).rejects.toBeInstanceOf(
+					SessionClosedError,
 				);
 				if (otherRecords) {
 					// Still waiting at the tail: neither failed nor reconnected.
@@ -528,9 +532,9 @@ describe.each(TRANSPORTS)(
 				await sleep(50);
 
 				await withinDeadline(stream.close());
-				await expect(withinDeadline(records.next())).rejects.toMatchObject({
-					code: "ABORTED",
-				});
+				await expect(withinDeadline(records.next())).rejects.toBeInstanceOf(
+					AbortedError,
+				);
 			},
 			TEST_TIMEOUT_MS,
 		);
@@ -629,7 +633,7 @@ describe.each(TRANSPORTS)(
 /**
  * Issue #378: a failed append session rejected later batches with its own
  * error, so a batch never sent could be reported as
- * `AppendIndefiniteFailureError`. As in the Go SDK, only the batches it held
+ * `IndefiniteAppendError`. As in the Go SDK, only the batches it held
  * get its error, and the rest `SESSION_CLOSED`. So do a Producer's records.
  */
 describe.each(TRANSPORTS)(
@@ -644,7 +648,7 @@ describe.each(TRANSPORTS)(
 				const session = await streamOn(server, transport).appendSession();
 				const sent = (await session.submit(record())).ack();
 				await expect(withinDeadline(sent)).rejects.toBeInstanceOf(
-					AppendIndefiniteFailureError,
+					IndefiniteAppendError,
 				);
 
 				await expect(session.submit(record())).rejects.toMatchObject(
@@ -752,10 +756,7 @@ describe("aborting a one-shot request", () => {
 			await waitFor(() => server.requests() === 1);
 			controller.abort("done");
 
-			await expect(withinDeadline(tail)).rejects.toMatchObject({
-				code: "ABORTED",
-				status: 499,
-			});
+			await expect(withinDeadline(tail)).rejects.toBeInstanceOf(AbortedError);
 		},
 		TEST_TIMEOUT_MS,
 	);

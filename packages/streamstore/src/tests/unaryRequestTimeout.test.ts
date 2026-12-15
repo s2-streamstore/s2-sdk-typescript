@@ -1,7 +1,7 @@
 import { getEventListeners } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RetryConfig } from "../common.js";
-import { S2Error } from "../error.js";
+import { AbortedError, S2Error, TimeoutError } from "../error.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
 import {
 	cleanupAfterEach,
@@ -57,7 +57,7 @@ describe("unary requestTimeoutMillis", () => {
 
 	it.each(unaryOperations)(
 		"times out stalled %s per attempt and retries per retry config",
-		async (_name, call) => {
+		async (name, call) => {
 			let requests = 0;
 			const server = await serveHttp1((req) => {
 				requests++;
@@ -77,13 +77,11 @@ describe("unary requestTimeoutMillis", () => {
 			);
 			const elapsed = performance.now() - start;
 
-			expect(error).toBeInstanceOf(S2Error);
-			expect(error).toMatchObject({
-				status: 408,
-				code: "REQUEST_TIMEOUT",
-				origin: "sdk",
-			});
-			expect((error as S2Error).hasNoSideEffects()).toBe(false);
+			expect(error).toBeInstanceOf(TimeoutError);
+			expect((error as S2Error).isRetryable()).toBe(true);
+			expect((error as S2Error).hasNoSideEffects()).toBe(
+				name !== "stream.append",
+			);
 			expect(requests).toBe(2);
 			// Each attempt gets its own timeout window (2 attempts * ~80ms).
 			expect(elapsed).toBeGreaterThanOrEqual(timeoutMs * 2 - 20);
@@ -164,12 +162,7 @@ describe("unary requestTimeoutMillis", () => {
 		).catch((e: unknown) => e);
 		const elapsed = performance.now() - start;
 
-		expect(error).toBeInstanceOf(S2Error);
-		expect(error).toMatchObject({
-			status: 408,
-			code: "REQUEST_TIMEOUT",
-			origin: "sdk",
-		});
+		expect(error).toBeInstanceOf(TimeoutError);
 		expect(elapsed).toBeGreaterThanOrEqual(1_050);
 	});
 
@@ -199,12 +192,7 @@ describe("unary requestTimeoutMillis", () => {
 			1_000,
 		).catch((e: unknown) => e);
 
-		expect(error).toBeInstanceOf(S2Error);
-		expect(error).toMatchObject({
-			status: 408,
-			code: "REQUEST_TIMEOUT",
-			origin: "sdk",
-		});
+		expect(error).toBeInstanceOf(TimeoutError);
 		expect((error as S2Error).hasNoSideEffects()).toBe(false);
 		expect(requests).toBe(1);
 	});
@@ -229,7 +217,7 @@ describe("unary requestTimeoutMillis", () => {
 		// Pre-aborted signal makes no HTTP requests.
 		await expect(
 			withinDeadline(s2.locations.list({ signal: AbortSignal.abort() }), 500),
-		).rejects.toMatchObject({ code: "ABORTED", status: 499 });
+		).rejects.toBeInstanceOf(AbortedError);
 		expect(requests).toBe(0);
 
 		// Aborting mid-request cancels without retrying and detaches the listener.
@@ -238,10 +226,9 @@ describe("unary requestTimeoutMillis", () => {
 		await waitFor(() => requests === 1);
 		controller.abort("caller-cancelled");
 
-		await expect(withinDeadline(pending, 1_000)).rejects.toMatchObject({
-			code: "ABORTED",
-			status: 499,
-		});
+		await expect(withinDeadline(pending, 1_000)).rejects.toBeInstanceOf(
+			AbortedError,
+		);
 		expect(requests).toBe(1);
 		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
 
@@ -324,12 +311,7 @@ describe("unary requestTimeoutMillis", () => {
 				const error = await withinDeadline(call(s2), 1_000).catch(
 					(e: unknown) => e,
 				);
-				expect(error).toBeInstanceOf(S2Error);
-				expect(error).toMatchObject({
-					status: 408,
-					code: "REQUEST_TIMEOUT",
-					origin: "sdk",
-				});
+				expect(error).toBeInstanceOf(TimeoutError);
 				expect(requests).toBe(1);
 
 				// Definite no-side-effect pre-connection failure still retries and succeeds.

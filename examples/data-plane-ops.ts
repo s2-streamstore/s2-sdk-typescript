@@ -4,7 +4,7 @@ import {
 	BatchSubmitTicket,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -35,7 +35,7 @@ try {
 	await basin.streams.create({ stream: streamName });
 	console.log("Created stream:", streamName);
 } catch (error: unknown) {
-	if (error instanceof S2Error && error.status === 409) {
+	if (error instanceof ServerError && error.status === 409) {
 		console.log("Stream already exists:", streamName);
 	} else {
 		throw error;

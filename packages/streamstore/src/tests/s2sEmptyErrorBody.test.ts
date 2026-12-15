@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
 	FencingTokenMismatchError,
 	makeServerError,
-	RangeNotSatisfiableError,
+	ReadUnwrittenError,
 	retryAfterMillis,
 	S2Error,
 	SeqNumMismatchError,
@@ -179,8 +179,8 @@ describe("empty-body and split HTTP error responses", () => {
 			).catch((e) => e);
 
 			if (!retryable) {
-				expect(res).toBeInstanceOf(S2Error);
-				expect(res).toMatchObject({ status, origin: "server" });
+				expect(res).toBeInstanceOf(ServerError);
+				expect(res).toMatchObject({ status });
 				expect(res.message.length).toBeGreaterThan(0);
 				expect(res.hasNoSideEffects()).toBe(status === 412);
 				expect(attempts).toBe(1);
@@ -242,9 +242,10 @@ describe("empty-body and split HTTP error responses", () => {
 				expect(err).toBeInstanceOf(S2Error);
 				// Empty-body 416 carries no `tail`, so it falls back to a plain S2Error.
 				if (status === 416) {
-					expect(err).not.toBeInstanceOf(RangeNotSatisfiableError);
+					expect(err).not.toBeInstanceOf(ReadUnwrittenError);
 				}
-				expect(err).toMatchObject({ status, origin: "server" });
+				expect(err).toBeInstanceOf(ServerError);
+				expect(err).toMatchObject({ status });
 				expect(attempts).toBe(1);
 			} else {
 				expect(err).toBeUndefined();
@@ -330,7 +331,7 @@ describe("empty-body and split HTTP error responses", () => {
 				.catch((e) => e),
 		);
 		expect(err412).toBeInstanceOf(SeqNumMismatchError);
-		expect(err412.expectedSeqNum).toBe(7);
+		expect(err412.assignableSeqNum).toBe(7);
 		expect(err412.hasNoSideEffects()).toBe(true);
 
 		const ack429 = await runSplit("429", async () =>
@@ -349,7 +350,7 @@ describe("empty-body and split HTTP error responses", () => {
 				}
 			})().catch((e) => e);
 		});
-		expect(err416).toBeInstanceOf(RangeNotSatisfiableError);
+		expect(err416).toBeInstanceOf(ReadUnwrittenError);
 		expect(err416.tail).toEqual({ seqNum: 9, timestamp: 1234 });
 	});
 
@@ -385,7 +386,7 @@ describe("empty-body and split HTTP error responses", () => {
 				.catch((e) => e);
 			expect(err).toBeInstanceOf(S2Error);
 			if (s === 416) {
-				expect(err).not.toBeInstanceOf(RangeNotSatisfiableError);
+				expect(err).not.toBeInstanceOf(ReadUnwrittenError);
 			}
 			expect(err.status).toBe(s);
 			expect(err.message.length).toBeGreaterThan(0);
@@ -479,7 +480,7 @@ describe("empty-body and split HTTP error responses", () => {
 			body: '{"fencing_token_mismatch":"tok"}',
 		});
 		expect(fenceErr).toBeInstanceOf(FencingTokenMismatchError);
-		expect(fenceErr.expectedFencingToken).toBe("tok");
+		expect(fenceErr.currentFencingToken).toBe("tok");
 		expect(fenceErr.hasNoSideEffects()).toBe(true);
 
 		// Non-representable 412 seq_num (> MAX_SAFE_INTEGER) falls back to plain 412 S2Error preserving raw body
@@ -490,11 +491,11 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(big412).toMatchObject({
 			status: 412,
 			code: undefined,
-			message: big412Body,
+			serverMessage: big412Body,
 		});
 		expect(big412.hasNoSideEffects()).toBe(true);
 
-		// 412 JSON array and mutually-inclusive fields fall back to plain 412 S2Error
+		// 412 JSON array and mutually-inclusive fields fall back to plain 412 ServerError
 		const arr412 = await appendErrFor({
 			status: 412,
 			body: '["seq_num_mismatch", 42]',
@@ -502,7 +503,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(arr412).not.toBeInstanceOf(SeqNumMismatchError);
 		expect(arr412).toMatchObject({
 			status: 412,
-			message: '["seq_num_mismatch", 42]',
+			serverMessage: '["seq_num_mismatch", 42]',
 		});
 		expect(arr412.hasNoSideEffects()).toBe(true);
 
@@ -515,21 +516,21 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(both412.status).toBe(412);
 		expect(both412.hasNoSideEffects()).toBe(true);
 
-		// Non-representable 416 tail and array tail fall back to plain 416 S2Error preserving raw body
+		// Non-representable 416 tail and array tail fall back to plain 416 ServerError preserving raw body
 		const big416Body = '{"tail":{"seq_num":9007199254740993,"timestamp":1234}}';
 		const big416 = await readErrFor({ status: 416, body: big416Body });
-		expect(big416).toBeInstanceOf(S2Error);
-		expect(big416).not.toBeInstanceOf(RangeNotSatisfiableError);
-		expect(big416).toMatchObject({ status: 416, message: big416Body });
+		expect(big416).toBeInstanceOf(ServerError);
+		expect(big416).not.toBeInstanceOf(ReadUnwrittenError);
+		expect(big416).toMatchObject({ status: 416, serverMessage: big416Body });
 
 		const arr416 = await readErrFor({
 			status: 416,
 			body: '{"tail":[42,1234]}',
 		});
-		expect(arr416).not.toBeInstanceOf(RangeNotSatisfiableError);
+		expect(arr416).not.toBeInstanceOf(ReadUnwrittenError);
 		expect(arr416).toMatchObject({
 			status: 416,
-			message: '{"tail":[42,1234]}',
+			serverMessage: '{"tail":[42,1234]}',
 		});
 
 		// 503 JSON array preserves raw body verbatim with no code
@@ -540,7 +541,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(arr503).toMatchObject({
 			status: 503,
 			code: undefined,
-			message: '["server_draining","maintenance"]',
+			serverMessage: '["server_draining","maintenance"]',
 		});
 
 		// Invalid UTF-8 and > 64 KiB bodies fall back to status-only server error
@@ -551,7 +552,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(badUtf8).toMatchObject({
 			status: 400,
 			code: undefined,
-			message: "400",
+			serverMessage: "400",
 		});
 
 		// Raw > 64 KiB body (default RFC 9113 window avoids Bun's H2 server stall with larger windows)
@@ -566,7 +567,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(huge).toMatchObject({
 			status: 400,
 			code: undefined,
-			message: "400",
+			serverMessage: "400",
 		});
 
 		// Compressed body whose decompressed output exceeds 64 KiB also falls back to status-only server error
@@ -581,7 +582,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(hugeGzip).toMatchObject({
 			status: 400,
 			code: undefined,
-			message: "400",
+			serverMessage: "400",
 		});
 
 		// Stacked Content-Encoding `gzip, identity` decodes on gzip transport (RFC 9110 §8.4)
@@ -599,10 +600,10 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(gzipDecoded).toMatchObject({
 			status: 400,
 			code: "bad_request",
-			message: "decoded",
+			serverMessage: "decoded",
 		});
 
-		// Disallowed Content-Encoding (`br`, or `"none"` when compression is `"none"`) falls back to plain S2Error
+		// Disallowed Content-Encoding (`br`, or `"none"` when compression is `"none"`) falls back to plain ServerError
 		const disallowedBr = await readErrFor(
 			{
 				status: 400,
@@ -614,7 +615,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(disallowedBr).toMatchObject({
 			status: 400,
 			code: undefined,
-			message: "400",
+			serverMessage: "400",
 		});
 
 		const disallowedNone = await readErrFor(
@@ -628,7 +629,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(disallowedNone).toMatchObject({
 			status: 400,
 			code: undefined,
-			message: "400",
+			serverMessage: "400",
 		});
 	});
 
@@ -724,7 +725,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(attempts).toBe(1);
 		expect(attempt1Frames).toBe(1);
 		expect(err1).toMatchObject({ status: 401, code: "bad_token" });
-		expect(err2).toMatchObject({ code: "SESSION_CLOSED" });
+		expect(err2).toMatchObject({ name: "SessionClosedError" });
 		expect((err2 as S2Error).cause).toMatchObject({
 			status: 401,
 			code: "bad_token",
@@ -917,10 +918,10 @@ describe("empty-body and split HTTP error responses", () => {
 			})(),
 			2_000,
 		).catch((e) => e);
+		expect(readStallErr).toBeInstanceOf(ServerError);
 		expect(readStallErr).toMatchObject({
 			status: 400,
 			code: undefined,
-			origin: "server",
 		});
 		expect(attempts).toBe(1);
 
@@ -931,10 +932,10 @@ describe("empty-body and split HTTP error responses", () => {
 			(await appendStallSession.submit(batch("a"))).ack(),
 			2_000,
 		).catch((e) => e);
+		expect(appendStallErr).toBeInstanceOf(ServerError);
 		expect(appendStallErr).toMatchObject({
 			status: 400,
 			code: undefined,
-			origin: "server",
 		});
 		expect(attempts).toBe(1);
 		// Connection was retired after read stall, so append opened a fresh session
@@ -964,11 +965,10 @@ describe("empty-body and split HTTP error responses", () => {
 				(await truncSession.submit(batch("a"))).ack(),
 				2_000,
 			).catch((e) => e);
-			expect(truncErr).toBeInstanceOf(S2Error);
+			expect(truncErr).toBeInstanceOf(ServerError);
 			expect(truncErr).toMatchObject({
 				status: 503,
 				code: undefined,
-				origin: "server",
 			});
 			expect(truncErr.hasNoSideEffects()).toBe(false);
 			expect(attempts).toBe(1);

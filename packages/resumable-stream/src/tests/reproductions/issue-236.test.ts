@@ -1,5 +1,9 @@
 import type { S2 } from "@s2-dev/streamstore";
-import { AppendRecord, FencingTokenMismatchError } from "@s2-dev/streamstore";
+import {
+	AppendRecord,
+	FencingTokenMismatchError,
+	S2Error,
+} from "@s2-dev/streamstore";
 import { describe, expect, it } from "vitest";
 import { persistToS2 } from "../../protocol.js";
 
@@ -44,7 +48,7 @@ describe("Issue #236: persist failure during takeover stays classifiable", () =>
 	it("rejects with the original FencingTokenMismatchError, not a mixed aggregate", async () => {
 		const fencing = new FencingTokenMismatchError({
 			message: "fencing token mismatch",
-			expectedFencingToken: "other-writer",
+			currentFencingToken: "other-writer",
 		});
 
 		const failure = await persistToS2({
@@ -64,13 +68,14 @@ describe("Issue #236: persist failure during takeover stays classifiable", () =>
 
 		expect(failure).toBeDefined();
 		// The adapter's takeover check.
+		const isFencing = (error: unknown) =>
+			error instanceof S2Error &&
+			error.rootCause() instanceof FencingTokenMismatchError;
 		const isTakeover =
-			failure instanceof FencingTokenMismatchError ||
+			isFencing(failure) ||
 			(failure instanceof AggregateError &&
 				failure.errors.length > 0 &&
-				failure.errors.every(
-					(error) => error instanceof FencingTokenMismatchError,
-				));
+				failure.errors.every(isFencing));
 		expect(isTakeover).toBe(true);
 	});
 });

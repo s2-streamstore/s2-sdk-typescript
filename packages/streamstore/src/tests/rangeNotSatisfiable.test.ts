@@ -1,16 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { RangeNotSatisfiableError } from "../error.js";
+import { ReadUnwrittenError, ServerError } from "../error.js";
 import { createClient, createConfig } from "../generated/client/index.js";
 import { fromAPIStreamPosition } from "../internal/mappers.js";
 import { FetchReadSession } from "../lib/stream/transport/fetch/index.js";
 
 /**
- * Issue #257 (camelCase polish): RangeNotSatisfiableError.tail exposed the
- * wire-format seq_num. It now uses the public StreamPosition shape.
+ * Issue #257 (camelCase polish): ReadUnwrittenError.tail exposes the public
+ * StreamPosition shape and is only constructed when the 416 payload contains a
+ * valid tail.
  */
-describe("RangeNotSatisfiableError.tail", () => {
+describe("ReadUnwrittenError.tail", () => {
 	it("exposes the tail as a camelCase StreamPosition", () => {
-		const err = new RangeNotSatisfiableError({
+		const err = new ReadUnwrittenError({
 			tail: { seqNum: 42, timestamp: 1000 },
 		});
 
@@ -18,6 +19,9 @@ describe("RangeNotSatisfiableError.tail", () => {
 		expect(err.tail).not.toHaveProperty("seq_num");
 		expect(err.message).toContain("seqNum=42");
 		expect(err.status).toBe(416);
+		expect(err.code).toBeUndefined();
+		expect(err.hasNoSideEffects()).toBe(true);
+		expect(err.isRetryable()).toBe(false);
 	});
 
 	it("maps the wire payload used by transports to the public shape", () => {
@@ -26,24 +30,14 @@ describe("RangeNotSatisfiableError.tail", () => {
 		expect(tail).toEqual({ seqNum: 7, timestamp: 456 });
 	});
 
-	it("omits the tail when the payload has none", () => {
-		const err = new RangeNotSatisfiableError();
-
-		expect(err.tail).toBeUndefined();
-		expect(err.message).toBe(
-			"Range not satisfiable: starting point is out of range.",
-		);
-	});
-
-	it("maps fetch readSession 416 payload tails to the public shape", async () => {
-		const client = createClient(
+	it("maps fetch readSession 416 payload tails to ReadUnwrittenError and keeps tailless 416 as ServerError", async () => {
+		const withTail = createClient(
 			createConfig({
 				auth: "ignored",
 				baseUrl: "http://example.test/v1",
 				fetch: (async () =>
 					new Response(
 						JSON.stringify({
-							code: "RANGE_NOT_SATISFIABLE",
 							tail: { seq_num: 3, timestamp: 1234 },
 						}),
 						{
@@ -56,11 +50,32 @@ describe("RangeNotSatisfiableError.tail", () => {
 		);
 
 		await expect(
-			FetchReadSession.create(client, "test-stream", { seq_num: 999_999 }),
+			FetchReadSession.create(withTail, "test-stream", { seq_num: 999_999 }),
 		).rejects.toMatchObject({
-			name: "RangeNotSatisfiableError",
+			name: "ReadUnwrittenError",
 			status: 416,
+			code: undefined,
 			tail: { seqNum: 3, timestamp: 1234 },
 		});
+
+		const withoutTail = createClient(
+			createConfig({
+				auth: "ignored",
+				baseUrl: "http://example.test/v1",
+				fetch: (async () =>
+					new Response("out of range", {
+						status: 416,
+						statusText: "Range Not Satisfiable",
+					})) as unknown as typeof fetch,
+			}),
+		);
+
+		const err = await FetchReadSession.create(withoutTail, "test-stream", {
+			seq_num: 999_999,
+		}).catch((e) => e);
+		expect(err).toBeInstanceOf(ServerError);
+		expect(err).not.toBeInstanceOf(ReadUnwrittenError);
+		expect((err as ServerError).status).toBe(416);
+		expect((err as ServerError).serverMessage).toBe("out of range");
 	});
 });

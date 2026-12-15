@@ -2,7 +2,7 @@ import {
 	type BasinConfig,
 	S2,
 	S2Environment,
-	S2Error,
+	ServerError,
 } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
@@ -39,7 +39,7 @@ try {
 		config,
 	});
 } catch (error: unknown) {
-	if (error instanceof S2Error && error.status === 409) {
+	if (error instanceof ServerError && error.status === 409) {
 		console.log("Basin already exists, leaving config untouched.");
 	} else {
 		throw error;

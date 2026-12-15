@@ -130,7 +130,9 @@ async function startReadServer(
 			res.write(sseBatchEvent(batch));
 		}
 		if (plan.outcome === "retryable-error") {
-			res.write("event: error\ndata: transient\n\n");
+			res.write(
+				'event: error\ndata: {"status":503,"code":"unavailable","message":"transient"}\n\n',
+			);
 			res.end();
 		} else {
 			res.end();
@@ -284,7 +286,7 @@ describe.each(TRANSPORTS)(
 				// Abort while records 1..4 are buffered and undelivered.
 				abort.abort();
 				await expect(withinDeadline(reader1.read())).rejects.toMatchObject({
-					code: "ABORTED",
+					name: "AbortedError",
 				});
 				reader1.releaseLock();
 				expect(session1.nextReadPosition()?.seqNum).toBe(1);

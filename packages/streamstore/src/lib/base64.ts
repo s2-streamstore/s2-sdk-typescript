@@ -1,3 +1,5 @@
+import { ProtocolError } from "../error.js";
+
 /**
  * Generate a random token of the specified byte length, base64 encoded.
  * Uses crypto.getRandomValues() which is available in browsers and Node.js 19+.
@@ -55,7 +57,9 @@ export const decodeFromBase64 = (str: string): Uint8Array => {
 
 	const length = padded.length;
 	if (length % 4 !== 0) {
-		throw new Error(`Length must be a multiple of 4, but is ${length}`);
+		throw new ProtocolError(
+			`Invalid base64: length must be a multiple of 4, got ${length}`,
+		);
 	}
 
 	const index = padded.indexOf("=");
@@ -63,7 +67,9 @@ export const decodeFromBase64 = (str: string): Uint8Array => {
 		index !== -1 &&
 		(index < length - 2 || (index === length - 2 && padded[length - 1] !== "="))
 	) {
-		throw new Error("Found a '=' character, but it is not at the end");
+		throw new ProtocolError(
+			"Invalid base64: '=' padding character is not at the end",
+		);
 	}
 
 	try {
@@ -87,7 +93,10 @@ export const decodeFromBase64 = (str: string): Uint8Array => {
 
 		return result;
 	} catch (e) {
-		throw new Error(e instanceof Error ? e.message : "Invalid input");
+		if (e instanceof ProtocolError) throw e;
+		throw new ProtocolError(
+			e instanceof Error ? e.message : "Invalid base64 input",
+		);
 	}
 };
 
@@ -95,12 +104,16 @@ export const stripCrlf = (str: string) => str.replace(/[\n\r]/g, "");
 
 function getBase64Code(charCode: number) {
 	if (charCode >= base64codes.length) {
-		throw new TypeError(`Invalid character ${String.fromCharCode(charCode)}`);
+		throw new ProtocolError(
+			`Invalid base64 character ${String.fromCharCode(charCode)}`,
+		);
 	}
 
 	const code = base64codes[charCode]!;
 	if (code === 255) {
-		throw new TypeError(`Invalid character ${String.fromCharCode(charCode)}`);
+		throw new ProtocolError(
+			`Invalid base64 character ${String.fromCharCode(charCode)}`,
+		);
 	}
 
 	return code;

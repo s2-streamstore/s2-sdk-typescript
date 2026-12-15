@@ -3,7 +3,7 @@ import {
 	type AppendRecord,
 	meteredBytes,
 	type ReadHeaders,
-	S2Error,
+	ValidationError,
 } from "@s2-dev/streamstore";
 
 import {
@@ -154,10 +154,9 @@ export function injectDedupeHeaders(
 				| undefined,
 		);
 		if (reserved !== undefined) {
-			throw new S2Error({
-				message: `Record already contains reserved dedupe header "${reserved}"; remove it or skip dedupe injection`,
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				`Record already contains reserved dedupe header "${reserved}"; remove it or skip dedupe injection`,
+			);
 		}
 	}
 

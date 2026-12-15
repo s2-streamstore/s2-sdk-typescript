@@ -1,8 +1,8 @@
 import {
 	AppendInput,
-	RangeNotSatisfiableError,
-	S2Error,
+	ReadUnwrittenError,
 	type S2Stream,
+	ServerError,
 } from "@s2-dev/streamstore";
 import {
 	appendFenceCommand,
@@ -175,7 +175,7 @@ function createEmptySharedStreamState(): SharedStreamState {
 
 export function isMissingStreamError(error: unknown): boolean {
 	return (
-		error instanceof S2Error &&
+		error instanceof ServerError &&
 		error.status === 404 &&
 		(error.code === "stream_not_found" || error.code === undefined)
 	);
@@ -302,7 +302,7 @@ export async function claimSessionGeneration({
 		)
 		.catch((error: unknown) => {
 			if (isMissingStreamError(error)) return null;
-			if (error instanceof RangeNotSatisfiableError) return null;
+			if (error instanceof ReadUnwrittenError) return null;
 			throw error;
 		});
 	const lastRecord = batch?.records.at(-1);

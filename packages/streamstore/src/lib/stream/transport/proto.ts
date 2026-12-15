@@ -12,7 +12,7 @@ const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 export function bigintToSafeNumber(value: bigint, field: string): number {
 	if (value < 0n || value > MAX_SAFE_BIGINT) {
 		throw new ProtocolError(
-			field + " exceeds JavaScript Number.MAX_SAFE_INTEGER or is negative",
+			`${field} exceeds JavaScript Number.MAX_SAFE_INTEGER or is negative`,
 		);
 	}
 	return Number(value);

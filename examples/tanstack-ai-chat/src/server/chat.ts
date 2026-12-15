@@ -2,7 +2,7 @@ import {
 	type Chunk,
 	createResumableChat,
 } from "@s2-dev/resumable-stream/tanstack-ai";
-import { S2, S2Environment, S2Error } from "@s2-dev/streamstore";
+import { S2, S2Environment, ServerError } from "@s2-dev/streamstore";
 import {
 	convertMessagesToModelMessages,
 	type ModelMessage,
@@ -122,7 +122,7 @@ async function readHistory(chatId: string): Promise<ChatHistory> {
 			{ as: "string" },
 		)
 		.catch((error: unknown) => {
-			if (error instanceof S2Error && error.status === 404) return null;
+			if (error instanceof ServerError && error.status === 404) return null;
 			throw error;
 		});
 	const history: ChatHistory = { messages: [] };

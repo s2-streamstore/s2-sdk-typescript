@@ -1,5 +1,5 @@
 import type { AppendHeaders, ReadHeaders } from "@s2-dev/streamstore";
-import { AppendRecord, S2Error } from "@s2-dev/streamstore";
+import { AppendRecord, ValidationError } from "@s2-dev/streamstore";
 
 import {
 	FRAME_BYTES_HEADER_BYTES,
@@ -77,9 +77,9 @@ export type CompletedFrame = {
 export const DEFAULT_MAX_FRAME_BYTES = 100 * 1024 * 1024;
 
 /** Thrown when a frame's size is invalid or exceeds the configured maximum. */
-export class FrameSizeError extends S2Error {
+export class FrameSizeError extends ValidationError {
 	constructor(message: string) {
-		super({ message, code: "FRAME_SIZE", status: 0, origin: "sdk" });
+		super(message);
 		this.name = "FrameSizeError";
 	}
 }

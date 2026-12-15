@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { S2Error } from "../error.js";
+import {
+	ConnectionLostError,
+	ProtocolError,
+	S2Error,
+	ServerError,
+} from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
 import { isRetryable } from "../lib/retry.js";
@@ -145,8 +150,7 @@ describe("read session premature EOF and stop-option handling", () => {
 				2_000,
 			).catch((e) => e);
 			expect(delivered).toEqual([0, 1]);
-			expect(err).toBeInstanceOf(S2Error);
-			expect(err.code).toBe("STREAM_CLOSED_PREMATURELY");
+			expect(err).toBeInstanceOf(ConnectionLostError);
 			expect(isRetryable(err)).toBe(true);
 		},
 	);
@@ -181,8 +185,7 @@ describe("read session premature EOF and stop-option handling", () => {
 					3_000,
 				).catch((e) => e);
 				expect(delivered).toEqual([0, 1, 2]);
-				expect(err).toBeInstanceOf(S2Error);
-				expect(err.code).toBe("STREAM_CLOSED_PREMATURELY");
+				expect(err).toBeInstanceOf(ConnectionLostError);
 				expect(isRetryable(err)).toBe(true);
 				expect(server.queries.map((q) => q.get("seq_num"))).toEqual([
 					"0",
@@ -262,12 +265,7 @@ describe("read session premature EOF and stop-option handling", () => {
 				}),
 				2_000,
 			).catch((e) => e);
-			expect(readErr).toBeInstanceOf(S2Error);
-			expect(readErr).toMatchObject({
-				code: "INVALID_RESPONSE",
-				status: 0,
-				origin: "sdk",
-			});
+			expect(readErr).toBeInstanceOf(ProtocolError);
 			expect(isRetryable(readErr)).toBe(false);
 			expect(h2Attempts).toBe(1);
 
@@ -285,12 +283,7 @@ describe("read session premature EOF and stop-option handling", () => {
 				).ack(),
 				2_000,
 			).catch((e) => e);
-			expect(appendErr).toBeInstanceOf(S2Error);
-			expect(appendErr).toMatchObject({
-				code: "INVALID_RESPONSE",
-				status: 0,
-				origin: "sdk",
-			});
+			expect(appendErr).toBeInstanceOf(ProtocolError);
 			expect(isRetryable(appendErr)).toBe(false);
 			expect(h2Attempts).toBe(1);
 		}
@@ -305,8 +298,8 @@ describe("read session premature EOF and stop-option handling", () => {
 			}),
 			2_000,
 		).catch((e) => e);
-		expect(redirectErr).toBeInstanceOf(S2Error);
-		expect(redirectErr).toMatchObject({ status: 301, origin: "server" });
+		expect(redirectErr).toBeInstanceOf(ServerError);
+		expect(redirectErr).toMatchObject({ status: 301 });
 		expect(isRetryable(redirectErr)).toBe(false);
 		expect(h2Attempts).toBe(1);
 
@@ -325,12 +318,7 @@ describe("read session premature EOF and stop-option handling", () => {
 			}),
 			2_000,
 		).catch((e) => e);
-		expect(fetchErr).toBeInstanceOf(S2Error);
-		expect(fetchErr).toMatchObject({
-			code: "INVALID_RESPONSE",
-			status: 0,
-			origin: "sdk",
-		});
+		expect(fetchErr).toBeInstanceOf(ProtocolError);
 		expect(isRetryable(fetchErr)).toBe(false);
 		expect(h1Attempts).toBe(1);
 	});
