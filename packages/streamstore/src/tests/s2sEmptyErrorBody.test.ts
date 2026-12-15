@@ -15,6 +15,7 @@ import {
 	s2sAckFrame,
 	serveHttp1,
 	serveHttp2,
+	sleep,
 	withinDeadline,
 } from "./helpers.js";
 
@@ -245,22 +246,51 @@ describe("empty-body HTTP error responses on S2S transport", () => {
 	it(
 		"buffers multi-chunk HTTP error bodies until end on S2S read and append sessions",
 		async () => {
+			const createGate = () => {
+				let open!: () => void;
+				const promise = new Promise<void>((resolve) => {
+					open = resolve;
+				});
+				return { promise, open };
+			};
+			const observeFirstClientChunk = (transport: S2STransport) => {
+				const received = createGate();
+				const internals = transport as unknown as {
+					openH2Stream: (
+						headers: unknown,
+					) => Promise<{ stream: NodeJS.EventEmitter }>;
+				};
+				const original = internals.openH2Stream.bind(transport);
+				internals.openH2Stream = async (headers) => {
+					internals.openH2Stream = original;
+					const pooled = await original(headers);
+					pooled.stream.once("data", () => received.open());
+					return pooled;
+				};
+				return received.promise;
+			};
+
 			// Append: 412 seq_num_mismatch split across two DATA frames -> SeqNumMismatchError,
 			// and 429 rate_limited split across two DATA frames -> retried under noSideEffects.
 			let appendMode: "412" | "429" = "412";
 			let appendAttempts = 0;
+			let releaseAppendSecond = createGate();
 			const appendServer = await serveHttp2((stream) => {
 				appendAttempts++;
 				if (appendMode === "412") {
+					const release = releaseAppendSecond.promise;
 					stream.respond({ ":status": 412 });
 					stream.write('{"seq_num_mis');
-					stream.end('match":7}');
+					void release.then(() => stream.end('match":7}'));
 					return;
 				}
 				if (appendAttempts === 1) {
+					const release = releaseAppendSecond.promise;
 					stream.respond({ ":status": 429 });
 					stream.write('{"code":"rate_');
-					stream.end('limited","message":"slow down"}');
+					void release.then(() =>
+						stream.end('limited","message":"slow down"}'),
+					);
 					return;
 				}
 				stream.respond({ ":status": 200 });
@@ -281,30 +311,52 @@ describe("empty-body HTTP error responses on S2S transport", () => {
 			});
 			cleanup(() => withinDeadline(appendTransport.close()));
 
+			const first412Chunk = observeFirstClientChunk(appendTransport);
 			const session412 = await appendTransport.makeAppendSession("events");
-			const err412 = await withinDeadline(
-				(await session412.submit(batch("a"))).ack(),
-				2_000,
-			).catch((e) => e);
+			let settled412 = false;
+			const pending412 = (await session412.submit(batch("a")))
+				.ack()
+				.catch((e) => e)
+				.finally(() => {
+					settled412 = true;
+				});
+			await withinDeadline(first412Chunk, 2_000);
+			await sleep(20);
+			expect(settled412).toBe(false);
+			releaseAppendSecond.open();
+			const err412 = await withinDeadline(pending412, 2_000);
 			expect(err412).toBeInstanceOf(SeqNumMismatchError);
 			expect(err412.expectedSeqNum).toBe(7);
 			expect(appendAttempts).toBe(1);
 
 			appendMode = "429";
 			appendAttempts = 0;
+			releaseAppendSecond = createGate();
+			const first429Chunk = observeFirstClientChunk(appendTransport);
 			const session429 = await appendTransport.makeAppendSession("events");
-			const ack = await withinDeadline(
-				(await session429.submit(batch("a"))).ack(),
-				2_000,
-			);
+			let settled429 = false;
+			const pending429 = (await session429.submit(batch("a")))
+				.ack()
+				.finally(() => {
+					settled429 = true;
+				});
+			await withinDeadline(first429Chunk, 2_000);
+			await sleep(20);
+			expect(settled429).toBe(false);
+			expect(appendAttempts).toBe(1);
+			releaseAppendSecond.open();
+			const ack = await withinDeadline(pending429, 2_000);
 			expect(appendAttempts).toBe(2);
 			expect(ack.end.seqNum).toBe(1);
 
 			// Read: 416 with tail split across two DATA frames -> RangeNotSatisfiableError with tail.
+			const releaseReadSecond = createGate();
 			const readServer = await serveHttp2((stream) => {
 				stream.respond({ ":status": 416 });
 				stream.write('{"code":"RANGE_NOT_SATISFIABLE",');
-				stream.end('"tail":{"seq_num":9,"timestamp":1234}}');
+				void releaseReadSecond.promise.then(() =>
+					stream.end('"tail":{"seq_num":9,"timestamp":1234}}'),
+				);
 			});
 			cleanup(readServer.close);
 
@@ -315,18 +367,26 @@ describe("empty-body HTTP error responses on S2S transport", () => {
 			});
 			cleanup(() => withinDeadline(readTransport.close()));
 
+			const first416Chunk = observeFirstClientChunk(readTransport);
 			const readSession = await readTransport.makeReadSession("events", {
 				seq_num: 99,
 				count: 1,
 			});
-			const readErr = await withinDeadline(
-				(async () => {
-					for await (const _ of readSession) {
-						// expect error
-					}
-				})(),
-				2_000,
-			).catch((e) => e);
+			let settledRead = false;
+			const pendingRead = (async () => {
+				for await (const _ of readSession) {
+					// expect error
+				}
+			})()
+				.catch((e) => e)
+				.finally(() => {
+					settledRead = true;
+				});
+			await withinDeadline(first416Chunk, 2_000);
+			await sleep(20);
+			expect(settledRead).toBe(false);
+			releaseReadSecond.open();
+			const readErr = await withinDeadline(pendingRead, 2_000);
 			expect(readErr).toBeInstanceOf(RangeNotSatisfiableError);
 			expect(readErr.status).toBe(416);
 			expect(readErr.tail).toEqual({ seqNum: 9, timestamp: new Date(1234) });
