@@ -559,6 +559,22 @@ describe.each(TRANSPORTS)(
 	},
 );
 
+// spec: r1 A8c
+it("closes an idle producer when the signal aborts before a queued write is accepted", async () => {
+	const server = await startSessionServer("fetch");
+	const { controller, session } = await abortableSession(server, "fetch");
+	const producer = new Producer(new BatchTransform(), session);
+	const writer = producer.writable.getWriter();
+	await writer.ready;
+	const write = writer.write(AppendRecord.string({ body: "a" }));
+	controller.abort();
+	await expect(withinDeadline(write)).rejects.toBeInstanceOf(
+		SessionClosedError,
+	);
+	await withinDeadline(producer.close());
+	expect(server.requests()).toBe(0);
+});
+
 /**
  * Issue #410: an s2s append session mistook its signal's abort for a dropped
  * connection, and reconnected. On both transports, an abort must fail inflight
@@ -583,8 +599,9 @@ describe.each(TRANSPORTS)(
 			TEST_TIMEOUT_MS,
 		);
 
+		// spec: r1 A8c
 		it(
-			"rejects later appends as closed when the signal aborts after an ack",
+			"closes cleanly and rejects later appends when aborted after an ack",
 			async () => {
 				const server = await startSessionServer(transport, {
 					appends: "open",
@@ -599,6 +616,10 @@ describe.each(TRANSPORTS)(
 				await expect(
 					withinDeadline(session.submit(record())),
 				).rejects.toMatchObject(SESSION_CLOSED);
+				await withinDeadline(session.close());
+				expect(session.failureCause()).toBeUndefined();
+				const reader = session.readable.getReader();
+				expect((await withinDeadline(reader.read())).done).toBe(true);
 				// Cancelled, not left for the server to end.
 				await waitFor(() => server.open() === 0);
 				expect(server.requests()).toBe(1);
@@ -622,6 +643,9 @@ describe.each(TRANSPORTS)(
 
 				controller.abort();
 				await expect(withinDeadline(ack)).rejects.toMatchObject(ABORTED);
+				await expect(session.readable.getReader().read()).rejects.toBe(
+					session.failureCause(),
+				);
 				await waitFor(() => server.open() === 0);
 				expect(server.requests()).toBe(1);
 			},

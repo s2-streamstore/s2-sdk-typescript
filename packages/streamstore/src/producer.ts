@@ -9,6 +9,7 @@ import {
 	SessionClosedError,
 } from "./error.js";
 import { RetryAppendSession } from "./lib/retry.js";
+import { AckStream } from "./lib/stream/ack-stream.js";
 import type { AppendSession, BatchSubmitTicket } from "./lib/stream/types.js";
 import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
@@ -90,11 +91,12 @@ type InflightRecord = {
  * ```ts
  * const appendSession = await stream.appendSession();
  * const producer = new Producer(new BatchTransform(), appendSession);
+ * const acks = producer.readable;
  * const writer = producer.writable.getWriter();
  * await writer.write(AppendRecord.string({ body: "hello" }));
  * await writer.close();
  *
- * for await (const ack of producer.readable) {
+ * for await (const ack of acks) {
  *   console.log("record durable at seq", ack.seqNum());
  * }
  *
@@ -110,7 +112,11 @@ export class Producer implements AsyncDisposable {
 
 	readonly appendSession: AppendSession;
 
-	readonly readable: ReadableStream<IndexedAppendAck>;
+	/** Yields acknowledgments from first access. Canceling drains accepted records. */
+	get readable(): ReadableStream<IndexedAppendAck> {
+		return this.ackStream.readable;
+	}
+
 	readonly writable: WritableStream<AppendRecord>;
 
 	private readonly inflightRecords: InflightRecord[] = [];
@@ -125,8 +131,9 @@ export class Producer implements AsyncDisposable {
 	private readonly writableWaiters = new Set<() => void>();
 
 	private terminalError: S2Error | null = null;
-	private readableController: ReadableStreamDefaultController<IndexedAppendAck> | null =
-		null;
+	private readonly ackStream = new AckStream<IndexedAppendAck>(() =>
+		this.close(),
+	);
 
 	private readonly debugName: string;
 	private submitCounter = 0;
@@ -156,18 +163,6 @@ export class Producer implements AsyncDisposable {
 		this.appendSession = appendSession;
 		debugProducer("[%s] created", this.debugName);
 
-		// Create readable stream that emits individual record acknowledgements
-		this.readable = new ReadableStream<IndexedAppendAck>({
-			start: (controller) => {
-				this.readableController = controller;
-			},
-			cancel: () => {
-				this.close().catch(() => {
-					// Ignore errors during cleanup
-				});
-			},
-		});
-
 		// Create writable stream that accepts individual records
 		this.writable = new WritableStream<AppendRecord>(
 			{
@@ -194,7 +189,9 @@ export class Producer implements AsyncDisposable {
 						this.notifyWritableWaiters();
 						await submitted;
 					} catch (err) {
-						if (!afterClose) this.writableError ??= toS2Error(err);
+						// An abort can reject a queued write before the producer accepts it.
+						if (!afterClose && !this.aborted)
+							this.writableError ??= toS2Error(err);
 						this.endWritable();
 						throw err;
 					}
@@ -224,10 +221,15 @@ export class Producer implements AsyncDisposable {
 
 		this.pump = this.runPump();
 		if (appendSession instanceof RetryAppendSession) {
-			appendSession.onFailure((error) => {
-				if (!this.terminalError) {
+			appendSession.onAbort((error) => {
+				if (this.terminalError || this.aborted) return;
+				if (appendSession.failureCause() || this.pendingAckEntries.size > 0) {
 					this.fail(error);
 					this.fenceWritable(error);
+				} else {
+					this.aborted = true;
+					this.fenceWritable(producerClosedError());
+					void this.close().catch(() => {});
 				}
 			});
 		}
@@ -317,14 +319,7 @@ export class Producer implements AsyncDisposable {
 						for (const [i, record] of associatedRecords.entries()) {
 							const indexedAck = new IndexedAppendAck(i, ack);
 							record.resolveAck(indexedAck);
-
-							try {
-								if (this.readableController) {
-									this.readableController.enqueue(indexedAck);
-								}
-							} catch {
-								// Controller may be closed
-							}
+							this.ackStream.enqueue(indexedAck);
 						}
 					})
 					.catch((err) => {
@@ -362,7 +357,7 @@ export class Producer implements AsyncDisposable {
 	async submit(record: AppendRecord): Promise<RecordSubmitTicket> {
 		const afterClose = this.closePromise !== null;
 		if (this.terminalError) throw this.submissionError(this.terminalError);
-		if (afterClose) throw producerClosedError();
+		if (afterClose || this.aborted) throw producerClosedError();
 		const copy = snapshotAppendRecord(record);
 		return this.enqueueOperation(() => this.submitInternal(copy, afterClose));
 	}
@@ -428,7 +423,7 @@ export class Producer implements AsyncDisposable {
 			throw this.submissionError(this.terminalError);
 		}
 
-		if (afterClose) {
+		if (afterClose || this.aborted) {
 			throw producerClosedError();
 		}
 
@@ -443,13 +438,20 @@ export class Producer implements AsyncDisposable {
 		});
 		// Suppress unhandled rejection if write fails before we return the ticket
 		ackPromise.catch(() => {});
-		// Track this record
-		const entry: InflightRecord = { ackPromise, resolveAck, rejectAck };
+		// Track this record; remove synchronously on settlement so an abort right
+		// after the final ack cannot observe stale pending entries.
+		const entry: InflightRecord = {
+			ackPromise,
+			resolveAck: (ack) => {
+				this.pendingAckEntries.delete(entry);
+				resolveAck(ack);
+			},
+			rejectAck: (err) => {
+				this.pendingAckEntries.delete(entry);
+				rejectAck(err);
+			},
+		};
 		this.pendingAckEntries.add(entry);
-		void ackPromise.then(
-			() => this.pendingAckEntries.delete(entry),
-			() => this.pendingAckEntries.delete(entry),
-		);
 		this.inflightRecords.push(entry);
 
 		debugProducer(
@@ -559,9 +561,12 @@ export class Producer implements AsyncDisposable {
 		if (this.aborted || this.closed) {
 			return;
 		}
-		const abortError = abortedFromReason("Producer aborted", reason);
 		this.aborted = true;
-		this.fail(abortError, { reason });
+		if (this.pendingAckEntries.size === 0 && !this.terminalError) {
+			this.abortSession(reason);
+			return;
+		}
+		this.fail(abortedFromReason("Producer aborted", reason), { reason });
 	}
 
 	private abortSession(reason: unknown): void {
@@ -576,9 +581,10 @@ export class Producer implements AsyncDisposable {
 				// Fall through to closeSession() below.
 			}
 		}
-		// If the session did not abort synchronously via writable.abort() (e.g.
-		// locked writable or a custom AppendSession without a writable abort
-		// handler), close it now so a parked submit() cannot block the pump.
+		// If the session does not report a failure after writable.abort() (e.g. a
+		// clean idle abort, a locked writable, or a custom AppendSession without a
+		// writable abort handler), close it now so teardown finishes and a parked
+		// submit() cannot block the pump.
 		if (!this.appendSession.failureCause()) {
 			this.closeSession();
 		}
@@ -615,12 +621,7 @@ export class Producer implements AsyncDisposable {
 		}
 		this.transformReader.cancel(error).catch(() => {});
 
-		try {
-			this.readableController?.error(error);
-		} catch {
-			// Controller may already be closed or errored.
-		}
-		this.readableController = null;
+		this.ackStream.finish(error);
 
 		// Unblock any pump parked in appendSession.submit(). On abort, cancel
 		// in-flight appends and retries immediately with the caller's abort reason
@@ -672,16 +673,7 @@ export class Producer implements AsyncDisposable {
 			this.fail(new AbortedError("Producer closed with pending records"));
 		}
 
-		// Close the readable stream
-		if (this.readableController) {
-			try {
-				this.readableController.close();
-			} catch {
-				// Controller may already be errored or closed
-			}
-			this.readableController = null;
-		}
-
+		this.ackStream.finish(this.terminalError ?? undefined);
 		this.closed = true;
 		debugProducer("[%s] close complete", this.debugName);
 

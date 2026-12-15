@@ -37,6 +37,7 @@ import { CLIENT_CLOSE_ABORT } from "./lifecycle.js";
 import { FifoQueue } from "./queue.js";
 import type { AppendResult, CloseResult } from "./result.js";
 import { err, errClose, ok, okClose } from "./result.js";
+import { AckStream } from "./stream/ack-stream.js";
 import {
 	type CaughtUpBoundary,
 	CaughtUpTracker,
@@ -1153,11 +1154,16 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 
 	private _lastAckedPosition?: Types.AppendAck;
 	private idleProtocolError?: S2Error;
-	private acksController?: ReadableStreamDefaultController<Types.AppendAck>;
+	private readonly ackStream = new AckStream<Types.AppendAck>(() =>
+		this.close(),
+	);
 	// Detaches the session from its transport and the caller's signal.
 	private readonly release: () => void;
 
-	public readonly readable: ReadableStream<Types.AppendAck>;
+	get readable(): ReadableStream<Types.AppendAck> {
+		return this.ackStream.readable;
+	}
+
 	public readonly writable: WritableStream<Types.AppendInput>;
 
 	private readonly streamName: string;
@@ -1176,13 +1182,14 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		return this.fatalError;
 	}
 
-	/** @internal Notify a producer even when it has no batch in flight. */
-	onFailure(fail: (error: S2Error) => void): void {
-		const notify = () => {
-			if (this.fatalError) fail(this.fatalError);
+	/** @internal A producer may still have a partial batch when the session aborts idle. */
+	onAbort(notify: (error: S2Error) => void): void {
+		const onStop = () => {
+			const reason = this.stopped.signal.reason;
+			if (reason instanceof S2Error) notify(reason);
 		};
-		if (this.pumpStopped) notify();
-		else this.stopped.signal.addEventListener("abort", notify, { once: true });
+		if (this.pumpStopped) onStop();
+		else this.stopped.signal.addEventListener("abort", onStop, { once: true });
 	}
 
 	constructor(
@@ -1223,17 +1230,6 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			throw error;
 		}
 
-		this.readable = new ReadableStream<Types.AppendAck>({
-			start: (controller) => {
-				this.acksController = controller;
-			},
-			cancel: async (reason) => {
-				await this.abort(
-					abortedFromReason("AppendSession acks cancelled", reason),
-				);
-			},
-		});
-
 		const abortFromWritable = (reason: unknown) =>
 			this.abort(abortedFromReason("AppendSession aborted", reason));
 
@@ -1244,9 +1240,14 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		this.writable = new WritableStream<Types.AppendInput>(
 			{
 				start: (controller) => {
-					this.onFailure((error) => {
+					this.onAbort(() => {
 						writes.clear();
-						if (!controller.signal?.aborted) controller.error(error);
+						if (!controller.signal?.aborted) {
+							controller.error(
+								this.fatalError ??
+									attachErrorContext(appendSessionClosedError(), this.op, 1),
+							);
+						}
 					});
 					// controller.signal aborts immediately even while sink.write() is
 					// blocked on submit() capacity, whereas sink.abort() waits for it.
@@ -1287,10 +1288,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 
 	/**
 	 * Create an append session. Closing `options.sessions` closes it as
-	 * {@link RetryAppendSession.close} does. Aborting `options.signal` fails it
-	 * with {@link abortedError}, without retrying; `create` rejects if the
-	 * signal has already aborted. As after any failure, appends it never sent
-	 * and later ones reject with {@link appendSessionClosedError}.
+	 * {@link RetryAppendSession.close} does. Aborting the signal closes an
+	 * idle session cleanly and fails pending work without retrying.
 	 */
 	static async create(
 		generator: (
@@ -1642,15 +1641,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				// Callers can mutate the ack returned by a ticket.
 				this._lastAckedPosition = copyAck(ack);
 
-				// Resolve submit() caller if present
 				head.settle(ok(ack));
-
-				// Emit to readable stream
-				try {
-					this.acksController?.enqueue(ack);
-				} catch {
-					debugSession("[%s] failed to enqueue ack", this.streamName);
-				}
+				this.ackStream.enqueue(ack);
 
 				// Remove from inflight and release capacity
 				debugSession(
@@ -1946,7 +1938,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	}
 
 	/**
-	 * Abort the session with a fatal error.
+	 * Stop the session immediately. An idle caller abort has no failed work.
 	 */
 	private abort(rawError: S2Error, attempts: number = 1): Promise<void> {
 		if (this.abortPromise) {
@@ -1968,8 +1960,11 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			this.op,
 			effectiveAttempts,
 		);
-		this.fatalError = sessionError;
-		this.stopped.abort();
+		this.closing = true;
+		if (!(error instanceof AbortedError) || this.inflight.length > 0) {
+			this.fatalError = sessionError;
+		}
+		this.stopped.abort(sessionError);
 
 		// Wake pump if it's sleeping so it can check the pumpStopped flag
 		if (this.pumpWakeup) {
@@ -2003,13 +1998,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		this.toSubmit.clear();
 		this.queuedBytes = 0;
 
-		// Error the readable stream
-		try {
-			this.acksController?.error(sessionError);
-		} catch {
-			debugSession("[%s] failed to error acks controller", this.streamName);
-		}
-
+		this.ackStream.finish(this.fatalError);
 		this.rejectCapacityWaiters();
 
 		// Close inner session, without waiting on the server
@@ -2085,13 +2074,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			}
 		}
 
-		// Close readable stream
-		try {
-			this.acksController?.close();
-		} catch {
-			debugSession("[%s] error closing acks controller", this.streamName);
-		}
-
+		this.ackStream.finish(this.fatalError);
 		this.closed = true;
 		this.stopped.abort();
 		this.release();

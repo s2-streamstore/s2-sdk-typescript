@@ -18,8 +18,7 @@ import type {
  * Bugs:
  * 1. RetryReadSession retry loop doesn't check for cancellation after
  *    async gaps (generator, sleep), so cancelled streams keep retrying.
- * 2. RetryAppendSession's acks ReadableStream is missing a cancel()
- *    handler, so cancelling the acks stream doesn't trigger abort().
+ * 2. Canceling the ack stream used to leave the append session running.
  * 3. RetryAppendSession pump doesn't check pumpStopped after
  *    ensureSession() and recover(), so it can submit to leaked sessions.
  */
@@ -146,44 +145,24 @@ describe("Issue #162: retry sessions should stop on cancel/abort", () => {
 			};
 		}
 
-		it("cancelling acks readable triggers abort", async () => {
-			const session = await AppendSessionImpl.create(
-				async () => createMockTransport(),
-				undefined,
-				{
-					maxAttempts: 3,
-					minBaseDelayMillis: 1,
-					maxBaseDelayMillis: 1,
-				},
-			);
+		// spec: r1 A8a
+		it("canceling the ack reader drains accepted appends and closes the session", async () => {
+			const transport = createMockTransport();
+			const close = vi.spyOn(transport, "close");
+			const session = await AppendSessionImpl.create(async () => transport);
+			const batch = AppendInput.create([
+				AppendRecord.string({ body: "hello" }),
+			]);
+			const ticket = await session.submit(batch);
+			await session.acks().cancel();
 
-			// Submit a record and let it process
-			const ticket = await session.submit(
-				AppendInput.create([AppendRecord.string({ body: "hello" })]),
-			);
-
-			for (let i = 0; i < 20; i++) {
-				await vi.advanceTimersByTimeAsync(10);
-				await Promise.resolve();
-			}
-
-			await ticket.ack();
-
-			// Cancel the acks readable stream
-			await session.readable.cancel("test cancel");
-
-			// Allow microtasks to settle
-			for (let i = 0; i < 10; i++) {
-				await vi.advanceTimersByTimeAsync(0);
-				await Promise.resolve();
-			}
-
-			// The session should now be in a failed state
-			// (failureCause should be set by the abort triggered from cancel)
-			const cause = session.failureCause();
-			expect(cause).toBeDefined();
-			expect(cause?.message).toContain("cancelled");
-		}, 10000);
+			expect(close).toHaveBeenCalledOnce();
+			expect((await ticket.ack()).end.seqNum).toBe(1);
+			await expect(session.submit(batch)).rejects.toMatchObject({
+				name: "SessionClosedError",
+			});
+			await session.close();
+		});
 
 		it("pump stops promptly after abort during ensureSession", async () => {
 			let sessionCreationCount = 0;

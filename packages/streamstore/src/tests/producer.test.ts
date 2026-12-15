@@ -267,6 +267,22 @@ async function expectPending(promise: Promise<unknown>): Promise<void> {
 }
 
 describe("Producer", () => {
+	// spec: r1 A8a
+	it("canceling the ack reader flushes a partial batch and waits for its ack", async () => {
+		const session = new ControlledAppendSession();
+		const producer = new Producer(
+			new BatchTransform({ lingerDurationMillis: 60_000 }),
+			session,
+		);
+		const ticket = await producer.submit(AppendRecord.string({ body: "a" }));
+		const cancel = producer.readable.cancel();
+		const batch = await withinDeadline(session.nextSubmission());
+		await expectPending(cancel);
+		batch.ack.resolve(makeAck(0, 1));
+		await withinDeadline(cancel);
+		expect((await ticket.ack()).seqNum()).toBe(0);
+	});
+
 	it("preserves record order when batching", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
@@ -614,6 +630,86 @@ describe("Producer", () => {
 
 			return { transport, sent, closeCalls, ackNext };
 		}
+
+		// spec: r1 A8c
+		it("streams only new acks and keeps them readable after an idle abort", async () => {
+			const { transport, sent, ackNext } = createControllableTransport();
+			const session = await RetryAppendSession.create(async () => transport);
+			const producer = new Producer(
+				new BatchTransform({ maxBatchRecords: 1 }),
+				session,
+			);
+			const append = async (index: number) => {
+				const ticket = await producer.submit(
+					AppendRecord.string({ body: String(index) }),
+				);
+				await waitFor(() => sent.length === index + 1);
+				ackNext(index);
+				await withinDeadline(ticket.ack());
+			};
+
+			await append(0);
+			const batches = session.acks().getReader();
+			const records = producer.readable.getReader();
+			await append(1);
+			await withinDeadline(producer.writable.abort());
+			await withinDeadline(producer.close());
+
+			expect((await batches.read()).value?.start.seqNum).toBe(1);
+			expect((await records.read()).value?.seqNum()).toBe(1);
+			expect((await batches.read()).done).toBe(true);
+			expect((await records.read()).done).toBe(true);
+		});
+
+		// spec: r1 A8c
+		it.each(["signal", "writable"] as const)(
+			"closes cleanly when %s aborts immediately after reading the final session ack",
+			async (trigger) => {
+				const { transport, sent, ackNext } = createControllableTransport();
+				const controller = new AbortController();
+				const session = await RetryAppendSession.create(
+					async () => transport,
+					undefined,
+					undefined,
+					"s",
+					{ signal: controller.signal },
+				);
+				const producer = new Producer(
+					new BatchTransform({ maxBatchRecords: 1 }),
+					session,
+				);
+				const batches = session.acks().getReader();
+				const records = producer.readable.getReader();
+
+				const ticket = await producer.submit(
+					AppendRecord.string({ body: "only" }),
+				);
+				await waitFor(() => sent.length === 1);
+				const batchRead = batches.read();
+				ackNext(0);
+				// Await directly without an extra Promise.race hop so abort runs in the
+				// same microtask turn as the session reader resuming.
+				await batchRead;
+
+				if (trigger === "signal") {
+					controller.abort();
+					await expect(
+						session.writable.getWriter().closed,
+					).rejects.toMatchObject({
+						name: "SessionClosedError",
+						message: expect.stringContaining("appendSession (stream=s)"),
+					});
+				} else {
+					await withinDeadline(producer.writable.abort());
+				}
+
+				await withinDeadline(producer.close());
+				expect(session.failureCause()).toBeUndefined();
+				expect((await ticket.ack()).seqNum()).toBe(0);
+				expect((await records.read()).value?.seqNum()).toBe(0);
+				expect((await records.read()).done).toBe(true);
+			},
+		);
 
 		it("keeps long linger and ack deadlines across timer boundaries", async () => {
 			vi.useFakeTimers();

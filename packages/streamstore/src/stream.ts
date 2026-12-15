@@ -440,10 +440,10 @@ export class S2Stream {
 	 * or {@link S2Stream.withStreamConfig} is sent whenever the session connects
 	 * (applied only if the append auto-creates the stream; ignored if it already exists).
 	 *
-	 * Aborting `requestOptions.signal` fails the session with {@link AbortedError},
-	 * without retrying: `appendSession()` rejects if it has already aborted, and
-	 * otherwise appends that may have reached the server do. As after any
-	 * failure, other appends reject with {@link SessionClosedError}.
+	 * An already aborted signal rejects `appendSession()` with {@link AbortedError}.
+	 * Aborting later closes an idle session cleanly. With pending work, appends
+	 * that may have reached the server reject with {@link AbortedError}.
+	 * Unsent and later appends reject with {@link SessionClosedError}.
 	 *
 	 * @param sessionOptions Options that control append session behavior
 	 * @param requestOptions Optional request options
