@@ -593,4 +593,106 @@ describe("Vercel resumable-stream drop-in context", () => {
 			errorSpy.mockRestore();
 		}
 	}, 3_000);
+
+	it("propagates source errors to the returned stream instead of closing as complete", async () => {
+		for (const method of [
+			"resumableStream",
+			"createNewResumableStream",
+		] as const) {
+			const stored: ReadRecord<"string">[] = [];
+			const push = (records: ReadonlyArray<AppendRecordType>) => {
+				const start = stored.length;
+				for (const record of records) {
+					stored.push({
+						seqNum: stored.length,
+						body: toText(record.body),
+						headers: (record.headers ?? []).map(([k, v]) => [
+							toText(k),
+							toText(v),
+						]),
+						timestamp: Date.now(),
+					});
+				}
+				return makeAck(start, stored.length);
+			};
+			const fakeHandle = {
+				async read() {
+					if (stored.length === 0) {
+						throw new ReadUnwrittenError({ tail: { seqNum: 0, timestamp: 0 } });
+					}
+					return { records: stored.slice(-1) };
+				},
+				async append(input: AppendInput) {
+					return push(input.records);
+				},
+				async appendSession() {
+					return {
+						readable: new ReadableStream<AppendAck>(),
+						writable: new WritableStream<AppendInput>(),
+						acks: () => new ReadableStream<AppendAck>(),
+						lastAckedPosition: () => undefined,
+						failureCause: () => undefined,
+						async submit(input: AppendInput) {
+							const ack = push(input.records);
+							return {
+								ack: async () => ack,
+								bytes: 0,
+								numRecords: input.records.length,
+							};
+						},
+						async close() {},
+						async [Symbol.asyncDispose]() {},
+					};
+				},
+				async readSession(input?: { start?: { from?: { seqNum?: number } } }) {
+					const from = input?.start?.from?.seqNum ?? 0;
+					return new ReadableStream<ReadRecord<"string">>({
+						start(controller) {
+							for (const record of stored.filter((r) => r.seqNum >= from)) {
+								controller.enqueue(record);
+							}
+							controller.close();
+						},
+					});
+				},
+				async close() {},
+			};
+			const fakeS2 = {
+				basin: () => ({ stream: () => fakeHandle }),
+				close: () => {},
+			} as unknown as S2;
+			const boom = new Error("source exploded");
+			let bg!: Promise<unknown>;
+			const ctx = createResumableStreamContext({
+				s2: fakeS2,
+				basin: "test-basin",
+				batchSize: 1,
+				lingerDuration: 0,
+				onPersistError: () => {},
+				waitUntil: (p) => {
+					bg = p;
+				},
+			});
+
+			let sent = false;
+			const stream = await ctx[method](
+				"err-stream",
+				() =>
+					new ReadableStream<string>({
+						pull(controller) {
+							if (!sent) {
+								sent = true;
+								controller.enqueue("partial");
+								return;
+							}
+							controller.error(boom);
+						},
+					}),
+			);
+			await bg;
+			const reader = stream!.getReader();
+			expect(await reader.read()).toEqual({ done: false, value: "partial" });
+			await expect(reader.read()).rejects.toBe(boom);
+		}
+	}, 3_000);
 });

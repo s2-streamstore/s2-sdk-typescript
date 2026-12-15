@@ -286,7 +286,10 @@ function createLazyTailStream(
 	streamId: string,
 	fromSeqNum: number,
 	skipCharacters?: number,
-	onClose?: () => void,
+	options?: {
+		onClose?: () => void;
+		getError?: () => { value: unknown } | undefined;
+	},
 ): ReadableStream<string> {
 	let remainingSkip =
 		skipCharacters !== undefined && skipCharacters > 0 ? skipCharacters : 0;
@@ -306,7 +309,7 @@ function createLazyTailStream(
 			} finally {
 				reader?.releaseLock();
 				await handle?.close?.();
-				onClose?.();
+				options?.onClose?.();
 			}
 		})();
 		return cleanupPromise;
@@ -345,7 +348,16 @@ function createLazyTailStream(
 						if (isFenceRecord(record)) {
 							assembler.reset();
 							if (isTerminalFence(record)) {
-								controller.close();
+								if (record.body.startsWith("error-")) {
+									const failure = options?.getError?.();
+									controller.error(
+										failure
+											? failure.value
+											: new Error("Stream ended with an error"),
+									);
+								} else {
+									controller.close();
+								}
 								await cleanup();
 								return;
 							}
@@ -520,6 +532,7 @@ async function createNewStream(
 		throw error;
 	}
 
+	let persistFailure: { value: unknown } | undefined;
 	const persistPromise = persistToS2({
 		s2,
 		basin,
@@ -530,11 +543,16 @@ async function createNewStream(
 		lingerDuration,
 		matchSeqNumStart,
 		toRecord: (record) => record,
-		finalRecords: (sourceError) => [
-			AppendRecord.fence(
-				terminalFenceToken(sourceError !== undefined ? "error" : "end", 0),
-			),
-		],
+		finalRecords: (sourceError) => {
+			if (sourceError !== undefined && persistFailure === undefined) {
+				persistFailure = { value: sourceError };
+			}
+			return [
+				AppendRecord.fence(
+					terminalFenceToken(sourceError !== undefined ? "error" : "end", 0),
+				),
+			];
+		},
 		onSeqNumMismatch: () => {
 			debugLog("seqNum mismatch, skipping record");
 		},
@@ -549,6 +567,7 @@ async function createNewStream(
 		streamId,
 		matchSeqNumStart,
 		skipCharacters,
+		{ getError: () => persistFailure },
 	);
 }
 
@@ -640,6 +659,7 @@ export async function createResumableStream(
 
 	let persistDone = false;
 	let readerDone = false;
+	let persistFailure: { value: unknown } | undefined;
 	const closeOwnedIfDone = () => {
 		if (ownedS2 && persistDone && readerDone) {
 			ownedS2.close();
@@ -660,11 +680,19 @@ export async function createResumableStream(
 				lingerDuration,
 				matchSeqNumStart,
 				toRecord: (record) => record,
-				finalRecords: (sourceError) => [
-					AppendRecord.fence(
-						terminalFenceToken(sourceError !== undefined ? "error" : "end", 0),
-					),
-				],
+				finalRecords: (sourceError) => {
+					if (sourceError !== undefined && persistFailure === undefined) {
+						persistFailure = { value: sourceError };
+					}
+					return [
+						AppendRecord.fence(
+							terminalFenceToken(
+								sourceError !== undefined ? "error" : "end",
+								0,
+							),
+						),
+					];
+				},
 				onSeqNumMismatch: () => {
 					debugLog("seqNum mismatch, skipping record");
 				},
@@ -686,12 +714,15 @@ export async function createResumableStream(
 		streamId,
 		matchSeqNumStart,
 		skipCharacters,
-		ownedS2
-			? () => {
-					readerDone = true;
-					closeOwnedIfDone();
-				}
-			: undefined,
+		{
+			getError: () => persistFailure,
+			onClose: ownedS2
+				? () => {
+						readerDone = true;
+						closeOwnedIfDone();
+					}
+				: undefined,
+		},
 	);
 }
 

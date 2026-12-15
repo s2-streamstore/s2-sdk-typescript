@@ -169,6 +169,18 @@ async function handleChat(req: Request): Promise<Response> {
 	});
 }
 
+async function handleStream(chatId: string): Promise<Response> {
+	const { messages } = await readHistory(chatId);
+	// History can finish before the live stream's terminal fence is persisted.
+	if (messages.at(-1)?.role === "assistant") {
+		return new Response(null, {
+			status: 204,
+			headers: { "Cache-Control": "no-store" },
+		});
+	}
+	return chat.replay(liveStreamName(chatId));
+}
+
 async function handleHistory(chatId: string): Promise<Response> {
 	return Response.json(
 		{ messages: (await readHistory(chatId)).messages },
@@ -203,7 +215,7 @@ const server = Bun.serve({
 				return new Response("Missing id query parameter", { status: 400 });
 			}
 
-			const res = await chat.replay(liveStreamName(chatId));
+			const res = await handleStream(chatId);
 			res.headers.set("Access-Control-Allow-Origin", "*");
 			return res;
 		}
