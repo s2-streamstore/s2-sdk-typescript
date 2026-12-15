@@ -68,6 +68,12 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 			snapshotAppendRecord,
 			() => this.writable.locked,
 		);
+		const discard = () => {
+			writes.clear();
+			this.cancelLingerTimer();
+			this.currentBatch = [];
+			this.currentBatchSize = 0;
+		};
 		let controller!: TransformStreamDefaultController<BatchOutput>;
 		super(
 			{
@@ -78,19 +84,14 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 					try {
 						this.handleRecord(writes.take(chunk));
 					} catch (err) {
-						// The throw errors the stream, so the timer must not fire on it.
-						writes.clear();
-						this.cancelLingerTimer();
+						discard();
 						throw err;
 					}
 				},
 				flush: () => {
 					this.flushCurrentBatch();
 				},
-				cancel: () => {
-					writes.clear();
-					this.cancelLingerTimer();
-				},
+				cancel: discard,
 			} as Transformer<AppendRecord, BatchOutput> & { cancel: () => void },
 			{ size: writes.size },
 		);

@@ -141,12 +141,9 @@ export class S2AccessTokens {
 		args: Types.IssueAccessTokenInput,
 		options?: S2RequestOptions,
 	): Promise<Types.IssueAccessTokenResponse> {
-		validateAccessTokenId(args.id);
-		// Convert Date to ISO string for API
-		const apiArgs = {
-			...args,
-			expiresAt: toISOString(args.expiresAt),
-		};
+		const { id, expiresAt, ...rest } = args;
+		validateAccessTokenId(id);
+		const apiArgs = { ...rest, id, expiresAt: toISOString(expiresAt) };
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
 			this.retryConfig,
@@ -175,7 +172,7 @@ export class S2AccessTokens {
 		args: Types.RevokeAccessTokenInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
-		const path = { ...args };
+		const path = { id: args.id };
 		await withRetries(
 			this.retryConfig,
 			async (signal) => {

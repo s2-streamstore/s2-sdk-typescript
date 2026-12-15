@@ -126,7 +126,7 @@ export class S2NetworkPolicies {
 		args: Types.GetNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<Types.NetworkPolicyInfo> {
-		const path = { ...args };
+		const path = { id: args.id };
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
@@ -152,7 +152,7 @@ export class S2NetworkPolicies {
 		args: Types.DeleteNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
-		const path = { ...args };
+		const path = { id: args.id };
 		await withRetries(
 			this.retryConfig,
 			async (signal) => {

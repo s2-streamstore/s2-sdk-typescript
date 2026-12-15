@@ -236,8 +236,10 @@ export function toAPIReadQuery(input?: Types.ReadInput): {
 
 	const query: ReturnType<typeof toAPIReadQuery> = {};
 
-	if (input.start?.from) {
-		const from = input.start.from;
+	const { from, clamp } = input.start ?? {};
+	const { limits, untilTimestamp, waitSecs } = input.stop ?? {};
+	const { count, bytes } = limits ?? {};
+	if (from) {
 		if ("seqNum" in from) {
 			query.seq_num = Math.floor(from.seqNum);
 		} else if ("timestamp" in from) {
@@ -247,26 +249,11 @@ export function toAPIReadQuery(input?: Types.ReadInput): {
 		}
 	}
 
-	if (input.start?.clamp !== undefined) {
-		query.clamp = input.start.clamp;
-	}
-
-	if (input.stop?.limits) {
-		if (input.stop.limits.count !== undefined) {
-			query.count = Math.floor(input.stop.limits.count);
-		}
-		if (input.stop.limits.bytes !== undefined) {
-			query.bytes = Math.floor(input.stop.limits.bytes);
-		}
-	}
-
-	if (input.stop?.untilTimestamp !== undefined) {
-		query.until = epochMillis(input.stop.untilTimestamp);
-	}
-
-	if (input.stop?.waitSecs !== undefined) {
-		query.wait = Math.max(0, Math.floor(input.stop.waitSecs));
-	}
+	if (clamp !== undefined) query.clamp = clamp;
+	if (count !== undefined) query.count = Math.floor(count);
+	if (bytes !== undefined) query.bytes = Math.floor(bytes);
+	if (untilTimestamp !== undefined) query.until = epochMillis(untilTimestamp);
+	if (waitSecs !== undefined) query.wait = Math.max(0, Math.floor(waitSecs));
 
 	return query;
 }
@@ -304,12 +291,13 @@ export function toAPIDeleteOnEmpty(
 	deleteOnEmpty: Types.DeleteOnEmptyConfig | null | undefined,
 ): any {
 	if (!deleteOnEmpty) return deleteOnEmpty;
+	const { minAgeSecs, ...rest } = deleteOnEmpty;
 	return {
-		...deleteOnEmpty,
+		...rest,
 		minAgeSecs:
-			deleteOnEmpty.minAgeSecs === undefined
+			minAgeSecs === undefined
 				? undefined
-				: Math.max(0, Math.floor(deleteOnEmpty.minAgeSecs)),
+				: Math.max(0, Math.floor(minAgeSecs)),
 	};
 }
 
@@ -318,10 +306,11 @@ export function toAPIStreamConfig(
 	config: Types.StreamConfig | null | undefined,
 ): any {
 	if (config === null || config === undefined) return config;
+	const snapshot = { ...config };
 	return {
-		...config,
-		deleteOnEmpty: toAPIDeleteOnEmpty(config.deleteOnEmpty),
-		retentionPolicy: toAPIRetentionPolicy(config.retentionPolicy),
+		...snapshot,
+		deleteOnEmpty: toAPIDeleteOnEmpty(snapshot.deleteOnEmpty),
+		retentionPolicy: toAPIRetentionPolicy(snapshot.retentionPolicy),
 	};
 }
 

@@ -70,11 +70,19 @@ it("keeps nested management settings and a lazy list's original filters", async 
 			{ status: 429 },
 		);
 	});
+	let reads = 0;
+	const input = {
+		get stream() {
+			return ++reads === 1 ? "events" : "other";
+		},
+		config,
+	};
 	await expect(
-		sdk.basin("test-basin").streams.create({ stream: "events", config }),
+		sdk.basin("test-basin").streams.create(input),
 	).rejects.toMatchObject({ status: 429 });
 	expect(bodies).toHaveLength(2);
 	expect(JSON.parse(bodies[0]!)).toMatchObject({
+		stream: "events",
 		config: { timestamping: { uncapped: true } },
 	});
 	expect(bodies[1]).toEqual(bodies[0]);

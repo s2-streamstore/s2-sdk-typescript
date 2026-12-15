@@ -146,13 +146,10 @@ export class S2Streams {
 		args: Types.CreateStreamInput,
 		options?: S2RequestOptions,
 	): Promise<Types.CreateStreamResponse> {
-		validateStreamName(args.stream);
+		const { stream, config } = args;
+		validateStreamName(stream);
 		const requestToken = randomToken();
-		// Convert SDK config to API format (ageSecs → age)
-		const apiArgs = {
-			...args,
-			config: toAPIStreamConfig(args.config),
-		};
+		const apiArgs = { stream, config: toAPIStreamConfig(config) };
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
 			this.retryConfig,
@@ -180,7 +177,7 @@ export class S2Streams {
 		args: Types.GetStreamConfigInput,
 		options?: S2RequestOptions,
 	): Promise<Types.StreamConfig> {
-		const path = { ...args };
+		const path = { stream: args.stream };
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
@@ -207,7 +204,7 @@ export class S2Streams {
 		args: Types.DeleteStreamInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
-		const path = { ...args };
+		const path = { stream: args.stream };
 		await withRetries(
 			this.retryConfig,
 			async (signal) => {
@@ -237,14 +234,12 @@ export class S2Streams {
 		args: Types.EnsureStreamInput,
 		options?: S2RequestOptions,
 	): Promise<Types.EnsureStreamResponse> {
-		validateStreamName(args.stream);
-		const body =
-			args.config === undefined
-				? undefined
-				: (toSnakeCase(
-						toAPIStreamConfig(args.config),
-					) as API.StreamConfig | null);
-		const path = { stream: args.stream };
+		const { stream: name, config } = args;
+		validateStreamName(name);
+		const body = toSnakeCase<API.StreamConfig | null | undefined>(
+			toAPIStreamConfig(config),
+		);
+		const path = { stream: name };
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
@@ -280,7 +275,7 @@ export class S2Streams {
 		const apiArgs = {
 			...reconfigArgs,
 			deleteOnEmpty: toAPIDeleteOnEmpty(reconfigArgs.deleteOnEmpty),
-			retentionPolicy: toAPIRetentionPolicy(args.retentionPolicy),
+			retentionPolicy: toAPIRetentionPolicy(reconfigArgs.retentionPolicy),
 		};
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(

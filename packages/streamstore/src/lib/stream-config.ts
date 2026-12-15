@@ -38,12 +38,13 @@ function validateAndSnapshotDeleteOnEmpty(
 			"Invalid streamConfig.deleteOnEmpty: expected an object or null",
 		);
 	}
-	if (value.minAgeSecs === undefined) {
+	const { minAgeSecs } = value;
+	if (minAgeSecs === undefined) {
 		return {};
 	}
 	return {
 		minAgeSecs: validateWholeSeconds(
-			value.minAgeSecs,
+			minAgeSecs,
 			"streamConfig.deleteOnEmpty.minAgeSecs",
 		),
 	};
@@ -60,35 +61,33 @@ function validateAndSnapshotRetentionPolicy(
 			"Invalid streamConfig.retentionPolicy: expected an object or null",
 		);
 	}
-	const definedKeys = Object.keys(value).filter(
-		(key) => value[key] !== undefined,
-	);
-	if (definedKeys.length === 0) {
+	const variants = Object.entries(value).filter(([, v]) => v !== undefined);
+	if (variants.length === 0) {
 		throw new ValidationError(
 			"Invalid streamConfig.retentionPolicy: must specify either ageSecs or infinite",
 		);
 	}
-	if (definedKeys.length > 1) {
+	if (variants.length > 1) {
 		throw new ValidationError(
 			"Invalid streamConfig.retentionPolicy: must specify exactly one variant (ageSecs or infinite)",
 		);
 	}
-	const [tag] = definedKeys;
+	const [tag, variant] = variants[0]!;
 	if (tag === "ageSecs") {
 		return {
 			ageSecs: validateWholeSeconds(
-				value.ageSecs,
+				variant,
 				"streamConfig.retentionPolicy.ageSecs",
 			),
 		};
 	}
 	if (tag === "infinite") {
-		if (!isPlainObject(value.infinite)) {
+		if (!isPlainObject(variant)) {
 			throw new ValidationError(
 				"Invalid streamConfig.retentionPolicy.infinite: expected an object",
 			);
 		}
-		return { infinite: { ...value.infinite } };
+		return { infinite: { ...variant } };
 	}
 	throw new ValidationError(
 		`Invalid streamConfig.retentionPolicy: unrecognized variant ${JSON.stringify(tag)}`,
@@ -107,21 +106,22 @@ function validateAndSnapshotTimestamping(
 		);
 	}
 	const snapshot: Types.TimestampingConfig = {};
-	for (const key of Object.keys(value)) {
-		if (key === "mode" && value.mode !== undefined) {
-			if (value.mode !== null && typeof value.mode !== "string") {
+	for (const [key, field] of Object.entries(value)) {
+		if (field === undefined) continue;
+		if (key === "mode") {
+			if (field !== null && typeof field !== "string") {
 				throw new ValidationError(
 					"Invalid streamConfig.timestamping.mode: expected a string or null",
 				);
 			}
-			snapshot.mode = value.mode as Types.TimestampingConfig["mode"];
-		} else if (key === "uncapped" && value.uncapped !== undefined) {
-			if (value.uncapped !== null && typeof value.uncapped !== "boolean") {
+			snapshot.mode = field as Types.TimestampingConfig["mode"];
+		} else if (key === "uncapped") {
+			if (field !== null && typeof field !== "boolean") {
 				throw new ValidationError(
 					"Invalid streamConfig.timestamping.uncapped: expected a boolean or null",
 				);
 			}
-			snapshot.uncapped = value.uncapped;
+			snapshot.uncapped = field;
 		}
 	}
 	return snapshot;
@@ -147,32 +147,21 @@ export function resolveStreamConfig(
 	}
 
 	const snapshot: Types.StreamConfig = {};
-	for (const key of Object.keys(config)) {
-		if (key === "deleteOnEmpty" && config.deleteOnEmpty !== undefined) {
-			snapshot.deleteOnEmpty = validateAndSnapshotDeleteOnEmpty(
-				config.deleteOnEmpty,
-			);
-		} else if (
-			key === "retentionPolicy" &&
-			config.retentionPolicy !== undefined
-		) {
-			snapshot.retentionPolicy = validateAndSnapshotRetentionPolicy(
-				config.retentionPolicy,
-			);
-		} else if (key === "storageClass" && config.storageClass !== undefined) {
-			if (
-				config.storageClass !== null &&
-				typeof config.storageClass !== "string"
-			) {
+	for (const [key, field] of Object.entries(config)) {
+		if (field === undefined) continue;
+		if (key === "deleteOnEmpty") {
+			snapshot.deleteOnEmpty = validateAndSnapshotDeleteOnEmpty(field);
+		} else if (key === "retentionPolicy") {
+			snapshot.retentionPolicy = validateAndSnapshotRetentionPolicy(field);
+		} else if (key === "storageClass") {
+			if (field !== null && typeof field !== "string") {
 				throw new ValidationError(
 					"Invalid streamConfig.storageClass: expected a string or null",
 				);
 			}
-			snapshot.storageClass = config.storageClass;
-		} else if (key === "timestamping" && config.timestamping !== undefined) {
-			snapshot.timestamping = validateAndSnapshotTimestamping(
-				config.timestamping,
-			);
+			snapshot.storageClass = field;
+		} else if (key === "timestamping") {
+			snapshot.timestamping = validateAndSnapshotTimestamping(field);
 		}
 	}
 	return snapshot;

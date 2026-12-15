@@ -11,6 +11,7 @@ import {
 } from "./generated/index.js";
 import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { toAPIStreamConfig } from "./internal/mappers.js";
 import {
 	provisionResultFromResponse,
 	withS2DataAndResponse,
@@ -35,18 +36,6 @@ function transformBasinInfo(basin: any): Types.BasinInfo {
 	};
 }
 
-/** Convert SDK RetentionPolicy (ageSecs) to API RetentionPolicy (age). */
-function toAPIRetentionPolicy(
-	policy: Types.RetentionPolicy | null | undefined,
-): API.RetentionPolicy | null | undefined {
-	if (policy === null) return null;
-	if (policy === undefined) return undefined;
-	if ("ageSecs" in policy) {
-		return { age: Math.floor(policy.ageSecs) };
-	}
-	return policy; // { infinite: ... } passes through
-}
-
 /** Convert API RetentionPolicy (age) to SDK RetentionPolicy (ageSecs). */
 function toSDKRetentionPolicy(
 	policy: API.RetentionPolicy | null | undefined,
@@ -57,24 +46,6 @@ function toSDKRetentionPolicy(
 		return { ageSecs: policy.age };
 	}
 	return policy; // { infinite: ... } passes through
-}
-
-/** Convert SDK StreamConfig to API format (handles retentionPolicy.ageSecs → age). */
-function toAPIStreamConfig(config: Types.StreamConfig | null | undefined): any {
-	if (config === null || config === undefined) return config;
-	return {
-		...config,
-		deleteOnEmpty: config.deleteOnEmpty
-			? {
-					...config.deleteOnEmpty,
-					minAgeSecs:
-						config.deleteOnEmpty.minAgeSecs === undefined
-							? undefined
-							: Math.max(0, Math.floor(config.deleteOnEmpty.minAgeSecs)),
-				}
-			: config.deleteOnEmpty,
-		retentionPolicy: toAPIRetentionPolicy(config.retentionPolicy),
-	};
 }
 
 /** Convert API StreamConfig to SDK format (handles retentionPolicy.age → ageSecs). */
@@ -89,9 +60,10 @@ function toSDKStreamConfig(config: any): Types.StreamConfig | null | undefined {
 /** Convert SDK BasinConfig to API format. */
 function toAPIBasinConfig(config: Types.BasinConfig | null | undefined): any {
 	if (config === null || config === undefined) return config;
+	const { defaultStreamConfig, ...rest } = config;
 	return {
-		...config,
-		defaultStreamConfig: toAPIStreamConfig(config.defaultStreamConfig),
+		...rest,
+		defaultStreamConfig: toAPIStreamConfig(defaultStreamConfig),
 	};
 }
 
@@ -220,8 +192,8 @@ export class S2Basins {
 		const requestToken = randomToken();
 		// Convert SDK config to API format (ageSecs → age)
 		const apiArgs = {
-			...args,
 			basin,
+			location: args.location,
 			config: toAPIBasinConfig(args.config),
 		};
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
@@ -314,7 +286,7 @@ export class S2Basins {
 		validateBasinName(basin);
 		const apiArgs = {
 			...ensureArgs,
-			config: toAPIBasinConfig(args.config),
+			config: toAPIBasinConfig(ensureArgs.config),
 		};
 		const hasBody =
 			apiArgs.config !== undefined || apiArgs.location !== undefined;
@@ -354,7 +326,7 @@ export class S2Basins {
 		validateBasinName(basin);
 		const apiArgs = {
 			...reconfigArgs,
-			defaultStreamConfig: toAPIStreamConfig(args.defaultStreamConfig),
+			defaultStreamConfig: toAPIStreamConfig(reconfigArgs.defaultStreamConfig),
 		};
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
