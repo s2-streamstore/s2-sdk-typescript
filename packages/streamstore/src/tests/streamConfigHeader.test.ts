@@ -209,7 +209,7 @@ describe("s2-stream-config header", () => {
 				retentionPolicy: { ageSecs: 0 },
 				deleteOnEmpty: { minAgeSecs: 0 },
 				storageClass: "future-tier",
-				timestamping: { mode: "future-mode" as any },
+				timestamping: { mode: "future-mode" },
 			}),
 		).toBe(
 			JSON.stringify({

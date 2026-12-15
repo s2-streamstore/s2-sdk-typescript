@@ -114,7 +114,7 @@ function validateAndSnapshotTimestamping(
 					"Invalid streamConfig.timestamping.mode: expected a string or null",
 				);
 			}
-			snapshot.mode = field as Types.TimestampingConfig["mode"];
+			snapshot.mode = field;
 		} else if (key === "uncapped") {
 			if (field !== null && typeof field !== "boolean") {
 				throw new ValidationError(

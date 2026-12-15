@@ -7,21 +7,20 @@ import {
 	basinMetrics,
 	streamMetrics,
 } from "./generated/index.js";
-import { toCamelCase } from "./internal/case-transform.js";
+import type * as API from "./generated/types.gen.js";
 import { metricDate, metricSeconds } from "./internal/dates.js";
+import { unknownVariant } from "./internal/variants.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
 /** Convert API metric response to SDK types with Date conversions. */
 export function fromAPIMetricSetResponse(
-	response: unknown,
+	response: API.MetricSetResponse,
 ): Types.MetricSetResponse {
-	const camelCased = toCamelCase<Types.MetricSetResponse>(response);
-	const raw = (response as { values: unknown[] }).values;
-
 	// Convert timeseries timestamps from seconds to Date
 	return {
-		values: camelCased.values.map((metric, i) => {
+		values: response.values.map((metric) => {
+			if (typeof metric === "string") return unknownVariant(metric);
 			if ("accumulation" in metric) {
 				return {
 					accumulation: {
@@ -47,14 +46,26 @@ export function fromAPIMetricSetResponse(
 					record: {
 						...metric.record,
 						timestamp: metricDate(metric.record.timestamp),
-						// Field names are data, not SDK property names: keep them as sent.
-						fields: (raw[i] as { record: { fields: Record<string, string> } })
-							.record.fields,
 					},
 				};
 			}
-			return metric;
+			if ("label" in metric || "scalar" in metric) return metric;
+			return unknownVariant(metric);
 		}),
+	};
+}
+
+function metricRange(
+	args:
+		| Types.AccountMetricsInput
+		| Types.BasinMetricsInput
+		| Types.StreamMetricsInput,
+) {
+	return {
+		start: metricSeconds(args.start),
+		end: metricSeconds(args.end),
+		// The generated client only lists intervals known at build time.
+		interval: args.interval as API.TimeseriesInterval | undefined,
 	};
 }
 
@@ -88,9 +99,7 @@ export class S2Metrics {
 		const op = { operation: "accountMetrics", readOnly: true };
 		const query = withOpScope(op, () => ({
 			set: args.set,
-			start: metricSeconds(args.start),
-			end: metricSeconds(args.end),
-			interval: args.interval,
+			...metricRange(args),
 			token_id: args.tokenIds?.slice(),
 		}));
 		return await withRetries(
@@ -129,9 +138,7 @@ export class S2Metrics {
 			validateBasinName(basin);
 			return {
 				set: args.set,
-				start: metricSeconds(args.start),
-				end: metricSeconds(args.end),
-				interval: args.interval,
+				...metricRange(args),
 			};
 		});
 		return await withRetries(
@@ -173,9 +180,7 @@ export class S2Metrics {
 			validateBasinName(basin);
 			return {
 				set: args.set,
-				start: metricSeconds(args.start),
-				end: metricSeconds(args.end),
-				interval: args.interval,
+				...metricRange(args),
 			};
 		});
 		return await withRetries(

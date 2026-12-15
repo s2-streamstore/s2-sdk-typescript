@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { withS2Data } from "./error.js";
+import { withOpScope, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createNetworkPolicy,
@@ -7,17 +7,27 @@ import {
 	getNetworkPolicy,
 	listNetworkPolicies,
 } from "./generated/index.js";
+import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { responseDate } from "./internal/dates.js";
 import { deleteResource } from "./internal/provisioning.js";
+import { decodeVariant, validateVariant } from "./internal/variants.js";
 import { listing } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
-/** Transform NetworkPolicyInfo response: camelCase keys and convert createdAt to Date. */
-function transformPolicyInfo(policy: unknown): Types.NetworkPolicyInfo {
-	const camelCased = toCamelCase<any>(policy);
-	return { ...camelCased, createdAt: responseDate(camelCased.createdAt) };
+function transformPolicyInfo(
+	info: API.NetworkPolicyInfo,
+): Types.NetworkPolicyInfo {
+	const { policy, created_at, ...rest } = info;
+	return {
+		...toCamelCase<typeof rest>(rest),
+		createdAt: responseDate(created_at),
+		policy: policy && {
+			publicNet: decodeVariant(policy.public_net, "cidrs"),
+			privateNet: decodeVariant(policy.private_net, "aws"),
+		},
+	};
 }
 
 /**
@@ -95,7 +105,13 @@ export class S2NetworkPolicies {
 		args: Types.CreateNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<Types.NetworkPolicyInfo> {
-		const body = toSnakeCase<typeof args>(args);
+		const op = { operation: "createNetworkPolicy", readOnly: false };
+		const body = withOpScope(op, () => {
+			const request = toSnakeCase<API.CreateNetworkPolicyRequest>(args);
+			validateVariant("publicNet", request.policy.public_net, "cidrs");
+			validateVariant("privateNet", request.policy.private_net, "aws");
+			return request;
+		});
 		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
@@ -112,7 +128,7 @@ export class S2NetworkPolicies {
 			{
 				client: this.client,
 				signal: options?.signal,
-				op: { operation: "createNetworkPolicy", readOnly: false },
+				op,
 			},
 			// Non-idempotent without a request token: only retry errors guaranteed to have no side effects.
 			(_config, error) => error.hasNoSideEffects(),

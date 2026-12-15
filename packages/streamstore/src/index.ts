@@ -50,6 +50,7 @@ export type {
 	BasinConfig,
 	BasinInfo,
 	BasinMetricsInput,
+	BasinState,
 	BytesAppendRecord,
 	CreateBasinInput,
 	CreateBasinResponse,
@@ -92,6 +93,7 @@ export type {
 	MetricSetResponse,
 	NetworkPolicy,
 	NetworkPolicyInfo,
+	Operation,
 	PrivateNet,
 	PrivateNetPolicy,
 	ProvisionResult,
@@ -108,6 +110,7 @@ export type {
 	ReconfigureStreamInput,
 	ReconfigureStreamResponse,
 	RecordMetric,
+	ResourceSet,
 	RetentionPolicy,
 	RevokeAccessTokenInput,
 	ScalarMetric,
@@ -120,7 +123,9 @@ export type {
 	StreamReconfiguration,
 	StringAppendRecord,
 	TailResponse,
+	TimeseriesInterval,
 	TimestampingConfig,
+	TimestampingMode,
 } from "./types.js";
 /**
  * Record types and factory functions for append operations.
@@ -145,19 +150,11 @@ export type {
 	// Metric types
 	AccountMetricSet,
 	BasinMetricSet,
-	// Enums and string literals
-	BasinState,
-	// Retention
 	InfiniteRetention,
 	LocationName,
-	Operation,
 	// Scope configuration
 	PermittedOperationGroups,
-	ResourceSet,
-	// RetentionPolicy - exported from types.ts with ageSecs field
 	StreamMetricSet,
-	TimeseriesInterval,
-	TimestampingMode,
 } from "./generated/types.gen.js";
 /**
  * Generated API types matching the wire format (snake_case field names).

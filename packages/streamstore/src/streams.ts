@@ -185,8 +185,7 @@ export class S2Streams {
 						signal,
 					}),
 				);
-				// Convert API format to SDK (age → ageSecs)
-				return toSDKStreamConfig(toCamelCase(response));
+				return toSDKStreamConfig(response);
 			},
 			{
 				client: this.client,
@@ -313,9 +312,7 @@ export class S2Streams {
 						signal,
 					}),
 				);
-				// Convert API format to SDK (age → ageSecs)
-				const camelCased = toCamelCase<any>(response);
-				return toSDKStreamConfig(camelCased);
+				return toSDKStreamConfig(response);
 			},
 			{ client: this.client, signal: options?.signal, op },
 		);
