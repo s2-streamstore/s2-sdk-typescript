@@ -58,9 +58,9 @@ describe("unary requestTimeoutMillis", () => {
 	it.each(unaryOperations)(
 		"times out stalled %s per attempt and retries per retry config",
 		async (name, call) => {
-			let requests = 0;
+			const attempts: (string | string[] | undefined)[] = [];
 			const server = await serveHttp1((req) => {
-				requests++;
+				attempts.push(req.headers["s2-attempt"]);
 				req.resume();
 			});
 			cleanup(server.close);
@@ -82,7 +82,7 @@ describe("unary requestTimeoutMillis", () => {
 			expect((error as S2Error).hasNoSideEffects()).toBe(
 				name !== "stream.append",
 			);
-			expect(requests).toBe(2);
+			expect(attempts).toEqual(["1", "2"]);
 			// Each attempt gets its own timeout window (2 attempts * ~80ms).
 			expect(elapsed).toBeGreaterThanOrEqual(timeoutMs * 2 - 20);
 		},

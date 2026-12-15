@@ -1913,9 +1913,13 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		// fail this attempt, not the pump or the caller of submit().
 		let result: Promise<AppendResult>;
 		try {
-			result = session.submit(entry.input, () => {
-				entry.sent = true;
-			});
+			result = session.submit(
+				entry.input,
+				() => {
+					entry.sent = true;
+				},
+				this.currentAttempt + 1,
+			);
 		} catch (e) {
 			result = Promise.reject(e);
 		}

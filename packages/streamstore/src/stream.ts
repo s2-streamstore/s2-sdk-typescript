@@ -236,7 +236,7 @@ export class S2Stream {
 		const callOptions = this.withStreamConfigHeaders(options);
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					checkTail({
 						client: this.client,
@@ -244,6 +244,7 @@ export class S2Stream {
 							stream: this.name,
 						},
 						...callOptions,
+						headers: { ...callOptions?.headers, ...headers },
 						signal,
 					}),
 				);
@@ -278,15 +279,14 @@ export class S2Stream {
 			this.toReadArgs(input, as),
 		);
 		const waitMillis = (readArgs.wait ?? 0) * 1000;
-		let attempt = 0;
 		return await withRetries(
 			retry_policy === "unbounded"
 				? { ...this.retryConfig, maxAttempts: Infinity }
 				: this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const genBatch = await streamRead(this.name, this.client, readArgs, {
 					...callOptions,
-					headers: { ...callOptions?.headers, "s2-attempt": String(++attempt) },
+					headers: { ...callOptions?.headers, ...headers },
 					signal,
 				});
 				// Convert from API to SDK ReadBatch
@@ -335,9 +335,10 @@ export class S2Stream {
 		const callOptions = this.withDataPlaneHeaders(options);
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const ack = await streamAppend(this.name, this.client, input, {
 					...callOptions,
+					headers: { ...callOptions?.headers, ...headers },
 					signal,
 				});
 				validateAppendAck(ack, input);

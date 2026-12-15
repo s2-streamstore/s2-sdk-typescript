@@ -347,6 +347,7 @@ export class FetchAppendSession implements TransportAppendSession {
 		input: Types.AppendInput;
 		resolve: (result: AppendResult) => void;
 		onSend: () => void;
+		attempt: number;
 	}>();
 	private readonly stream: string;
 	// Why the session sends nothing more: it closed, or an append failed.
@@ -425,7 +426,11 @@ export class FetchAppendSession implements TransportAppendSession {
 	 * The request will be queued and sent when no other request is in-flight.
 	 * Never throws - returns AppendResult discriminated union.
 	 */
-	submit(input: Types.AppendInput, onSend: () => void): Promise<AppendResult> {
+	submit(
+		input: Types.AppendInput,
+		onSend: () => void,
+		attempt: number,
+	): Promise<AppendResult> {
 		debug(
 			"[%s] FetchAppendSession.submit: records=%d, match_seq_num=%s, queueLen=%d",
 			this.stream,
@@ -478,7 +483,7 @@ export class FetchAppendSession implements TransportAppendSession {
 		}
 
 		return new Promise((resolve) => {
-			this.pending.push({ input, resolve, onSend });
+			this.pending.push({ input, resolve, onSend, attempt });
 			debug(
 				"[%s] FetchAppendSession.submit: queued, queueLen=%d",
 				this.stream,
@@ -504,7 +509,7 @@ export class FetchAppendSession implements TransportAppendSession {
 				this.failPending(this.endedWith);
 				break;
 			}
-			const { input, resolve, onSend } = this.pending.shift()!;
+			const { input, resolve, onSend, attempt } = this.pending.shift()!;
 
 			debug(
 				"[%s] FetchAppendSession.processLoop: sending %d records, match_seq_num=%s",
@@ -532,6 +537,7 @@ export class FetchAppendSession implements TransportAppendSession {
 					(record) => computeAppendRecordFormat(record) === "bytes",
 				);
 				const appendOptions = {
+					headers: { "s2-attempt": String(attempt) },
 					signal: requestAbort.signal,
 					preferProtobuf,
 				};

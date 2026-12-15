@@ -3,6 +3,7 @@ import { BatchTransform } from "../batch-transform.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../lib/encryption.js";
 import * as Redacted from "../lib/redacted.js";
 import { FetchTransport } from "../lib/stream/transport/fetch/index.js";
+import { S2SFrameParser } from "../lib/stream/transport/s2s/framing.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import type { SessionTransport } from "../lib/stream/types.js";
 import { S2_STREAM_CONFIG_HEADER } from "../lib/stream-config.js";
@@ -27,6 +28,7 @@ const expectedHeader = JSON.stringify({
 
 type Captured = {
 	method: string;
+	attempt: string | string[] | undefined;
 	path: string;
 	header: string | undefined;
 	encryptionKey: string | undefined;
@@ -57,11 +59,12 @@ interface TestServer {
 async function startH2Server(): Promise<TestServer> {
 	const requests: Captured[] = [];
 	const shouldFail = firstAttemptFails();
-	const ackFrame = s2sAckFrame(0, 1);
+	let seqNum = 0;
 
 	const server = await serveHttp2((stream, headers) => {
 		requests.push({
 			method: headers[":method"] ?? "",
+			attempt: headers["s2-attempt"],
 			path: headers[":path"] ?? "",
 			header: headers[S2_STREAM_CONFIG_HEADER] as string | undefined,
 			encryptionKey: headers[S2_ENCRYPTION_KEY_HEADER] as string | undefined,
@@ -73,7 +76,14 @@ async function startH2Server(): Promise<TestServer> {
 		}
 		stream.respond({ ":status": 200 });
 		if (headers[":method"] === "POST") {
-			stream.on("data", () => stream.write(ackFrame));
+			const parser = new S2SFrameParser();
+			stream.on("data", (chunk: Buffer) => {
+				parser.push(chunk);
+				while (parser.parseFrame()) {
+					stream.write(s2sAckFrame(seqNum, seqNum + 1));
+					seqNum++;
+				}
+			});
 		}
 	});
 	return { ...server, requests };
@@ -86,9 +96,11 @@ async function startH2Server(): Promise<TestServer> {
 async function startH1Server(): Promise<TestServer> {
 	const requests: Captured[] = [];
 	const shouldFail = firstAttemptFails();
+	let seqNum = 0;
 	const server = await serveHttp1((req, res) => {
 		requests.push({
 			method: req.method ?? "",
+			attempt: req.headers["s2-attempt"],
 			path: req.url ?? "",
 			header: req.headers[S2_STREAM_CONFIG_HEADER] as string | undefined,
 			encryptionKey: req.headers[S2_ENCRYPTION_KEY_HEADER] as
@@ -109,11 +121,12 @@ async function startH1Server(): Promise<TestServer> {
 				res.writeHead(200, { "content-type": "application/json" });
 				res.end(
 					JSON.stringify({
-						start: { seq_num: 0, timestamp: 1 },
-						end: { seq_num: 1, timestamp: 1 },
-						tail: { seq_num: 1, timestamp: 1 },
+						start: { seq_num: seqNum, timestamp: 1 },
+						end: { seq_num: seqNum + 1, timestamp: 1 },
+						tail: { seq_num: seqNum + 1, timestamp: 1 },
 					}),
 				);
+				seqNum++;
 			});
 			return;
 		}
@@ -155,8 +168,8 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 
 	const reads = server.requests.filter((r) => r.method === "GET");
 	const appends = server.requests.filter((r) => r.method === "POST");
-	expect(reads.length).toBeGreaterThanOrEqual(2);
-	expect(appends.length).toBeGreaterThanOrEqual(3);
+	expect(reads.map((r) => r.attempt)).toEqual(["1", "2"]);
+	expect(appends.map((r) => r.attempt)).toEqual(["1", "2", "1"]);
 	for (const r of reads) {
 		expect(r.path).toBe("/v1/streams/events/records?seq_num=0");
 	}
@@ -219,6 +232,7 @@ describe("s2-stream-config on the wire", () => {
 			const server = await serveHttp1((req, res) => {
 				seen.push({
 					method: req.method ?? "",
+					attempt: req.headers["s2-attempt"],
 					path: req.url ?? "",
 					header: req.headers[S2_STREAM_CONFIG_HEADER] as string | undefined,
 					encryptionKey: req.headers[S2_ENCRYPTION_KEY_HEADER] as
@@ -268,7 +282,7 @@ describe("s2-stream-config on the wire", () => {
 
 				const unconfigured = basin.stream("events");
 				await unconfigured.checkTail();
-				expect(seen).toHaveLength(3);
+				expect(seen.map((r) => r.attempt)).toEqual(["1", "2", "1"]);
 				expect(seen[2]?.header).toBeUndefined();
 				expect(seen[2]?.encryptionKey).toBeUndefined();
 			} finally {
@@ -307,10 +321,16 @@ describe("s2-stream-config on the wire", () => {
 						AppendInput.create([AppendRecord.string({ body: "a" })]),
 					);
 					await ticket.ack();
+					const next = await appendSession.submit(
+						AppendInput.create([AppendRecord.string({ body: "b" })]),
+					);
+					await next.ack();
 					await appendSession.close();
 
 					const appends = server.requests.filter((r) => r.method === "POST");
-					expect(appends.length).toBeGreaterThanOrEqual(2);
+					expect(appends.map((r) => r.attempt)).toEqual(
+						kind === "fetch" ? ["1", "2", "1"] : ["1", "2"],
+					);
 					for (const r of appends) {
 						expect(r.header).toBeUndefined();
 					}

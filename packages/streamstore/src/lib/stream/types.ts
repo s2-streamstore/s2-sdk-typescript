@@ -81,6 +81,7 @@ export interface TransportAppendSession {
 	submit(
 		input: Types.AppendInput,
 		onSend: () => void,
+		attempt: number,
 	): Promise<Result.AppendResult>;
 	/** Close the session. `cancel` ends it without letting the server finish. */
 	close(options?: { cancel?: boolean }): Promise<Result.CloseResult>;
