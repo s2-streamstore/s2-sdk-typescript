@@ -152,49 +152,43 @@ async function checkResponse(
 	}
 	const { status, body } = response;
 	const encoding = response.headers.get("content-encoding");
-	const steps =
-		encoding === null || detectRuntime() === "browser"
-			? 0
-			: decodingSteps(encoding, compression);
+	if (encoding === null || detectRuntime() === "browser") return response;
+	const steps = decodingSteps(encoding, compression);
+	if (steps === 0) return response;
 	if (steps === undefined) {
 		void body?.cancel().catch(() => {});
 		throw new ProtocolError("Unexpected response encoding");
 	}
 	if (!body) return response;
 	let decoded: ReadableStream<Uint8Array> = body;
-	const decode =
-		steps > 0 && encoding !== null && needsDecoder(encoding, compression);
+	const decode = needsDecoder(encoding, compression);
 	if (decode) {
 		for (let i = 0; i < steps; i++) decoded = decodeBody(decoded, compression);
 	}
-	// Keep body read failures separate from JSON and protobuf decoding.
 	const reader = decoded.getReader();
 	return new Response(
-		new ReadableStream<Uint8Array>(
-			{
-				async pull(controller) {
-					try {
-						const { done, value } = await reader.read();
-						if (done) controller.close();
-						else controller.enqueue(value);
-					} catch (error) {
-						const failure = decode ? s2Error(error) : transportError(error);
-						if (
-							!steps ||
-							!(failure instanceof ProtocolError) ||
-							error instanceof S2Error
-						)
-							throw failure;
-						throw new ProtocolError(
-							`Invalid compressed response (HTTP ${status})`,
-							{ cause: error },
-						);
-					}
-				},
-				cancel: (reason) => reader.cancel(reason),
+		new ReadableStream<Uint8Array>({
+			async pull(controller) {
+				try {
+					const { done, value } = await reader.read();
+					if (done) controller.close();
+					else controller.enqueue(value);
+				} catch (error) {
+					if (
+						error instanceof S2Error ||
+						(error instanceof Error && error.name === "AbortError")
+					)
+						throw error;
+					const failure = decode ? s2Error(error) : transportError(error);
+					if (!(failure instanceof ProtocolError)) throw failure;
+					throw new ProtocolError(
+						`Invalid compressed response (HTTP ${status})`,
+						error instanceof Error ? { cause: error } : undefined,
+					);
+				}
 			},
-			{ highWaterMark: 0 },
-		),
+			cancel: (reason) => reader.cancel(reason),
+		}),
 		response,
 	);
 }

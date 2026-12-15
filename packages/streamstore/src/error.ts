@@ -1071,6 +1071,11 @@ export function transportError(error: unknown): S2Error {
 	return s2Error(error, "transport");
 }
 
+/** @internal Browsers can replace a body stream failure with a TypeError in Response.json() or arrayBuffer(). */
+export function responseError(error: unknown): S2Error {
+	return error instanceof TypeError ? transportError(error) : s2Error(error);
+}
+
 /** @internal Normalize an unknown thrown error into a typed {@link S2Error}. */
 export function s2Error(error: unknown, source?: "transport"): S2Error {
 	if (error instanceof S2Error) {
@@ -1136,7 +1141,7 @@ export async function withS2Error<T>(fn: () => Promise<T>): Promise<T> {
 
 		return result as T;
 	} catch (error) {
-		throw s2Error(error);
+		throw responseError(error);
 	}
 }
 
@@ -1176,7 +1181,7 @@ export async function withS2Data<T>(
 		}
 		return res as T;
 	} catch (error) {
-		throw s2Error(error);
+		throw responseError(error);
 	}
 }
 

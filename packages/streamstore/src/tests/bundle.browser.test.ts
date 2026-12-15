@@ -53,7 +53,6 @@ describe("browser bundling", () => {
 			const worker = {
 				WorkerGlobalScope: class {},
 				Request,
-				Response,
 				Headers,
 				URL,
 				AbortController,

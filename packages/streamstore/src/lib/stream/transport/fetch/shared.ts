@@ -2,8 +2,8 @@ import type { S2RequestOptions } from "../../../../common.js";
 import {
 	makeServerError,
 	ProtocolError,
+	responseError,
 	S2Error,
-	s2Error,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
 import type * as API from "../../../../generated/index.js";
@@ -95,7 +95,7 @@ export async function streamRead<Format extends "string" | "bytes" = "string">(
 			...requestOptions,
 		});
 	} catch (error) {
-		throw s2Error(error);
+		throw responseError(error);
 	}
 	if (response.error || !response.response.ok) {
 		throw readResponseError(response.response, response.error);
@@ -173,7 +173,7 @@ export async function streamAppend(
 				...requestOptions,
 			});
 		} catch (error) {
-			throw s2Error(error);
+			throw responseError(error);
 		}
 		if (response.error || !response.response.ok) {
 			throw makeServerError(response.response, response.error);
@@ -211,7 +211,7 @@ export async function streamAppend(
 			invalid.cause = error;
 			throw invalid;
 		}
-		throw s2Error(error);
+		throw responseError(error);
 	}
 	if (response.error || !response.response.ok) {
 		throw makeServerError(response.response, response.error);
