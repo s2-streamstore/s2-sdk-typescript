@@ -297,7 +297,7 @@ export class Producer implements AsyncDisposable {
 					debugProducer(
 						"[%s] pump submit error: %s",
 						this.debugName,
-						error.message,
+						error.name,
 					);
 
 					break;
@@ -336,7 +336,7 @@ export class Producer implements AsyncDisposable {
 						debugProducer(
 							"[%s] pump ack error: %s",
 							this.debugName,
-							error.message,
+							error.name,
 						);
 					})
 					.finally(() => {
@@ -346,11 +346,7 @@ export class Producer implements AsyncDisposable {
 			}
 		} catch (err) {
 			const error = this.fail(err);
-			debugProducer(
-				"[%s] pump caught error: %s",
-				this.debugName,
-				error.message,
-			);
+			debugProducer("[%s] pump caught error: %s", this.debugName, error.name);
 		}
 	}
 
@@ -473,12 +469,7 @@ export class Producer implements AsyncDisposable {
 				submitId,
 			);
 		} catch (err) {
-			debugProducer(
-				"[%s] submit #%d: write failed: %s",
-				this.debugName,
-				submitId,
-				err,
-			);
+			debugProducer("[%s] submit #%d: write failed", this.debugName, submitId);
 
 			// Also rejects this record, still in inflightRecords.
 			const error = this.fail(err);

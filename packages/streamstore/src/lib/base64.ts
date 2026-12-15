@@ -103,19 +103,10 @@ export const decodeFromBase64 = (str: string): Uint8Array => {
 export const stripCrlf = (str: string) => str.replace(/[\n\r]/g, "");
 
 function getBase64Code(charCode: number) {
-	if (charCode >= base64codes.length) {
-		throw new ProtocolError(
-			`Invalid base64 character ${String.fromCharCode(charCode)}`,
-		);
+	const code = base64codes[charCode];
+	if (code === undefined || code === 255) {
+		throw new ProtocolError("Invalid base64 character");
 	}
-
-	const code = base64codes[charCode]!;
-	if (code === 255) {
-		throw new ProtocolError(
-			`Invalid base64 character ${String.fromCharCode(charCode)}`,
-		);
-	}
-
 	return code;
 }
 

@@ -14,6 +14,11 @@ import { integer } from "./internal/numbers.js";
 import type { EncryptionAlgorithm } from "./lib/encryption.js";
 import type { ListAllArgs } from "./lib/paginate.js";
 import {
+	MAX_APPEND_BYTES,
+	MAX_APPEND_RECORDS,
+	MAX_FENCING_TOKEN_BYTES,
+} from "./limits.js";
+import {
 	meteredBytes as calculateMeteredBytes,
 	utf8ByteLength,
 } from "./utils.js";
@@ -79,6 +84,14 @@ export interface BytesAppendRecord {
 export type AppendRecord = StringAppendRecord | BytesAppendRecord;
 
 const textEncoder = new TextEncoder();
+
+function validateFencingToken(token: string): void {
+	if (utf8ByteLength(token) > MAX_FENCING_TOKEN_BYTES) {
+		throw new ValidationError(
+			`fencing token must not exceed ${MAX_FENCING_TOKEN_BYTES} bytes in length`,
+		);
+	}
+}
 
 function copyField<T extends string | Uint8Array>(field: T): T {
 	if (typeof field === "string") return field;
@@ -155,11 +168,7 @@ export function batchFromOwnedRecords(
 		throw new ValidationError("AppendInput must contain at least one record");
 	if (records.length > MAX_APPEND_RECORDS || meteredBytes > MAX_APPEND_BYTES)
 		throw new ValidationError("AppendInput exceeds the batch limits");
-	if (fencingToken != null && utf8ByteLength(fencingToken) > 36) {
-		throw new ValidationError(
-			"fencing token must not exceed 36 bytes in length",
-		);
-	}
+	if (fencingToken != null) validateFencingToken(fencingToken);
 
 	if (matchSeqNum !== undefined) {
 		integer(
@@ -230,12 +239,7 @@ export namespace AppendRecord {
 		fencingToken: string,
 		timestamp?: number,
 	): StringAppendRecord {
-		const tokenBytes = utf8ByteLength(fencingToken);
-		if (tokenBytes > 36) {
-			throw new ValidationError(
-				"fencing token must not exceed 36 bytes in length",
-			);
-		}
+		validateFencingToken(fencingToken);
 		return string({
 			body: fencingToken,
 			headers: [["", "fence"]],
@@ -297,12 +301,6 @@ export interface ReadRecord<Format extends "string" | "bytes" = "string"> {
 // =============================================================================
 // Append Input
 // =============================================================================
-
-/** Maximum number of records in a single append batch. */
-export const MAX_APPEND_RECORDS = 1000;
-
-/** Maximum total metered bytes for records in a single append batch (1 MiB). */
-export const MAX_APPEND_BYTES = 1024 * 1024;
 
 /**
  * Input for append operations.

@@ -3,6 +3,11 @@ import { integer } from "./internal/numbers.js";
 import { scheduleTimeout } from "./internal/timer.js";
 import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
+	MAX_APPEND_BYTES,
+	MAX_APPEND_RECORDS,
+	MIN_RECORD_BYTES,
+} from "./limits.js";
+import {
 	type AppendInput,
 	type AppendRecord,
 	batchFromOwnedRecords,
@@ -102,18 +107,23 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 		this.controller = controller;
 
 		const {
-			maxBatchRecords = 1000,
-			maxBatchBytes = 1024 * 1024,
+			maxBatchRecords = MAX_APPEND_RECORDS,
+			maxBatchBytes = MAX_APPEND_BYTES,
 			lingerDurationMillis = 5,
 			fencingToken,
 			matchSeqNum,
 		} = args ?? {};
-		this.maxBatchRecords = integer("maxBatchRecords", maxBatchRecords, 1, 1000);
+		this.maxBatchRecords = integer(
+			"maxBatchRecords",
+			maxBatchRecords,
+			1,
+			MAX_APPEND_RECORDS,
+		);
 		this.maxBatchBytes = integer(
 			"maxBatchBytes",
 			maxBatchBytes,
-			8,
-			1024 * 1024,
+			MIN_RECORD_BYTES,
+			MAX_APPEND_BYTES,
 		);
 		if (!Number.isFinite(lingerDurationMillis) || lingerDurationMillis < 0) {
 			throw new ValidationError(

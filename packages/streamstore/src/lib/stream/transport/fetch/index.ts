@@ -20,6 +20,7 @@ import {
 import type { Client } from "../../../../generated/client/index.js";
 import type * as API from "../../../../generated/index.js";
 import { read } from "../../../../generated/index.js";
+import { MAX_APPEND_BYTES, MAX_APPEND_RECORDS } from "../../../../limits.js";
 import type * as Types from "../../../../types.js";
 import { computeAppendRecordFormat } from "../../../../utils.js";
 import { decodeFromBase64 } from "../../../base64.js";
@@ -74,8 +75,8 @@ function parseSseErrorEvent(data: string | undefined): S2Error {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(data);
-	} catch (cause) {
-		return new ProtocolError("Invalid JSON in SSE error event", { cause });
+	} catch {
+		return new ProtocolError("Invalid JSON in SSE error event");
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 		return new ProtocolError("SSE error event payload must be a JSON object");
@@ -87,9 +88,7 @@ function parseSseErrorEvent(data: string | undefined): S2Error {
 		status < 300 ||
 		status >= 600
 	) {
-		return new ProtocolError(
-			`Unexpected status code in SSE error event: ${String(status)}`,
-		);
+		return new ProtocolError("Invalid status code in SSE error event");
 	}
 	return decodeServerErrorText(status, data);
 }
@@ -106,7 +105,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 		attempt = 1,
 		abortRequest?: () => void,
 	) {
-		debug("FetchReadSession.create stream=%s args=%o", name, args);
+		debug("FetchReadSession.create stream=%s", name);
 		const { as, ignore_command_records, retry_policy, ...queryParams } =
 			args ?? {};
 
@@ -405,11 +404,7 @@ export class FetchAppendSession implements TransportAppendSession {
 			return okClose();
 		} catch (error) {
 			const s2Err = s2Error(error);
-			debug(
-				"[%s] FetchAppendSession close error: %s",
-				this.stream,
-				s2Err.message,
-			);
+			debug("[%s] FetchAppendSession close error: %s", this.stream, s2Err.name);
 			return errClose(s2Err);
 		}
 	}
@@ -449,7 +444,7 @@ export class FetchAppendSession implements TransportAppendSession {
 
 		// Validate batch size limits
 		// Note: This should already be validated by AppendInput.create(), but we check defensively
-		if (input.records.length > 1000) {
+		if (input.records.length > MAX_APPEND_RECORDS) {
 			debug(
 				"[%s] FetchAppendSession.submit: batch too large (%d records)",
 				this.stream,
@@ -458,7 +453,7 @@ export class FetchAppendSession implements TransportAppendSession {
 			return Promise.resolve(
 				err(
 					new ValidationError(
-						`Batch of ${input.records.length} exceeds maximum batch size of 1000 records`,
+						`Batch of ${input.records.length} exceeds maximum batch size of ${MAX_APPEND_RECORDS} records`,
 					),
 				),
 			);
@@ -467,7 +462,7 @@ export class FetchAppendSession implements TransportAppendSession {
 		// Validate metered size (use cached value from AppendInput)
 		const batchMeteredSize = input.meteredBytes;
 
-		if (batchMeteredSize > 1024 * 1024) {
+		if (batchMeteredSize > MAX_APPEND_BYTES) {
 			debug(
 				"[%s] FetchAppendSession.submit: batch too large (%d bytes)",
 				this.stream,
@@ -476,7 +471,7 @@ export class FetchAppendSession implements TransportAppendSession {
 			return Promise.resolve(
 				err(
 					new ValidationError(
-						`Batch size ${batchMeteredSize} bytes exceeds maximum of 1 MiB (1048576 bytes)`,
+						`Batch size ${batchMeteredSize} bytes exceeds maximum of 1 MiB (${MAX_APPEND_BYTES} bytes)`,
 					),
 				),
 			);
@@ -563,10 +558,9 @@ export class FetchAppendSession implements TransportAppendSession {
 				const s2Err = s2Error(error);
 
 				debug(
-					"[%s] FetchAppendSession.processLoop: error, name=%s, message=%s",
+					"[%s] FetchAppendSession.processLoop: error: %s",
 					this.stream,
 					s2Err.name,
-					s2Err.message,
 				);
 
 				// The loop then fails the queued requests with the same error.
