@@ -9,6 +9,7 @@ import {
 	retryAfterMillis,
 	S2Error,
 	SeqNumMismatchError,
+	ServerError,
 } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
 import * as Redacted from "../lib/redacted.js";
@@ -391,17 +392,24 @@ describe("empty-body and split HTTP error responses", () => {
 			expect(requests).toBe(expectedRequests);
 		}
 
-		status = 412;
-		requests = 0;
-		const appendErr = await withinDeadline(
-			(await (await transport.makeAppendSession("e")).submit(batch("a"))).ack(),
-			2_000,
-		).catch((e) => e);
-		expect(appendErr).toBeInstanceOf(S2Error);
-		expect(appendErr.status).toBe(412);
-		expect(appendErr.hasNoSideEffects()).toBe(true);
-		expect(appendErr.message.length).toBeGreaterThan(0);
-		expect(requests).toBe(1);
+		for (const [s, expectedRequests] of [
+			[412, 1],
+			[503, 2],
+		] as const) {
+			status = s;
+			requests = 0;
+			const session = await transport.makeAppendSession("e");
+			const ticket = await session.submit(batch("a"));
+			const appendErr = await withinDeadline(ticket.ack(), 2_000).catch(
+				(e) => e,
+			);
+			expect(appendErr).toBeInstanceOf(ServerError);
+			expect(session.failureCause()).toBe(appendErr);
+			expect(appendErr.status).toBe(s);
+			expect(appendErr.hasNoSideEffects()).toBe(s === 412);
+			expect(appendErr.message.length).toBeGreaterThan(0);
+			expect(requests).toBe(expectedRequests);
+		}
 	});
 
 	it("classifies typed, non-representable, array, invalid UTF-8, oversized, and encoded error bodies", async () => {
