@@ -311,7 +311,7 @@ describe("AppendSessionImpl (unit)", () => {
 			})),
 		});
 		const session = await AppendSessionImpl.create(async () => transport, {
-			maxInflightBytes: 1024 * 1024,
+			maxUnackedBytes: 1024 * 1024,
 		});
 		const batch = (body: string) =>
 			AppendInput.create([AppendRecord.string({ body })]);

@@ -1,10 +1,4 @@
-import {
-	AppendInput,
-	AppendRecord,
-	BatchTransform,
-	Producer,
-	S2,
-} from "../../src/index.js";
+import { AppendInput, AppendRecord, S2 } from "../../src/index.js";
 
 // Logging utilities
 const logEl = document.getElementById("log")!;
@@ -400,12 +394,10 @@ document.getElementById("btnProducer")!.addEventListener("click", async () => {
 		);
 		btn.disabled = true;
 
-		const session = await ctx.stream.appendSession();
-		const batchTransform = new BatchTransform({
+		const producer = await ctx.stream.producer({
 			lingerDurationMillis: linger,
 			maxBatchRecords: maxRecords,
 		});
-		const producer = new Producer(batchTransform, session);
 
 		const startTime = performance.now();
 		let ackedCount = 0;

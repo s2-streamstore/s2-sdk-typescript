@@ -9,8 +9,6 @@
 import {
 	AppendInput,
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	S2,
 	S2Environment,
 	ServerError,
@@ -86,10 +84,7 @@ async function appendSessionExample() {
 
 async function producerExample() {
 	// ANCHOR: producer
-	const producer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 5 }),
-		await stream.appendSession(),
-	);
+	const producer = await stream.producer();
 
 	// Submit individual records
 	const ticket = await producer.submit(

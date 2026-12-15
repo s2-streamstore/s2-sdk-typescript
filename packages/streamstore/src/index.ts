@@ -27,7 +27,12 @@ export { S2Streams } from "./streams.js";
 /** High-level helper for transforming streams in batches. */
 export { BatchTransform } from "./batch-transform.js";
 /** High-level producer with automatic batching. */
-export { IndexedAppendAck, Producer, RecordSubmitTicket } from "./producer.js";
+export {
+	IndexedAppendAck,
+	Producer,
+	type ProducerOptions,
+	RecordSubmitTicket,
+} from "./producer.js";
 
 // =============================================================================
 // SDK Types

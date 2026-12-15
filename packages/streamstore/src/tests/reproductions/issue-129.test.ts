@@ -6,9 +6,9 @@ import type { TransportAppendSession } from "../../lib/stream/types.js";
 import { AppendInput, AppendRecord } from "../../types.js";
 
 /**
- * Issue #129: enforce 1 MiB minimum for maxInflightBytes.
+ * Issue #129: enforce 1 MiB minimum for maxUnackedBytes.
  *
- * When a user sets maxInflightBytes below 1 MiB, the SDK should throw an
+ * When a user sets maxUnackedBytes below 1 MiB, the SDK should throw an
  * S2Error with origin "sdk" at session creation time. Previously the SDK
  * silently clamped the value to 1 MiB using Math.max(), hiding the
  * misconfiguration.
@@ -33,29 +33,29 @@ function createMockTransport(): TransportAppendSession {
 	};
 }
 
-describe("Issue #129: maxInflightBytes below 1 MiB should throw ValidationError", () => {
-	it("rejects maxInflightBytes of 0", async () => {
+describe("Issue #129: maxUnackedBytes below 1 MiB should throw ValidationError", () => {
+	it("rejects maxUnackedBytes of 0", async () => {
 		await expect(
 			RetryAppendSession.create(async () => createMockTransport(), {
-				maxInflightBytes: 0,
+				maxUnackedBytes: 0,
 			}),
 		).rejects.toThrow(ValidationError);
 	});
 
-	it("rejects maxInflightBytes below 1 MiB", async () => {
+	it("rejects maxUnackedBytes below 1 MiB", async () => {
 		await expect(
 			RetryAppendSession.create(
 				async () => createMockTransport(),
-				{ maxInflightBytes: 512 * 1024 }, // 512 KiB
+				{ maxUnackedBytes: 512 * 1024 }, // 512 KiB
 			),
 		).rejects.toThrow(ValidationError);
 	});
 
-	it("rejects maxInflightBytes of exactly 1 byte below 1 MiB", async () => {
+	it("rejects maxUnackedBytes of exactly 1 byte below 1 MiB", async () => {
 		const oneMiB = 1024 * 1024;
 		await expect(
 			RetryAppendSession.create(async () => createMockTransport(), {
-				maxInflightBytes: oneMiB - 1,
+				maxUnackedBytes: oneMiB - 1,
 			}),
 		).rejects.toThrow(ValidationError);
 	});
@@ -63,7 +63,7 @@ describe("Issue #129: maxInflightBytes below 1 MiB should throw ValidationError"
 	it("error is ValidationError with descriptive message", async () => {
 		try {
 			await RetryAppendSession.create(async () => createMockTransport(), {
-				maxInflightBytes: 100,
+				maxUnackedBytes: 100,
 			});
 			expect.unreachable("should have thrown");
 		} catch (err) {
@@ -71,60 +71,60 @@ describe("Issue #129: maxInflightBytes below 1 MiB should throw ValidationError"
 			const s2err = err as ValidationError;
 			expect(s2err.hasNoSideEffects()).toBe(true);
 			expect(s2err.isRetryable()).toBe(false);
-			expect(s2err.message).toMatch(/maxInflightBytes/i);
+			expect(s2err.message).toMatch(/maxUnackedBytes/i);
 			expect(s2err.message).toMatch(/1048576/);
 		}
 	});
 
-	it("accepts maxInflightBytes of exactly 1 MiB", async () => {
+	it("accepts maxUnackedBytes of exactly 1 MiB", async () => {
 		const oneMiB = 1024 * 1024;
 		const session = await RetryAppendSession.create(
 			async () => createMockTransport(),
-			{ maxInflightBytes: oneMiB },
+			{ maxUnackedBytes: oneMiB },
 		);
 		expect(session).toBeDefined();
 		// Clean up
 		await session.writable.close();
 	});
 
-	it("accepts maxInflightBytes above 1 MiB", async () => {
+	it("accepts maxUnackedBytes above 1 MiB", async () => {
 		const session = await RetryAppendSession.create(
 			async () => createMockTransport(),
-			{ maxInflightBytes: 5 * 1024 * 1024 }, // 5 MiB
+			{ maxUnackedBytes: 5 * 1024 * 1024 }, // 5 MiB
 		);
 		expect(session).toBeDefined();
 		await session.writable.close();
 	});
 
-	it("accepts undefined maxInflightBytes (uses default)", async () => {
+	it("accepts undefined maxUnackedBytes (uses default)", async () => {
 		const session = await RetryAppendSession.create(
 			async () => createMockTransport(),
-			{}, // no maxInflightBytes
+			{}, // no maxUnackedBytes
 		);
 		expect(session).toBeDefined();
 		await session.writable.close();
 	});
 
-	it("rejects negative maxInflightBytes", async () => {
+	it("rejects negative maxUnackedBytes", async () => {
 		await expect(
 			RetryAppendSession.create(async () => createMockTransport(), {
-				maxInflightBytes: -1,
+				maxUnackedBytes: -1,
 			}),
 		).rejects.toThrow(ValidationError);
 	});
 
-	it("rejects NaN maxInflightBytes", async () => {
+	it("rejects NaN maxUnackedBytes", async () => {
 		await expect(
 			RetryAppendSession.create(async () => createMockTransport(), {
-				maxInflightBytes: Number.NaN,
+				maxUnackedBytes: Number.NaN,
 			}),
 		).rejects.toThrow(ValidationError);
 	});
 
-	it("rejects Infinity maxInflightBytes", async () => {
+	it("rejects Infinity maxUnackedBytes", async () => {
 		await expect(
 			RetryAppendSession.create(async () => createMockTransport(), {
-				maxInflightBytes: Number.POSITIVE_INFINITY,
+				maxUnackedBytes: Number.POSITIVE_INFINITY,
 			}),
 		).rejects.toThrow(ValidationError);
 	});

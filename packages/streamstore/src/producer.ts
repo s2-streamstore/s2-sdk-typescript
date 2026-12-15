@@ -1,5 +1,10 @@
 import createDebug from "debug";
-import { type BatchOutput, BatchTransform } from "./batch-transform.js";
+import {
+	type BatchOutput,
+	type BatchTransform,
+	type BatchTransformOptions,
+	validateRecordSize,
+} from "./batch-transform.js";
 import {
 	AbortedError,
 	abortedFromReason,
@@ -7,8 +12,10 @@ import {
 	ProtocolError,
 	S2Error,
 	SessionClosedError,
+	ValidationError,
 } from "./error.js";
-import { RetryAppendSession } from "./lib/retry.js";
+import { FifoQueue } from "./lib/queue.js";
+import { DEFAULT_MAX_UNACKED_BYTES, RetryAppendSession } from "./lib/retry.js";
 import { AckStream } from "./lib/stream/ack-stream.js";
 import type { AppendSession, BatchSubmitTicket } from "./lib/stream/types.js";
 import { WriteSnapshots } from "./lib/write-snapshots.js";
@@ -67,6 +74,18 @@ export class RecordSubmitTicket {
 	}
 }
 
+export interface ProducerOptions extends BatchTransformOptions {
+	/** Limit on unacknowledged metered bytes, including partial batches.
+	 * Defaults to 5 MiB. Must be at least 1 MiB and twice maxBatchBytes. */
+	readonly maxUnackedBytes?: number;
+}
+
+type CapacityWaiter = {
+	record: AppendRecord;
+	resolve: (ticket: Promise<RecordSubmitTicket>) => void;
+	reject: (error: SessionClosedError) => void;
+};
+
 /** Record state shared by FIFO batch association and acknowledgement tracking. */
 type InflightRecord = {
 	ackPromise: Promise<IndexedAppendAck>;
@@ -78,19 +97,15 @@ type InflightRecord = {
  * Producer provides per-record append semantics on top of a batched AppendSession.
  *
  * - submit(record) returns a Promise<RecordSubmitTicket> that resolves once the record
- *   has been accepted (written to the batch transform). Backpressure is applied
- *   automatically via the transform stream when the AppendSession is at capacity.
+ *   has been accepted. Records count toward the byte limit until acknowledged,
+ *   including while waiting for a batch to fill.
  * - ticket.ack() returns a Promise<IndexedAppendAck> that resolves once the record is durable.
- * - flush() emits the current partial batch and waits for all records submitted before it
- *   to become durable, without closing the Producer.
- *
- * See the "Producer API" section of the root README for guidance on sizing batches,
- * wiring transforms, and handling application-level ids.
+ * - flush() emits the current partial batch and waits for accepted records
+ *   to become durable, without closing the producer.
  *
  * @example
  * ```ts
- * const appendSession = await stream.appendSession();
- * const producer = new Producer(new BatchTransform(), appendSession);
+ * const producer = await stream.producer();
  * const acks = producer.readable;
  * const writer = producer.writable.getWriter();
  * await writer.write(AppendRecord.string({ body: "hello" }));
@@ -119,6 +134,9 @@ export class Producer implements AsyncDisposable {
 
 	readonly writable: WritableStream<AppendRecord>;
 
+	private readonly maxUnackedBytes: number;
+	private unackedBytes = 0;
+	private readonly capacityWaiters = new FifoQueue<CapacityWaiter>();
 	private readonly inflightRecords: InflightRecord[] = [];
 	private readonly pendingAckEntries = new Set<InflightRecord>();
 	private writableController: WritableStreamDefaultController | null = null;
@@ -155,6 +173,21 @@ export class Producer implements AsyncDisposable {
 		appendSession: AppendSession,
 		debugName?: string,
 	) {
+		const session =
+			appendSession instanceof RetryAppendSession ? appendSession : undefined;
+		if (session?.onTransportClose) {
+			throw new ValidationError(
+				"This append session already belongs to a producer",
+			);
+		}
+		this.maxUnackedBytes =
+			session?.maxUnackedBytes ?? DEFAULT_MAX_UNACKED_BYTES;
+		if (this.maxUnackedBytes < 2 * batchTransform.maxBatchBytes) {
+			throw new ValidationError(
+				"maxUnackedBytes must be at least twice maxBatchBytes",
+			);
+		}
+
 		this.debugName = debugName ?? `producer-${Date.now()}`;
 		this.batchTransform = batchTransform;
 		this.transformWriter = batchTransform.writable.getWriter();
@@ -183,15 +216,19 @@ export class Producer implements AsyncDisposable {
 					const afterClose = ++this.writableReceived > this.closeFence;
 					try {
 						const record = this.writes.take(chunk);
-						const submitted = this.enqueueOperation(() =>
-							this.submitInternal(record, afterClose),
-						);
+						if (afterClose) throw producerClosedError();
+						const submitted = this.submitRecord(record);
 						this.notifyWritableWaiters();
 						await submitted;
 					} catch (err) {
-						// An abort can reject a queued write before the producer accepts it.
-						if (!afterClose && !this.aborted)
+						// Closing can reject a write that never obtained capacity.
+						if (
+							!afterClose &&
+							!this.aborted &&
+							!(err instanceof SessionClosedError)
+						) {
 							this.writableError ??= toS2Error(err);
+						}
 						this.endWritable();
 						throw err;
 					}
@@ -220,10 +257,11 @@ export class Producer implements AsyncDisposable {
 		);
 
 		this.pump = this.runPump();
-		if (appendSession instanceof RetryAppendSession) {
-			appendSession.onAbort((error) => {
+		if (session) {
+			session.onTransportClose = () => this.close();
+			session.onAbort((error) => {
 				if (this.terminalError || this.aborted) return;
-				if (appendSession.failureCause() || this.pendingAckEntries.size > 0) {
+				if (session.failureCause() || this.pendingAckEntries.size > 0) {
 					this.fail(error);
 					this.fenceWritable(error);
 				} else {
@@ -348,18 +386,59 @@ export class Producer implements AsyncDisposable {
 	/**
 	 * Submit a single record for appending.
 	 *
-	 * Returns a promise that resolves to a RecordSubmitTicket once the record has been
-	 * accepted. The promise blocks if the underlying AppendSession is at capacity
-	 * (backpressure is applied via the transform stream).
+	 * Waits for capacity, accepts the record and returns its ticket.
+	 * Waiting records are admitted in order.
 	 *
 	 * @throws S2Error if the Producer has failed, close() was called before this, or `record` has an invalid `timestamp` (only this record is rejected)
 	 */
 	async submit(record: AppendRecord): Promise<RecordSubmitTicket> {
-		const afterClose = this.closePromise !== null;
 		if (this.terminalError) throw this.submissionError(this.terminalError);
-		if (afterClose || this.aborted) throw producerClosedError();
+		if (this.closePromise || this.aborted) throw producerClosedError();
 		const copy = snapshotAppendRecord(record);
-		return this.enqueueOperation(() => this.submitInternal(copy, afterClose));
+		// A getter on the input can close the producer during the copy.
+		if (this.closePromise) throw producerClosedError();
+		return this.submitRecord(copy);
+	}
+
+	private submitRecord(record: AppendRecord): Promise<RecordSubmitTicket> {
+		validateRecordSize(record, this.batchTransform.maxBatchBytes);
+		if (this.capacityWaiters.length === 0 && this.hasCapacity(record)) {
+			return this.reserve(record);
+		}
+		if (this.terminalError || this.aborted || this.closePromise) {
+			throw appendSessionClosedError(this.terminalError ?? undefined);
+		}
+		return new Promise((resolve, reject) => {
+			this.capacityWaiters.push({ record, resolve, reject });
+		});
+	}
+
+	private hasCapacity(record: AppendRecord): boolean {
+		return record.meteredBytes <= this.maxUnackedBytes - this.unackedBytes;
+	}
+
+	private reserve(record: AppendRecord): Promise<RecordSubmitTicket> {
+		this.unackedBytes += record.meteredBytes;
+		return this.enqueueOperation(() => this.submitInternal(record));
+	}
+
+	private releaseCapacity(bytes: number): void {
+		this.unackedBytes -= bytes;
+		for (
+			let next = this.capacityWaiters.peek();
+			next && this.hasCapacity(next.record);
+			next = this.capacityWaiters.peek()
+		) {
+			this.capacityWaiters.shift();
+			next.resolve(this.reserve(next.record));
+		}
+	}
+
+	private rejectCapacityWaiters(): void {
+		for (const waiter of this.capacityWaiters) {
+			waiter.reject(appendSessionClosedError(this.terminalError ?? undefined));
+		}
+		this.capacityWaiters.clear();
 	}
 
 	/** The writable has closed, aborted or errored, and will hand over no more records. */
@@ -402,7 +481,6 @@ export class Producer implements AsyncDisposable {
 
 	private async submitInternal(
 		record: AppendRecord,
-		afterClose: boolean,
 	): Promise<RecordSubmitTicket> {
 		const submitId = ++this.submitCounter;
 
@@ -413,21 +491,15 @@ export class Producer implements AsyncDisposable {
 			this.inflightRecords.length,
 		);
 
-		// A record still waiting here never reached the session.
-		if (this.terminalError) {
-			debugProducer(
-				"[%s] submit #%d: producer already failed",
-				this.debugName,
-				submitId,
-			);
-			throw this.submissionError(this.terminalError);
+		const bytes = record.meteredBytes;
+		try {
+			if (this.terminalError) throw this.submissionError(this.terminalError);
+			if (this.aborted) throw producerClosedError();
+			this.batchTransform.validateNext(record);
+		} catch (error) {
+			this.releaseCapacity(bytes);
+			throw error;
 		}
-
-		if (afterClose || this.aborted) {
-			throw producerClosedError();
-		}
-
-		this.batchTransform.validateNext(record);
 
 		// Create the ack promise (resolved later by pump)
 		let resolveAck!: (ack: IndexedAppendAck) => void;
@@ -443,11 +515,11 @@ export class Producer implements AsyncDisposable {
 		const entry: InflightRecord = {
 			ackPromise,
 			resolveAck: (ack) => {
-				this.pendingAckEntries.delete(entry);
+				if (this.pendingAckEntries.delete(entry)) this.releaseCapacity(bytes);
 				resolveAck(ack);
 			},
 			rejectAck: (err) => {
-				this.pendingAckEntries.delete(entry);
+				if (this.pendingAckEntries.delete(entry)) this.releaseCapacity(bytes);
 				rejectAck(err);
 			},
 		};
@@ -483,8 +555,8 @@ export class Producer implements AsyncDisposable {
 	}
 
 	/**
-	 * Force the current partial batch to be emitted and wait for every record
-	 * submitted, or written to `writable`, before this call to become durable.
+	 * Emit the current partial batch and wait for all accepted records to
+	 * become durable. Records waiting for capacity are excluded.
 	 *
 	 * An empty flush does not append a batch, and the Producer remains open for
 	 * further submissions. Submissions queued after this call are excluded, unless
@@ -492,39 +564,45 @@ export class Producer implements AsyncDisposable {
 	 * they may be included. If an append included in this flush fails, this
 	 * throws the error the Producer failed with.
 	 */
-	flush(): Promise<void> {
-		return this.enqueueAfterWritable(async () => {
-			if (this.terminalError) {
-				throw this.terminalError;
-			}
+	async flush(): Promise<void> {
+		const { pending, writableError } = await this.enqueueAfterWritable(
+			async () => {
+				if (this.terminalError) {
+					throw this.terminalError;
+				}
 
-			const pendingAckPromises = [...this.pendingAckEntries].map(
-				(entry) => entry.ackPromise,
-			);
-			try {
-				this.batchTransform.flush();
-			} catch (err) {
-				const error = this.fail(err);
-				await Promise.allSettled(pendingAckPromises);
-				throw error;
-			}
-			await Promise.allSettled(pendingAckPromises);
-			const error = this.terminalError ?? this.writableError;
-			if (error) throw error;
-		});
+				const pendingAckPromises = [...this.pendingAckEntries].map(
+					(entry) => entry.ackPromise,
+				);
+				try {
+					this.batchTransform.flush();
+				} catch (err) {
+					const error = this.fail(err);
+					await Promise.allSettled(pendingAckPromises);
+					throw error;
+				}
+				return {
+					pending: pendingAckPromises,
+					writableError: this.writableError,
+				};
+			},
+		);
+		// Later records can use released capacity while these acks are pending.
+		const results = await Promise.allSettled(pending);
+		const failed = results.find((result) => result.status === "rejected");
+		if (failed) throw this.terminalError ?? failed.reason;
+		if (writableError) throw writableError;
 	}
 
 	/**
 	 * Close the Producer gracefully.
 	 *
-	 * Waits for all pending records to be flushed, submitted, and acknowledged,
-	 * including records written to `writable` before this call. Records submitted
-	 * or written after it are rejected, and once closed, `writable` errors with
-	 * the same error this method throws, or "Producer is closed". If any error
-	 * occurred during the Producer's lifetime, this method throws it.
+	 * Rejects new submissions and those waiting for capacity. Waits for
+	 * accepted records to be acknowledged and reports any failure.
 	 */
 	async close(): Promise<void> {
 		if (!this.closePromise) {
+			this.rejectCapacityWaiters();
 			this.closeFence = this.writableAccepted;
 			this.closePromise = this.enqueueAfterWritable(() =>
 				this.closeInternal(),
@@ -611,6 +689,7 @@ export class Producer implements AsyncDisposable {
 			);
 		}
 		const error = this.terminalError;
+		this.rejectCapacityWaiters();
 
 		// Sent records settle from their batch's ack. These were never sent.
 		if (this.inflightRecords.length > 0) {

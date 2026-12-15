@@ -1,7 +1,5 @@
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	type ReadRecord,
 	S2,
 	S2Environment,
@@ -38,16 +36,12 @@ const stream = basin.stream(streamName);
 const startTail = await stream.checkTail();
 
 // Producer lets us treat batches as a writable stream with built-in retry/backpressure.
-const producer = new Producer(
-	new BatchTransform({
-		lingerDurationMillis: 500,
-		maxBatchRecords: 200,
-		matchSeqNum: startTail.tail.seqNum,
-	}),
-	await stream.appendSession({
-		maxInflightBytes: 4 * 1024 * 1024,
-	}),
-);
+const producer = await stream.producer({
+	lingerDurationMillis: 500,
+	maxBatchRecords: 200,
+	matchSeqNum: startTail.tail.seqNum,
+	maxUnackedBytes: 4 * 1024 * 1024,
+});
 
 type SensorReading = {
 	id: string;
@@ -85,10 +79,7 @@ const toAppendRecord = new TransformStream<SensorReading, AppendRecord>({
 	},
 });
 
-// Pipe the sensor stream through the transform stream and the producer's writable stream.
-// The producer can exhibit backpressure on the sensor stream.
-// The amount of backpressure can be configured via the `maxInflightBytes` and `maxInflightBatches` options
-// on the append session provided to the producer.
+// The pipe waits when the producer reaches maxUnackedBytes.
 await sensorStream.pipeThrough(toAppendRecord).pipeTo(producer.writable);
 
 const producedCount =

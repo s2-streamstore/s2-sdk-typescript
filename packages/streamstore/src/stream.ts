@@ -1,3 +1,4 @@
+import { BatchTransform } from "./batch-transform.js";
 import type { RetryConfig, S2RequestOptions } from "./common.js";
 import {
 	attachErrorContext,
@@ -40,6 +41,7 @@ import {
 	resolveStreamConfig,
 	streamConfigHeaders,
 } from "./lib/stream-config.js";
+import { Producer, type ProducerOptions } from "./producer.js";
 import * as Types from "./types.js";
 import { isCommandRecord } from "./utils.js";
 
@@ -457,7 +459,7 @@ export class S2Stream {
 		const signal = requestOptions?.signal;
 		const snapshotOptions = sessionOptions
 			? {
-					maxInflightBytes: sessionOptions.maxInflightBytes,
+					maxUnackedBytes: sessionOptions.maxUnackedBytes,
 					maxInflightBatches: sessionOptions.maxInflightBatches,
 				}
 			: undefined;
@@ -469,6 +471,28 @@ export class S2Stream {
 			signal ? { signal } : undefined,
 		);
 	}
+
+	/** Open a producer that batches records and owns its append session. */
+	public async producer(
+		options?: ProducerOptions,
+		requestOptions?: S2RequestOptions,
+	): Promise<Producer> {
+		const op = this.opScope("producer", false);
+		this.ensureOpen(op);
+		const batcher = new BatchTransform(options);
+		const session = await this.appendSession(
+			{ maxUnackedBytes: options?.maxUnackedBytes },
+			requestOptions,
+		);
+		try {
+			this.ensureOpen(op);
+			return new Producer(batcher, session);
+		} catch (error) {
+			await session.close().catch(() => {});
+			throw error;
+		}
+	}
+
 	/**
 	 * Close the stream handle and every session opened from it.
 	 *

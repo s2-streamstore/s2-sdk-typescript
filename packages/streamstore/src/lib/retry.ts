@@ -30,6 +30,7 @@ import { validateAppendAck } from "../internal/ack.js";
 import { fromAPIStreamPosition } from "../internal/mappers.js";
 import { integer, responseInteger } from "../internal/numbers.js";
 import { scheduleTimeout } from "../internal/timer.js";
+import { MAX_APPEND_BYTES } from "../limits.js";
 import * as Types from "../types.js";
 import { isCommandRecord, meteredBytes } from "../utils.js";
 import type { ApiClient } from "./client.js";
@@ -1107,8 +1108,7 @@ type InflightEntry = {
 	priorUncertainty: boolean; // An earlier attempt may have taken effect
 };
 
-const MIN_MAX_INFLIGHT_BYTES = 1 * 1024 * 1024; // 1 MiB minimum
-const DEFAULT_MAX_INFLIGHT_BYTES = 3 * 1024 * 1024; // 3 MiB default
+export const DEFAULT_MAX_UNACKED_BYTES = 5 * 1024 * 1024;
 
 /** How waiting for the head entry ends. */
 type HeadResult =
@@ -1124,7 +1124,9 @@ type CapacityWaiter = {
 
 export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	private readonly requestTimeoutMillis: number;
-	private readonly maxQueuedBytes: number;
+	readonly maxUnackedBytes: number;
+	/** Let an owning producer flush its partial batch before the transport closes. */
+	onTransportClose?: () => Promise<void>;
 	private readonly maxInflightBatches?: number;
 	private readonly retryConfig: Required<RetryConfig> & {
 		requestTimeoutMillis: number;
@@ -1213,10 +1215,12 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		};
 		this.requestTimeoutMillis = this.retryConfig.requestTimeoutMillis;
 		try {
-			this.maxQueuedBytes = integer(
-				"maxInflightBytes",
-				this.sessionOptions?.maxInflightBytes ?? DEFAULT_MAX_INFLIGHT_BYTES,
-				MIN_MAX_INFLIGHT_BYTES,
+			const { maxUnackedBytes = DEFAULT_MAX_UNACKED_BYTES } =
+				sessionOptions ?? {};
+			this.maxUnackedBytes = integer(
+				"maxUnackedBytes",
+				maxUnackedBytes,
+				MAX_APPEND_BYTES,
 			);
 			const batches = this.sessionOptions?.maxInflightBatches;
 			this.maxInflightBatches =
@@ -1282,7 +1286,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		this.release = attachSession(
 			{ ...options, op: this.op },
 			(error) => void this.abort(error),
-			() => this.close(),
+			() => this.onTransportClose?.() ?? this.close(),
 		);
 	}
 
@@ -1359,14 +1363,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	}
 
 	private hasCapacity(input: Types.AppendInput): boolean {
-		// Admit any batch into an empty session, so one larger than
-		// maxInflightBytes reaches the transport and fails, rather than waiting
-		// forever and blocking every later submit.
-		if (this.inflight.length === 0) {
-			return true;
-		}
 		return (
-			this.queuedBytes + input.meteredBytes <= this.maxQueuedBytes &&
+			input.meteredBytes <= this.maxUnackedBytes - this.queuedBytes &&
 			(this.maxInflightBatches === undefined ||
 				this.inflight.length < this.maxInflightBatches)
 		);

@@ -12,6 +12,7 @@ import {
 	type AppendRecord,
 	batchFromOwnedRecords,
 	snapshotAppendRecord,
+	validateFencingToken,
 } from "./types.js";
 
 export interface BatchTransformOptions {
@@ -25,6 +26,18 @@ export interface BatchTransformOptions {
 	fencingToken?: string;
 	/** Optional sequence number to match for first batch (auto-increments for subsequent batches) */
 	matchSeqNum?: number;
+}
+
+/** @internal */
+export function validateRecordSize(
+	record: AppendRecord,
+	maxBatchBytes: number,
+): void {
+	if (record.meteredBytes > maxBatchBytes) {
+		throw new ValidationError(
+			`Record size ${record.meteredBytes} bytes exceeds maximum batch size of ${maxBatchBytes} bytes`,
+		);
+	}
 }
 
 /** Batch output type with optional fencing token and matchSeqNum */
@@ -65,7 +78,8 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 	private controller: TransformStreamDefaultController<BatchOutput> | null =
 		null;
 	private readonly maxBatchRecords: number;
-	private readonly maxBatchBytes: number;
+	/** Maximum metered bytes per batch. */
+	readonly maxBatchBytes: number;
 	private readonly lingerDuration: number;
 	private readonly fencingToken?: string;
 	private nextMatchSeqNum?: number;
@@ -132,6 +146,7 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 		}
 		if (matchSeqNum !== undefined) integer("matchSeqNum", matchSeqNum);
 		this.lingerDuration = lingerDurationMillis;
+		if (fencingToken !== undefined) validateFencingToken(fencingToken);
 		this.fencingToken = fencingToken;
 		this.nextMatchSeqNum = matchSeqNum;
 	}
@@ -144,12 +159,7 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 		) {
 			throw new ValidationError("Batch end exceeds the safe integer range");
 		}
-		const recordSize = record.meteredBytes;
-		if (recordSize > this.maxBatchBytes) {
-			throw new ValidationError(
-				`Record size ${recordSize} bytes exceeds maximum batch size of ${this.maxBatchBytes} bytes`,
-			);
-		}
+		validateRecordSize(record, this.maxBatchBytes);
 	}
 
 	private handleRecord(record: AppendRecord): void {
@@ -178,11 +188,10 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 		this.currentBatch.push(record);
 		this.currentBatchSize += recordSize;
 
-		// Check if we've now reached the limits
-		const nowExceedsRecords = this.currentBatch.length >= this.maxBatchRecords;
-		const nowExceedsBytes = this.currentBatchSize >= this.maxBatchBytes;
-
-		if (nowExceedsRecords || nowExceedsBytes) {
+		if (
+			this.currentBatch.length >= this.maxBatchRecords ||
+			this.maxBatchBytes - this.currentBatchSize < MIN_RECORD_BYTES
+		) {
 			this.flushCurrentBatch();
 		}
 	}
