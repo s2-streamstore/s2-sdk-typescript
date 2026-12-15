@@ -8,16 +8,9 @@ import {
 	streamMetrics,
 } from "./generated/index.js";
 import { toCamelCase } from "./internal/case-transform.js";
+import { metricDate, metricSeconds } from "./internal/dates.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
-import { epochMillis } from "./utils.js";
-
-/** Convert timestamp (Date or milliseconds) to Unix seconds (floored). */
-function toEpochSeconds(value: number | Date | undefined): number | undefined {
-	return value === undefined
-		? undefined
-		: Math.floor(epochMillis(value) / 1000);
-}
 
 /** Convert API metric response to SDK types with Date conversions. */
 export function fromAPIMetricSetResponse(
@@ -34,11 +27,7 @@ export function fromAPIMetricSetResponse(
 					accumulation: {
 						...metric.accumulation,
 						values: metric.accumulation.values.map(
-							([ts, value]) =>
-								[new Date((ts as unknown as number) * 1000), value] as [
-									Date,
-									number,
-								],
+							([ts, value]) => [metricDate(ts), value] as [Date, number],
 						),
 					},
 				};
@@ -48,11 +37,7 @@ export function fromAPIMetricSetResponse(
 					gauge: {
 						...metric.gauge,
 						values: metric.gauge.values.map(
-							([ts, value]) =>
-								[new Date((ts as unknown as number) * 1000), value] as [
-									Date,
-									number,
-								],
+							([ts, value]) => [metricDate(ts), value] as [Date, number],
 						),
 					},
 				};
@@ -61,9 +46,7 @@ export function fromAPIMetricSetResponse(
 				return {
 					record: {
 						...metric.record,
-						timestamp: new Date(
-							(metric.record.timestamp as unknown as number) * 1000,
-						),
+						timestamp: metricDate(metric.record.timestamp),
 						// Field names are data, not SDK property names: keep them as sent.
 						fields: (raw[i] as { record: { fields: Record<string, string> } })
 							.record.fields,
@@ -93,8 +76,8 @@ export class S2Metrics {
 	 * Account-level metrics.
 	 *
 	 * @param args.set Metric set to return
-	 * @param args.start Optional start timestamp (milliseconds since Unix epoch)
-	 * @param args.end Optional end timestamp (milliseconds since Unix epoch)
+	 * @param args.start Optional start timestamp (Date or integer Unix seconds)
+	 * @param args.end Optional end timestamp (Date or integer Unix seconds)
 	 * @param args.interval Optional aggregation interval for timeseries sets
 	 * @param args.tokenIds Access token IDs, required for the `token-activity` set
 	 */
@@ -104,8 +87,8 @@ export class S2Metrics {
 	): Promise<Types.MetricSetResponse> {
 		const query = {
 			set: args.set,
-			start: toEpochSeconds(args.start),
-			end: toEpochSeconds(args.end),
+			start: metricSeconds(args.start),
+			end: metricSeconds(args.end),
 			interval: args.interval,
 			token_id: args.tokenIds?.slice(),
 		};
@@ -130,8 +113,8 @@ export class S2Metrics {
 	 *
 	 * @param args.basin Basin name
 	 * @param args.set Metric set to return
-	 * @param args.start Optional start timestamp (milliseconds since Unix epoch)
-	 * @param args.end Optional end timestamp (milliseconds since Unix epoch)
+	 * @param args.start Optional start timestamp (Date or integer Unix seconds)
+	 * @param args.end Optional end timestamp (Date or integer Unix seconds)
 	 * @param args.interval Optional aggregation interval for timeseries sets
 	 */
 	public async basin(
@@ -142,8 +125,8 @@ export class S2Metrics {
 		validateBasinName(basin);
 		const query = {
 			set: args.set,
-			start: toEpochSeconds(args.start),
-			end: toEpochSeconds(args.end),
+			start: metricSeconds(args.start),
+			end: metricSeconds(args.end),
 			interval: args.interval,
 		};
 		const response = await withRetries(
@@ -169,8 +152,8 @@ export class S2Metrics {
 	 * @param args.basin Basin name
 	 * @param args.stream Stream name
 	 * @param args.set Metric set to return
-	 * @param args.start Optional start timestamp (milliseconds since Unix epoch)
-	 * @param args.end Optional end timestamp (milliseconds since Unix epoch)
+	 * @param args.start Optional start timestamp (Date or integer Unix seconds)
+	 * @param args.end Optional end timestamp (Date or integer Unix seconds)
 	 * @param args.interval Optional aggregation interval for timeseries sets
 	 */
 	public async stream(
@@ -181,8 +164,8 @@ export class S2Metrics {
 		validateBasinName(basin);
 		const query = {
 			set: args.set,
-			start: toEpochSeconds(args.start),
-			end: toEpochSeconds(args.end),
+			start: metricSeconds(args.start),
+			end: metricSeconds(args.end),
 			interval: args.interval,
 		};
 		const stream = args.stream;

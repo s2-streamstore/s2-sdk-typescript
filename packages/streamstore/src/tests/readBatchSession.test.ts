@@ -266,21 +266,21 @@ describe.each(TRANSPORTS)("ReadBatchSession (%s)", (transport) => {
 			expect(second.value!.records.map((r) => r.seqNum)).toEqual([3, 4]);
 			expect(second.value!.tail).toEqual({
 				seqNum: 5,
-				timestamp: new Date(1005),
+				timestamp: 1005,
 			});
 			expect(session.nextReadPosition()?.seqNum).toBe(5);
 			expect(session.lastObservedTail()).toEqual({
 				seqNum: 5,
-				timestamp: new Date(1005),
+				timestamp: 1005,
 			});
 			expect(session.isCaughtUp()).toBe(true);
 			await expect(heartbeatCaughtUp).resolves.toEqual({
 				seqNum: 3,
-				timestamp: new Date(1003),
+				timestamp: 1003,
 			});
 			await expect(session.caughtUp()).resolves.toEqual({
 				seqNum: 5,
-				timestamp: new Date(1005),
+				timestamp: 1005,
 			});
 
 			const end = await withinDeadline(reader.read());
@@ -343,7 +343,7 @@ describe.each(TRANSPORTS)("ReadBatchSession (%s)", (transport) => {
 			expect(batches[0]?.tail).toBeUndefined();
 			expect(batches[1]?.tail).toEqual({
 				seqNum: 15,
-				timestamp: new Date(1015),
+				timestamp: 1015,
 			});
 			expect(session.nextReadPosition()?.seqNum).toBe(15);
 			expect(session.isCaughtUp()).toBe(true);
@@ -472,7 +472,7 @@ describe.each(TRANSPORTS)("ReadBatchSession (%s)", (transport) => {
 
 			const session = await stream.readBatchSession({
 				start: { from: { seqNum: 0 } },
-				stop: { untilTimestamp: new Date(untilMs) },
+				stop: { untilTimestamp: untilMs },
 			});
 
 			const batches: ReadBatch<"string">[] = [];

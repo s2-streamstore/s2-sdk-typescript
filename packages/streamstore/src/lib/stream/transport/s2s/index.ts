@@ -72,6 +72,7 @@ import {
 	bigintToSafeNumber,
 	convertProtoRecord,
 	encodeProtoAppendInput,
+	protoAppendAckToJson,
 } from "../proto.js";
 import {
 	acceptEncodingHeader,
@@ -1027,6 +1028,7 @@ class S2SAppendSession implements TransportAppendSession {
 	private reconnectDeclined = false;
 	private rejecting = false;
 	private terminalError?: S2Error;
+	onIdleProtocolError?: (error: S2Error) => void;
 	private stalledHttpErrorFn?: () => S2Error | undefined;
 
 	static async create(
@@ -1104,6 +1106,12 @@ class S2SAppendSession implements TransportAppendSession {
 			}
 			const normalized = s2Error(error);
 			this.terminalError = normalized;
+			if (
+				normalized instanceof ProtocolError &&
+				this.pendingAcks.length === 0
+			) {
+				this.onIdleProtocolError?.(normalized);
+			}
 			// Resolve all pending acks with error result
 			for (const pending of this.pendingAcks) {
 				pending.resolve(err(normalized));
@@ -1233,13 +1241,13 @@ class S2SAppendSession implements TransportAppendSession {
 						}
 						const ackBytes = decodeFrameBody(frame, this.compression);
 						const protoAck = Proto.AppendAck.fromBinary(ackBytes);
-						const ack = convertAppendAck(protoAck);
+						const ack = protoAppendAckToJson(protoAck);
 
 						// Resolve the pending ack promise (FIFO)
 						const pending = this.pendingAcks.shift();
-						if (pending) {
-							pending.resolve(ok(ack));
-						}
+						if (!pending)
+							throw new ProtocolError("Append ack with no batch in flight");
+						pending.resolve(ok(ack));
 						if (this.pendingAcks.length === 0) {
 							// Everything submitted was acknowledged; half-close so the
 							// draining server can end the response cleanly.
@@ -1512,27 +1520,5 @@ function convertStreamPosition(
 	return {
 		seq_num: bigintToSafeNumber(proto.seqNum, "StreamPosition.seqNum"),
 		timestamp: bigintToSafeNumber(proto.timestamp, "StreamPosition.timestamp"),
-	};
-}
-
-/**
- * Convert API StreamPosition to SDK StreamPosition (public interface)
- */
-function toSDKStreamPosition(pos: API.StreamPosition): Types.StreamPosition {
-	return {
-		seqNum: pos.seq_num,
-		timestamp: new Date(pos.timestamp),
-	};
-}
-function convertAppendAck(proto: Proto.AppendAck): Types.AppendAck {
-	if (!proto.start || !proto.end || !proto.tail) {
-		throw new Error(
-			"Invariant violation: AppendAck is missing required fields",
-		);
-	}
-	return {
-		start: toSDKStreamPosition(convertStreamPosition(proto.start)),
-		end: toSDKStreamPosition(convertStreamPosition(proto.end)),
-		tail: toSDKStreamPosition(convertStreamPosition(proto.tail)),
 	};
 }

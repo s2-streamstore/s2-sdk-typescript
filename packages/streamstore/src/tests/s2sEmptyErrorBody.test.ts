@@ -350,7 +350,7 @@ describe("empty-body and split HTTP error responses", () => {
 			})().catch((e) => e);
 		});
 		expect(err416).toBeInstanceOf(RangeNotSatisfiableError);
-		expect(err416.tail).toEqual({ seqNum: 9, timestamp: new Date(1234) });
+		expect(err416.tail).toEqual({ seqNum: 9, timestamp: 1234 });
 	});
 
 	it("FetchTransport surfaces non-empty messages for empty-body errors with empty statusText", async () => {

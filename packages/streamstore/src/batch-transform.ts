@@ -1,4 +1,5 @@
-import { S2Error } from "./error.js";
+import { ValidationError } from "./error.js";
+import { integer } from "./internal/numbers.js";
 import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
 	type AppendInput,
@@ -106,55 +107,43 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 			fencingToken,
 			matchSeqNum,
 		} = args ?? {};
-		// Validate configuration
-		if (
-			!Number.isFinite(maxBatchRecords) ||
-			maxBatchRecords < 1 ||
-			maxBatchRecords > 1000
-		) {
-			throw new S2Error({
-				message: `maxBatchRecords must be a finite number between 1 and 1000 (inclusive); got ${maxBatchRecords}`,
-				status: 400,
-				origin: "sdk",
-			});
-		}
-		const max = 1024 * 1024;
-		if (
-			!Number.isFinite(maxBatchBytes) ||
-			maxBatchBytes < 1 ||
-			maxBatchBytes > max
-		) {
-			throw new S2Error({
-				message: `maxBatchBytes must be a finite number between 1 and ${max} (1 MiB) bytes (inclusive); got ${maxBatchBytes}`,
-				status: 400,
-				origin: "sdk",
-			});
-		}
+		this.maxBatchRecords = integer("maxBatchRecords", maxBatchRecords, 1, 1000);
+		this.maxBatchBytes = integer(
+			"maxBatchBytes",
+			maxBatchBytes,
+			8,
+			1024 * 1024,
+		);
 		if (!Number.isFinite(lingerDurationMillis) || lingerDurationMillis < 0) {
-			throw new S2Error({
-				message: `lingerDurationMillis must be a finite number >= 0; got ${lingerDurationMillis}`,
-				status: 400,
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				"lingerDurationMillis must be finite and non-negative",
+			);
 		}
-
-		this.maxBatchRecords = maxBatchRecords;
-		this.maxBatchBytes = maxBatchBytes;
+		if (matchSeqNum !== undefined) integer("matchSeqNum", matchSeqNum);
 		this.lingerDuration = lingerDurationMillis;
 		this.fencingToken = fencingToken;
 		this.nextMatchSeqNum = matchSeqNum;
 	}
 
-	private handleRecord(record: AppendRecord): void {
+	/** @internal Check before a producer accepts the record. */
+	validateNext(record: AppendRecord): void {
+		if (
+			this.nextMatchSeqNum !== undefined &&
+			this.nextMatchSeqNum >= Number.MAX_SAFE_INTEGER - this.currentBatch.length
+		) {
+			throw new ValidationError("Batch end exceeds the safe integer range");
+		}
 		const recordSize = record.meteredBytes;
 		if (recordSize > this.maxBatchBytes) {
-			throw new S2Error({
-				message: `Record size ${recordSize} bytes exceeds maximum batch size of ${this.maxBatchBytes} bytes`,
-				status: 400,
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				`Record size ${recordSize} bytes exceeds maximum batch size of ${this.maxBatchBytes} bytes`,
+			);
 		}
+	}
 
+	private handleRecord(record: AppendRecord): void {
+		this.validateNext(record);
+		const recordSize = record.meteredBytes;
 		// Start linger timer on first record added to an empty batch
 		if (this.currentBatch.length === 0 && this.lingerDuration >= 0) {
 			this.startLingerTimer();

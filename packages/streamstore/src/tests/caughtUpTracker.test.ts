@@ -5,7 +5,7 @@ import type { StreamPosition } from "../types.js";
 
 const tailAt = (seqNum: number): StreamPosition => ({
 	seqNum,
-	timestamp: new Date(seqNum * 1000),
+	timestamp: seqNum * 1000,
 });
 
 describe("CaughtUpTracker", () => {

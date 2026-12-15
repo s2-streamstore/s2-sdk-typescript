@@ -411,28 +411,19 @@ describe("unary requestTimeoutMillis", () => {
 		},
 	);
 
-	it("uses the request timeout for a NaN waitSecs", async () => {
-		const server = await serveHttp1((req) => {
-			req.resume();
-		});
-		cleanup(server.close);
-
-		const nanWaitClient = makeClient(server.origin, {
-			requestTimeoutMillis: 80,
-			retry: { maxAttempts: 1 },
-		});
-		const nanWaitError = await withinDeadline(
-			nanWaitClient
-				.basin("test-basin")
-				.stream("s")
-				.read({ stop: { waitSecs: Number.NaN } }),
-			1_000,
-		).catch((e: unknown) => e);
-		expect(nanWaitError).toBeInstanceOf(S2Error);
-		expect(nanWaitError).toMatchObject({
-			status: 408,
-			code: "REQUEST_TIMEOUT",
-			origin: "sdk",
-		});
+	it("rejects a NaN wait before starting the request", async () => {
+		const client = new S2({ accessToken: "test" });
+		const fetch = vi.spyOn(globalThis, "fetch");
+		try {
+			await expect(
+				client
+					.basin("test-basin")
+					.stream("s")
+					.read({ stop: { waitSecs: Number.NaN } }),
+			).rejects.toMatchObject({ name: "ValidationError" });
+			expect(fetch).not.toHaveBeenCalled();
+		} finally {
+			fetch.mockRestore();
+		}
 	});
 });

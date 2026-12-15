@@ -418,6 +418,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
  * No backpressure, no retry logic, no streams - just submit/close with value-encoded errors.
  */
 export class FetchAppendSession implements TransportAppendSession {
+	readonly singleFlight = true;
 	// Unsent appends, sent one at a time.
 	private readonly pending = new FifoQueue<{
 		input: Types.AppendInput;

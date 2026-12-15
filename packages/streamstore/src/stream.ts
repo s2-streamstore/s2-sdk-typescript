@@ -2,6 +2,7 @@ import type { RetryConfig, S2RequestOptions } from "./common.js";
 import { S2Error, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { checkTail } from "./generated/index.js";
+import { validateAppendAck } from "./internal/ack.js";
 import {
 	fromAPIReadBatchBytes,
 	fromAPIReadBatchString,
@@ -310,10 +311,12 @@ export class S2Stream {
 		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await streamAppend(this.name, this.client, input, {
+				const ack = await streamAppend(this.name, this.client, input, {
 					...callOptions,
 					signal,
 				});
+				validateAppendAck(ack, input);
+				return ack;
 			},
 			{ client: this.client, signal: options?.signal },
 			(config, error) => {

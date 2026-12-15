@@ -8,6 +8,8 @@ import {
 	listNetworkPolicies,
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { responseDate } from "./internal/dates.js";
+import { integer } from "./internal/numbers.js";
 import { paginate } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
@@ -15,7 +17,7 @@ import type * as Types from "./types.js";
 /** Transform NetworkPolicyInfo response: camelCase keys and convert createdAt to Date. */
 function transformPolicyInfo(policy: unknown): Types.NetworkPolicyInfo {
 	const camelCased = toCamelCase<any>(policy);
-	return { ...camelCased, createdAt: new Date(camelCased.createdAt) };
+	return { ...camelCased, createdAt: responseDate(camelCased.createdAt) };
 }
 
 /**
@@ -47,6 +49,7 @@ export class S2NetworkPolicies {
 		options?: S2RequestOptions,
 	): Promise<Types.ListNetworkPoliciesResponse> {
 		const query = toSnakeCase<typeof args>(args);
+		if (query?.limit !== undefined) integer("limit", query.limit, 0, 1000);
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {

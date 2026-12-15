@@ -75,51 +75,17 @@ describeIf("Spec Integration Tests", () => {
 			TEST_TIMEOUT_MS,
 		);
 
-		it(
-			"rejects count=0 with 422 invalid",
-			async () => {
-				const streamName = await createStream(basin, "count-zero");
-				const stream = basin.stream(streamName);
-
-				try {
-					await stream.append(
-						AppendInput.create([AppendRecord.string({ body: "record" })]),
-					);
-					await expect(
-						stream.read({
-							start: { from: { seqNum: 0 } },
-							stop: { limits: { count: 0 } },
-						}),
-					).rejects.toMatchObject({ status: 422, code: "invalid" });
-				} finally {
-					await basin.streams.delete({ stream: streamName }).catch(() => {});
-				}
-			},
-			TEST_TIMEOUT_MS,
-		);
-
-		it(
-			"rejects bytes=0 with 422 invalid",
-			async () => {
-				const streamName = await createStream(basin, "bytes-zero");
-				const stream = basin.stream(streamName);
-
-				try {
-					await stream.append(
-						AppendInput.create([AppendRecord.string({ body: "record" })]),
-					);
-					await expect(
-						stream.read({
-							start: { from: { seqNum: 0 } },
-							stop: { limits: { bytes: 0 } },
-						}),
-					).rejects.toMatchObject({ status: 422, code: "invalid" });
-				} finally {
-					await basin.streams.delete({ stream: streamName }).catch(() => {});
-				}
-			},
-			TEST_TIMEOUT_MS,
-		);
+		it("rejects zero read limits locally", async () => {
+			const stream = basin.stream("invalid-limits");
+			for (const limits of [{ count: 0 }, { bytes: 0 }]) {
+				await expect(stream.read({ stop: { limits } })).rejects.toMatchObject({
+					name: "ValidationError",
+				});
+				await expect(
+					stream.readSession({ stop: { limits } }),
+				).rejects.toMatchObject({ name: "ValidationError" });
+			}
+		});
 
 		it(
 			"clamps count to 1000 on unary read",

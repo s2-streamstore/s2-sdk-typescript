@@ -3,6 +3,7 @@ import {
 	isRepresentableJsonUint,
 	makeAppendPreconditionError,
 	makeServerError,
+	ProtocolError,
 	RangeNotSatisfiableError,
 	S2Error,
 	s2Error,
@@ -44,13 +45,9 @@ function decodeProto<T>(label: string, decode: () => T): T {
 		if (cause instanceof S2Error) {
 			throw cause;
 		}
-		// A complete HTTP 200 body that cannot be decoded is a non-retryable
-		// protocol error; don't pass through s2Error() message matching.
-		const error = new S2Error({
-			message: `Failed to decode ${label} protobuf response: ${cause instanceof Error ? cause.message : String(cause)}`,
-			code: "INVALID_RESPONSE",
-			origin: "sdk",
-		});
+		const error = new ProtocolError(
+			"Failed to decode " + label + " protobuf response",
+		);
 		error.cause = cause;
 		throw error;
 	}
@@ -248,6 +245,13 @@ export async function streamAppend(
 			...requestOptions,
 		});
 	} catch (error) {
+		if (error instanceof SyntaxError) {
+			const invalid = new ProtocolError(
+				"Failed to decode AppendAck JSON response",
+			);
+			invalid.cause = error;
+			throw invalid;
+		}
 		throw s2Error(error);
 	}
 	if (response.error || !response.response.ok) {

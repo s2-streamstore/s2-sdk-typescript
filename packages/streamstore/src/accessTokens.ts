@@ -7,34 +7,18 @@ import {
 	revokeAccessToken,
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { expiration, optionalDate } from "./internal/dates.js";
+import { integer } from "./internal/numbers.js";
 import { paginate } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 import { utf8ByteLength } from "./utils.js";
 
-/** Convert expiresAt input (Date, milliseconds, or string) to RFC 3339 string for API. */
-function toISOString(
-	value: Date | number | string | null | undefined,
-): string | null | undefined {
-	if (value === null) return null;
-	if (value === undefined) return undefined;
-	if (value instanceof Date) return value.toISOString();
-	if (typeof value === "number") return new Date(value).toISOString();
-	return value;
-}
-
-/** Convert expiresAt from API (ISO string) to Date. */
-function toDate(value: string | null | undefined): Date | null | undefined {
-	if (value === null) return null;
-	if (value === undefined) return undefined;
-	return new Date(value);
-}
-
 /** Transform AccessTokenInfo response: convert expiresAt to Date. */
 function transformTokenInfo(token: any): Types.AccessTokenInfo {
 	return {
 		...token,
-		expiresAt: toDate(token.expiresAt),
+		expiresAt: optionalDate(token.expiresAt),
 	};
 }
 
@@ -79,6 +63,7 @@ export class S2AccessTokens {
 		options?: S2RequestOptions,
 	): Promise<Types.ListAccessTokensResponse> {
 		const query = toSnakeCase<typeof args>(args);
+		if (query?.limit !== undefined) integer("limit", query.limit, 0, 1000);
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
@@ -134,7 +119,7 @@ export class S2AccessTokens {
 	 * @param args.id Unique token ID (1-96 bytes, no NUL bytes)
 	 * @param args.scope Token scope (operations and resource sets)
 	 * @param args.autoPrefixStreams Namespace stream names by configured prefix scope
-	 * @param args.expiresAt Expiration time (Date or RFC 3339 string); defaults to requestor's token expiry
+	 * @param args.expiresAt Expiration time (Date); defaults to requestor's token expiry
 	 * @param args.networkPolicy Slug or full reference of a network policy to restrict the token by
 	 */
 	public async issue(
@@ -143,7 +128,7 @@ export class S2AccessTokens {
 	): Promise<Types.IssueAccessTokenResponse> {
 		const { id, expiresAt, ...rest } = args;
 		validateAccessTokenId(id);
-		const apiArgs = { ...rest, id, expiresAt: toISOString(expiresAt) };
+		const apiArgs = { ...rest, id, expiresAt: expiration(expiresAt) };
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
 			this.retryConfig,

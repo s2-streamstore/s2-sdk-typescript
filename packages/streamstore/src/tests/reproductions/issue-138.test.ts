@@ -29,9 +29,9 @@ class DelayedAckSession implements AppendSession {
 		const ackPromise = new Promise<AppendAck>((resolve) => {
 			setTimeout(() => {
 				resolve({
-					start: { seqNum: start, timestamp: new Date(0) },
-					end: { seqNum: end, timestamp: new Date(0) },
-					tail: { seqNum: end, timestamp: new Date(0) },
+					start: { seqNum: start, timestamp: 0 },
+					end: { seqNum: end, timestamp: 0 },
+					tail: { seqNum: end, timestamp: 0 },
 				});
 			}, 50);
 		});
@@ -72,9 +72,9 @@ class FailOnSecondSubmitSession implements AppendSession {
 			throw new Error("submit failed");
 		}
 		const ackPromise = Promise.resolve<AppendAck>({
-			start: { seqNum: 0, timestamp: new Date(0) },
-			end: { seqNum: 1, timestamp: new Date(0) },
-			tail: { seqNum: 1, timestamp: new Date(0) },
+			start: { seqNum: 0, timestamp: 0 },
+			end: { seqNum: 1, timestamp: 0 },
+			tail: { seqNum: 1, timestamp: 0 },
 		});
 		return new BatchSubmitTicket(ackPromise, 0, 1);
 	}

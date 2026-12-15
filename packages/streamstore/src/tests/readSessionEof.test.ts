@@ -122,7 +122,7 @@ describe("read session premature EOF and stop-option handling", () => {
 			});
 			const input: ReadInput = {
 				start: { from: { seqNum: 0 } },
-				stop: { untilTimestamp: new Date(5000) },
+				stop: { untilTimestamp: 5000 },
 			};
 			expect(
 				await collectSeqNums(
@@ -196,7 +196,7 @@ describe("read session premature EOF and stop-option handling", () => {
 	it.each([
 		["count", { limits: { count: 5 } }],
 		["bytes", { limits: { bytes: 500 } }],
-		["untilTimestamp", { untilTimestamp: new Date(5000) }],
+		["untilTimestamp", { untilTimestamp: 5000 }],
 		["waitSecs=0", { waitSecs: 0 }],
 	] as Array<[string, ReadInput["stop"]]>)(
 		"bounded sessions with stop option %s finish cleanly on S2S EOF and Fetch [DONE]",

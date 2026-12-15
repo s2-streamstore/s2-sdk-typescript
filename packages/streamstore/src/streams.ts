@@ -11,7 +11,9 @@ import {
 } from "./generated/index.js";
 import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { optionalDate, responseDate } from "./internal/dates.js";
 import { toAPIStreamConfig, toSDKStreamConfig } from "./internal/mappers.js";
+import { integer } from "./internal/numbers.js";
 import {
 	provisionResultFromResponse,
 	withS2DataAndResponse,
@@ -22,17 +24,11 @@ import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 import { utf8ByteLength } from "./utils.js";
 
-function toDate(value: string | null | undefined): Date | null | undefined {
-	if (value === null) return null;
-	if (value === undefined) return undefined;
-	return new Date(value);
-}
-
 function transformStreamInfo(stream: any): Types.StreamInfo {
 	return {
 		...stream,
-		createdAt: toDate(stream.createdAt) as Date,
-		deletedAt: toDate(stream.deletedAt),
+		createdAt: responseDate(stream.createdAt),
+		deletedAt: optionalDate(stream.deletedAt),
 	};
 }
 
@@ -77,6 +73,7 @@ export class S2Streams {
 		options?: S2RequestOptions,
 	): Promise<Types.ListStreamsResponse> {
 		const query = toSnakeCase<typeof args>(args);
+		if (query?.limit !== undefined) integer("limit", query.limit, 0, 1000);
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {

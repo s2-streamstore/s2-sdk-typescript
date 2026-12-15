@@ -14,9 +14,9 @@ interface SubmitTicket {
 
 function makeAck(start: number, end: number): AppendAck {
 	return {
-		start: { seqNum: start, timestamp: new Date(0) },
-		end: { seqNum: end, timestamp: new Date(0) },
-		tail: { seqNum: end, timestamp: new Date(0) },
+		start: { seqNum: start, timestamp: 0 },
+		end: { seqNum: end, timestamp: 0 },
+		tail: { seqNum: end, timestamp: 0 },
 	};
 }
 
@@ -219,7 +219,7 @@ function appendRecordToReadRecord(
 		seqNum,
 		body: recordBody(record),
 		headers: record.headers ?? [],
-		timestamp: new Date(0),
+		timestamp: 0,
 	};
 }
 

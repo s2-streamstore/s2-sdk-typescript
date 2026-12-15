@@ -11,7 +11,9 @@ import {
 } from "./generated/index.js";
 import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
-import { toAPIStreamConfig } from "./internal/mappers.js";
+import { optionalDate, responseDate } from "./internal/dates.js";
+import { toAPIStreamConfig, toSDKStreamConfig } from "./internal/mappers.js";
+import { integer } from "./internal/numbers.js";
 import {
 	provisionResultFromResponse,
 	withS2DataAndResponse,
@@ -21,39 +23,12 @@ import { filterAsync, paginate } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
-function toDate(value: string | null | undefined): Date | null | undefined {
-	if (value === null) return null;
-	if (value === undefined) return undefined;
-	return new Date(value);
-}
-
 function transformBasinInfo(basin: any): Types.BasinInfo {
 	return {
 		name: basin.name,
 		location: basin.location,
-		createdAt: toDate(basin.createdAt) as Date,
-		deletedAt: toDate(basin.deletedAt),
-	};
-}
-
-/** Convert API RetentionPolicy (age) to SDK RetentionPolicy (ageSecs). */
-function toSDKRetentionPolicy(
-	policy: API.RetentionPolicy | null | undefined,
-): Types.RetentionPolicy | null | undefined {
-	if (policy === null) return null;
-	if (policy === undefined) return undefined;
-	if ("age" in policy) {
-		return { ageSecs: policy.age };
-	}
-	return policy; // { infinite: ... } passes through
-}
-
-/** Convert API StreamConfig to SDK format (handles retentionPolicy.age → ageSecs). */
-function toSDKStreamConfig(config: any): Types.StreamConfig | null | undefined {
-	if (config === null || config === undefined) return config;
-	return {
-		...config,
-		retentionPolicy: toSDKRetentionPolicy(config?.retentionPolicy),
+		createdAt: responseDate(basin.createdAt),
+		deletedAt: optionalDate(basin.deletedAt),
 	};
 }
 
@@ -74,7 +49,10 @@ function toAPIBasinConfig(
 function toSDKBasinConfig(config: any): Types.BasinConfig {
 	return {
 		...config,
-		defaultStreamConfig: toSDKStreamConfig(config?.defaultStreamConfig),
+		defaultStreamConfig:
+			config.defaultStreamConfig == null
+				? config.defaultStreamConfig
+				: toSDKStreamConfig(config.defaultStreamConfig),
 	};
 }
 
@@ -125,6 +103,7 @@ export class S2Basins {
 		options?: S2RequestOptions,
 	): Promise<Types.ListBasinsResponse> {
 		const query = toSnakeCase<typeof args>(args);
+		if (query?.limit !== undefined) integer("limit", query.limit, 0, 1000);
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {

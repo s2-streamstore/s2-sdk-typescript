@@ -377,20 +377,6 @@ export function withPriorUncertainty(
 	return error;
 }
 
-/** Helper: construct a non-retryable invariant violation error (status 0). */
-export function invariantViolation(
-	message: string,
-	details?: unknown,
-): S2Error {
-	return new S2Error({
-		message: `Invariant violation: ${message}`,
-		code: "INTERNAL_ERROR",
-		status: 0,
-		origin: "sdk",
-		data: details,
-	});
-}
-
 /** Helper: construct a client-side request timeout error (408, retryable). */
 export function requestTimeoutError(timeoutMillis: number): S2Error {
 	return new S2Error({

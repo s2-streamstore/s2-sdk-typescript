@@ -4,9 +4,9 @@ import {
 	abortedError,
 	abortedFromReason,
 	appendSessionClosedError,
-	invariantViolation,
 	isServerDraining,
 	isUnprocessedHttp2StreamError,
+	ProtocolError,
 	RECONNECT_ADVISED_CODE,
 	requestTimeoutError,
 	retryAfterMillis,
@@ -16,6 +16,9 @@ import {
 	withS2Error,
 } from "../error.js";
 import type * as API from "../generated/index.js";
+import { validateAppendAck } from "../internal/ack.js";
+import { fromAPIStreamPosition } from "../internal/mappers.js";
+import { integer, responseInteger } from "../internal/numbers.js";
 import * as Types from "../types.js";
 import { isCommandRecord, meteredBytes } from "../utils.js";
 import type { ApiClient } from "./client.js";
@@ -43,6 +46,10 @@ import type {
 import { BatchSubmitTicket } from "./stream/types.js";
 import { WriteSnapshots } from "./write-snapshots.js";
 
+function copyAck({ start, end, tail }: Types.AppendAck): Types.AppendAck {
+	return { start: { ...start }, end: { ...end }, tail: { ...tail } };
+}
+
 const debugWith = createDebug("s2:retry:with");
 const debugRead = createDebug("s2:retry:read");
 const debugSession = createDebug("s2:retry:session");
@@ -63,16 +70,6 @@ type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 };
 
 /**
- * Convert generated StreamPosition to SDK StreamPosition.
- */
-function toSDKStreamPosition(pos: API.StreamPosition): Types.StreamPosition {
-	return {
-		seqNum: pos.seq_num,
-		timestamp: new Date(pos.timestamp),
-	};
-}
-
-/**
  * Convert internal ReadRecord to SDK ReadRecord.
  * Headers are always an array of tuples from both S2S and fetch transports.
  */
@@ -82,7 +79,7 @@ function toSDKReadRecord<Format extends "string" | "bytes">(
 ): Types.ReadRecord<Format> {
 	return {
 		seqNum: record.seq_num,
-		timestamp: new Date(record.timestamp),
+		timestamp: record.timestamp,
 		body: (record.body ??
 			(format === "string"
 				? ""
@@ -587,7 +584,7 @@ function createBatchDeliveryAdapter<
 
 			return {
 				records: visibleRecords,
-				...(batch.tail ? { tail: toSDKStreamPosition(batch.tail) } : {}),
+				...(batch.tail ? { tail: fromAPIStreamPosition(batch.tail) } : {}),
 			};
 		},
 		hasPending() {
@@ -1105,13 +1102,20 @@ abstract class BaseRetryReadSession<
 
 						const records = result.batch.records;
 						const tail = result.batch.tail ?? undefined;
-						if (records.length === 0 && !tail) {
-							const protocolError = new S2Error({
-								message: "Read batch was empty with no tail",
-								code: "INVALID_RESPONSE",
-								status: 0,
-								origin: "sdk",
-							});
+						try {
+							if (records.length === 0 && !tail)
+								throw new ProtocolError("Read batch was empty with no tail");
+							if (tail) fromAPIStreamPosition(tail);
+							for (const record of records) {
+								responseInteger(
+									"seq_num",
+									record?.seq_num,
+									Number.MAX_SAFE_INTEGER - 1,
+								);
+								responseInteger("timestamp", record.timestamp);
+							}
+						} catch (error) {
+							const protocolError = s2Error(error);
 							reader.releaseLock();
 							currentReader = undefined;
 							const activeSession = session;
@@ -1130,7 +1134,7 @@ abstract class BaseRetryReadSession<
 						const boundary = caughtUpTracker.observeBatch({
 							recordCount: records.length,
 							lastSeqNum: lastRecord?.seq_num,
-							tail: tail ? toSDKStreamPosition(tail) : undefined,
+							tail: tail ? fromAPIStreamPosition(tail) : undefined,
 						});
 						if (records.length === 0) {
 							// An empty heartbeat with a tail still resolves a timestamp or
@@ -1225,13 +1229,13 @@ abstract class BaseRetryReadSession<
 
 	lastObservedTail(): Types.StreamPosition | undefined {
 		return this._lastObservedTail
-			? toSDKStreamPosition(this._lastObservedTail)
+			? fromAPIStreamPosition(this._lastObservedTail)
 			: undefined;
 	}
 
 	nextReadPosition(): Types.StreamPosition | undefined {
 		return this._nextReadPosition
-			? toSDKStreamPosition(this._nextReadPosition)
+			? fromAPIStreamPosition(this._nextReadPosition)
 			: undefined;
 	}
 
@@ -1447,6 +1451,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	private fatalError?: S2Error;
 
 	private _lastAckedPosition?: Types.AppendAck;
+	private idleProtocolError?: S2Error;
 	private acksController?: ReadableStreamDefaultController<Types.AppendAck>;
 	// Detaches the session from its transport and the caller's signal.
 	private readonly release: () => void;
@@ -1493,24 +1498,16 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			...config,
 		};
 		this.requestTimeoutMillis = this.retryConfig.requestTimeoutMillis;
-		// Validate maxInflightBytes is finite and at least 1 MiB.
-		const configuredBytes =
-			this.sessionOptions?.maxInflightBytes ?? DEFAULT_MAX_INFLIGHT_BYTES;
-		if (
-			!Number.isFinite(configuredBytes) ||
-			configuredBytes < MIN_MAX_INFLIGHT_BYTES
-		) {
-			throw new S2Error({
-				message: `maxInflightBytes must be a finite number at least 1 MiB (${MIN_MAX_INFLIGHT_BYTES} bytes), got ${configuredBytes}`,
-				origin: "sdk",
-			});
-		}
-		this.maxQueuedBytes = configuredBytes;
-		// Clamp maxInflightBatches to at least 1 if set
+		this.maxQueuedBytes = integer(
+			"maxInflightBytes",
+			this.sessionOptions?.maxInflightBytes ?? DEFAULT_MAX_INFLIGHT_BYTES,
+			MIN_MAX_INFLIGHT_BYTES,
+		);
+		const batches = this.sessionOptions?.maxInflightBatches;
 		this.maxInflightBatches =
-			this.sessionOptions?.maxInflightBatches !== undefined
-				? Math.max(1, this.sessionOptions.maxInflightBatches)
-				: undefined;
+			batches === undefined
+				? undefined
+				: integer("maxInflightBatches", batches, 1);
 
 		this.readable = new ReadableStream<Types.AppendAck>({
 			start: (controller) => {
@@ -1754,6 +1751,12 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				return;
 			}
 
+			// Process earlier acks from the same chunk before failing the session.
+			if (this.idleProtocolError && !this.inflight.peek()?.sent) {
+				await this.abort(this.idleProtocolError);
+				return;
+			}
+
 			// If closing and queue is empty, stop. close() has failed the
 			// submits waiting for capacity.
 			if (this.closing && this.inflight.length === 0) {
@@ -1892,50 +1895,16 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			}
 
 			if (appendResult.ok) {
-				// Success!
 				const ack = appendResult.value;
-				debugSession(
-					"[%s] [PUMP] success, got ack: seq_num=%d-%d",
-					this.streamName,
-					ack.start.seqNum,
-					ack.end.seqNum,
-				);
-
-				// Invariant check: ack count matches batch count
-				const ackCount = ack.end.seqNum - ack.start.seqNum;
-				if (ackCount !== head.expectedCount) {
-					const error = invariantViolation(
-						`Ack count mismatch: expected ${head.expectedCount}, got ${ackCount}`,
-					);
-					debugSession(
-						"[%s] invariant violation: %s",
-						this.streamName,
-						error.message,
-					);
-					await this.abort(error);
+				try {
+					validateAppendAck(ack, head.input, this._lastAckedPosition);
+				} catch (error) {
+					await this.abort(s2Error(error));
 					return;
 				}
 
-				// Invariant check: sequence numbers must be strictly increasing
-				if (this._lastAckedPosition) {
-					const prevEnd = this._lastAckedPosition.end.seqNum;
-					const currentEnd = ack.end.seqNum;
-					if (currentEnd <= prevEnd) {
-						const error = invariantViolation(
-							`Sequence number not strictly increasing: previous=${prevEnd}, current=${currentEnd}`,
-						);
-						debugSession(
-							"[%s] invariant violation: %s",
-							this.streamName,
-							error.message,
-						);
-						await this.abort(error);
-						return;
-					}
-				}
-
-				// Update last acked position
-				this._lastAckedPosition = ack;
+				// Callers can mutate the ack returned by a ticket.
+				this._lastAckedPosition = copyAck(ack);
 
 				// Resolve submit() caller if present
 				head.settle(ok(ack));
@@ -1954,7 +1923,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					head.input.meteredBytes,
 				);
 				this.inflight.shift();
-				this.releaseCapacity(head.input.meteredBytes);
+				if (!this.idleProtocolError)
+					this.releaseCapacity(head.input.meteredBytes);
 
 				// Reset consecutive failures on success
 				this.consecutiveFailures = 0;
@@ -2174,10 +2144,16 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		await sleep(delay, this.stopped.signal);
 	}
 
-	/** Send every queued entry on the current session, in order. */
+	/** Send queued entries in order. Only s2s supports pipelining. */
 	private sendQueued(): void {
 		const session = this.session;
-		if (!session) {
+		if (!session || this.idleProtocolError) return;
+		if (session.singleFlight) {
+			const head = this.inflight.peek();
+			if (head && this.toSubmit.peek() === head) {
+				this.toSubmit.shift();
+				this.send(session, head);
+			}
 			return;
 		}
 		for (
@@ -2229,6 +2205,11 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				return;
 			}
 			this.session = session;
+			session.onIdleProtocolError = (error) => {
+				if (this.session !== session || this.pumpStopped) return;
+				this.idleProtocolError = error;
+				this.pumpWakeup?.();
+			};
 			debugSession("[%s] transport session created", this.streamName);
 		} catch (e) {
 			const error = s2Error(e);
@@ -2415,6 +2396,6 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	 * Get the last acknowledged position.
 	 */
 	lastAckedPosition(): Types.AppendAck | undefined {
-		return this._lastAckedPosition;
+		return this._lastAckedPosition && copyAck(this._lastAckedPosition);
 	}
 }

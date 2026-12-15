@@ -53,7 +53,7 @@ const appendLoop = async () => {
 			AppendInput.create([
 				AppendRecord.string({
 					body: `periodic-${i}`,
-					timestamp: new Date(),
+					timestamp: Date.now(),
 				}),
 			]),
 		);

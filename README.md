@@ -160,7 +160,9 @@ Below are some high level notes on how to interact with the data plane.
 
 The atomic unit of append is an `AppendInput`, which contains a batch of `AppendRecord`s and some optional additional parameters.
 
-Records contain a body and optional headers. After an append completes, each record will be assigned a sequence number (and a timestamp).
+Records contain a body and optional headers. Each appended record gets a sequence number and an integer timestamp in milliseconds. Use `Date.now()` to supply the current time. Sequence numbers and timestamps must be nonnegative safe integers.
+
+The SDK checks each acknowledgement against the submitted batch. If the server returns inconsistent positions, the call or session fails with `ProtocolError` and the last valid acknowledgement stays available.
 
 
 <!-- snippet:start data-plane-unary -->

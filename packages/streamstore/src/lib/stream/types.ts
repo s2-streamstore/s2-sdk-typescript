@@ -68,6 +68,10 @@ export interface AcksStream
  * - Does not implement retry or backpressure; those are added by {@link AppendSession}.
  */
 export interface TransportAppendSession {
+	/** Wait for ack validation before starting the next request. */
+	readonly singleFlight?: boolean;
+	/** A malformed or unsolicited frame can arrive with no pending submit. */
+	onIdleProtocolError?: (error: S2Error) => void;
 	/**
 	 * Send `input`, calling `onSend` before any of it can reach the server. A
 	 * batch that fails without calling `onSend` was never sent, so is safe to

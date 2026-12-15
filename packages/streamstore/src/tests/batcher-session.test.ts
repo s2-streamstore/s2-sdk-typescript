@@ -75,7 +75,7 @@ describe("BatchTransform + AppendSession integration", () => {
 		const stream = makeStream();
 		const session = await stream.appendSession();
 		// Mock returns ack based on number of records submitted
-		let cumulativeSeq = 0;
+		let cumulativeSeq = 5;
 		streamAppendSpy.mockImplementation((_0: any, _1: any, input: any) => {
 			const start = cumulativeSeq;
 			cumulativeSeq += input.records.length;

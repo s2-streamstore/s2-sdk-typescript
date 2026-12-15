@@ -1,4 +1,5 @@
 import createDebug from "debug";
+import { integer } from "../internal/numbers.js";
 
 const debug = createDebug("s2:paginate");
 
@@ -66,6 +67,14 @@ export function paginate<TItem, TArgs>(
 	args: TArgs,
 	getCursor: (item: TItem) => string,
 ): AsyncIterable<TItem> {
+	if (
+		args &&
+		typeof args === "object" &&
+		"limit" in args &&
+		args.limit !== undefined
+	) {
+		integer("limit", args.limit as number, 0, 1000);
+	}
 	return {
 		[Symbol.asyncIterator]: async function* () {
 			let cursor: string | undefined;
