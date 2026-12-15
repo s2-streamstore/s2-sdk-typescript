@@ -1,20 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { FrameAssembler, makeFrameHeaders } from "../../patterns/framing.js";
+import {
+	DEFAULT_MAX_FRAME_BYTES,
+	FrameAssembler,
+	FrameSizeError,
+	makeFrameHeaders,
+} from "../patterns/framing.js";
 
-/**
- * Issue #192: FrameAssembler.push() throws an unhandled RangeError when a
- * record's body exceeds the remaining buffer space allocated from frame headers.
- *
- * The assembler allocates a buffer based on the declared `_frame_bytes` header,
- * but writes record bodies via `Uint8Array#set()` without checking bounds.
- * If the body is larger than the remaining space, `set()` throws RangeError.
- *
- * The assembler already drops malformed frames gracefully in other cases
- * (incomplete frames at new boundaries, byte mismatches at frame end), so
- * overflow should be handled consistently by resetting instead of crashing.
- */
-
-describe("Issue #192: FrameAssembler should not crash on oversized record bodies", () => {
+// Regression: #192
+describe("frame body overflow", () => {
 	it("does not throw when a single-record frame body exceeds declared _frame_bytes", () => {
 		const assembler = new FrameAssembler();
 
@@ -93,5 +86,62 @@ describe("Issue #192: FrameAssembler should not crash on oversized record bodies
 
 		expect(result).toHaveLength(1);
 		expect(result[0].payload).toEqual(payload);
+	});
+});
+
+// Regression: #230
+function frameRecord(
+	declaredBytes: number,
+	numRecords: number,
+	body: Uint8Array,
+) {
+	return {
+		headers: makeFrameHeaders(declaredBytes, numRecords) as any,
+		body,
+	};
+}
+
+describe("declared frame sizes", () => {
+	it("throws on a frame declaring more than the default max without allocating", () => {
+		const assembler = new FrameAssembler();
+		// 54-byte record declaring a 100 MiB frame.
+		expect(() =>
+			assembler.push(
+				frameRecord(DEFAULT_MAX_FRAME_BYTES + 1, 1, new Uint8Array(4)),
+			),
+		).toThrow(FrameSizeError);
+
+		// No buffer was retained for a follow-up body record to write into.
+		const more = assembler.push({ body: new Uint8Array(4) });
+		expect(more).toEqual([]);
+	});
+
+	it("throws on a frame declaring zero bytes", () => {
+		const assembler = new FrameAssembler();
+		expect(() => assembler.push(frameRecord(0, 1, new Uint8Array(0)))).toThrow(
+			FrameSizeError,
+		);
+	});
+
+	it("still assembles a valid frame within the limit", () => {
+		const assembler = new FrameAssembler();
+		const payload = new TextEncoder().encode("hello");
+		const frames = assembler.push(frameRecord(payload.length, 1, payload));
+		expect(frames).toHaveLength(1);
+		expect(frames[0]!.payload).toEqual(payload);
+	});
+
+	it("honors a custom maxFrameBytes", () => {
+		const assembler = new FrameAssembler({ maxFrameBytes: 8 });
+		// Over the custom limit -> rejected.
+		expect(() => assembler.push(frameRecord(9, 1, new Uint8Array(4)))).toThrow(
+			FrameSizeError,
+		);
+
+		// Within the custom limit -> assembled.
+		const payload = new Uint8Array([1, 2, 3, 4]);
+		const frames = assembler.push(frameRecord(4, 1, payload));
+		expect(frames).toHaveLength(1);
+		expect(frames[0]!.payload).toEqual(payload);
 	});
 });

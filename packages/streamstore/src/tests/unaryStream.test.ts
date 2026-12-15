@@ -1,27 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ConnectError, s2Error } from "../error.js";
+import { AppendInput, AppendRecord } from "../types.js";
 
-vi.mock("../../lib/stream/transport/fetch/shared.js", () => ({
+vi.mock("../lib/stream/transport/fetch/shared.js", () => ({
 	streamAppend: vi.fn(),
 	streamRead: vi.fn(),
 }));
 
-import * as SharedTransport from "../../lib/stream/transport/fetch/shared.js";
-import { S2Stream } from "../../stream.js";
+import * as SharedTransport from "../lib/stream/transport/fetch/shared.js";
+import { S2Stream } from "../stream.js";
 
-/**
- * Issue #164 / #231: `S2Stream.read()` with `ignoreCommandRecords`.
- *
- * A unary `read()` performs exactly ONE request and filters command records out
- * of that single batch. The result may be empty when every record in the batch
- * was a command record; this is intended behavior. Consumers that need to transparently
- * keep reading until data records are found should use `readSession()`.
- *
- * #231 was caused by an earlier loop that re-issued a full read (with the
- * original `count`/`bytes`) for every command-only batch, amplifying a single
- * `count: 1` request into many. There is no loop, so there is no amplification.
- */
-
-describe("Issue #164/#231: S2Stream.read() with ignoreCommandRecords", () => {
+describe("filtering command records (#164, #231)", () => {
 	beforeEach(() => {
 		vi.resetAllMocks();
 	});
@@ -148,5 +137,45 @@ describe("Issue #164/#231: S2Stream.read() with ignoreCommandRecords", () => {
 		});
 		expect(result.records).toHaveLength(1);
 		expect(result.records[0]!.body).toBe("cmd");
+	});
+});
+
+// Regression: #327
+describe("retrying connection timeouts", () => {
+	beforeEach(() => {
+		vi.resetAllMocks();
+	});
+
+	it("classifies UND_ERR_CONNECT_TIMEOUT from sdk as having no side effects", () => {
+		const raw = new TypeError("fetch failed");
+		(raw as any).cause = { code: "UND_ERR_CONNECT_TIMEOUT" };
+		const error = s2Error(raw);
+		expect(error).toBeInstanceOf(ConnectError);
+		expect(error.hasNoSideEffects()).toBe(true);
+	});
+
+	it("retries the append under appendRetryPolicy=noSideEffects", async () => {
+		const appendMock = vi.mocked(SharedTransport.streamAppend);
+		appendMock
+			.mockRejectedValueOnce(new ConnectError("connect timeout"))
+			.mockResolvedValue({
+				start: { seqNum: 0, timestamp: 0 },
+				end: { seqNum: 1, timestamp: 0 },
+				tail: { seqNum: 1, timestamp: 0 },
+			});
+
+		const stream = new S2Stream("test", {} as any, {} as any, {
+			appendRetryPolicy: "noSideEffects",
+			maxAttempts: 2,
+			minBaseDelayMillis: 1,
+			maxBaseDelayMillis: 1,
+		});
+
+		const ack = await stream.append(
+			AppendInput.create([AppendRecord.string({ body: "x" })]),
+		);
+
+		expect(ack.start.seqNum).toBe(0);
+		expect(appendMock).toHaveBeenCalledTimes(2);
 	});
 });

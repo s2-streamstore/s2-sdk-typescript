@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import {
+	BatchSubmitTicket,
 	type RetryConfig,
 	S2,
 	type S2ClientOptions,
@@ -80,4 +81,13 @@ it("uses the default attempt count even if retry options change", async () => {
 	} finally {
 		vi.unstubAllGlobals();
 	}
+});
+
+// Regression: #197
+it("exports BatchSubmitTicket as a runtime constructor", async () => {
+	const position = { seqNum: 0, timestamp: 0 };
+	const ack = { start: position, end: position, tail: position };
+	const ticket = new BatchSubmitTicket(Promise.resolve(ack), 42, 1);
+	expect(await ticket.ack()).toBe(ack);
+	expect(ticket).toMatchObject({ bytes: 42, numRecords: 1 });
 });

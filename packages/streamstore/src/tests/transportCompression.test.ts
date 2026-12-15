@@ -7,6 +7,7 @@ import {
 import { expect, it } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
 import { AppendInput, AppendRecord, S2, type S2Compression } from "../index.js";
+import { canSetUserAgentHeader } from "../lib/stream/runtime.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import {
 	cleanupAfterEach,
@@ -214,4 +215,11 @@ it("checks compression for each HTTP/2 session even after another client loaded 
 		}
 	}
 	expect(advertised).toEqual(["gzip", "identity", "identity"]);
+});
+
+// Regression: #131
+it("allows a custom user agent outside browsers", () => {
+	for (const runtime of ["node", "bun", "workerd", "unknown"] as const)
+		expect(canSetUserAgentHeader(runtime)).toBe(true);
+	expect(canSetUserAgentHeader("browser")).toBe(false);
 });

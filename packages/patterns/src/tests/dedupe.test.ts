@@ -1,24 +1,29 @@
-import { AppendRecord, S2Error } from "@s2-dev/streamstore";
+import { AppendRecord, meteredBytes, S2Error } from "@s2-dev/streamstore";
 import { describe, expect, it } from "vitest";
 import {
 	DEDUPE_SEQ_HEADER,
 	DEDUPE_SEQ_HEADER_BYTES,
 	WRITER_UNIQ_ID,
-} from "../../patterns/constants.js";
-import {
-	extractDedupeSeq,
-	injectDedupeHeaders,
-} from "../../patterns/dedupe.js";
+} from "../patterns/constants.js";
+import { extractDedupeSeq, injectDedupeHeaders } from "../patterns/dedupe.js";
 
-/**
- * Issue #278: injectDedupeHeaders appended `_dedupe_seq`/`_writer_id` without
- * checking for pre-existing ones. Since extractDedupeSeq returns the FIRST
- * match, a stale pre-existing header shadowed the injected sequence (silent
- * dedupe corruption) or crashed decodeU64 if not 8 bytes. The fix rejects
- * records that already carry a reserved dedupe header, before mutating any.
- */
+// Regression: #151
+it("updates the metered size of each record when deduplication headers are added", () => {
+	const records = [
+		AppendRecord.string({ body: "a" }),
+		AppendRecord.string({ body: "bb", headers: [["key", "value"]] }),
+		AppendRecord.bytes({ body: new Uint8Array([0, 255]) }),
+	];
+	const sizes = records.map((record) => record.meteredBytes);
+	injectDedupeHeaders(records, "writer", 42);
+	for (const [index, record] of records.entries()) {
+		expect(record.meteredBytes).toBeGreaterThan(sizes[index]!);
+		expect(record.meteredBytes).toBe(meteredBytes(record));
+	}
+});
 
-describe("Issue #278: injectDedupeHeaders rejects pre-existing dedupe headers", () => {
+// Regression: #278
+describe("deduplication header collisions", () => {
 	it("throws S2Error on an existing string _dedupe_seq header", () => {
 		const record = AppendRecord.string({
 			body: "hello",

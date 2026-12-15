@@ -2,31 +2,11 @@ import {
 	FencingTokenMismatchError,
 	type ReadRecord,
 	ReadUnwrittenError,
+	type S2,
 } from "@s2-dev/streamstore";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { openTestProducer } from "../../../test-helpers.js";
-
-/**
- * Issue #237: `createResumableStream` called `makeStream().tee()` before
- * validation, leaking both teed branches on every early return. After the
- * fix, the caller's stream is only created once validation succeeds.
- */
-
-const mock = vi.hoisted(() => ({
-	handle: {} as Record<string, unknown>,
-}));
-
-vi.mock("@s2-dev/streamstore", async () => {
-	const actual = await vi.importActual<typeof import("@s2-dev/streamstore")>(
-		"@s2-dev/streamstore",
-	);
-	class MockS2 {
-		basin() {
-			return { stream: () => mock.handle };
-		}
-	}
-	return { ...actual, S2: MockS2 };
-});
+import { describe, expect, it, vi } from "vitest";
+import { openTestProducer } from "../../test-helpers.js";
+import { createResumableStreamContext } from "../index.js";
 
 /** A ReadBatch whose single record is a terminal fence ("stream done"). */
 const doneBatch = {
@@ -38,54 +18,34 @@ const doneBatch = {
 	],
 };
 
-function makeCtx(waitUntilPromises: Promise<unknown>[] = []) {
-	return import("../../index.js").then(({ createResumableStreamContext }) =>
-		createResumableStreamContext({
-			batchSize: 1,
-			lingerDuration: 0,
-			waitUntil: (p) => {
-				waitUntilPromises.push(p.catch(() => {}));
-			},
-		}),
-	);
+function makeCtx(handle: object, waitUntilPromises: Promise<unknown>[] = []) {
+	return createResumableStreamContext({
+		s2: { basin: () => ({ stream: () => handle }) } as unknown as S2,
+		basin: "test-basin",
+		batchSize: 1,
+		lingerDuration: 0,
+		waitUntil: (promise) => {
+			waitUntilPromises.push(promise.catch(() => {}));
+		},
+	});
 }
 
-describe("Issue #237: no stream is created when validation fails", () => {
-	const savedEnv: Record<string, string | undefined> = {};
+// Regression: #194
+it("returns null when the read session fails to open", async () => {
+	const readSession = vi.fn().mockRejectedValue(new Error("Not Found (404)"));
+	const ctx = makeCtx({ readSession });
+	expect(await ctx.resumeStream("missing-stream")).toBeNull();
+	expect(readSession).toHaveBeenCalledOnce();
+}, 2000);
 
-	beforeAll(() => {
-		for (const key of [
-			"S2_ACCESS_TOKEN",
-			"S2_BASIN",
-			"S2_ACCOUNT_ENDPOINT",
-			"S2_BASIN_ENDPOINT",
-		]) {
-			savedEnv[key] = process.env[key];
-		}
-
-		process.env.S2_ACCESS_TOKEN = "ignored";
-		process.env.S2_BASIN = "test-basin";
-		process.env.S2_ACCOUNT_ENDPOINT = "http://localhost:80";
-		process.env.S2_BASIN_ENDPOINT = "http://localhost:80";
-	});
-
-	afterAll(() => {
-		for (const [key, value] of Object.entries(savedEnv)) {
-			if (value === undefined) {
-				delete process.env[key];
-			} else {
-				process.env[key] = value;
-			}
-		}
-		vi.restoreAllMocks();
-	});
-
+// Regression: #237
+describe("stream creation and durable replay", () => {
 	it("does not invoke makeStream when the stream is already done", async () => {
-		mock.handle = {
+		const handle = {
 			read: () => Promise.resolve(doneBatch),
 		};
 		const makeStream = vi.fn(() => new ReadableStream<string>());
-		const ctx = await makeCtx();
+		const ctx = makeCtx(handle);
 
 		const result = await ctx.resumableStream("done-stream", makeStream);
 
@@ -94,11 +54,11 @@ describe("Issue #237: no stream is created when validation fails", () => {
 	}, 10_000);
 
 	it("does not invoke makeStream when the status check fails", async () => {
-		mock.handle = {
+		const handle = {
 			read: () => Promise.reject(new Error("boom")),
 		};
 		const makeStream = vi.fn(() => new ReadableStream<string>());
-		const ctx = await makeCtx();
+		const ctx = makeCtx(handle);
 
 		const result = await ctx.resumableStream("broken-stream", makeStream);
 
@@ -107,7 +67,7 @@ describe("Issue #237: no stream is created when validation fails", () => {
 	}, 10_000);
 
 	it("does not invoke makeStream when another writer holds the fence", async () => {
-		mock.handle = {
+		const handle = {
 			read: () =>
 				Promise.reject(
 					new ReadUnwrittenError({
@@ -125,7 +85,7 @@ describe("Issue #237: no stream is created when validation fails", () => {
 			readSession: () => Promise.reject(new Error("Not Found (404)")),
 		};
 		const makeStream = vi.fn(() => new ReadableStream<string>());
-		const ctx = await makeCtx();
+		const ctx = makeCtx(handle);
 
 		const result = await ctx.resumableStream("contested-stream", makeStream);
 
@@ -134,7 +94,7 @@ describe("Issue #237: no stream is created when validation fails", () => {
 	}, 10_000);
 
 	it("does not invoke makeStream when the fence append fails", async () => {
-		mock.handle = {
+		const handle = {
 			read: () =>
 				Promise.reject(
 					new ReadUnwrittenError({
@@ -144,7 +104,7 @@ describe("Issue #237: no stream is created when validation fails", () => {
 			append: () => Promise.reject(new Error("append failed")),
 		};
 		const makeStream = vi.fn(() => new ReadableStream<string>());
-		const ctx = await makeCtx();
+		const ctx = makeCtx(handle);
 
 		const result = await ctx.resumableStream("unappendable-stream", makeStream);
 
@@ -180,7 +140,7 @@ describe("Issue #237: no stream is created when validation fails", () => {
 				tail: { seqNum: stored.length, timestamp: 0 },
 			};
 		};
-		mock.handle = {
+		const handle = {
 			read: () =>
 				Promise.reject(
 					new ReadUnwrittenError({
@@ -242,7 +202,7 @@ describe("Issue #237: no stream is created when validation fails", () => {
 			return stream;
 		});
 		const waitUntilPromises: Promise<unknown>[] = [];
-		const ctx = await makeCtx(waitUntilPromises);
+		const ctx = makeCtx(handle, waitUntilPromises);
 
 		const result = await ctx.resumableStream("fresh-stream", makeStream);
 

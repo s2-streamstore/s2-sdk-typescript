@@ -1,8 +1,4 @@
-/**
- * Regression tests for issue #114:
- * 1. Duplicate headers must be preserved (not collapsed by Object.fromEntries)
- * 2. uint64 values exceeding Number.MAX_SAFE_INTEGER must throw (not silently lose precision)
- */
+// Regression: #114
 import { describe, expect, it } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
 import {
@@ -13,8 +9,6 @@ import {
 } from "../lib/stream/transport/proto.js";
 
 const textEncoder = new TextEncoder();
-
-// --- Helpers -----------------------------------------------------------------
 
 /** Create a proto Header from string name/value. */
 function makeHeader(name: string, value: string): Proto.Header {
@@ -30,46 +24,17 @@ function roundTripReadBatch(batch: Proto.ReadBatch) {
 	return decodeProtoReadBatch(binary);
 }
 
-// --- bigintToSafeNumber ------------------------------------------------------
-
-describe("bigintToSafeNumber", () => {
-	it("converts zero correctly", () => {
-		expect(bigintToSafeNumber(0n, "test")).toBe(0);
-	});
-
-	it("converts small positive values correctly", () => {
-		expect(bigintToSafeNumber(42n, "test")).toBe(42);
-	});
-
-	it("converts Number.MAX_SAFE_INTEGER exactly", () => {
-		const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
-		expect(bigintToSafeNumber(maxSafe, "test")).toBe(Number.MAX_SAFE_INTEGER);
-	});
-
-	it("throws for values exceeding Number.MAX_SAFE_INTEGER", () => {
-		const unsafeValue = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
-		expect(() => bigintToSafeNumber(unsafeValue, "myField")).toThrow(
-			/myField exceeds JavaScript Number.MAX_SAFE_INTEGER/,
+it("converts safe uint64 values and names fields that lose precision", () => {
+	expect(bigintToSafeNumber(0n, "seqNum")).toBe(0);
+	expect(bigintToSafeNumber(BigInt(Number.MAX_SAFE_INTEGER), "seqNum")).toBe(
+		Number.MAX_SAFE_INTEGER,
+	);
+	for (const unsafe of [2n ** 53n, 2n ** 63n]) {
+		expect(() => bigintToSafeNumber(unsafe, "StreamPosition.seqNum")).toThrow(
+			/StreamPosition\.seqNum exceeds JavaScript Number.MAX_SAFE_INTEGER/,
 		);
-	});
-
-	it("throws for very large uint64 values", () => {
-		// Typical large uint64: 2^63
-		const largeValue = 2n ** 63n;
-		expect(() => bigintToSafeNumber(largeValue, "seqNum")).toThrow(
-			/exceeds JavaScript Number.MAX_SAFE_INTEGER/,
-		);
-	});
-
-	it("includes the field name in the error message", () => {
-		const unsafeValue = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
-		expect(() =>
-			bigintToSafeNumber(unsafeValue, "StreamPosition.seqNum"),
-		).toThrow(/StreamPosition\.seqNum/);
-	});
+	}
 });
-
-// --- Duplicate headers preservation ------------------------------------------
 
 describe("duplicate headers preservation (issue #114)", () => {
 	it("preserves duplicate header names through proto round-trip (bytes format)", () => {
@@ -179,8 +144,6 @@ describe("duplicate headers preservation (issue #114)", () => {
 	});
 });
 
-// --- uint64 precision through proto decode path ------------------------------
-
 describe("uint64 precision in proto decode path (issue #114)", () => {
 	it("decodeProtoReadBatch converts safe seq_num and timestamp correctly", () => {
 		const batch = Proto.ReadBatch.create({
@@ -287,8 +250,6 @@ describe("uint64 precision in proto decode path (issue #114)", () => {
 	});
 });
 
-// --- S2S convertProtoRecord (regression #114) --------------------------------
-
 describe("S2S convertProtoRecord preserves duplicate headers", () => {
 	it("preserves duplicate headers in string format", () => {
 		const record = {
@@ -386,8 +347,6 @@ describe("S2S convertProtoRecord preserves duplicate headers", () => {
 		expect(converted.body).toBe(body);
 	});
 });
-
-// --- Cross-transport consistency ---------------------------------------------
 
 describe("cross-transport consistency: fetch/proto vs S2S produce same shapes", () => {
 	it("produces matching fields for the same protobuf input", () => {
@@ -490,8 +449,6 @@ describe("cross-transport consistency: fetch/proto vs S2S produce same shapes", 
 		expect(s2sString.body).toBe(body);
 	});
 });
-
-// --- Combined: duplicate headers + correct field conversion ------------------
 
 describe("full decode path preserves headers and converts fields", () => {
 	it("handles a batch with multiple records, some having duplicate headers", () => {

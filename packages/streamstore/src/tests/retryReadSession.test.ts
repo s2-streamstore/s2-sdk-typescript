@@ -1258,3 +1258,38 @@ describe("ReadSession (unit)", () => {
 		expect(results).toHaveLength(3);
 	});
 });
+
+// Regression: #162
+it("stops reopening a failed read session when the reader cancels during backoff", async () => {
+	vi.useFakeTimers();
+	try {
+		const error = new ServerError({ message: "unavailable", status: 503 });
+		const open = vi
+			.fn<() => Promise<TransportReadSession<"string">>>()
+			.mockResolvedValueOnce(
+				new FakeReadSession<"string">({
+					records: [{ seq_num: 0, timestamp: 0, body: "first", headers: [] }],
+					errorAfterRecords: 1,
+					error,
+				}),
+			)
+			.mockRejectedValue(error);
+		const session = await RetryReadSession.create(
+			open,
+			{},
+			{ maxAttempts: 5, minBaseDelayMillis: 100, maxBaseDelayMillis: 100 },
+		);
+		const reader = session.getReader();
+		expect((await reader.read()).value?.body).toBe("first");
+		const pending = reader.read();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersToNextTimerAsync();
+		expect(open).toHaveBeenCalledTimes(2);
+		await reader.cancel();
+		await pending;
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(open).toHaveBeenCalledTimes(2);
+	} finally {
+		vi.useRealTimers();
+	}
+}, 2000);

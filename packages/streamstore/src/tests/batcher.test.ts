@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { ValidationError } from "../error.js";
 import { AppendRecord, Batcher } from "../index.js";
 
 describe("Batcher", () => {
@@ -143,3 +144,81 @@ it("emits the preceding batch before a non-fitting record overflows the sequence
 		expect(reader.read()).rejects.toMatchObject({ name: "ValidationError" }),
 	]);
 }, 2_000);
+
+// Regression: #193
+it.each(["maxBatchBytes", "maxBatchRecords", "lingerDurationMillis"])(
+	"rejects non-finite %s before batching",
+	(field) => {
+		for (const value of [NaN, Infinity, -Infinity])
+			expect(() => new Batcher({ [field]: value })).toThrow(ValidationError);
+	},
+);
+
+// Regressions: #136, #187
+it.each(["cancel", "invalid record"])(
+	"discards the pending batch on %s before linger expires",
+	async (stop) => {
+		vi.useFakeTimers();
+		try {
+			const batcher = new Batcher({
+				maxBatchBytes: 16,
+				lingerDurationMillis: 0,
+			});
+			const reader = batcher.readable.getReader();
+			const writer = batcher.writable.getWriter();
+			const pending = reader.read();
+			await writer.write(AppendRecord.string({ body: "" }));
+			expect(vi.getTimerCount()).toBe(1);
+			if (stop === "cancel") {
+				const reason = new Error("stop");
+				await reader.cancel(reason);
+				expect((await pending).done).toBe(true);
+				await expect(
+					writer.write(AppendRecord.string({ body: "x" })),
+				).rejects.toBe(reason);
+			} else {
+				await Promise.all([
+					expect(pending).rejects.toBeInstanceOf(ValidationError),
+					expect(
+						writer.write(AppendRecord.string({ body: "x".repeat(9) })),
+					).rejects.toBeInstanceOf(ValidationError),
+				]);
+			}
+			await vi.runAllTimersAsync();
+			await expect(writer.closed).rejects.toBeInstanceOf(Error);
+		} finally {
+			vi.useRealTimers();
+		}
+	},
+	2000,
+);
+
+// Regression: #136
+it("flushes a zero linger batch on the next timer tick", async () => {
+	const batcher = new Batcher({ lingerDurationMillis: 0 });
+	const reader = batcher.readable.getReader();
+	const writer = batcher.writable.getWriter();
+	const pending = reader.read();
+	await writer.write(AppendRecord.string({ body: "a" }));
+	expect((await pending).value?.records).toHaveLength(1);
+	await writer.close();
+}, 1000);
+
+it("propagates sequence overflow after a linger flush to both sides (#181)", async () => {
+	const batcher = new Batcher({
+		lingerDurationMillis: 1,
+		matchSeqNum: Number.MAX_SAFE_INTEGER - 1,
+	});
+	const writer = batcher.writable.getWriter();
+	const reader = batcher.readable.getReader();
+	const first = reader.read();
+	await writer.write(AppendRecord.string({ body: "first" }));
+	expect((await first).value?.matchSeqNum).toBe(Number.MAX_SAFE_INTEGER - 1);
+	const next = reader.read();
+	await Promise.all([
+		expect(next).rejects.toMatchObject({ name: "ValidationError" }),
+		expect(
+			writer.write(AppendRecord.string({ body: "second" })),
+		).rejects.toMatchObject({ name: "ValidationError" }),
+	]);
+});

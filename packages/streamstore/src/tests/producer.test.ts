@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Batcher } from "../batching.js";
 import {
 	AbortedError,
+	FencingTokenMismatchError,
 	ProtocolError,
 	S2Error,
 	ServerError,
@@ -319,6 +320,7 @@ describe("Producer", () => {
 		const third = writer.write(record);
 		record.body = "reused";
 		await withinDeadline(Promise.all([second, third, writer.close()]));
+		await producer.close(); // Regression: #90
 		expect(session.getValues()).toEqual(["one", "two", "three"]);
 	});
 
@@ -445,6 +447,7 @@ describe("Producer", () => {
 		await producer.close();
 	});
 
+	// Regression: #165
 	it.each(["submit", "ack"] as const)(
 		"flush propagates %s failures from prior submissions",
 		async (failurePhase) => {
@@ -1058,4 +1061,88 @@ describe("Producer", () => {
 			});
 		});
 	});
+});
+
+// Regressions: #90, #138
+it("drains pending acknowledgments before concurrent closes finish", async () => {
+	const session = new ControlledAppendSession();
+	const producer = new Producer(new Batcher({ maxBatchRecords: 1 }), session);
+	const reader = producer.readable.getReader();
+	const a = await producer.submit(AppendRecord.string({ body: "a" }));
+	const b = await producer.submit(AppendRecord.string({ body: "b" }));
+	const first = await session.nextSubmission();
+	const second = await session.nextSubmission();
+	const closed = Promise.all([producer.close(), producer.close()]);
+	first.ack.resolve(makeAck(0, 1));
+	expect((await reader.read()).value?.seqNum()).toBe(0);
+	await expectPending(closed);
+	second.ack.resolve(makeAck(1, 1));
+	await withinDeadline(closed);
+	expect((await reader.read()).value?.seqNum()).toBe(1);
+	expect((await reader.read()).done).toBe(true);
+	expect((await a.ack()).seqNum()).toBe(0);
+	expect((await b.ack()).seqNum()).toBe(1);
+}, 2000);
+
+// Regressions: #138, #165, #236
+it("keeps the fencing failure on queued records, later submissions and close", async () => {
+	const error = new FencingTokenMismatchError({
+		message: "fencing token mismatch",
+		currentFencingToken: "other-writer",
+	});
+	const session = new MockAppendSession();
+	vi.spyOn(session, "submit").mockRejectedValueOnce(error);
+	const producer = new Producer(new Batcher({ maxBatchRecords: 1 }), session);
+	const record = AppendRecord.string({ body: "a" });
+	const queued = Array.from({ length: 3 }, () =>
+		producer.submit(record).then((ticket) => ticket.ack()),
+	);
+	const results = await withinDeadline(Promise.allSettled(queued));
+	for (const result of results) {
+		expect(result.status).toBe("rejected");
+		if (result.status === "rejected") {
+			expect(result.reason).toBeInstanceOf(SessionClosedError);
+			expect(result.reason.rootCause()).toBe(error);
+		}
+	}
+	await expect(producer.submit(record)).rejects.toMatchObject({
+		name: "SessionClosedError",
+		failure: error,
+	});
+	await expect(producer.close()).rejects.toBe(error);
+}, 2000);
+
+// Regression: #187
+it("keeps accepted records when a producer rejects an oversized record", async () => {
+	const producer = new Producer(
+		new Batcher({
+			lingerDurationMillis: 25,
+			maxBatchBytes: 100,
+		}),
+		new MockAppendSession(),
+	);
+	const first = await producer.submit(AppendRecord.string({ body: "first" }));
+	await expect(
+		producer.submit(AppendRecord.string({ body: "x".repeat(200) })),
+	).rejects.toMatchObject({ name: "ValidationError" });
+	const second = await producer.submit(AppendRecord.string({ body: "second" }));
+	await withinDeadline(Promise.all([first.ack(), second.ack()]));
+	await producer.close();
+});
+
+it("rejects producer overflow without discarding the last valid batch", async () => {
+	const producer = new Producer(
+		new Batcher({
+			lingerDurationMillis: 60_000,
+			matchSeqNum: Number.MAX_SAFE_INTEGER - 1,
+		}),
+		new MockAppendSession(),
+	);
+	const record = AppendRecord.string({ body: "x" });
+	const first = await producer.submit(record);
+	await expect(producer.submit(record)).rejects.toMatchObject({
+		name: "ValidationError",
+	});
+	await withinDeadline(producer.close());
+	await expect(first.ack()).resolves.toBeDefined();
 });
