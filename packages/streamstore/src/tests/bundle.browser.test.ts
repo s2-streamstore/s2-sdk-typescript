@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { describe, expect, it } from "vitest";
 import { AppendInput, AppendRecord } from "../index.js";
@@ -10,7 +11,7 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const pkgRoot = join(__dirname, "..", "..");
 
 describe("browser bundling", () => {
-	it("bundles without pulling in Node-only compression modules", async () => {
+	it("runs in a Web Worker without pulling in Node-only compression modules", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "streamstore-bundle-"));
 		try {
 			const entry = join(dir, "entry.ts");
@@ -20,7 +21,7 @@ describe("browser bundling", () => {
 				[
 					`import { S2 } from ${JSON.stringify(join(pkgRoot, "src/index.ts"))};`,
 					`const client = new S2({ accessToken: "test-token", endpoints: { account: "https://example.com", basin: "https://example.com" } });`,
-					`console.log(client ? "ok" : "fail");`,
+					`globalThis.result = client.basins.list();`,
 				].join("\n"),
 			);
 
@@ -47,6 +48,31 @@ describe("browser bundling", () => {
 
 			expect(http2Imports.every((imp) => imp.external)).toBe(true);
 			expect(zlibImports).toHaveLength(0);
+
+			// Worker fetch returns decoded bytes and can retain the original header.
+			const worker = {
+				WorkerGlobalScope: class {},
+				Request,
+				Headers,
+				URL,
+				AbortController,
+				TextEncoder,
+				ReadableStream,
+				WritableStream,
+				TransformStream,
+				setTimeout,
+				clearTimeout,
+				fetch: async (request: Request) => {
+					expect(request.headers.has("accept-encoding")).toBe(false);
+					return Response.json(
+						{ basins: [], has_more: false },
+						{ headers: { "content-encoding": "gzip" } },
+					);
+				},
+				result: undefined,
+			};
+			runInNewContext(readFileSync(join(dir, "out.js"), "utf8"), worker);
+			await expect(worker.result).resolves.toMatchObject({ basins: [] });
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

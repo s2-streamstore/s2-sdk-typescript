@@ -97,6 +97,34 @@ it.each(
 	]);
 });
 
+// spec: r1 C6
+it("decodes stacked encodings without decoding a single gzip response twice", async () => {
+	const json = JSON.stringify({ basins: [], has_more: false });
+	const gzip = gzipSync(json);
+	const responses = [
+		["gzip, identity", gzip],
+		["identity, gzip", gzip],
+		["gzip, gzip", gzipSync(gzip)],
+		["gzip", gzip],
+	] as const;
+	let index = 0;
+	const server = await serveHttp1((_req, res) => {
+		const [encoding, body] = responses[index++]!;
+		res.writeHead(200, {
+			"content-encoding": encoding,
+			"content-type": "application/json",
+		});
+		res.end(body);
+	});
+	cleanup(server.close);
+	const sdk = client(server.origin, "gzip");
+	for (const [encoding] of responses) {
+		await expect(sdk.basins.list(), encoding).resolves.toMatchObject({
+			basins: [],
+		});
+	}
+});
+
 // spec: r1 C6, E2
 it("rejects unexpected response encodings without trusting an encoded error body", async () => {
 	let status = 200;

@@ -34,17 +34,30 @@ async function compressRequest(
 	return result;
 }
 
-// Before Undici 7.11, Node fetch passes zstd through even when zlib supports it.
-function decodeZstd(
-	body: ReadableStream<Uint8Array>,
-): ReadableStream<Uint8Array> {
-	const [major, minor = 0] =
+function needsDecoder(encoding: string, compression: S2Compression): boolean {
+	// Bun returns raw bytes when we set decompress: false. Undici leaves the
+	// entire body encoded when any entry in the list is identity.
+	if (detectRuntime() === "bun" || encoding.toLowerCase().includes("identity"))
+		return true;
+	if (compression !== "zstd") return false;
+	// Undici added zstd decoding in 7.11.
+	const [major = 0, minor = 0] =
 		process.versions.undici?.split(".").map(Number) ?? [];
-	if (major === undefined || major > 7 || (major === 7 && minor >= 11))
-		return body;
-	const { Duplex } = process.getBuiltinModule("stream");
-	const zlib = process.getBuiltinModule("zlib");
-	const decoder = Duplex.toWeb(zlib.createZstdDecompress());
+	return major < 7 || (major === 7 && minor < 11);
+}
+
+function decodeBody(
+	body: ReadableStream<Uint8Array>,
+	compression: S2Compression,
+): ReadableStream<Uint8Array> {
+	const decoder =
+		compression === "gzip"
+			? new DecompressionStream("gzip")
+			: process
+					.getBuiltinModule("stream")
+					.Duplex.toWeb(
+						process.getBuiltinModule("zlib").createZstdDecompress(),
+					);
 	return body.pipeThrough(
 		decoder as unknown as ReadableWritablePair<Uint8Array, Uint8Array>,
 	);
@@ -71,8 +84,8 @@ function checkResponse(
 	}
 	if (!body) return response;
 	let decoded: ReadableStream<Uint8Array> = body;
-	if (compression === "zstd") {
-		for (let i = 0; i < steps; i++) decoded = decodeZstd(decoded);
+	if (needsDecoder(encoding, compression)) {
+		for (let i = 0; i < steps; i++) decoded = decodeBody(decoded, compression);
 	}
 	const reader = decoded.getReader();
 	return new Response(
@@ -114,7 +127,10 @@ async function fetchReportingAborts(
 		if (compression !== "none" && request.body)
 			request = await compressRequest(request, compression);
 		// Following a redirect could forward the encryption key to another host.
-		response = await fetch(request, { redirect: "manual" });
+		response = await fetch(request, {
+			redirect: "manual",
+			...(detectRuntime() === "bun" && { decompress: false }),
+		});
 	} catch (error) {
 		const signal = request.signal;
 		if (signal?.aborted) {

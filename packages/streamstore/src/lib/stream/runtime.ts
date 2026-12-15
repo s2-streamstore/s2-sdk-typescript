@@ -25,8 +25,11 @@ export function detectRuntime(): Runtime {
 		return "node";
 	}
 
-	// Check for browser
-	if (typeof window !== "undefined" && typeof document !== "undefined") {
+	// Web Workers also use browser-managed fetch, without a window.
+	if (
+		"WorkerGlobalScope" in globalThis ||
+		(typeof window !== "undefined" && typeof document !== "undefined")
+	) {
 		return "browser";
 	}
 
