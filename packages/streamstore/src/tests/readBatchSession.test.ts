@@ -167,7 +167,7 @@ async function startBatchReadServer(
 					),
 				);
 			} else if (plan.outcome === "clean") {
-				stream.end(s2sTerminalFrame(200, ""));
+				stream.end();
 			}
 		});
 		cleanup(server.close);

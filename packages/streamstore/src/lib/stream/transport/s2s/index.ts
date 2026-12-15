@@ -18,11 +18,14 @@ import type { S2RequestOptions } from "../../../../common.js";
 import {
 	abortedError,
 	appendSessionClosedError,
+	isHotServer,
+	isRepresentableJsonUint,
 	isServerDraining,
 	makeAppendPreconditionError,
 	makeServerError,
 	RangeNotSatisfiableError,
 	reconnectAdvisedError,
+	requestTimeoutError,
 	S2Error,
 	s2Error,
 } from "../../../../error.js";
@@ -38,6 +41,7 @@ import type { AppendResult, CloseResult } from "../../../result.js";
 import { err, errClose, ok, okClose } from "../../../result.js";
 import {
 	RetryAppendSession as AppendSessionImpl,
+	DEFAULT_RETRY_CONFIG,
 	RetryReadBatchSession as ReadBatchSessionImpl,
 	RetryReadSession as ReadSessionImpl,
 } from "../../../retry.js";
@@ -106,6 +110,66 @@ function singleHeader(
 	return null;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Decode an error response body according to its `content-encoding` header(s).
+ * Per `C6` and RFC 9110 §8.4, accepts only `identity` and the configured
+ * `compression` algorithm (never `"none"`), applying stacked codings in
+ * reverse order and bounding every decompression step to `MAX_ERROR_BODY_BYTES`.
+ * Returns `undefined` on any disallowed, malformed, corrupt, or oversized body.
+ */
+function decodeErrorBody(
+	body: Uint8Array,
+	headers: Record<string, unknown> | undefined,
+	compression: CompressionType,
+): Uint8Array | undefined {
+	const raw = headers?.["content-encoding"];
+	if (raw === undefined) {
+		return body;
+	}
+	const values =
+		typeof raw === "string"
+			? [raw]
+			: Array.isArray(raw) &&
+					raw.every((v): v is string => typeof v === "string")
+				? raw
+				: undefined;
+	if (!values || values.length === 0) {
+		return undefined;
+	}
+	const codings: string[] = [];
+	for (const value of values) {
+		for (const part of value.split(",")) {
+			const coding = part.trim().toLowerCase();
+			if (!coding) {
+				return undefined;
+			}
+			if (
+				coding !== "identity" &&
+				(compression === "none" || coding !== compression)
+			) {
+				return undefined;
+			}
+			codings.push(coding);
+		}
+	}
+	let bytes = body;
+	for (let i = codings.length - 1; i >= 0; i--) {
+		if (codings[i] === "identity") {
+			continue;
+		}
+		try {
+			bytes = decompressFrameBody(bytes, compression, MAX_ERROR_BODY_BYTES);
+		} catch {
+			return undefined;
+		}
+	}
+	return bytes;
+}
+
 function parseHttpError(
 	kind: "read" | "append",
 	status: number,
@@ -113,66 +177,83 @@ function parseHttpError(
 	headers?: Record<string, unknown>,
 	compression: CompressionType = "none",
 ): S2Error {
-	let payload: unknown;
+	let rawText: string | undefined;
+	let parsed: unknown;
 	if (body && body.byteLength > 0) {
-		let bytes: Uint8Array | undefined = body;
-		const enc = singleHeader(headers, "content-encoding");
-		if (enc === null) {
-			bytes = undefined;
-		} else if (enc !== undefined) {
-			const normalized = enc.trim().toLowerCase();
-			if (normalized !== "identity") {
-				if (normalized !== compression) {
-					bytes = undefined;
-				} else {
+		const bytes = decodeErrorBody(body, headers, compression);
+		if (bytes && bytes.byteLength > 0) {
+			try {
+				const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+				if (decoded.trim().length > 0) {
+					rawText = decoded;
 					try {
-						bytes = decompressFrameBody(body, compression);
-						if (bytes.byteLength > MAX_ERROR_BODY_BYTES) bytes = undefined;
+						parsed = JSON.parse(decoded);
 					} catch {
-						bytes = undefined;
+						// Non-JSON body text is preserved in `rawText`.
 					}
 				}
+			} catch {
+				// Invalid UTF-8 falls back to a status-only server error (E2).
 			}
 		}
-		if (bytes) {
-			const text = new TextDecoder().decode(bytes);
-			if (text.trim().length > 0) {
-				try {
-					payload = JSON.parse(text);
-				} catch {
-					payload = text;
-				}
-			}
-		}
-	}
-	if (kind === "read" && status === 416) {
-		const obj =
-			payload && typeof payload === "object"
-				? (payload as { code?: unknown; tail?: API.StreamPosition })
-				: undefined;
-		return new RangeNotSatisfiableError({
-			status,
-			code: typeof obj?.code === "string" ? obj.code : undefined,
-			tail: obj?.tail ? fromAPIStreamPosition(obj.tail) : undefined,
-		});
-	}
-	if (kind === "append" && status === 412) {
-		return makeAppendPreconditionError(status, payload);
 	}
 	const retryAfter = singleHeader(headers, "retry-after-ms");
-	return makeServerError(
-		{
-			status,
-			headers:
-				typeof retryAfter === "string"
-					? {
-							get: (name: string) =>
-								name.toLowerCase() === "retry-after-ms" ? retryAfter : null,
-						}
-					: undefined,
-		},
-		payload,
-	);
+	const responseLike = {
+		status,
+		headers:
+			typeof retryAfter === "string"
+				? {
+						get: (name: string) =>
+							name.toLowerCase() === "retry-after-ms" ? retryAfter : null,
+					}
+				: undefined,
+	};
+	if (kind === "read" && status === 416 && isPlainObject(parsed)) {
+		const tail = parsed.tail;
+		if (
+			isPlainObject(tail) &&
+			isRepresentableJsonUint(tail.seq_num) &&
+			isRepresentableJsonUint(tail.timestamp)
+		) {
+			return new RangeNotSatisfiableError({
+				status,
+				code: typeof parsed.code === "string" ? parsed.code : undefined,
+				tail: fromAPIStreamPosition({
+					seq_num: tail.seq_num,
+					timestamp: tail.timestamp,
+				}),
+			});
+		}
+	}
+	if (kind === "append" && status === 412) {
+		return makeAppendPreconditionError(status, parsed, responseLike, rawText);
+	}
+	const fallbackPayload =
+		isPlainObject(parsed) && ("message" in parsed || "code" in parsed)
+			? parsed
+			: rawText;
+	return makeServerError(responseLike, fallbackPayload);
+}
+
+/**
+ * Parse an s2s terminal frame (`s2s.md`, `E2`, `T9`).
+ * Terminal frames only carry HTTP error status codes (`300`–`599`); any other
+ * status code is a non-retryable protocol error.
+ */
+function parseTerminalFrameError(
+	kind: "read" | "append",
+	statusCode: number | undefined,
+	body: Uint8Array,
+): S2Error {
+	if (typeof statusCode === "number" && statusCode >= 300 && statusCode < 600) {
+		return parseHttpError(kind, statusCode, body);
+	}
+	return new S2Error({
+		message: `Unexpected status code in terminal frame: ${statusCode}`,
+		code: "INVALID_RESPONSE",
+		status: 0,
+		origin: "sdk",
+	});
 }
 
 function createErrorBuffer(
@@ -347,6 +428,13 @@ export class S2STransport implements SessionTransport {
 		stream: string,
 		advisedReconnects: AdvisedReconnects,
 	) {
+		const rawRequestTimeout =
+			this.transportConfig.retry?.requestTimeoutMillis ??
+			this.transportConfig.requestTimeoutMillis;
+		const requestTimeoutMillis =
+			typeof rawRequestTimeout === "number" && !Number.isNaN(rawRequestTimeout)
+				? Math.max(0, rawRequestTimeout)
+				: DEFAULT_RETRY_CONFIG.requestTimeoutMillis;
 		return (myArgs: ReadArgs<Format>) =>
 			S2SReadSession.create(
 				this.transportConfig.baseUrl,
@@ -359,6 +447,7 @@ export class S2STransport implements SessionTransport {
 				this.transportConfig.streamConfig,
 				this.compression,
 				advisedReconnects,
+				requestTimeoutMillis,
 			);
 	}
 
@@ -455,6 +544,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		streamConfig?: Types.StreamConfig,
 		compression: CompressionType = "none",
 		advisedReconnects: AdvisedReconnects = new AdvisedReconnects(),
+		requestTimeoutMillis: number = DEFAULT_RETRY_CONFIG.requestTimeoutMillis,
 	): Promise<S2SReadSession<Format>> {
 		const url = new URL(baseUrl);
 		return new S2SReadSession(
@@ -468,6 +558,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 			streamConfig,
 			compression,
 			advisedReconnects,
+			requestTimeoutMillis,
 		);
 	}
 
@@ -482,6 +573,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		private streamConfig?: Types.StreamConfig,
 		private compression: CompressionType = "none",
 		private advisedReconnects: AdvisedReconnects = new AdvisedReconnects(),
+		private requestTimeoutMillis: number = DEFAULT_RETRY_CONFIG.requestTimeoutMillis,
 	) {
 		const parser = new S2SFrameParser();
 		const textDecoder = new TextDecoder();
@@ -490,7 +582,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		// Track timeout for detecting when server stops sending data
 		const TAIL_TIMEOUT_MS = 20000; // 20 seconds
 		let timeoutTimer: NodeJS.Timeout | undefined;
-		const markControllerClosed = () => {
+		const markControllerClosed = (rstCode?: number) => {
 			if (controllerClosed) return false;
 			controllerClosed = true;
 			if (timeoutTimer) {
@@ -500,7 +592,11 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 			// An ended session can't be cancelled later, so release the stream
 			// now: a graceful close of its connection waits for it.
 			if (http2Stream && !http2Stream.closed) {
-				http2Stream.close();
+				if (rstCode !== undefined) {
+					http2Stream.close(rstCode);
+				} else {
+					http2Stream.close();
+				}
 			}
 			return true;
 		};
@@ -521,36 +617,69 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						}
 					}
 				};
-				const safeError = (err: unknown) => {
-					if (markControllerClosed()) {
+				const safeError = (err: unknown, rstCode?: number) => {
+					if (markControllerClosed(rstCode)) {
 						// Convert error to S2Error and enqueue as error result
 						controller.enqueue({ ok: false, error: s2Error(err) });
 						controller.close();
 					}
 				};
-				const handleServerError = (error: S2Error) => {
+				const handleServerError = (error: S2Error, rstCode?: number) => {
+					if (controllerClosed) {
+						return;
+					}
 					if (isServerDraining(error)) {
 						poisonConnection?.();
 						this.advisedReconnects.record();
+					} else if (isHotServer(error)) {
+						poisonConnection?.();
 					}
-					safeError(error);
+					safeError(error, rstCode);
 				};
-				const finalizeHttpError = (status: number, truncated = false) => {
+				const finalizeHttpError = (
+					status: number,
+					truncated = false,
+					rstCode?: number,
+				) => {
+					if (controllerClosed) {
+						return;
+					}
 					handleServerError(
 						errorBody.parse(status, responseHeaders, truncated),
+						rstCode,
 					);
 				};
 
-				// Helper to start/reset the timeout timer
-				// Resets on every tail received, fires only if no tail for 20s
+				// Handshake & non-2xx error body deadline (`T7b`).
+				const startRequestTimeoutTimer = () => {
+					if (timeoutTimer) {
+						clearTimeout(timeoutTimer);
+					}
+					timeoutTimer = setTimeout(() => {
+						if (controllerClosed) {
+							return;
+						}
+						if (responseCode !== undefined && responseCode >= 400) {
+							poisonConnection?.();
+							finalizeHttpError(responseCode, true, NGHTTP2_CANCEL);
+							return;
+						}
+						debug("read handshake timeout detected");
+						poisonConnection?.();
+						safeError(
+							requestTimeoutError(requestTimeoutMillis),
+							NGHTTP2_CANCEL,
+						);
+					}, requestTimeoutMillis);
+				};
+
+				// Heartbeat/tail deadline once HTTP 200 session is established (`T7d`).
 				const resetTimeoutTimer = () => {
 					if (timeoutTimer) {
 						clearTimeout(timeoutTimer);
 					}
 					timeoutTimer = setTimeout(() => {
-						if (responseCode !== undefined && responseCode >= 400) {
-							poisonConnection?.();
-							finalizeHttpError(responseCode, true);
+						if (controllerClosed) {
 							return;
 						}
 						const timeoutError = new S2Error({
@@ -559,13 +688,12 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							code: "TIMEOUT",
 						});
 						debug("tail timeout detected");
-						safeError(timeoutError);
+						safeError(timeoutError, NGHTTP2_CANCEL);
 					}, TAIL_TIMEOUT_MS);
 				};
 
 				try {
-					// Start the timeout timer - will fire in 20s if no tail received
-					resetTimeoutTimer();
+					startRequestTimeoutTimer();
 
 					const { as } = args ?? {};
 					const queryString = readQueryString(args);
@@ -597,29 +725,51 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					http2Stream = stream;
 					poisonConnection = poison;
 					let declinedAdvice = false;
-					const hasStopOption =
-						args?.count !== undefined ||
-						args?.bytes !== undefined ||
-						args?.until !== undefined ||
-						args?.wait !== undefined;
 					if (controllerClosed) {
 						stream.close();
 						return;
 					}
+					// GET carries no request body; Node ends it implicitly, while Bun
+					// leaves the writable half open and marks the stream aborted when
+					// the server closes the response.
+					if (!stream.writableEnded) {
+						stream.end();
+					}
 
 					stream.on("response", (headers) => {
+						if (controllerClosed) {
+							return;
+						}
 						// Cache the status and headers.
 						// This informs whether we should attempt to parse s2s frames in the "data" handler.
 						responseCode = headers[":status"] ?? 500;
 						responseHeaders = headers;
+						if (responseCode === 200) {
+							resetTimeoutTimer();
+							return;
+						}
 						const redirect = redirectError(responseCode);
 						if (redirect) {
-							safeError(redirect);
-							stream.close(NGHTTP2_CANCEL);
+							safeError(redirect, NGHTTP2_CANCEL);
+							return;
+						}
+						if (responseCode < 400 || responseCode >= 600) {
+							safeError(
+								new S2Error({
+									message: `Expected 200 OK for s2s read session, got ${responseCode}`,
+									code: "INVALID_RESPONSE",
+									status: 0,
+									origin: "sdk",
+								}),
+								NGHTTP2_CANCEL,
+							);
 						}
 					});
 
 					stream.on("error", (err) => {
+						if (controllerClosed) {
+							return;
+						}
 						if (responseCode !== undefined && responseCode >= 400) {
 							finalizeHttpError(responseCode, true);
 							return;
@@ -632,7 +782,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						try {
 							if (responseCode !== undefined && responseCode >= 400) {
 								if (!errorBody.push(chunk)) {
-									finalizeHttpError(responseCode, true);
+									finalizeHttpError(responseCode, true, NGHTTP2_CANCEL);
 								}
 								return;
 							}
@@ -642,23 +792,13 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							let frame = parser.parseFrame();
 							while (frame) {
 								if (frame.terminal) {
-									if (frame.statusCode && frame.statusCode >= 400) {
-										handleServerError(
-											parseHttpError("read", frame.statusCode, frame.body),
-										);
-									} else if (!hasStopOption) {
-										safeError(
-											new S2Error({
-												message:
-													"Stream closed unexpectedly without a stop condition",
-												status: 502,
-												code: "STREAM_CLOSED_PREMATURELY",
-												origin: "sdk",
-											}),
-										);
-									} else {
-										safeClose();
-									}
+									handleServerError(
+										parseTerminalFrameError(
+											"read",
+											frame.statusCode,
+											frame.body,
+										),
+									);
 									return;
 								} else {
 									try {
@@ -735,8 +875,15 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					stream.on("data", processChunk);
 
 					stream.on("end", () => {
+						if (controllerClosed) {
+							return;
+						}
 						if (responseCode !== undefined && responseCode >= 400) {
-							finalizeHttpError(responseCode);
+							const bodyTruncated =
+								isUnprocessedByGoaway() ||
+								stream.rstCode !== NGHTTP2_NO_ERROR ||
+								stream.aborted;
+							finalizeHttpError(responseCode, bodyTruncated);
 							return;
 						}
 						if (
@@ -756,6 +903,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							const bodyTruncated =
 								isUnprocessedByGoaway() ||
 								stream.rstCode !== NGHTTP2_NO_ERROR ||
+								stream.aborted ||
 								!stream.readableEnded;
 							finalizeHttpError(responseCode, bodyTruncated);
 							return;
@@ -780,16 +928,6 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 								new S2Error({
 									message:
 										"Stream closed before response headers were received",
-									status: 502,
-									code: "STREAM_CLOSED_PREMATURELY",
-									origin: "sdk",
-								}),
-							);
-						} else if (!hasStopOption) {
-							safeError(
-								new S2Error({
-									message:
-										"Stream closed unexpectedly without a stop condition",
 									status: 502,
 									code: "STREAM_CLOSED_PREMATURELY",
 									origin: "sdk",
@@ -904,7 +1042,9 @@ class S2SAppendSession implements TransportAppendSession {
 	private initPromise?: Promise<void>;
 	private reconnectAdvised = false;
 	private reconnectDeclined = false;
+	private rejecting = false;
 	private terminalError?: S2Error;
+	private stalledHttpErrorFn?: () => S2Error | undefined;
 
 	static async create(
 		baseUrl: string,
@@ -990,15 +1130,23 @@ class S2SAppendSession implements TransportAppendSession {
 			this.pendingAcks.clear();
 		};
 		const handleServerError = (error: S2Error) => {
+			if (this.closed || this.terminalError) {
+				return;
+			}
 			if (isServerDraining(error)) {
 				poison();
 				if (!this.reconnectAdvised || this.reconnectDeclined) {
 					this.advisedReconnects.record();
 				}
+			} else if (isHotServer(error)) {
+				poison();
 			}
 			safeError(error);
 		};
 		const finalizeHttpError = (status: number, truncated = false) => {
+			if (this.closed || this.terminalError) {
+				return;
+			}
 			handleServerError(errorBody.parse(status, responseHeaders, truncated));
 			if (!stream.closed) {
 				if (
@@ -1013,20 +1161,57 @@ class S2SAppendSession implements TransportAppendSession {
 			}
 		};
 
+		this.stalledHttpErrorFn = () => {
+			if (
+				this.closed ||
+				this.terminalError ||
+				responseCode === undefined ||
+				responseCode < 400
+			) {
+				return undefined;
+			}
+			poison();
+			const error = errorBody.parse(responseCode, responseHeaders, true);
+			handleServerError(error);
+			if (!stream.closed) {
+				stream.close(NGHTTP2_CANCEL);
+			}
+			return error;
+		};
+
 		// Capture HTTP response status and headers
 		stream.on("response", (headers) => {
+			if (this.closed || this.terminalError) {
+				return;
+			}
 			responseCode = headers[":status"] ?? 500;
 			responseHeaders = headers;
+			if (responseCode === 200) {
+				return;
+			}
+			this.rejecting = true;
 			const redirect = redirectError(responseCode);
 			if (redirect) {
 				safeError(redirect);
+				stream.close(NGHTTP2_CANCEL);
+				return;
+			}
+			if (responseCode < 400 || responseCode >= 600) {
+				safeError(
+					new S2Error({
+						message: `Expected 200 OK for s2s append session, got ${responseCode}`,
+						code: "INVALID_RESPONSE",
+						status: 0,
+						origin: "sdk",
+					}),
+				);
 				stream.close(NGHTTP2_CANCEL);
 			}
 		});
 
 		// Handle incoming data (acks or error response)
 		const processChunk = (chunk: Buffer) => {
-			if (this.terminalError) {
+			if (this.closed || this.terminalError) {
 				return;
 			}
 			try {
@@ -1043,11 +1228,9 @@ class S2SAppendSession implements TransportAppendSession {
 				let frame = this.parser.parseFrame();
 				while (frame) {
 					if (frame.terminal) {
-						if (frame.statusCode && frame.statusCode >= 400) {
-							handleServerError(
-								parseHttpError("append", frame.statusCode, frame.body),
-							);
-						}
+						handleServerError(
+							parseTerminalFrameError("append", frame.statusCode, frame.body),
+						);
 						stream.close();
 						return;
 					} else {
@@ -1115,7 +1298,11 @@ class S2SAppendSession implements TransportAppendSession {
 				return;
 			}
 			if (responseCode !== undefined && responseCode >= 400) {
-				finalizeHttpError(responseCode);
+				const bodyTruncated =
+					isUnprocessedByGoaway() ||
+					stream.rstCode !== NGHTTP2_NO_ERROR ||
+					stream.aborted;
+				finalizeHttpError(responseCode, bodyTruncated);
 			}
 		});
 
@@ -1139,6 +1326,7 @@ class S2SAppendSession implements TransportAppendSession {
 				const bodyTruncated =
 					isUnprocessedByGoaway() ||
 					stream.rstCode !== NGHTTP2_NO_ERROR ||
+					stream.aborted ||
 					!stream.readableEnded;
 				finalizeHttpError(responseCode, bodyTruncated);
 				return;
@@ -1181,6 +1369,17 @@ class S2SAppendSession implements TransportAppendSession {
 		}
 		if (this.terminalError) {
 			return err(this.terminalError);
+		}
+		if (this.rejecting) {
+			// A non-2xx HTTP status already arrived and its error body is still
+			// being read. Do not write or mark this batch sent (`T10`/`A6a`);
+			// resolve it once the buffered error finishes.
+			return new Promise((resolve) => {
+				this.pendingAcks.push({
+					resolve,
+					batchSize: input.meteredBytes,
+				});
+			});
 		}
 		if (!this.http2Stream || this.http2Stream.closed) {
 			return err(
@@ -1280,6 +1479,10 @@ class S2SAppendSession implements TransportAppendSession {
 		} catch (error) {
 			return errClose(s2Error(error));
 		}
+	}
+
+	takeStalledHttpError(): S2Error | undefined {
+		return this.stalledHttpErrorFn?.();
 	}
 
 	/**

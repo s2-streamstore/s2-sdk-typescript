@@ -3,9 +3,10 @@ import { S2Error } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
 import { isRetryable } from "../lib/retry.js";
+import { FetchReadSession } from "../lib/stream/transport/fetch/index.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import type { SessionTransports } from "../lib/stream/types.js";
-import type { ReadInput } from "../types.js";
+import { AppendInput, AppendRecord, type ReadInput } from "../types.js";
 import {
 	cleanupAfterEach,
 	serveHttp1,
@@ -50,7 +51,7 @@ async function startReadServer(
 	) => {
 		seqNums?: number[];
 		tail: number;
-		end: "eof" | "terminal-200" | "done";
+		end: "eof" | "done";
 	},
 ) {
 	const queries: URLSearchParams[] = [];
@@ -59,21 +60,11 @@ async function startReadServer(
 			? await serveHttp2((stream, headers) => {
 					const query = new URL(String(headers[":path"] ?? "/"), "http://x")
 						.searchParams;
-					const { seqNums, tail, end } = plan(query, queries.length);
+					const { seqNums, tail } = plan(query, queries.length);
 					queries.push(query);
 					stream.respond({ ":status": 200 });
 					if (seqNums) stream.write(s2sBatch(seqNums, tail));
-					stream.end(
-						end === "terminal-200"
-							? Buffer.from(
-									frameMessage({
-										terminal: true,
-										statusCode: 200,
-										body: new Uint8Array(0),
-									}),
-								)
-							: undefined,
-					);
+					stream.end();
 				})
 			: await serveHttp1((req, res) => {
 					const query = new URL(req.url ?? "/", "http://x").searchParams;
@@ -162,7 +153,6 @@ describe("read session premature EOF and stop-option handling", () => {
 
 	it.each([
 		["s2s", "eof"],
-		["s2s", "terminal-200"],
 		["fetch", "eof"],
 		["fetch", "done"],
 	] as const)(
@@ -204,7 +194,7 @@ describe("read session premature EOF and stop-option handling", () => {
 	);
 
 	it.each([
-		["count", { limits: { count: 2 } }],
+		["count", { limits: { count: 5 } }],
 		["bytes", { limits: { bytes: 500 } }],
 		["untilTimestamp", { untilTimestamp: new Date(5000) }],
 		["waitSecs=0", { waitSecs: 0 }],
@@ -225,4 +215,147 @@ describe("read session premature EOF and stop-option handling", () => {
 			}
 		},
 	);
+
+	it("rejects invalid terminal statuses and non-200 2xx handshakes without retrying, and surfaces terminal 3xx", async () => {
+		let mode: "terminal-200" | "terminal-600" | "terminal-301" | "status-204" =
+			"terminal-200";
+		let h2Attempts = 0;
+		const h2Server = await serveHttp2((stream, headers) => {
+			h2Attempts++;
+			const respond = () => {
+				if (mode === "status-204") {
+					stream.respond({ ":status": 204 }, { endStream: true });
+					return;
+				}
+				const statusCode =
+					mode === "terminal-200" ? 200 : mode === "terminal-600" ? 600 : 301;
+				stream.respond({ ":status": 200 });
+				stream.end(
+					Buffer.from(
+						frameMessage({
+							terminal: true,
+							statusCode,
+							body: new Uint8Array(0),
+						}),
+					),
+				);
+			};
+			if (headers[":method"] === "POST") {
+				stream.once("data", respond);
+			} else {
+				respond();
+			}
+		});
+		cleanup(h2Server.close);
+
+		for (const nextMode of [
+			"terminal-200",
+			"terminal-600",
+			"status-204",
+		] as const) {
+			mode = nextMode;
+			h2Attempts = 0;
+			const readErr = await withinDeadline(
+				collectSeqNums(makeStream(h2Server.origin, "s2s", 3), "records", {
+					start: { from: { seqNum: 0 } },
+					stop: { waitSecs: 0 },
+				}),
+				2_000,
+			).catch((e) => e);
+			expect(readErr).toBeInstanceOf(S2Error);
+			expect(readErr).toMatchObject({
+				code: "INVALID_RESPONSE",
+				status: 0,
+				origin: "sdk",
+			});
+			expect(isRetryable(readErr)).toBe(false);
+			expect(h2Attempts).toBe(1);
+
+			h2Attempts = 0;
+			const appendSession = await makeStream(
+				h2Server.origin,
+				"s2s",
+				3,
+			).appendSession();
+			const appendErr = await withinDeadline(
+				(
+					await appendSession.submit(
+						AppendInput.create([AppendRecord.string({ body: "a" })]),
+					)
+				).ack(),
+				2_000,
+			).catch((e) => e);
+			expect(appendErr).toBeInstanceOf(S2Error);
+			expect(appendErr).toMatchObject({
+				code: "INVALID_RESPONSE",
+				status: 0,
+				origin: "sdk",
+			});
+			expect(isRetryable(appendErr)).toBe(false);
+			expect(h2Attempts).toBe(1);
+		}
+
+		// Terminal 3xx is a non-retryable server error with its status code (`E2`).
+		mode = "terminal-301";
+		h2Attempts = 0;
+		const redirectErr = await withinDeadline(
+			collectSeqNums(makeStream(h2Server.origin, "s2s", 3), "records", {
+				start: { from: { seqNum: 0 } },
+				stop: { waitSecs: 0 },
+			}),
+			2_000,
+		).catch((e) => e);
+		expect(redirectErr).toBeInstanceOf(S2Error);
+		expect(redirectErr).toMatchObject({ status: 301, origin: "server" });
+		expect(isRetryable(redirectErr)).toBe(false);
+		expect(h2Attempts).toBe(1);
+
+		// Fetch SSE non-200 2xx (`204`) is a non-retryable protocol error (`T9`).
+		let h1Attempts = 0;
+		const h1Server = await serveHttp1((_req, res) => {
+			h1Attempts++;
+			res.writeHead(204);
+			res.end();
+		});
+		cleanup(h1Server.close);
+		const fetchErr = await withinDeadline(
+			collectSeqNums(makeStream(h1Server.origin, "fetch", 3), "records", {
+				start: { from: { seqNum: 0 } },
+				stop: { waitSecs: 0 },
+			}),
+			2_000,
+		).catch((e) => e);
+		expect(fetchErr).toBeInstanceOf(S2Error);
+		expect(fetchErr).toMatchObject({
+			code: "INVALID_RESPONSE",
+			status: 0,
+			origin: "sdk",
+		});
+		expect(isRetryable(fetchErr)).toBe(false);
+		expect(h1Attempts).toBe(1);
+	});
+
+	it("FetchReadSession cancel() racing with an upstream error does not throw ERR_INVALID_STATE", async () => {
+		let failPull!: (err: unknown) => void;
+		const upstream = new ReadableStream<Uint8Array>({
+			pull() {
+				return new Promise((_resolve, reject) => {
+					failPull = reject;
+				});
+			},
+		});
+		const session = FetchReadSession._createForTesting(upstream, "string");
+		const reader = session.getReader();
+		const readPromise = reader.read();
+		await Promise.resolve();
+
+		const cancelPromise = reader.cancel("caller cancelled");
+		failPull(new TypeError("terminated"));
+
+		const [readResult] = await withinDeadline(
+			Promise.all([readPromise, cancelPromise]),
+			2_000,
+		);
+		expect(readResult).toEqual({ done: true, value: undefined });
+	});
 });

@@ -2,7 +2,6 @@ import type { ServerHttp2Session, ServerHttp2Stream } from "node:http2";
 import net, { type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import * as Redacted from "../lib/redacted.js";
-import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import { Http2ConnectionPool } from "../lib/stream/transport/s2s/pool.js";
 import { serveHttp2, sleep, waitFor } from "./helpers.js";
@@ -465,15 +464,7 @@ describe("S2STransport http2 settings", () => {
 		"plumbs configured windows through to the pooled connection",
 		async () => {
 			const server = await startServer((stream) => {
-				stream.end(
-					Buffer.from(
-						frameMessage({
-							terminal: true,
-							statusCode: 200,
-							body: new Uint8Array(0),
-						}),
-					),
-				);
+				stream.end();
 			});
 
 			try {
@@ -553,17 +544,9 @@ describe("S2STransport connection sharing", () => {
 	it(
 		"shares one connection across transports and closes it on last close",
 		async () => {
-			// The server replies with a terminal s2s frame (status 200), which ends a read session cleanly.
+			// Clean s2s end is HTTP/2 END_STREAM without a terminal frame.
 			const server = await startServer((stream) => {
-				stream.end(
-					Buffer.from(
-						frameMessage({
-							terminal: true,
-							statusCode: 200,
-							body: new Uint8Array(0),
-						}),
-					),
-				);
+				stream.end();
 			});
 
 			try {

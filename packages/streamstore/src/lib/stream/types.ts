@@ -78,6 +78,12 @@ export interface TransportAppendSession {
 	): Promise<Result.AppendResult>;
 	/** Close the session. `cancel` ends it without letting the server finish. */
 	close(options?: { cancel?: boolean }): Promise<Result.CloseResult>;
+	/**
+	 * If the transport has already received a non-2xx HTTP status whose error
+	 * body is still unfinished when the attempt times out, retire the connection,
+	 * abort the stream, and return the plain server error (`T7`/`T7b`).
+	 */
+	takeStalledHttpError?(): S2Error | undefined;
 }
 
 export class BatchSubmitTicket {

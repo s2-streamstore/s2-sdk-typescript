@@ -263,6 +263,7 @@ export class S2Error extends Error {
 	hasNoSideEffects(): boolean {
 		if (this.origin === "server") {
 			return (
+				this.status === 412 ||
 				(this.status === 429 && this.code === "rate_limited") ||
 				(this.status === 502 && this.code === "hot_server") ||
 				(this.status === 503 && this.code === RECONNECT_ADVISED_CODE) ||
@@ -413,6 +414,10 @@ export const RECONNECT_ADVISED_CODE = "reconnect_advised";
 
 export function isServerDraining(error: S2Error): boolean {
 	return error.status === 503 && error.code === "server_draining";
+}
+
+export function isHotServer(error: S2Error): boolean {
+	return error.status === 502 && error.code === "hot_server";
 }
 
 /**
@@ -576,6 +581,24 @@ export function retryAfterMillis(error: S2Error): number | undefined {
 	return retryAfterHints.get(error);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Verify a parsed JSON number is a representable non-negative safe integer (`D4`).
+ * In IEEE-754 binary64, both `2^53 - 1` (`MAX_SAFE_INTEGER`) and `2^53` are exact,
+ * so any JSON integer `>= 2^53` parses to `>= 2^53` and fails `Number.isSafeInteger`.
+ */
+export function isRepresentableJsonUint(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isSafeInteger(value) &&
+		value >= 0 &&
+		!Object.is(value, -0)
+	);
+}
+
 function serverError(
 	response: { status?: number; statusText?: string },
 	payload?: unknown,
@@ -585,17 +608,18 @@ function serverError(
 		response.statusText && response.statusText.trim().length > 0
 			? response.statusText
 			: undefined;
-	// Pull message/code from structured payload when present
-	if (payload && typeof payload === "object" && "message" in payload) {
+	const fallbackMessage = statusText ?? `Request failed with status ${status}`;
+	// Pull message/code from structured JSON object payload when present
+	if (isPlainObject(payload) && ("message" in payload || "code" in payload)) {
 		const structured = payload as {
 			message?: unknown;
 			code?: unknown;
 		};
 		return new S2Error({
 			message:
-				typeof structured.message === "string"
+				typeof structured.message === "string" && structured.message.length > 0
 					? structured.message
-					: (statusText ?? `Request failed with status ${status}`),
+					: fallbackMessage,
 			code: typeof structured.code === "string" ? structured.code : undefined,
 			status,
 			origin: "server",
@@ -607,56 +631,69 @@ function serverError(
 		message = payload;
 	}
 	return new S2Error({
-		message: message ?? statusText ?? `Request failed with status ${status}`,
+		message: message ?? fallbackMessage,
 		status,
 		origin: "server",
 	});
 }
 
-/** A malformed `retry-after-ms` value is ignored. */
+const MAX_RETRY_AFTER_MILLIS = 60_000;
+
+/**
+ * Parse a single `retry-after-ms` header value (`T3`).
+ * Trims leading/trailing ASCII spaces and tabs; requires one or more ASCII
+ * digits; saturates at 60 s regardless of digit count. Malformed values return
+ * `undefined`.
+ */
 function parseRetryAfterMillis(
 	value: string | null | undefined,
 ): number | undefined {
-	if (!value || !/^\d+$/.test(value)) return undefined;
-	const millis = Number(value);
-	return Number.isSafeInteger(millis) ? millis : undefined;
+	if (!value) return undefined;
+	const match = /^[ \t]*([0-9]+)[ \t]*$/.exec(value);
+	if (!match) return undefined;
+	const digits = match[1]!.replace(/^0+(?=\d)/, "");
+	if (digits.length > 5) return MAX_RETRY_AFTER_MILLIS;
+	return Math.min(Number(digits), MAX_RETRY_AFTER_MILLIS);
 }
 
-/** Map 412 Precondition Failed append errors to rich error types. */
+/**
+ * Map 412 Precondition Failed append errors to rich error types when the body
+ * carries a valid typed mismatch payload; otherwise fall back to a plain
+ * server `S2Error` (`E2a`, `E4e`).
+ */
 export function makeAppendPreconditionError(
 	status: number,
-	json: any,
+	json: unknown,
+	response?: Parameters<typeof makeServerError>[0],
+	rawText?: string,
 ): S2Error {
-	if (json && typeof json === "object") {
-		if ("seq_num_mismatch" in json) {
-			const expected = Number(json.seq_num_mismatch);
+	if (isPlainObject(json)) {
+		const hasSeq = "seq_num_mismatch" in json;
+		const hasFence = "fencing_token_mismatch" in json;
+		if (hasSeq && !hasFence && isRepresentableJsonUint(json.seq_num_mismatch)) {
 			return new SeqNumMismatchError({
 				message: "Append condition failed: sequence number mismatch",
 				code: "APPEND_CONDITION_FAILED",
 				status,
-				expectedSeqNum: expected,
+				expectedSeqNum: json.seq_num_mismatch,
 			});
 		}
-		if ("fencing_token_mismatch" in json) {
-			const expected = String(json.fencing_token_mismatch);
+		if (
+			hasFence &&
+			!hasSeq &&
+			typeof json.fencing_token_mismatch === "string"
+		) {
 			return new FencingTokenMismatchError({
 				message: "Append condition failed: fencing token mismatch",
 				code: "APPEND_CONDITION_FAILED",
 				status,
-				expectedFencingToken: expected,
-			});
-		}
-		if ("message" in json) {
-			return new S2Error({
-				message: json.message ?? "Append condition failed",
-				status,
-				origin: "server",
+				expectedFencingToken: json.fencing_token_mismatch,
 			});
 		}
 	}
-	return new S2Error({
-		message: "Append condition failed",
-		status,
-		origin: "server",
-	});
+	const fallbackPayload =
+		isPlainObject(json) && ("message" in json || "code" in json)
+			? json
+			: (rawText ?? json);
+	return makeServerError({ ...response, status }, fallbackPayload);
 }

@@ -1,13 +1,21 @@
+import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
+	FencingTokenMismatchError,
+	makeServerError,
 	RangeNotSatisfiableError,
+	retryAfterMillis,
 	S2Error,
 	SeqNumMismatchError,
 } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
 import * as Redacted from "../lib/redacted.js";
 import { FetchTransport } from "../lib/stream/transport/fetch/index.js";
-import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
+import {
+	type CompressionType,
+	frameMessage,
+	S2SFrameParser,
+} from "../lib/stream/transport/s2s/framing.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
@@ -44,15 +52,23 @@ const s2sReadBatch = (seqNum: number, body: string) =>
 function makeS2STransport(
 	origin: string,
 	appendRetryPolicy: "all" | "noSideEffects" = "all",
+	overrides?: {
+		compression?: CompressionType;
+		requestTimeoutMillis?: number;
+		maxAttempts?: number;
+		http2?: { initialStreamWindowSize?: number; connectionWindowSize?: number };
+	},
 ) {
 	const transport = new S2STransport({
 		baseUrl: `${origin}/v1`,
 		accessToken: Redacted.make("token"),
+		compression: overrides?.compression,
+		http2: overrides?.http2,
 		retry: {
-			maxAttempts: 3,
+			maxAttempts: overrides?.maxAttempts ?? 3,
 			minBaseDelayMillis: 1,
 			maxBaseDelayMillis: 5,
-			requestTimeoutMillis: 10_000,
+			requestTimeoutMillis: overrides?.requestTimeoutMillis ?? 10_000,
 			appendRetryPolicy,
 		},
 	});
@@ -73,7 +89,7 @@ describe("empty-body and split HTTP error responses", () => {
 			const server = await serveHttp2((stream) => {
 				attempts++;
 				if (!retryable || attempts === 1) {
-					stream.on("data", () =>
+					stream.once("data", () =>
 						stream.respond({ ":status": status }, { endStream: true }),
 					);
 					return;
@@ -97,6 +113,7 @@ describe("empty-body and split HTTP error responses", () => {
 				expect(res).toBeInstanceOf(S2Error);
 				expect(res).toMatchObject({ status, origin: "server" });
 				expect(res.message.length).toBeGreaterThan(0);
+				expect(res.hasNoSideEffects()).toBe(status === 412);
 				expect(attempts).toBe(1);
 				return;
 			}
@@ -154,8 +171,10 @@ describe("empty-body and split HTTP error responses", () => {
 
 			if (!retryable) {
 				expect(err).toBeInstanceOf(S2Error);
-				if (status === 416)
-					expect(err).toBeInstanceOf(RangeNotSatisfiableError);
+				// Empty-body 416 carries no `tail`, so it falls back to a plain S2Error (E2b).
+				if (status === 416) {
+					expect(err).not.toBeInstanceOf(RangeNotSatisfiableError);
+				}
 				expect(err).toMatchObject({ status, origin: "server" });
 				expect(attempts).toBe(1);
 			} else {
@@ -215,17 +234,25 @@ describe("empty-body and split HTTP error responses", () => {
 			t.openH2Stream = async (h) => {
 				t.openH2Stream = orig;
 				const pooled = await orig(h);
-				pooled.stream.once("data", () => firstChunk.open());
+				// Hook after `"response"` so we never switch the stream to flowing mode
+				// before the session registers its own `"data"` listener.
+				pooled.stream.once("response", () => {
+					pooled.stream.once("data", () => firstChunk.open());
+				});
 				return pooled;
 			};
-			let settled = false;
-			const pending = start().finally(() => (settled = true));
-			await withinDeadline(firstChunk.promise, 2_000);
-			await sleep(20);
-			expect(settled).toBe(false);
-			expect(attempts).toBe(1);
-			releaseSecond.open();
-			return withinDeadline(pending, 2_000);
+			try {
+				let settled = false;
+				const pending = start().finally(() => (settled = true));
+				await withinDeadline(firstChunk.promise, 2_000);
+				await sleep(20);
+				expect(settled).toBe(false);
+				expect(attempts).toBe(1);
+				releaseSecond.open();
+				return await withinDeadline(pending, 2_000);
+			} finally {
+				t.openH2Stream = orig;
+			}
 		};
 
 		const err412 = await runSplit("412", async () =>
@@ -235,6 +262,7 @@ describe("empty-body and split HTTP error responses", () => {
 		);
 		expect(err412).toBeInstanceOf(SeqNumMismatchError);
 		expect(err412.expectedSeqNum).toBe(7);
+		expect(err412.hasNoSideEffects()).toBe(true);
 
 		const ack429 = await runSplit("429", async () =>
 			(await (await transport.makeAppendSession("e")).submit(batch("a"))).ack(),
@@ -287,7 +315,9 @@ describe("empty-body and split HTTP error responses", () => {
 				.makeReadSession("e", { seq_num: 0, count: 1 })
 				.catch((e) => e);
 			expect(err).toBeInstanceOf(S2Error);
-			if (s === 416) expect(err).toBeInstanceOf(RangeNotSatisfiableError);
+			if (s === 416) {
+				expect(err).not.toBeInstanceOf(RangeNotSatisfiableError);
+			}
 			expect(err.status).toBe(s);
 			expect(err.message.length).toBeGreaterThan(0);
 			expect(requests).toBe(expectedRequests);
@@ -301,7 +331,586 @@ describe("empty-body and split HTTP error responses", () => {
 		).catch((e) => e);
 		expect(appendErr).toBeInstanceOf(S2Error);
 		expect(appendErr.status).toBe(412);
+		expect(appendErr.hasNoSideEffects()).toBe(true);
 		expect(appendErr.message.length).toBeGreaterThan(0);
 		expect(requests).toBe(1);
+	});
+
+	it("classifies typed, non-representable, array, invalid UTF-8, oversized, and encoded error bodies per E2/C6/D4", async () => {
+		let spec: {
+			status: number;
+			headers?: Record<string, string | string[]>;
+			body: Buffer | string;
+		} = { status: 400, body: "" };
+		const server = await serveHttp2((stream, headers) => {
+			const send = () => {
+				stream.respond({ ":status": spec.status, ...spec.headers });
+				stream.end(spec.body);
+			};
+			if (headers[":method"] === "POST") {
+				stream.once("data", send);
+			} else {
+				send();
+			}
+		});
+		cleanup(server.close);
+
+		const appendErrFor = async (
+			next: typeof spec,
+			compression: CompressionType = "none",
+		) => {
+			spec = next;
+			const transport = makeS2STransport(server.origin, "noSideEffects", {
+				compression,
+				maxAttempts: 1,
+			});
+			const session = await transport.makeAppendSession("e");
+			return withinDeadline(
+				(await session.submit(batch("a"))).ack(),
+				2_000,
+			).catch((e) => e);
+		};
+		const readErrFor = async (
+			next: typeof spec,
+			compression: CompressionType = "none",
+			http2?: {
+				initialStreamWindowSize?: number;
+				connectionWindowSize?: number;
+			},
+		) => {
+			spec = next;
+			const transport = makeS2STransport(server.origin, "all", {
+				compression,
+				maxAttempts: 1,
+				http2,
+			});
+			const session = await transport.makeReadSession("e", {
+				seq_num: 0,
+				count: 1,
+			});
+			return withinDeadline(
+				(async () => {
+					for await (const _ of session) {
+					}
+				})(),
+				2_000,
+			).catch((e) => e);
+		};
+
+		// Valid 412 fencing token mismatch
+		const fenceErr = await appendErrFor({
+			status: 412,
+			body: '{"fencing_token_mismatch":"tok"}',
+		});
+		expect(fenceErr).toBeInstanceOf(FencingTokenMismatchError);
+		expect(fenceErr.expectedFencingToken).toBe("tok");
+		expect(fenceErr.hasNoSideEffects()).toBe(true);
+
+		// Non-representable 412 seq_num (> MAX_SAFE_INTEGER) falls back to plain 412 S2Error preserving raw body
+		const big412Body = '{"seq_num_mismatch": 9007199254740993}';
+		const big412 = await appendErrFor({ status: 412, body: big412Body });
+		expect(big412).toBeInstanceOf(S2Error);
+		expect(big412).not.toBeInstanceOf(SeqNumMismatchError);
+		expect(big412).toMatchObject({
+			status: 412,
+			code: undefined,
+			message: big412Body,
+		});
+		expect(big412.hasNoSideEffects()).toBe(true);
+
+		// 412 JSON array and mutually-inclusive fields fall back to plain 412 S2Error
+		const arr412 = await appendErrFor({
+			status: 412,
+			body: '["seq_num_mismatch", 42]',
+		});
+		expect(arr412).not.toBeInstanceOf(SeqNumMismatchError);
+		expect(arr412).toMatchObject({
+			status: 412,
+			message: '["seq_num_mismatch", 42]',
+		});
+		expect(arr412.hasNoSideEffects()).toBe(true);
+
+		const both412 = await appendErrFor({
+			status: 412,
+			body: '{"seq_num_mismatch":1,"fencing_token_mismatch":"tok"}',
+		});
+		expect(both412).not.toBeInstanceOf(SeqNumMismatchError);
+		expect(both412).not.toBeInstanceOf(FencingTokenMismatchError);
+		expect(both412.status).toBe(412);
+		expect(both412.hasNoSideEffects()).toBe(true);
+
+		// Non-representable 416 tail and array tail fall back to plain 416 S2Error preserving raw body
+		const big416Body = '{"tail":{"seq_num":9007199254740993,"timestamp":1234}}';
+		const big416 = await readErrFor({ status: 416, body: big416Body });
+		expect(big416).toBeInstanceOf(S2Error);
+		expect(big416).not.toBeInstanceOf(RangeNotSatisfiableError);
+		expect(big416).toMatchObject({ status: 416, message: big416Body });
+
+		const arr416 = await readErrFor({
+			status: 416,
+			body: '{"tail":[42,1234]}',
+		});
+		expect(arr416).not.toBeInstanceOf(RangeNotSatisfiableError);
+		expect(arr416).toMatchObject({
+			status: 416,
+			message: '{"tail":[42,1234]}',
+		});
+
+		// 503 JSON array preserves raw body verbatim with no code
+		const arr503 = await readErrFor({
+			status: 503,
+			body: '["server_draining","maintenance"]',
+		});
+		expect(arr503).toMatchObject({
+			status: 503,
+			code: undefined,
+			message: '["server_draining","maintenance"]',
+		});
+
+		// Invalid UTF-8 and > 64 KiB bodies fall back to status-only server error
+		const badUtf8 = await readErrFor({
+			status: 400,
+			body: Buffer.from([0xff, 0xfe, 0xfd]),
+		});
+		expect(badUtf8).toMatchObject({
+			status: 400,
+			code: undefined,
+			message: "Request failed with status 400",
+		});
+
+		// Raw > 64 KiB body (default RFC 9113 window avoids Bun's H2 server stall with larger windows)
+		const huge = await readErrFor(
+			{
+				status: 400,
+				body: Buffer.alloc(65 * 1024, 0x61),
+			},
+			"none",
+			{ initialStreamWindowSize: 65_535, connectionWindowSize: 65_535 },
+		);
+		expect(huge).toMatchObject({
+			status: 400,
+			code: undefined,
+			message: "Request failed with status 400",
+		});
+
+		// Compressed body whose decompressed output exceeds 64 KiB also falls back to status-only server error
+		const hugeGzip = await readErrFor(
+			{
+				status: 400,
+				headers: { "content-encoding": "gzip" },
+				body: gzipSync(Buffer.alloc(65 * 1024, 0x61)),
+			},
+			"gzip",
+		);
+		expect(hugeGzip).toMatchObject({
+			status: 400,
+			code: undefined,
+			message: "Request failed with status 400",
+		});
+
+		// Stacked Content-Encoding `gzip, identity` decodes on gzip transport (C6 / RFC 9110 §8.4)
+		const gzipBody = gzipSync(
+			Buffer.from('{"code":"bad_request","message":"decoded"}'),
+		);
+		const gzipDecoded = await readErrFor(
+			{
+				status: 400,
+				headers: { "content-encoding": "gzip, identity" },
+				body: gzipBody,
+			},
+			"gzip",
+		);
+		expect(gzipDecoded).toMatchObject({
+			status: 400,
+			code: "bad_request",
+			message: "decoded",
+		});
+
+		// Disallowed Content-Encoding (`br`, or `"none"` when compression is `"none"`) falls back to plain S2Error
+		const disallowedBr = await readErrFor(
+			{
+				status: 400,
+				headers: { "content-encoding": "br" },
+				body: '{"code":"bad_request","message":"hidden"}',
+			},
+			"gzip",
+		);
+		expect(disallowedBr).toMatchObject({
+			status: 400,
+			code: undefined,
+			message: "Request failed with status 400",
+		});
+
+		const disallowedNone = await readErrFor(
+			{
+				status: 400,
+				headers: { "content-encoding": "none" },
+				body: '{"code":"bad_request","message":"hidden"}',
+			},
+			"none",
+		);
+		expect(disallowedNone).toMatchObject({
+			status: 400,
+			code: undefined,
+			message: "Request failed with status 400",
+		});
+	});
+
+	it("does not send or mark pipelined append batches while buffering a split non-2xx response", async () => {
+		const gate = () => {
+			let open!: () => void;
+			return { promise: new Promise<void>((r) => (open = r)), open };
+		};
+		let mode: "429" | "401" = "429";
+		let attempts = 0;
+		let releaseSecond = gate();
+		let receivedFirstBatch = gate();
+		let attempt1Frames = 0;
+
+		const server = await serveHttp2((stream) => {
+			attempts++;
+			const parser = new S2SFrameParser();
+			if (attempts === 1) {
+				const release = releaseSecond.promise;
+				stream.on("data", (chunk: Buffer) => {
+					parser.push(chunk);
+					while (parser.parseFrame()) {
+						attempt1Frames++;
+						if (attempt1Frames === 1) {
+							receivedFirstBatch.open();
+							if (mode === "429") {
+								stream.respond({ ":status": 429 });
+								stream.write('{"code":"rate_');
+								void release.then(() =>
+									stream.end('limited","message":"slow down"}'),
+								);
+							} else {
+								stream.respond({ ":status": 401 });
+								stream.write('{"code":"bad_');
+								void release.then(() =>
+									stream.end('token","message":"denied"}'),
+								);
+							}
+						}
+					}
+				});
+				return;
+			}
+			stream.respond({ ":status": 200 });
+			let nextSeq = 0;
+			stream.on("data", (chunk: Buffer) => {
+				parser.push(chunk);
+				while (parser.parseFrame()) {
+					stream.write(s2sAckFrame(nextSeq, nextSeq + 1));
+					nextSeq++;
+				}
+			});
+			stream.on("end", () => stream.end());
+		});
+		cleanup(server.close);
+
+		// Sub-case 1: split retryable 429 rate_limited under noSideEffects retries BOTH batches
+		const t429 = makeS2STransport(server.origin, "noSideEffects");
+		const s429 = await t429.makeAppendSession("events");
+		const b1 = await s429.submit(batch("first"));
+		await withinDeadline(receivedFirstBatch.promise, 2_000);
+		await sleep(20);
+		const b2 = await s429.submit(batch("second"));
+		await sleep(20);
+		releaseSecond.open();
+		const [ack1, ack2] = await withinDeadline(
+			Promise.all([b1.ack(), b2.ack()]),
+			2_000,
+		);
+		expect(attempts).toBe(2);
+		expect(attempt1Frames).toBe(1);
+		expect(ack1.start.seqNum).toBe(0);
+		expect(ack2.start.seqNum).toBe(1);
+
+		// Sub-case 2: split non-retryable 401 fails batch 1 with 401 and unsent batch 2 with SESSION_CLOSED
+		mode = "401";
+		attempts = 0;
+		attempt1Frames = 0;
+		releaseSecond = gate();
+		receivedFirstBatch = gate();
+		const t401 = makeS2STransport(server.origin, "noSideEffects");
+		const s401 = await t401.makeAppendSession("events");
+		const c1 = await s401.submit(batch("first"));
+		await withinDeadline(receivedFirstBatch.promise, 2_000);
+		await sleep(20);
+		const c2 = await s401.submit(batch("second"));
+		await sleep(20);
+		releaseSecond.open();
+		const [err1, err2] = await withinDeadline(
+			Promise.all([c1.ack().catch((e) => e), c2.ack().catch((e) => e)]),
+			2_000,
+		);
+		expect(attempts).toBe(1);
+		expect(attempt1Frames).toBe(1);
+		expect(err1).toMatchObject({ status: 401, code: "bad_token" });
+		expect(err2).toMatchObject({ code: "SESSION_CLOSED" });
+		expect((err2 as S2Error).cause).toMatchObject({
+			status: 401,
+			code: "bad_token",
+		});
+	});
+
+	it("honors retry-after-ms on both S2SReadSession and S2SAppendSession and parses/caps per T3", async () => {
+		// Unit verification of T3 parsing edge cases (ASCII space/tab trim, 60s saturation, rejection of invalid values)
+		const hintFor = (value: string | null) =>
+			retryAfterMillis(
+				makeServerError({
+					status: 429,
+					headers: { get: (n) => (n === "retry-after-ms" ? value : null) },
+				}),
+			);
+		expect(hintFor("0")).toBe(0);
+		expect(hintFor(" \t250\t ")).toBe(250);
+		expect(hintFor("00000000000100")).toBe(100);
+		expect(hintFor("60001")).toBe(60_000);
+		expect(hintFor("999999999999999999999999999999")).toBe(60_000);
+		expect(hintFor("")).toBeUndefined();
+		expect(hintFor(" \t ")).toBeUndefined();
+		expect(hintFor("\n250")).toBeUndefined();
+		expect(hintFor("250\r")).toBeUndefined();
+		expect(hintFor("+250")).toBeUndefined();
+		expect(hintFor("-1")).toBeUndefined();
+		expect(hintFor("12.5")).toBeUndefined();
+		expect(hintFor("250ms")).toBeUndefined();
+
+		let headerValue: string | string[] = "120";
+		let attempts = 0;
+		const timestamps: number[] = [];
+		const server = await serveHttp2((stream, headers) => {
+			attempts++;
+			timestamps.push(performance.now());
+			if (attempts === 1) {
+				const send = () => {
+					stream.respond(
+						{ ":status": 429, "retry-after-ms": headerValue },
+						{ endStream: true },
+					);
+				};
+				if (headers[":method"] === "POST") {
+					stream.once("data", send);
+				} else {
+					send();
+				}
+				return;
+			}
+			stream.respond({ ":status": 200 });
+			if (headers[":method"] === "POST") {
+				stream.on("data", () => stream.write(s2sAckFrame(0, 1)));
+				stream.on("end", () => stream.end());
+			} else {
+				stream.end(s2sReadBatch(0, "ok"));
+			}
+		});
+		cleanup(server.close);
+
+		// S2SAppendSession respects retry-after-ms
+		const appendTransport = makeS2STransport(server.origin, "all");
+		const appendSession = await appendTransport.makeAppendSession("events");
+		await withinDeadline((await appendSession.submit(batch("a"))).ack(), 2_000);
+		expect(attempts).toBe(2);
+		expect(timestamps[1]! - timestamps[0]!).toBeGreaterThanOrEqual(100);
+
+		// S2SReadSession respects retry-after-ms
+		attempts = 0;
+		timestamps.length = 0;
+		const readTransport = makeS2STransport(server.origin, "all");
+		const readSession = await readTransport.makeReadSession("events", {
+			seq_num: 0,
+			count: 1,
+		});
+		for await (const _ of readSession) {
+		}
+		expect(attempts).toBe(2);
+		expect(timestamps[1]! - timestamps[0]!).toBeGreaterThanOrEqual(100);
+
+		// Repeated retry-after-ms headers are ignored (falls back to 1-5ms backoff)
+		headerValue = ["500", "500"];
+		attempts = 0;
+		timestamps.length = 0;
+		const dupTransport = makeS2STransport(server.origin, "all");
+		const dupSession = await dupTransport.makeAppendSession("events");
+		await withinDeadline((await dupSession.submit(batch("a"))).ack(), 2_000);
+		expect(attempts).toBe(2);
+		expect(timestamps[1]! - timestamps[0]!).toBeLessThan(200);
+	});
+
+	it("handles stalled non-2xx bodies (T7b), hot_server retirement (T6c), truncated error bodies, and read cancel during error buffering (T10)", async () => {
+		const sessions = new Set<unknown>();
+		let mode:
+			| "stalled-400"
+			| "hot-server"
+			| "truncated-rst"
+			| "truncated-drop"
+			| "cancel-draining"
+			| "ok" = "stalled-400";
+		let attempts = 0;
+		let drainingStarted: (() => void) | undefined;
+		const drainingReady = new Promise<void>((r) => {
+			drainingStarted = r;
+		});
+		let releaseDraining: (() => void) | undefined;
+
+		const server = await serveHttp2((stream, headers) => {
+			if (stream.session) sessions.add(stream.session);
+			attempts++;
+			const isOk = mode === "ok" || (mode === "hot-server" && attempts > 1);
+			if (isOk) {
+				stream.respond({ ":status": 200 });
+				if (headers[":method"] === "POST") {
+					stream.on("data", () => stream.write(s2sAckFrame(0, 1)));
+					stream.on("end", () => stream.end());
+				} else {
+					stream.end(s2sReadBatch(0, "ok"));
+				}
+				return;
+			}
+			const run = () => {
+				if (mode === "stalled-400") {
+					stream.respond({ ":status": 400 });
+					stream.write('{"code":"bad_');
+					// Intentionally never end the error body.
+					return;
+				}
+				if (mode === "hot-server") {
+					stream.respond({ ":status": 502 });
+					stream.end('{"code":"hot_server","message":"hot"}');
+					return;
+				}
+				if (mode === "truncated-rst" || mode === "truncated-drop") {
+					stream.respond({ ":status": 503 });
+					stream.write('{"code":"server_draining","message":"draining"}');
+					// Abort stream mid-body without END_STREAM (either RST_STREAM or connection drop).
+					setTimeout(() => {
+						if (mode === "truncated-rst") {
+							stream.destroy(new Error("reset mid-body"));
+						} else {
+							stream.session?.destroy();
+						}
+					}, 10);
+					return;
+				}
+				if (mode === "cancel-draining") {
+					stream.respond({ ":status": 503 });
+					stream.write('{"code":"server_');
+					new Promise<void>((r) => {
+						releaseDraining = r;
+						drainingStarted?.();
+					}).then(() => {
+						if (!stream.closed) {
+							stream.end('draining","message":"draining"}');
+						}
+					});
+					return;
+				}
+			};
+			if (headers[":method"] === "POST") {
+				stream.once("data", run);
+			} else {
+				run();
+			}
+		});
+		cleanup(server.close);
+
+		// 1. Stalled 400 body times out at requestTimeoutMillis as plain 400 (not 408) and retires connection
+		const stalledTransport = makeS2STransport(server.origin, "all", {
+			requestTimeoutMillis: 80,
+			maxAttempts: 3,
+		});
+		const readStallErr = await withinDeadline(
+			(async () => {
+				const rs = await stalledTransport.makeReadSession("e", {
+					seq_num: 0,
+					count: 1,
+				});
+				for await (const _ of rs) {
+				}
+			})(),
+			2_000,
+		).catch((e) => e);
+		expect(readStallErr).toMatchObject({
+			status: 400,
+			code: undefined,
+			origin: "server",
+		});
+		expect(attempts).toBe(1);
+
+		attempts = 0;
+		const sessionsBeforeAppendStall = sessions.size;
+		const appendStallSession = await stalledTransport.makeAppendSession("e");
+		const appendStallErr = await withinDeadline(
+			(await appendStallSession.submit(batch("a"))).ack(),
+			2_000,
+		).catch((e) => e);
+		expect(appendStallErr).toMatchObject({
+			status: 400,
+			code: undefined,
+			origin: "server",
+		});
+		expect(attempts).toBe(1);
+		// Connection was retired after read stall, so append opened a fresh session
+		expect(sessions.size).toBeGreaterThan(sessionsBeforeAppendStall);
+
+		// 2. 502 hot_server retires pooled connection so retry uses a fresh H2 session
+		mode = "hot-server";
+		attempts = 0;
+		sessions.clear();
+		const hotTransport = makeS2STransport(server.origin, "noSideEffects");
+		const hotSession = await hotTransport.makeAppendSession("e");
+		const hotAck = await withinDeadline(
+			(await hotSession.submit(batch("a"))).ack(),
+			2_000,
+		);
+		expect(hotAck.end.seqNum).toBe(1);
+		expect(attempts).toBe(2);
+		expect(sessions.size).toBe(2);
+
+		// 3. Truncated 503 error body (RST_STREAM or connection drop mid-body) discards partial body and does NOT claim noSideEffects
+		for (const truncMode of ["truncated-rst", "truncated-drop"] as const) {
+			mode = truncMode;
+			attempts = 0;
+			const truncTransport = makeS2STransport(server.origin, "noSideEffects");
+			const truncSession = await truncTransport.makeAppendSession("e");
+			const truncErr = await withinDeadline(
+				(await truncSession.submit(batch("a"))).ack(),
+				2_000,
+			).catch((e) => e);
+			expect(truncErr).toBeInstanceOf(S2Error);
+			expect(truncErr).toMatchObject({
+				status: 503,
+				code: undefined,
+				origin: "server",
+			});
+			expect(truncErr.hasNoSideEffects()).toBe(false);
+			expect(attempts).toBe(1);
+		}
+
+		// 4. Cancelling S2SReadSession while buffering 503 server_draining does NOT poison pooled connection
+		mode = "cancel-draining";
+		sessions.clear();
+		const cancelTransport = makeS2STransport(server.origin, "all");
+		const rsCancel = await cancelTransport.makeReadSession("e", {
+			seq_num: 0,
+			count: 1,
+		});
+		await withinDeadline(drainingReady, 2_000);
+		await sleep(20);
+		await rsCancel.cancel();
+		releaseDraining?.();
+		await sleep(20);
+		expect(sessions.size).toBe(1);
+
+		mode = "ok";
+		const rsReuse = await cancelTransport.makeReadSession("e", {
+			seq_num: 0,
+			count: 1,
+		});
+		for await (const _ of rsReuse) {
+		}
+		expect(sessions.size).toBe(1);
 	});
 });
