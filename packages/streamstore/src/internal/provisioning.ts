@@ -1,5 +1,22 @@
-import { ProtocolError, withS2Error } from "../error.js";
+import {
+	type ErrorCode,
+	ProtocolError,
+	ServerError,
+	withS2Error,
+} from "../error.js";
 import type { ProvisionResult } from "../types.js";
+
+export async function deleteResource(
+	notFound: Extract<ErrorCode, `${string}_not_found`>,
+	send: () => Promise<unknown>,
+): Promise<void> {
+	try {
+		await withS2Error(send);
+	} catch (error) {
+		if (error instanceof ServerError && error.hasErrorCode(notFound)) return;
+		throw error;
+	}
+}
 
 const PROVISION_RESULT_HEADER = "s2-provision-result";
 

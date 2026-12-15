@@ -283,26 +283,33 @@ function toSDKRetentionPolicy(
 
 /** Validate the delete-on-empty duration before sending it. */
 export function toAPIDeleteOnEmpty(
-	deleteOnEmpty: Types.DeleteOnEmptyConfig | null | undefined,
+	deleteOnEmpty: Types.StreamReconfiguration["deleteOnEmpty"],
+	patch = false,
 ): any {
 	if (!deleteOnEmpty) return deleteOnEmpty;
 	const { minAgeSecs, ...rest } = deleteOnEmpty;
+	if (minAgeSecs === null && !patch) {
+		throw new ValidationError(
+			"minAgeSecs can only be reset during reconfiguration",
+		);
+	}
 	return {
 		...rest,
 		minAgeSecs:
-			minAgeSecs === undefined ? undefined : integer("minAgeSecs", minAgeSecs),
+			minAgeSecs == null ? minAgeSecs : integer("minAgeSecs", minAgeSecs),
 	};
 }
 
 /** Convert SDK StreamConfig to API format (handles retentionPolicy.ageSecs → age). */
 export function toAPIStreamConfig(
-	config: Types.StreamConfig | null | undefined,
+	config: Types.StreamReconfiguration | null | undefined,
+	patch = false,
 ): any {
 	if (config === null || config === undefined) return config;
 	const { retentionPolicy, deleteOnEmpty, storageClass, timestamping } = config;
 	return {
 		retentionPolicy: toAPIRetentionPolicy(retentionPolicy),
-		deleteOnEmpty: toAPIDeleteOnEmpty(deleteOnEmpty),
+		deleteOnEmpty: toAPIDeleteOnEmpty(deleteOnEmpty, patch),
 		storageClass,
 		timestamping:
 			timestamping == null || "toJSON" in timestamping

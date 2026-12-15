@@ -1,10 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import {
-	ProtocolError,
-	ValidationError,
-	withOpScope,
-	withS2Data,
-} from "./error.js";
+import { ValidationError, withOpScope, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createBasin,
@@ -18,13 +13,13 @@ import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { optionalDate, responseDate } from "./internal/dates.js";
 import { toAPIStreamConfig, toSDKStreamConfig } from "./internal/mappers.js";
-import { integer } from "./internal/numbers.js";
 import {
+	deleteResource,
 	provisionResultFromResponse,
 	withS2DataAndResponse,
 } from "./internal/provisioning.js";
 import { randomToken } from "./lib/base64.js";
-import { filterAsync, paginate } from "./lib/paginate.js";
+import { filterAsync, listing } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
@@ -40,12 +35,13 @@ function transformBasinInfo(basin: any): Types.BasinInfo {
 /** Convert SDK BasinConfig to API format. */
 function toAPIBasinConfig(
 	config: Types.BasinConfig | Types.ReconfigureBasinInput | null | undefined,
+	patch = false,
 ): any {
 	if (config === null || config === undefined) return config;
 	return {
 		createStreamOnAppend: config.createStreamOnAppend,
 		createStreamOnRead: config.createStreamOnRead,
-		defaultStreamConfig: toAPIStreamConfig(config.defaultStreamConfig),
+		defaultStreamConfig: toAPIStreamConfig(config.defaultStreamConfig, patch),
 		streamCipher: config.streamCipher,
 	};
 }
@@ -107,41 +103,33 @@ export class S2Basins {
 		args?: Types.ListBasinsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListBasinsResponse> {
-		const op = { operation: "listBasins", readOnly: true };
-		const query = toSnakeCase<typeof args>(args);
-		const limit = query?.limit;
-		if (limit !== undefined)
-			withOpScope(op, () => integer("limit", limit, 0, 1000));
-		return await withRetries(
-			this.retryConfig,
-			async (signal) => {
-				const response = await withS2Data(() =>
-					listBasins({
-						client: this.client,
-						query,
-						signal,
-					}),
-				);
-				if (!Array.isArray(response?.basins)) {
-					throw new ProtocolError(
-						"Expected an array of basins in the list response",
-					);
-				}
-				const camelCased = toCamelCase<any>(response);
-				return {
-					...camelCased,
-					basins: camelCased.basins.map(transformBasinInfo),
-				};
+		const { items, hasMore } = await this.listing(options?.signal).list(args);
+		return { basins: items, hasMore };
+	}
+
+	private listing(signal?: AbortSignal) {
+		return listing({
+			resource: "Basins",
+			client: this.client,
+			retryConfig: this.retryConfig,
+			signal,
+			fetchPage: async (request) => {
+				const response = await withS2Data(() => listBasins(request));
+				return { items: response?.basins, hasMore: response?.has_more };
 			},
-			{ client: this.client, signal: options?.signal, op },
-		);
+			key: (item) => item?.name,
+			transform: (item) => transformBasinInfo(toCamelCase(item)),
+		});
 	}
 
 	/**
 	 * List all basins with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional options: `prefix` to filter by name prefix, `limit` for max results per page, `includeDeleted` to include basins pending deletion
+	 * @param args.startAfter Resume after this name
+	 * @param args.prefix Filter by name prefix
+	 * @param args.limit Maximum items per page
+	 * @param args.includeDeleted Include resources pending deletion
 	 *
 	 * @example
 	 * ```ts
@@ -154,21 +142,11 @@ export class S2Basins {
 		args?: Types.ListAllBasinsInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.BasinInfo> {
-		const signal = options?.signal;
-		const { includeDeleted, ...listArgs } = args ?? {};
-		const allItems = paginate(
-			(a) =>
-				this.list(a, { signal }).then((r) => ({
-					items: r.basins,
-					hasMore: r.hasMore,
-				})),
-			listArgs,
-			(basin) => basin.name,
-		);
-		if (includeDeleted) {
-			return allItems;
-		}
-		return filterAsync(allItems, (b) => !b.deletedAt);
+		const { includeDeleted, ...filters } = args ?? {};
+		const allItems = this.listing(options?.signal).listAll(filters);
+		return includeDeleted
+			? allItems
+			: filterAsync(allItems, (item) => !item.deletedAt);
 	}
 
 	/**
@@ -195,12 +173,15 @@ export class S2Basins {
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					createBasin({
 						client: this.client,
 						body,
-						headers: { "s2-request-token": requestToken },
+						headers: {
+							"s2-request-token": requestToken,
+							...headers,
+						},
 						signal,
 					}),
 				);
@@ -224,11 +205,12 @@ export class S2Basins {
 		withOpScope(op, () => validateBasinName(basin));
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					getBasinConfig({
 						client: this.client,
 						path: { basin },
+						headers,
 						signal,
 					}),
 				);
@@ -240,7 +222,7 @@ export class S2Basins {
 	}
 
 	/**
-	 * Delete a basin.
+	 * Delete a basin. Succeeds if it is already gone.
 	 *
 	 * @param args.basin Basin name
 	 */
@@ -253,15 +235,15 @@ export class S2Basins {
 		withOpScope(op, () => validateBasinName(basin));
 		await withRetries(
 			this.retryConfig,
-			async (signal) => {
-				return await withS2Data(() =>
+			(signal, headers) =>
+				deleteResource("basin_not_found", () =>
 					deleteBasin({
 						client: this.client,
 						path: { basin },
+						headers,
 						signal,
 					}),
-				);
-			},
+				),
 			{ client: this.client, signal: options?.signal, op },
 		);
 	}
@@ -292,12 +274,13 @@ export class S2Basins {
 		const body = hasBody ? toSnakeCase<typeof apiArgs>(apiArgs) : undefined;
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2DataAndResponse<API.BasinInfo>(() =>
 					ensureBasin({
 						client: this.client,
 						path: { basin },
 						body,
+						headers,
 						signal,
 					}),
 				);
@@ -322,16 +305,17 @@ export class S2Basins {
 		const basin = args?.basin;
 		const op = { operation: "reconfigureBasin", basin, readOnly: false };
 		withOpScope(op, () => validateBasinName(basin));
-		const apiArgs = withOpScope(op, () => toAPIBasinConfig(args));
+		const apiArgs = withOpScope(op, () => toAPIBasinConfig(args, true));
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					reconfigureBasin({
 						client: this.client,
 						path: { basin },
 						body,
+						headers,
 						signal,
 					}),
 				);

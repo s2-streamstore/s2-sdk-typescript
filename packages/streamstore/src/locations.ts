@@ -36,10 +36,11 @@ export class S2Locations {
 	): Promise<Types.ListLocationsResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				return await withS2Data(() =>
 					listLocations({
 						client: this.client,
+						headers,
 						signal,
 					}),
 				);
@@ -61,10 +62,11 @@ export class S2Locations {
 	): Promise<Types.GetDefaultLocationResponse> {
 		const response = await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				return await withS2Data(() =>
 					getDefaultLocation({
 						client: this.client,
+						headers,
 						signal,
 					}),
 				);
@@ -90,11 +92,12 @@ export class S2Locations {
 		const body = args.location;
 		const response = await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				return await withS2Data(() =>
 					setDefaultLocation({
 						client: this.client,
 						body,
+						headers,
 						signal,
 					}),
 				);

@@ -529,11 +529,18 @@ export interface EnsureStreamInput {
 /**
  * Input for reconfiguring a stream.
  */
-export interface ReconfigureStreamInput {
+export interface ReconfigureStreamInput extends StreamReconfiguration {
 	/** Stream name. */
 	stream: string;
+}
+
+/** Omit a field to keep it or set it to null to restore its default. */
+export interface StreamReconfiguration {
 	/** Delete-on-empty configuration. */
-	deleteOnEmpty?: DeleteOnEmptyConfig | null;
+	deleteOnEmpty?: {
+		/** Set to null to restore the default minimum age. */
+		minAgeSecs?: number | null;
+	} | null;
 	/** Retention policy. */
 	retentionPolicy?: RetentionPolicy | null;
 	/** Storage class. Null restores the basin default. */
@@ -802,7 +809,7 @@ export interface ReconfigureBasinInput {
 	/** Create a stream on read. */
 	createStreamOnRead?: boolean | null;
 	/** Default stream configuration updates. */
-	defaultStreamConfig?: StreamConfig | null;
+	defaultStreamConfig?: StreamReconfiguration | null;
 	/** Encryption algorithm to apply to newly created streams in this basin. */
 	streamCipher?: EncryptionAlgorithm | null;
 }
@@ -890,10 +897,7 @@ export interface ListAccessTokensInput {
 	limit?: number;
 }
 
-export type ListAllAccessTokensInput = Omit<
-	ListAccessTokensInput,
-	"startAfter"
->;
+export type ListAllAccessTokensInput = ListAccessTokensInput;
 
 /**
  * Scope for an access token.
@@ -1041,10 +1045,7 @@ export interface ListNetworkPoliciesInput {
 	limit?: number;
 }
 
-export type ListAllNetworkPoliciesInput = Omit<
-	ListNetworkPoliciesInput,
-	"startAfter"
->;
+export type ListAllNetworkPoliciesInput = ListNetworkPoliciesInput;
 
 /**
  * Input for creating a network policy.

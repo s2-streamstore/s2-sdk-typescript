@@ -274,7 +274,7 @@ export function createAttemptTimeout(
  */
 export async function withRetries<T>(
 	retryConfig: RetryConfig | undefined,
-	fn: (signal: AbortSignal) => Promise<T>,
+	fn: (signal: AbortSignal, headers: { "s2-attempt": string }) => Promise<T>,
 	request?: { client?: ApiClient; signal?: AbortSignal; op?: OpScope },
 	isPolicyCompliant: (config: RetryConfig, error: S2Error) => boolean = () =>
 		true,
@@ -306,7 +306,7 @@ export async function withRetries<T>(
 
 async function runAttempts<T>(
 	retryConfig: RetryConfig | undefined,
-	fn: (signal: AbortSignal) => Promise<T>,
+	fn: (signal: AbortSignal, headers: { "s2-attempt": string }) => Promise<T>,
 	signal: AbortSignal | undefined,
 	op: OpScope | undefined,
 	isPolicyCompliant: (config: RetryConfig, error: S2Error) => boolean,
@@ -355,7 +355,7 @@ async function runAttempts<T>(
 			| { ok: true; value: T }
 			| { ok: false; error: unknown; timedOut: boolean };
 		try {
-			const fnPromise = fn(attempt.signal);
+			const fnPromise = fn(attempt.signal, { "s2-attempt": String(attemptNo) });
 			// Avoid unhandled rejections if timeout/abort wins the race before fn settles.
 			fnPromise.catch(() => {});
 			const value = await Promise.race([fnPromise, attempt.abortPromise]);

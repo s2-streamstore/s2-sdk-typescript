@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { S2 } from "../index.js";
 import { filterAsync, type PageFetcher, paginate } from "../lib/paginate.js";
 
 /** Collect all items from an async iterable into an array. */
@@ -62,26 +63,49 @@ describe("paginate", () => {
 		expect(fetcher).toHaveBeenCalledTimes(1);
 	});
 
-	it("should pass the cursor from the last item to the next page fetch", async () => {
-		const fetcher: PageFetcher<{ name: string }, {}> = vi
-			.fn()
-			.mockResolvedValueOnce({
-				items: [{ name: "first" }, { name: "second" }],
-				hasMore: true,
-			})
-			.mockResolvedValueOnce({
-				items: [{ name: "third" }],
-				hasMore: false,
+	it("checks the final key before yielding a retried page", async () => {
+		const page = (id: string, has_more: boolean) =>
+			Response.json({ access_tokens: [{ id }], has_more });
+		const fetch = vi
+			.fn<(request: Request) => Promise<Response>>()
+			.mockResolvedValueOnce(page("\u{10000}", true))
+			.mockResolvedValueOnce(new Response(null, { status: 503 }))
+			.mockResolvedValueOnce(page("\u{10000}", false));
+		vi.stubGlobal("fetch", fetch);
+		const client = new S2({
+			accessToken: "test",
+			retry: { maxAttempts: 2, minBaseDelayMillis: 0, maxBaseDelayMillis: 0 },
+		});
+		try {
+			const tokens = client.accessTokens
+				.listAll({ startAfter: "\ue000" })
+				[Symbol.asyncIterator]();
+			const first = await tokens.next();
+			expect(first.value.id).toBe("\u{10000}");
+			first.value.id = "changed";
+			await expect(tokens.next()).rejects.toMatchObject({
+				name: "ProtocolError",
+				message: expect.stringContaining(
+					"listAllAccessTokens after 2 attempts",
+				),
 			});
-
-		await collect(paginate(fetcher, {}, (item) => item.name));
-
-		expect(fetcher).toHaveBeenCalledTimes(2);
-		expect(fetcher).toHaveBeenNthCalledWith(1, { startAfter: undefined });
-		expect(fetcher).toHaveBeenNthCalledWith(2, { startAfter: "second" });
+			expect(
+				fetch.mock.calls.map(([request]) => [
+					new URL(request.url).searchParams.get("start_after"),
+					request.headers.get("s2-attempt"),
+				]),
+			).toEqual([
+				["\ue000", "1"],
+				["\u{10000}", "1"],
+				["\u{10000}", "2"],
+			]);
+		} finally {
+			client.close();
+			vi.unstubAllGlobals();
+		}
 	});
 
-	it("should stop when items array is empty even if hasMore is true (safety guard)", async () => {
+	it("rejects an empty page that promises more items", async () => {
 		const fetcher: PageFetcher<{ name: string }, {}> = vi
 			.fn()
 			.mockResolvedValueOnce({
@@ -89,9 +113,9 @@ describe("paginate", () => {
 				hasMore: true,
 			});
 
-		const result = await collect(paginate(fetcher, {}, (item) => item.name));
-
-		expect(result).toEqual([]);
+		await expect(
+			collect(paginate(fetcher, {}, (item) => item.name)),
+		).rejects.toMatchObject({ name: "ProtocolError" });
 		expect(fetcher).toHaveBeenCalledTimes(1);
 	});
 });
@@ -173,8 +197,8 @@ describe("paginate + filterAsync (regression #115)", () => {
 			})
 			.mockResolvedValueOnce({
 				items: [
-					{ name: "active-1", deleted: false },
-					{ name: "active-2", deleted: false },
+					{ name: "live-1", deleted: false },
+					{ name: "live-2", deleted: false },
 				],
 				hasMore: false,
 			});
@@ -186,8 +210,8 @@ describe("paginate + filterAsync (regression #115)", () => {
 
 		// The key assertion: we must still see items from page 2
 		expect(result).toEqual([
-			{ name: "active-1", deleted: false },
-			{ name: "active-2", deleted: false },
+			{ name: "live-1", deleted: false },
+			{ name: "live-2", deleted: false },
 		]);
 		// Both pages must have been fetched
 		expect(fetcher).toHaveBeenCalledTimes(2);
@@ -214,8 +238,8 @@ describe("paginate + filterAsync (regression #115)", () => {
 			})
 			.mockResolvedValueOnce({
 				items: [
-					{ name: "active-1", deleted: false },
-					{ name: "active-2", deleted: false },
+					{ name: "live-1", deleted: false },
+					{ name: "live-2", deleted: false },
 				],
 				hasMore: false,
 			});
@@ -226,8 +250,8 @@ describe("paginate + filterAsync (regression #115)", () => {
 		const result = await collect(filtered);
 
 		expect(result).toEqual([
-			{ name: "active-1", deleted: false },
-			{ name: "active-2", deleted: false },
+			{ name: "live-1", deleted: false },
+			{ name: "live-2", deleted: false },
 		]);
 		expect(fetcher).toHaveBeenCalledTimes(4);
 	});
@@ -242,23 +266,23 @@ describe("paginate + filterAsync (regression #115)", () => {
 			.fn()
 			.mockResolvedValueOnce({
 				items: [
-					{ name: "active-1", deleted: false },
-					{ name: "del-1", deleted: true },
-					{ name: "active-2", deleted: false },
+					{ name: "a", deleted: false },
+					{ name: "b", deleted: true },
+					{ name: "c", deleted: false },
 				],
 				hasMore: true,
 			})
 			.mockResolvedValueOnce({
 				items: [
-					{ name: "del-2", deleted: true },
-					{ name: "del-3", deleted: true },
+					{ name: "d", deleted: true },
+					{ name: "e", deleted: true },
 				],
 				hasMore: true,
 			})
 			.mockResolvedValueOnce({
 				items: [
-					{ name: "del-4", deleted: true },
-					{ name: "active-3", deleted: false },
+					{ name: "f", deleted: true },
+					{ name: "g", deleted: false },
 				],
 				hasMore: false,
 			});
@@ -269,9 +293,9 @@ describe("paginate + filterAsync (regression #115)", () => {
 		const result = await collect(filtered);
 
 		expect(result).toEqual([
-			{ name: "active-1", deleted: false },
-			{ name: "active-2", deleted: false },
-			{ name: "active-3", deleted: false },
+			{ name: "a", deleted: false },
+			{ name: "c", deleted: false },
+			{ name: "g", deleted: false },
 		]);
 		expect(fetcher).toHaveBeenCalledTimes(3);
 	});
@@ -286,7 +310,7 @@ describe("paginate + filterAsync (regression #115)", () => {
 				hasMore: true,
 			})
 			.mockResolvedValueOnce({
-				items: [{ name: "active-b", deleted: false }],
+				items: [{ name: "live-b", deleted: false }],
 				hasMore: false,
 			});
 
@@ -295,7 +319,7 @@ describe("paginate + filterAsync (regression #115)", () => {
 
 		const result = await collect(filtered);
 
-		expect(result).toEqual([{ name: "active-b", deleted: false }]);
+		expect(result).toEqual([{ name: "live-b", deleted: false }]);
 
 		// Verify correct cursor was used for the second page fetch.
 		// The cursor should be "del-a" (the last item from page 1),
