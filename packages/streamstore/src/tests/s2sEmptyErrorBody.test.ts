@@ -543,7 +543,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(badUtf8).toMatchObject({
 			status: 400,
 			code: undefined,
-			message: "Request failed with status 400",
+			message: "400",
 		});
 
 		// Raw > 64 KiB body (default RFC 9113 window avoids Bun's H2 server stall with larger windows)
@@ -558,7 +558,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(huge).toMatchObject({
 			status: 400,
 			code: undefined,
-			message: "Request failed with status 400",
+			message: "400",
 		});
 
 		// Compressed body whose decompressed output exceeds 64 KiB also falls back to status-only server error
@@ -573,7 +573,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(hugeGzip).toMatchObject({
 			status: 400,
 			code: undefined,
-			message: "Request failed with status 400",
+			message: "400",
 		});
 
 		// Stacked Content-Encoding `gzip, identity` decodes on gzip transport (RFC 9110 §8.4)
@@ -606,7 +606,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(disallowedBr).toMatchObject({
 			status: 400,
 			code: undefined,
-			message: "Request failed with status 400",
+			message: "400",
 		});
 
 		const disallowedNone = await readErrFor(
@@ -620,7 +620,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(disallowedNone).toMatchObject({
 			status: 400,
 			code: undefined,
-			message: "Request failed with status 400",
+			message: "400",
 		});
 	});
 

@@ -1,9 +1,103 @@
-import { S2Error } from "../error.js";
+import type { S2Compression } from "../common.js";
+import {
+	isConnectionError,
+	makeServerError,
+	ProtocolError,
+	S2Error,
+} from "../error.js";
 import {
 	type Client,
 	createClient,
 	createConfig,
 } from "../generated/client/index.js";
+import {
+	canSetUserAgentHeader,
+	DEFAULT_USER_AGENT,
+	detectRuntime,
+} from "./stream/runtime.js";
+import {
+	acceptEncodingHeader,
+	assertCompressionSupported,
+	compressIfSmaller,
+	decodingSteps,
+} from "./stream/transport/s2s/compression.js";
+
+async function compressRequest(
+	request: Request,
+	compression: S2Compression,
+): Promise<Request> {
+	await assertCompressionSupported(compression);
+	const bytes = new Uint8Array(await request.arrayBuffer());
+	const body = compressIfSmaller(bytes, compression);
+	const result = new Request(request, { body: body as BodyInit });
+	if (body !== bytes) result.headers.set("content-encoding", compression);
+	return result;
+}
+
+// Before Undici 7.11, Node fetch passes zstd through even when zlib supports it.
+function decodeZstd(
+	body: ReadableStream<Uint8Array>,
+): ReadableStream<Uint8Array> {
+	const [major, minor = 0] =
+		process.versions.undici?.split(".").map(Number) ?? [];
+	if (major === undefined || major > 7 || (major === 7 && minor >= 11))
+		return body;
+	const { Duplex } = process.getBuiltinModule("stream");
+	const zlib = process.getBuiltinModule("zlib");
+	const decoder = Duplex.toWeb(zlib.createZstdDecompress());
+	return body.pipeThrough(
+		decoder as unknown as ReadableWritablePair<Uint8Array, Uint8Array>,
+	);
+}
+
+function checkResponse(
+	response: Response,
+	compression: S2Compression,
+): Response {
+	const { status, body } = response;
+	if (response.type === "opaqueredirect" || (status >= 300 && status < 400)) {
+		void body?.cancel().catch(() => {});
+		if (!status) throw new ProtocolError("Unexpected opaque HTTP redirect");
+		throw makeServerError(response, String(status));
+	}
+	const encoding = response.headers.get("content-encoding");
+	if (encoding === null || detectRuntime() === "browser") return response;
+	const steps = decodingSteps(encoding, compression);
+	if (steps === 0) return response;
+	if (steps === undefined) {
+		void body?.cancel().catch(() => {});
+		if (!response.ok) throw makeServerError(response, String(status));
+		throw new ProtocolError("Unexpected response encoding");
+	}
+	if (!body) return response;
+	let decoded: ReadableStream<Uint8Array> = body;
+	if (compression === "zstd") {
+		for (let i = 0; i < steps; i++) decoded = decodeZstd(decoded);
+	}
+	const reader = decoded.getReader();
+	return new Response(
+		new ReadableStream<Uint8Array>({
+			async pull(controller) {
+				try {
+					const { done, value } = await reader.read();
+					if (done) controller.close();
+					else controller.enqueue(value);
+				} catch (error) {
+					if (!response.ok) throw makeServerError(response, String(status));
+					if (
+						error instanceof S2Error ||
+						(error instanceof Error && error.name === "AbortError")
+					)
+						throw error;
+					if (isConnectionError(error)) throw error;
+					throw new ProtocolError("Invalid compressed response");
+				}
+			},
+			cancel: (reason) => reader.cancel(reason),
+		}),
+		response,
+	);
+}
 
 /**
  * `fetch` that rejects with an `AbortError` once its signal has aborted,
@@ -12,17 +106,17 @@ import {
  * request's signal is the caller's own, which may outlive many requests.
  */
 async function fetchReportingAborts(
-	input: RequestInfo | URL,
-	init?: RequestInit,
+	request: Request,
+	compression: S2Compression,
 ): Promise<Response> {
 	let response: Response;
 	try {
-		// S2 never redirects, and following one would forward headers such as
-		// `s2-encryption-key` to another host.
-		response = await fetch(input, { ...init, redirect: "manual" });
+		if (compression !== "none" && request.body)
+			request = await compressRequest(request, compression);
+		// Following a redirect could forward the encryption key to another host.
+		response = await fetch(request, { redirect: "manual" });
 	} catch (error) {
-		const signal =
-			init?.signal ?? (input instanceof Request ? input.signal : undefined);
+		const signal = request.signal;
 		if (signal?.aborted) {
 			if (
 				signal.reason instanceof S2Error &&
@@ -35,20 +129,7 @@ async function fetchReportingAborts(
 		}
 		throw error;
 	}
-	// Fail on the headers, so reading the body can't turn it into a retryable
-	// error. Browsers hide a redirect's status, leaving it 0.
-	if (
-		response.type === "opaqueredirect" ||
-		(response.status >= 300 && response.status < 400)
-	) {
-		void response.body?.cancel().catch(() => {});
-		throw new S2Error({
-			message: "unexpected HTTP redirect",
-			status: response.status,
-			origin: "server",
-		});
-	}
-	return response;
+	return checkResponse(response, compression);
 }
 
 /** A client for the generated API whose aborted requests fail with `ABORTED`. */
@@ -56,14 +137,22 @@ export function createApiClient(
 	baseUrl: string,
 	auth: () => string,
 	headers: Record<string, string>,
+	compression: S2Compression = "none",
 ): Client {
 	return createClient(
 		createConfig({
 			baseUrl,
 			auth,
-			headers,
+			headers: !canSetUserAgentHeader()
+				? headers
+				: {
+						...headers,
+						"user-agent": DEFAULT_USER_AGENT,
+						"accept-encoding": acceptEncodingHeader(compression),
+					},
 			// Cast: some runtimes' `typeof fetch` carries extra members, such as Bun's `preconnect`.
-			fetch: fetchReportingAborts as typeof fetch,
+			fetch: ((request: Request) =>
+				fetchReportingAborts(request, compression)) as typeof fetch,
 		}),
 	);
 }

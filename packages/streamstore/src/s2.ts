@@ -14,11 +14,7 @@ import { createApiClient } from "./lib/client.js";
 import * as Redacted from "./lib/redacted.js";
 import { DEFAULT_RETRY_CONFIG } from "./lib/retry.js";
 import { resolveHttp2Settings } from "./lib/stream/http2-settings.js";
-import {
-	canSetUserAgentHeader,
-	DEFAULT_USER_AGENT,
-	supportsHttp2,
-} from "./lib/stream/runtime.js";
+import { detectRuntime } from "./lib/stream/runtime.js";
 import type { Http2Settings } from "./lib/stream/types.js";
 import { S2Locations } from "./locations.js";
 import { S2Metrics } from "./metrics.js";
@@ -84,8 +80,9 @@ function validateCompression(compression: S2Compression): void {
 	if (compression === "none") return;
 	if (compression !== "gzip" && compression !== "zstd")
 		throw new ValidationError("compression must be none, gzip or zstd");
-	if (!supportsHttp2())
-		throw new ValidationError("Session compression requires HTTP/2 support");
+	const runtime = detectRuntime();
+	if (runtime !== "node" && runtime !== "bun")
+		throw new ValidationError("Compression requires Node.js or Bun");
 	if (compression === "zstd") {
 		const zlib = process.getBuiltinModule?.("zlib");
 		if (!zlib?.zstdCompressSync || !zlib.zstdDecompressSync)
@@ -154,14 +151,11 @@ export class S2 {
 		validateCompression(compression);
 		this.compression = compression;
 		this.http2 = resolveHttp2Settings(http2);
-		const headers: Record<string, string> = {};
-		if (canSetUserAgentHeader()) {
-			headers["user-agent"] = DEFAULT_USER_AGENT;
-		}
 		this.client = createApiClient(
 			this.endpoints.accountBaseUrl(),
 			() => Redacted.value(this.accessToken),
-			headers,
+			{},
+			this.compression,
 		);
 
 		this.client.interceptors.error.use((err, res) => {

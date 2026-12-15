@@ -167,15 +167,14 @@ describe("s2s append session", () => {
 			const server = await serveHttp2((stream) => {
 				attempts++;
 				if (attempts === 1) {
-					// Send a corrupt AppendAck frame without ending the response stream
-					// (stalled server): S2SAppendSession.safeError() clears pendingAcks
-					// while leaving the HTTP/2 stream open.
+					// A terminal 503 can be retried even if the peer never ends the response.
 					stream.respond({ ":status": 200 });
 					stream.write(
 						Buffer.from(
 							frameMessage({
-								terminal: false,
-								body: new Uint8Array([0xff, 0xff]),
+								terminal: true,
+								statusCode: 503,
+								body: new Uint8Array(),
 							}),
 						),
 					);

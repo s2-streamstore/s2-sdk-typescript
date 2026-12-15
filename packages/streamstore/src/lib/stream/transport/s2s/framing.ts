@@ -1,3 +1,5 @@
+import { ProtocolError } from "../../../../error.js";
+
 /**
  * S2S Protocol Message Framing
  *
@@ -16,7 +18,7 @@ export type CompressionType = "none" | "zstd" | "gzip";
 
 const FLAG_TOTAL_SIZE = 1;
 const STATUS_CODE_SIZE = 2;
-export const MAX_FRAME_BYTES = 2 * 1024 * 1024;
+export const MAX_FRAME_BYTES = 2.5 * 1024 * 1024;
 export const MAX_FRAME_PAYLOAD_BYTES = MAX_FRAME_BYTES - FLAG_TOTAL_SIZE;
 export const MAX_DECOMPRESSED_PAYLOAD_BYTES = MAX_FRAME_PAYLOAD_BYTES;
 
@@ -109,8 +111,8 @@ export class S2SFrameParser {
 	 * Returns null if not enough data available
 	 */
 	public parseFrame(): S2SFrame | null {
-		// Need at least 4 bytes (3-byte length + 1-byte flag)
-		if (this.buffer.length < 4) {
+		// Validate the length as soon as the prefix arrives.
+		if (this.buffer.length < 3) {
 			return null;
 		}
 
@@ -119,12 +121,12 @@ export class S2SFrameParser {
 			(this.buffer[0]! << 16) | (this.buffer[1]! << 8) | this.buffer[2]!;
 
 		if (length > MAX_FRAME_BYTES) {
-			throw new Error("frame exceeds decode limit");
+			throw new ProtocolError("frame exceeds decode limit");
 		}
 
 		// The protocol requires at least a flag byte, so length must be >= 1
 		if (length < 1) {
-			throw new Error(
+			throw new ProtocolError(
 				`Invalid S2S frame: length prefix is 0, but the flag byte is mandatory (minimum length is 1)`,
 			);
 		}
@@ -138,7 +140,7 @@ export class S2SFrameParser {
 		const flag = this.buffer[3]!;
 		const terminal = (flag & 0x80) !== 0;
 		const reconnectAdvised = !terminal && (flag & 0x10) !== 0;
-		const compressionBits = (flag & 0x60) >> 5;
+		const compressionBits = terminal ? 0 : (flag & 0x60) >> 5;
 		let compression: CompressionType;
 		switch (compressionBits) {
 			case 0:
@@ -151,7 +153,7 @@ export class S2SFrameParser {
 				compression = "gzip";
 				break;
 			default:
-				throw new Error("unknown compression algorithm");
+				throw new ProtocolError("unknown compression algorithm");
 		}
 
 		// Extract body (length includes flag byte, so body is length - 1 bytes)
@@ -161,7 +163,7 @@ export class S2SFrameParser {
 		// For terminal frames, check for status code
 		if (terminal) {
 			if (body.length < STATUS_CODE_SIZE) {
-				throw new Error("terminal message missing status code");
+				throw new ProtocolError("terminal message missing status code");
 			}
 			statusCode = (body[0]! << 8) | body[1]!;
 			body = body.slice(STATUS_CODE_SIZE);

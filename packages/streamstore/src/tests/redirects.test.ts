@@ -1,6 +1,8 @@
-import { expect, it } from "vitest";
-import { S2Error } from "../error.js";
+import { readFileSync } from "node:fs";
+import { expect, it, vi } from "vitest";
+import { ProtocolError, ServerError } from "../error.js";
 import { S2 } from "../index.js";
+import { isRetryable } from "../lib/retry.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
 	cleanupAfterEach,
@@ -10,7 +12,14 @@ import {
 } from "./helpers.js";
 
 const cleanup = cleanupAfterEach();
+const redirect = JSON.parse(
+	readFileSync(
+		new URL("../../../../s2-specs/sdk/vectors/errors.json", import.meta.url),
+		"utf8",
+	),
+).cases.find((c: { rule: string }) => c.rule === "C8");
 
+// spec: r1 C8
 it.each(["fetch", "s2s"] as const)(
 	"never follows redirects (%s)",
 	async (transport) => {
@@ -22,6 +31,7 @@ it.each(["fetch", "s2s"] as const)(
 		cleanup(target.close);
 		let requests = 0;
 		const location = `${target.origin}/`;
+
 		const server =
 			transport === "fetch"
 				? await serveHttp1((_req, res) => {
@@ -64,10 +74,48 @@ it.each(["fetch", "s2s"] as const)(
 		];
 		for (const call of calls) {
 			const error = await withinDeadline(call()).catch((e: unknown) => e);
-			expect(error).toBeInstanceOf(S2Error);
-			expect((error as S2Error).status).toBe(307);
+			expect(error).toBeInstanceOf(ServerError);
+			expect((error as ServerError).status).toBe(307);
 		}
 		expect(requests).toBe(calls.length);
 		expect(redirected).toBe(0);
 	},
 );
+
+// spec: r1 C8
+it("preserves a redirect status on unary append", async () => {
+	const server = await serveHttp1((_req, res) => {
+		res.writeHead(redirect.status, { location: "/other" });
+		res.end(redirect.body);
+	});
+	cleanup(server.close);
+	const stream = new S2({
+		accessToken: "token",
+		endpoints: { account: server.origin, basin: server.origin },
+	})
+		.basin("test-basin")
+		.stream("events");
+	const error = await stream
+		.append(AppendInput.create([AppendRecord.string({ body: "a" })]))
+		.catch((e) => e);
+	expect(error).toBeInstanceOf(ServerError);
+	expect(error.message).toBe(redirect.expect.message);
+	expect(error.status).toBe(redirect.expect.status);
+	expect(error.code ?? null).toBe(redirect.expect.code);
+	expect(isRetryable(error)).toBe(redirect.expect.is_retryable);
+	expect(error.hasNoSideEffects()).toBe(redirect.expect.has_no_side_effects);
+});
+
+// spec: r1 C8
+it("reports opaque browser redirects without retrying or reading the body", async () => {
+	const fetch = vi.fn(async () => ({ type: "opaqueredirect", status: 0 }));
+	vi.stubGlobal("fetch", fetch);
+	try {
+		await expect(
+			new S2({ accessToken: "token" }).basins.list(),
+		).rejects.toBeInstanceOf(ProtocolError);
+		expect(fetch).toHaveBeenCalledTimes(1);
+	} finally {
+		vi.unstubAllGlobals();
+	}
+});

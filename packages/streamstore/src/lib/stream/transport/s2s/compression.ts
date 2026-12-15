@@ -1,8 +1,9 @@
 import type { InputType } from "node:zlib";
+import { ProtocolError } from "../../../../error.js";
 import {
 	type CompressionType,
 	MAX_DECOMPRESSED_PAYLOAD_BYTES,
-	MAX_FRAME_PAYLOAD_BYTES,
+	type S2SFrame,
 } from "./framing.js";
 
 type CompressionOptions = { maxOutputLength?: number };
@@ -59,62 +60,54 @@ export async function assertCompressionSupported(
 	}
 }
 
-/**
- * Build the `Accept-Encoding` header value advertising algorithms the client
- * can decode. Returns `undefined` when no compression is configured.
- */
-export function acceptEncodingHeader(
+export function acceptEncodingHeader(compression: CompressionType): string {
+	return compression === "none" ? "identity" : compression;
+}
+
+/** Number of decoding steps, or undefined for an unexpected encoding. */
+export function decodingSteps(
+	header: string,
 	compression: CompressionType,
-): Promise<string | undefined> {
-	if (compression === "none") {
-		return Promise.resolve(undefined);
+): number | undefined {
+	let steps = 0;
+	for (const part of header.split(",")) {
+		const coding = part.trim().toLowerCase();
+		if (coding === "identity") continue;
+		if (compression === "none" || coding !== compression) return undefined;
+		steps++;
 	}
-	return Promise.resolve(compression);
+	return steps;
 }
 
-function assertDecompressedPayloadSize(body: Uint8Array): void {
-	if (body.byteLength > MAX_DECOMPRESSED_PAYLOAD_BYTES) {
-		throw new Error("payload exceeds decompressed limit");
-	}
-}
+// Both unary bodies and session frames use the uncompressed size for this threshold.
+const COMPRESSION_THRESHOLD_BYTES = 1024;
 
-function assertCompressedPayloadSize(body: Uint8Array): void {
-	if (body.byteLength > MAX_FRAME_PAYLOAD_BYTES) {
-		throw new Error("compressed payload exceeds frame limit");
-	}
-}
-
-/**
- * Synchronous, so pipelined batches are written in the order they were
- * submitted. {@link assertCompressionSupported} loads zlib beforehand.
- */
-export function compressFrameBody(
+export function compressIfSmaller(
 	body: Uint8Array,
 	type: CompressionType,
 ): Uint8Array {
-	assertDecompressedPayloadSize(body);
-	if (type === "none") {
+	if (type === "none" || body.byteLength < COMPRESSION_THRESHOLD_BYTES)
 		return body;
-	}
-	const z = zlibModule;
-	if (!z) {
-		throw new Error(`${type} compression used before zlib was loaded`);
-	}
-	switch (type) {
-		case "gzip":
-			return assertAndReturnCompressed(z.gzipSync(body));
-		case "zstd": {
-			if (!z.zstdCompressSync) {
-				throw new Error("zstd compression requires Node.js v22.15+");
-			}
-			return assertAndReturnCompressed(z.zstdCompressSync(body));
-		}
-	}
+	const z = getLoadedZlib(type);
+	const compressed =
+		type === "gzip" ? z.gzipSync(body) : z.zstdCompressSync!(body);
+	return compressed.byteLength < body.byteLength ? compressed : body;
 }
 
-function assertAndReturnCompressed(body: Uint8Array): Uint8Array {
-	assertCompressedPayloadSize(body);
-	return body;
+export function decodeFrameBody(
+	frame: S2SFrame,
+	configured: CompressionType,
+): Uint8Array {
+	if (frame.compression !== "none" && frame.compression !== configured) {
+		throw new ProtocolError(
+			`Unexpected ${frame.compression} frame with compression set to ${configured}`,
+		);
+	}
+	try {
+		return decompressFrameBody(frame.body, frame.compression);
+	} catch {
+		throw new ProtocolError(`Invalid or oversized ${frame.compression} frame`);
+	}
 }
 
 export function decompressFrameBody(
@@ -122,25 +115,23 @@ export function decompressFrameBody(
 	type: CompressionType,
 	maxOutputLength: number = MAX_DECOMPRESSED_PAYLOAD_BYTES,
 ): Uint8Array {
-	switch (type) {
-		case "none": {
-			if (body.byteLength > maxOutputLength) {
-				throw new Error("payload exceeds decompressed limit");
-			}
-			return body;
+	function checked(bytes: Uint8Array) {
+		if (bytes.byteLength > maxOutputLength) {
+			throw new Error("payload exceeds decompressed limit");
 		}
+		return bytes;
+	}
+	switch (type) {
+		case "none":
+			return checked(body);
 		case "gzip":
-			return getLoadedZlib(type).gunzipSync(body, {
-				maxOutputLength,
-			});
+			return checked(getLoadedZlib(type).gunzipSync(body, { maxOutputLength }));
 		case "zstd": {
 			const z = getLoadedZlib(type);
 			if (!z.zstdDecompressSync) {
 				throw new Error("zstd decompression requires Node.js v22.15+");
 			}
-			return z.zstdDecompressSync(body, {
-				maxOutputLength,
-			});
+			return checked(z.zstdDecompressSync(body, { maxOutputLength }));
 		}
 	}
 }
