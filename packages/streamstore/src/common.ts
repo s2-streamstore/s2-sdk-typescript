@@ -89,7 +89,27 @@ export class S2Environment {
 		const config: S2EnvironmentConfig = {};
 
 		const env = typeof process === "undefined" ? undefined : process.env;
-		if (env?.S2_ACCESS_TOKEN) config.accessToken = env.S2_ACCESS_TOKEN;
+		let token = env?.S2_ACCESS_TOKEN;
+		if (token) {
+			// Keep the token available to object spread without exposing it to console.dir.
+			Object.defineProperty(config, "accessToken", {
+				enumerable: true,
+				configurable: true,
+				get: () => token,
+				set: (value: string | undefined) => {
+					token = value;
+				},
+			});
+		}
+		const redacted = () => {
+			const view = { ...config };
+			if (view.accessToken !== undefined) view.accessToken = "<redacted>";
+			return view;
+		};
+		Object.defineProperties(config, {
+			toJSON: { value: redacted },
+			[Symbol.for("nodejs.util.inspect.custom")]: { value: redacted },
+		});
 		const account = env?.S2_ACCOUNT_ENDPOINT;
 		const basin = env?.S2_BASIN_ENDPOINT;
 		if (account || basin) {
