@@ -6,6 +6,7 @@ import {
 	S2Error,
 	ServerError,
 	SessionClosedError,
+	ValidationError,
 } from "../error.js";
 import { AppendRecord } from "../index.js";
 import type { AppendResult, CloseResult } from "../lib/result.js";
@@ -630,6 +631,84 @@ describe("Producer", () => {
 
 			return { transport, sent, closeCalls, ackNext };
 		}
+
+		// spec: r1 C2, A4a, A7
+		it("counts partial batches and grants freed bytes in submission order during flush", async () => {
+			const { transport, sent, ackNext } = createControllableTransport();
+			const limit = 1024 * 1024;
+			const session = await RetryAppendSession.create(async () => transport, {
+				maxInflightBytes: limit,
+			});
+			const producer = new Producer(
+				new BatchTransform({
+					maxBatchBytes: limit / 2,
+					lingerDurationMillis: 60_000,
+				}),
+				session,
+			);
+			// Seven bytes left cannot hold even an empty record.
+			const full = AppendRecord.string({ body: "x".repeat(limit / 2 - 8 - 7) });
+			const small = AppendRecord.string({ body: "s".repeat(8) });
+			await producer.submit(full);
+			await waitFor(() => sent.length === 1);
+			await producer.submit(small);
+			const next = producer.submit(full);
+			const last = producer.submit(small);
+			await expectPending(next);
+			await expectPending(last);
+
+			const flush = producer.flush();
+			await waitFor(() => sent.length === 2);
+			ackNext(0);
+			await withinDeadline(Promise.all([next, last]));
+			await expectPending(flush);
+			ackNext(1);
+			await withinDeadline(flush);
+
+			const close = producer.close();
+			await waitFor(() => sent.length === 4);
+			expect(sent.map(({ bodies }) => bodies[0]?.[0])).toEqual([
+				"x",
+				"s",
+				"x",
+				"s",
+			]);
+			ackNext(2);
+			ackNext(3);
+			await withinDeadline(close);
+		});
+
+		// spec: r1 C2, A4c, A8a
+		it("holds five MiB by default and rejects waiting writes on close", async () => {
+			const { transport, sent, ackNext } = createControllableTransport();
+			const session = await RetryAppendSession.create(async () => transport);
+			const producer = new Producer(new BatchTransform(), session);
+			const full = AppendRecord.string({ body: "x".repeat(1024 * 1024 - 8) });
+			for (let i = 0; i < 5; i++) await withinDeadline(producer.submit(full));
+			await waitFor(() => sent.length === 5);
+			const write = producer.writable.getWriter().write(full);
+			await expectPending(write);
+			const close = producer.close();
+			await expect(withinDeadline(write)).rejects.toBeInstanceOf(
+				SessionClosedError,
+			);
+			for (let i = 0; i < 5; i++) ackNext(i);
+			await withinDeadline(close);
+			expect(sent).toHaveLength(5);
+		});
+
+		// spec: r1 C2
+		it("rejects an undersized producer budget before locking the batcher", async () => {
+			const { transport } = createControllableTransport();
+			const session = await RetryAppendSession.create(async () => transport, {
+				maxInflightBytes: 1024 * 1024,
+			});
+			const batcher = new BatchTransform({ maxBatchBytes: 512 * 1024 + 1 });
+			expect(() => new Producer(batcher, session)).toThrow(ValidationError);
+			expect(batcher.writable.locked).toBe(false);
+			expect(batcher.readable.locked).toBe(false);
+			await session.close();
+		});
 
 		// spec: r1 A8c
 		it("streams only new acks and keeps them readable after an idle abort", async () => {

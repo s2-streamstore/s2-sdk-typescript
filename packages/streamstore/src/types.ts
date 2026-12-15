@@ -95,7 +95,8 @@ export type AppendRecord = StringAppendRecord | BytesAppendRecord;
 
 const textEncoder = new TextEncoder();
 
-function validateFencingToken(token: string): void {
+/** @internal */
+export function validateFencingToken(token: string): void {
 	if (utf8ByteLength(token) > MAX_FENCING_TOKEN_BYTES) {
 		throw new ValidationError(
 			`fencing token must not exceed ${MAX_FENCING_TOKEN_BYTES} bytes in length`,
@@ -452,7 +453,9 @@ export interface TailResponse {
  * Options for append sessions (backpressure control).
  */
 export interface AppendSessionOptions {
-	/** Maximum in-flight bytes. Minimum 1 MiB, default 3 MiB. */
+	/** Maximum unacknowledged metered bytes. Minimum 1 MiB, default 5 MiB. */
+	readonly maxUnackedBytes?: number;
+	/** @deprecated Use maxUnackedBytes. */
 	readonly maxInflightBytes?: number;
 	/** Maximum in-flight batches. Must be a positive safe integer. */
 	readonly maxInflightBatches?: number;

@@ -317,22 +317,7 @@ export interface ReadBatchSession<Format extends "string" | "bytes" = "string">
 	caughtUp(): Promise<Types.StreamPosition>;
 }
 
-/**
- * Options that control client-side append backpressure and concurrency.
- *
- * Backpressure limits are applied by {@link AppendSession}.
- */
-export interface AppendSessionOptions {
-	/**
-	 * Aggregate size of records, as calculated by {@link meteredBytes}, to allow in-flight before applying backpressure (default: 3 MiB).
-	 */
-	maxInflightBytes?: number;
-	/**
-	 * Maximum number of batches allowed in-flight before
-	 * applying backpressure.
-	 */
-	maxInflightBatches?: number;
-}
+export type AppendSessionOptions = Types.AppendSessionOptions;
 
 export interface SessionTransport {
 	makeAppendSession(

@@ -559,6 +559,25 @@ describe.each(TRANSPORTS)(
 	},
 );
 
+// spec: r1 A3b, A8a
+it.each(TRANSPORTS)(
+	"closing a %s stream drains its producer's partial batch",
+	async (transport) => {
+		const server = await startSessionServer(transport);
+		const stream = streamOn(server, transport);
+		const producer = new Producer(
+			new BatchTransform({ lingerDurationMillis: 60_000 }),
+			await stream.appendSession(),
+		);
+		const ticket = await producer.submit(AppendRecord.string({ body: "last" }));
+		expect(server.requests()).toBe(0);
+		await withinDeadline(stream.close());
+		await withinDeadline(ticket.ack());
+		await withinDeadline(producer.close());
+		expect(server.requests()).toBe(1);
+	},
+);
+
 // spec: r1 A8c
 it("closes an idle producer when the signal aborts before a queued write is accepted", async () => {
 	const server = await startSessionServer("fetch");

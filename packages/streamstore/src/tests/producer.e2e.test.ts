@@ -151,7 +151,7 @@ describeIf("Producer Integration Tests", () => {
 			});
 
 			const appendSession = await stream.appendSession({
-				maxInflightBytes: 1024 * 1024,
+				maxUnackedBytes: 2 * 1024 * 1024,
 				maxInflightBatches: 2,
 			});
 			const producer = new Producer(

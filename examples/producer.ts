@@ -1,7 +1,5 @@
 import {
 	AppendRecord,
-	BatchTransform,
-	Producer,
 	S2,
 	S2Environment,
 	ServerError,
@@ -44,14 +42,10 @@ const stream = basin.stream(streamName);
 const tail = await stream.checkTail();
 
 // snippet-region producer-core start
-const producer = new Producer(
-	new BatchTransform({
-		// Linger and collect new records for up to 25ms per batch.
-		lingerDurationMillis: 25,
-		maxBatchRecords: 200,
-	}),
-	await stream.appendSession(),
-);
+const producer = await stream.producer({
+	lingerDurationMillis: 25,
+	maxBatchRecords: 200,
+});
 
 const tickets = [];
 for (let i = 0; i < 10; i += 1) {

@@ -232,18 +232,16 @@ Streams can support up to 200 appended batches per second (per single stream), b
 
 For throughput, you typically want fewer, but larger batches.
 
-The `Producer` API simplifies this by connecting an `appendSession` with an auto-batcher (via `BatchTransform`), which lingers and accumulates records for a configurable amount of time. This is the recommended path for most high-throughput writers.
+`stream.producer()` batches records and owns its append session. Both producers and append sessions default to 5 MiB of unacknowledged records. Set `maxUnackedBytes` to change this limit. A producer needs room for at least two maximum-sized batches. If you use `new Producer(batcher, session)`, give each producer its own session.
+
+Records count toward the limit as soon as the producer accepts them, including records waiting for a batch to fill. When capacity runs out, submissions wait in order until acknowledgments free space. Closing the producer rejects submissions still waiting for capacity and drains accepted records.
 
 <!-- snippet:start producer-core -->
 ```ts
-const producer = new Producer(
-	new BatchTransform({
-		// Linger and collect new records for up to 25ms per batch.
-		lingerDurationMillis: 25,
-		maxBatchRecords: 200,
-	}),
-	await stream.appendSession(),
-);
+const producer = await stream.producer({
+	lingerDurationMillis: 25,
+	maxBatchRecords: 200,
+});
 
 const tickets = [];
 for (let i = 0; i < 10; i += 1) {
