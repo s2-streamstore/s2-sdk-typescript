@@ -279,8 +279,24 @@ export async function persistToS2<T>({
 	onAppended,
 }: PersistToS2Options<T>): Promise<void> {
 	const handle = s2.basin(basin).stream(stream);
+	const appendFinalDirect = async (failure: unknown) => {
+		const records = finalRecords(failure);
+		const appendDirect = async (batch: AppendRecord[]) => {
+			await handle.append(AppendInput.create(batch, { fencingToken }));
+		};
+		// If the error chunk doesn't fit, the fence alone still ends readers.
+		await appendDirect([...records])
+			.catch(() => appendDirect(records.slice(-1)))
+			.catch(() => {});
+	};
 	try {
-		const session = await handle.appendSession();
+		let session: Awaited<ReturnType<S2Stream["appendSession"]>>;
+		try {
+			session = await handle.appendSession();
+		} catch (err) {
+			await appendFinalDirect(err);
+			throw err;
+		}
 		const transform = new BatchTransform({
 			lingerDurationMillis: lingerDuration,
 			maxBatchRecords: batchSize,
@@ -329,14 +345,7 @@ export async function persistToS2<T>({
 				return;
 			}
 			if (finalizationError !== undefined || closeError !== undefined) {
-				const records = finalRecords(failure);
-				const appendDirect = async (batch: AppendRecord[]) => {
-					await handle.append(AppendInput.create(batch, { fencingToken }));
-				};
-				// If the error chunk doesn't fit, the fence alone still ends readers.
-				await appendDirect([...records])
-					.catch(() => appendDirect(records.slice(-1)))
-					.catch(() => {});
+				await appendFinalDirect(failure);
 			}
 			throw failure;
 		}

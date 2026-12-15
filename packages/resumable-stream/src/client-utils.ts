@@ -211,11 +211,24 @@ export async function* subscribeSse<T>(
 			if (signal.aborted) return;
 		}
 
+		// Resolve user-supplied url/headers outside the fetch retry block so a
+		// broken factory throws instead of silently spinning in the reconnect loop.
+		let url: string;
+		let headers: Record<string, string>;
+		try {
+			url = resolveCursorUrl(options.url, cursor);
+			headers = await resolveHeaders(options.headers);
+		} catch (err) {
+			if (signal.aborted) return;
+			throw err;
+		}
+		if (signal.aborted) return;
+
 		let response: Response;
 		try {
-			response = await fetchOk(doFetch, resolveCursorUrl(options.url, cursor), {
+			response = await fetchOk(doFetch, url, {
 				method: "GET",
-				headers: await resolveHeaders(options.headers),
+				headers,
 				credentials,
 				signal,
 			});

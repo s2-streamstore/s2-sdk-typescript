@@ -18,6 +18,8 @@ Vercel `resumable-stream` parity, automatic > 1 MiB payload chunking, chat stop,
 - Fix: TanStack stop finishes the persisted active runs, including when called from another server instance.
 - Fix: disconnecting an idle SSE reader releases its S2 subscription without stopping generation.
 - Fix: concurrent Anthropic example requests cannot append duplicate user turns before claiming a generation.
+- Fix: `createResumableStream` and `createNewResumableStream` write a terminal error fence when `makeStream()` throws, and default background persistence failures to `console.error` instead of silently swallowing them behind `debugLog`.
+- Fix: `subscribe` (`./anthropic/client`) and `createConnection` (`./tanstack-ai/client`) surface errors thrown by user-supplied `url`/`headers` factories instead of retrying forever, and TanStack AI `subscribe()` yields a synthetic `RUN_FINISHED` on a clean empty 200 SSE response.
 - Fix: chunks over 1 MiB hung the response and replays.
 - Fix: readers hung when persistence failed.
 - Fix: trims could truncate a lagging reader.

@@ -204,12 +204,63 @@ function getS2Config(
 	};
 }
 
+function isFencingTakeover(error: unknown): boolean {
+	return (
+		error instanceof S2Error &&
+		error.rootCause() instanceof FencingTokenMismatchError
+	);
+}
+
+function isExpectedTakeover(error: unknown): boolean {
+	return (
+		isFencingTakeover(error) ||
+		(error instanceof AggregateError && error.errors.some(isFencingTakeover))
+	);
+}
+
 function isFencingOrSeqConflict(error: unknown): boolean {
 	const root = error instanceof S2Error ? error.rootCause() : error;
 	return (
 		root instanceof FencingTokenMismatchError ||
 		root instanceof SeqNumMismatchError
 	);
+}
+
+function reportPersistError(
+	ctx: CreateResumableStreamContext,
+	streamId: string,
+	error: unknown,
+): void {
+	if (isExpectedTakeover(error)) return;
+	if (ctx.onPersistError) {
+		ctx.onPersistError(error);
+	} else {
+		console.error(
+			"[resumable-stream] Persistence failed for stream:",
+			streamId,
+			error,
+		);
+	}
+}
+
+async function appendErrorFenceBestEffort(
+	s2: S2,
+	basin: string,
+	streamId: string,
+	sessionFencingToken: string,
+): Promise<void> {
+	const handle = s2.basin(basin).stream(streamId);
+	try {
+		await appendFenceCommand(
+			handle,
+			sessionFencingToken,
+			terminalFenceToken("error", 0),
+		);
+	} catch {
+		// Best-effort cleanup so later resumers don't tail-follow forever.
+	} finally {
+		await handle.close?.();
+	}
 }
 
 async function* chunkedStringRecords(
@@ -379,7 +430,14 @@ export function createResumableStreamContext(
 			makeStream: () => ReadableStream<string>,
 			skipCharacters?: number,
 		) => {
-			return await createNewStream(ctx, makeStream, streamId, skipCharacters);
+			return await createNewStream(
+				ctx,
+				s2,
+				config,
+				makeStream,
+				streamId,
+				skipCharacters,
+			);
 		},
 		resumeExistingStream: async (streamId: string, skipCharacters?: number) => {
 			const state = await checkExistingStream(s2, config.basin, streamId);
@@ -431,19 +489,13 @@ async function checkExistingStream(
 
 async function createNewStream(
 	ctx: CreateResumableStreamContext,
+	s2: S2,
+	config: S2Config,
 	makeStream: () => ReadableStream<string>,
 	streamId: string,
 	skipCharacters?: number,
 ): Promise<ReadableStream<string> | null> {
-	const config = ctx.config ?? getS2Config();
 	const { basin, batchSize, lingerDuration } = config;
-	const s2 =
-		ctx.s2 ??
-		new S2({
-			accessToken: config.accessToken!,
-			endpoints: config.endpoints,
-			compression: config.compression,
-		});
 	const sessionFencingToken = `session-${generateFencingToken()}`;
 	const handle = s2.basin(basin).stream(streamId);
 	let matchSeqNumStart = 1;
@@ -463,7 +515,17 @@ async function createNewStream(
 		await handle.close?.();
 	}
 
-	const inputStream = makeStream();
+	let inputStream: ReadableStream<string>;
+	try {
+		inputStream = makeStream();
+		if (!inputStream || typeof inputStream.getReader !== "function") {
+			throw new TypeError("makeStream() must return a ReadableStream");
+		}
+	} catch (error) {
+		await appendErrorFenceBestEffort(s2, basin, streamId, sessionFencingToken);
+		throw error;
+	}
+
 	const persistPromise = persistToS2({
 		s2,
 		basin,
@@ -483,11 +545,7 @@ async function createNewStream(
 			debugLog("seqNum mismatch, skipping record");
 		},
 	}).catch((error) => {
-		if (ctx.onPersistError) {
-			ctx.onPersistError(error);
-		} else {
-			debugLog("Error processing stream:", error);
-		}
+		reportPersistError(ctx, streamId, error);
 	});
 
 	ctx.waitUntil?.(persistPromise);
@@ -563,8 +621,17 @@ export async function createResumableStream(
 	}
 
 	// Created only after validation so the early returns above don't leak
-	// the teed branches.
-	const [persistentStream, rawClientStream] = makeStream().tee();
+	// the teed branches. Release the fence if makeStream() or tee() throws so
+	// subsequent resumers don't hang waiting on a dead generation.
+	let persistentStream: ReadableStream<string>;
+	let rawClientStream: ReadableStream<string>;
+	try {
+		[persistentStream, rawClientStream] = makeStream().tee();
+	} catch (error) {
+		await appendErrorFenceBestEffort(s2, basin, streamId, sessionFencingToken);
+		await ownedS2?.close();
+		throw error;
+	}
 
 	const persistStream = async () => {
 		try {
@@ -589,11 +656,7 @@ export async function createResumableStream(
 				},
 			});
 		} catch (error) {
-			if (ctx.onPersistError) {
-				ctx.onPersistError(error);
-			} else {
-				debugLog("Error processing stream:", error);
-			}
+			reportPersistError(ctx, streamId, error);
 		} finally {
 			await ownedS2?.close();
 		}

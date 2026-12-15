@@ -440,4 +440,145 @@ describe("Vercel resumable-stream drop-in context", () => {
 		await ctx.close();
 		expect(fakeS2.close).not.toHaveBeenCalled();
 	});
+
+	it("writes a terminal error fence when makeStream throws so later resumes do not hang", async () => {
+		for (const method of [
+			"resumableStream",
+			"createNewResumableStream",
+		] as const) {
+			const stored: ReadRecord<"string">[] = [];
+			const toReadRecord = (
+				seqNum: number,
+				record: AppendRecordType,
+			): ReadRecord<"string"> => ({
+				seqNum,
+				body: toText(record.body),
+				headers: (record.headers ?? []).map(([k, v]) => [toText(k), toText(v)]),
+				timestamp: Date.now(),
+			});
+			const fakeHandle = {
+				async read(input?: {
+					start?: { from?: { tailOffset?: number } };
+					stop?: { limits?: { count?: number } };
+				}) {
+					if (stored.length === 0) {
+						throw new ReadUnwrittenError({ tail: { seqNum: 0, timestamp: 0 } });
+					}
+					const tailOffset = input?.start?.from?.tailOffset ?? stored.length;
+					const start = Math.max(0, stored.length - tailOffset);
+					const count = input?.stop?.limits?.count ?? stored.length;
+					return { records: stored.slice(start, start + count) };
+				},
+				async append(input: AppendInput): Promise<AppendAck> {
+					const start = stored.length;
+					for (const record of input.records) {
+						stored.push(toReadRecord(stored.length, record));
+					}
+					return makeAck(start, stored.length);
+				},
+				async readSession() {
+					return new ReadableStream<ReadRecord<"string">>({
+						start(controller) {
+							for (const record of stored) controller.enqueue(record);
+						},
+					});
+				},
+				async close() {},
+			};
+			const fakeS2 = {
+				basin: () => ({ stream: () => fakeHandle }),
+				close: vi.fn(async () => {}),
+			} as unknown as S2;
+
+			const ctx = createResumableStreamContext({
+				s2: fakeS2,
+				basin: "test-basin",
+			});
+
+			await expect(
+				ctx[method]("broken", () => {
+					throw new Error("factory exploded");
+				}),
+			).rejects.toThrow("factory exploded");
+
+			expect(await ctx.hasExistingStream("broken")).toBe("DONE");
+			expect(await ctx.resumeExistingStream("broken")).toBeNull();
+
+			// resumeStream must close cleanly at the error fence instead of hanging.
+			const resumed = await ctx.resumeStream("broken");
+			expect(resumed).not.toBeNull();
+			const reader = resumed!.getReader();
+			expect(await reader.read()).toEqual({ done: true, value: undefined });
+		}
+	}, 3_000);
+
+	it("logs background persistence failures via console.error by default and writes fallback terminal fence", async () => {
+		const stored: ReadRecord<"string">[] = [];
+		const toReadRecord = (
+			seqNum: number,
+			record: AppendRecordType,
+		): ReadRecord<"string"> => ({
+			seqNum,
+			body: toText(record.body),
+			headers: (record.headers ?? []).map(([k, v]) => [toText(k), toText(v)]),
+			timestamp: Date.now(),
+		});
+		const fakeHandle = {
+			async read(input?: {
+				start?: { from?: { tailOffset?: number } };
+				stop?: { limits?: { count?: number } };
+			}) {
+				if (stored.length === 0) {
+					throw new ReadUnwrittenError({ tail: { seqNum: 0, timestamp: 0 } });
+				}
+				const tailOffset = input?.start?.from?.tailOffset ?? stored.length;
+				const start = Math.max(0, stored.length - tailOffset);
+				const count = input?.stop?.limits?.count ?? stored.length;
+				return { records: stored.slice(start, start + count) };
+			},
+			async append(input: AppendInput): Promise<AppendAck> {
+				const start = stored.length;
+				for (const record of input.records) {
+					stored.push(toReadRecord(stored.length, record));
+				}
+				return makeAck(start, stored.length);
+			},
+			async appendSession() {
+				throw new Error("append session unavailable");
+			},
+			async close() {},
+		};
+		const fakeS2 = {
+			basin: () => ({ stream: () => fakeHandle }),
+			close: async () => {},
+		} as unknown as S2;
+
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		let bg!: Promise<unknown>;
+		try {
+			const ctx = createResumableStreamContext({
+				s2: fakeS2,
+				basin: "test-basin",
+				waitUntil: (p) => {
+					bg = p;
+				},
+			});
+			await ctx.createNewResumableStream(
+				"fail-persist",
+				() =>
+					new ReadableStream<string>({
+						start(controller) {
+							controller.enqueue("hello");
+							controller.close();
+						},
+					}),
+			);
+			await bg;
+
+			expect(errorSpy).toHaveBeenCalledOnce();
+			expect(await ctx.hasExistingStream("fail-persist")).toBe("DONE");
+		} finally {
+			errorSpy.mockRestore();
+		}
+	}, 3_000);
 });

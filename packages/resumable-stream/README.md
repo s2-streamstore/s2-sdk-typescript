@@ -10,26 +10,79 @@
   </p>
 </div>
 
+## Install
+
+```bash
+npm install @s2-dev/resumable-stream @s2-dev/streamstore
+```
+
+Requires `@s2-dev/streamstore >= 0.34.0`. Framework adapters use optional peer dependencies (`ai >= 5.0.0`, `@anthropic-ai/sdk`, `@tanstack/ai`, `@tanstack/ai-client`).
+
 ## Usage
 
 To use this package, create an S2 [access token](https://s2.dev/docs/access-control) and a basin.
 
 1. Sign up [here](https://s2.dev/dashboard), generate an access token and set it as `S2_ACCESS_TOKEN` in your env.
 
-2. Create a basin with **Create Stream on Append** enabled and set its name as `S2_BASIN`. Enable **Create Stream on Read** if you want a read before the first append to create an empty stream.
+2. Create a basin with **Create Stream on Append** enabled and set its name as `S2_BASIN`. Set retention and delete-on-empty age so finished streams expire automatically:
+
+```bash
+s2 create-basin my-resumable-streams \
+  --create-stream-on-append \
+  --retention-policy 1d \
+  --delete-on-empty-min-age 1d
+```
+
+Leave **Create Stream on Read** off when using `resumeExistingStream`, `hasExistingStream`, or the `./aisdk`, `./anthropic`, and `./tanstack-ai` adapters so probing a missing stream returns `null` / `204` instead of creating an empty stream. Enable **Create Stream on Read** only if you use `resumeStream` and want a read before the first append to create an empty stream.
 
 The incoming stream is batched and the batch size can be changed by setting `S2_BATCH_SIZE`. The maximum time to wait before flushing a batch can be tweaked by setting `S2_LINGER_DURATION_MS` to a duration in milliseconds.
 
 The package exposes these entry points:
 
-- **`@s2-dev/resumable-stream`**: a drop-in replacement for Vercel's `resumable-stream` (`createResumableStreamContext` with `resumableStream`, `createNewResumableStream`, `resumeExistingStream`, `hasExistingStream`, `resumeStream`, and `stopStream`). Use for plain text or SSE streams, including the AI SDK's `consumeSseStream` pattern.
-- **`@s2-dev/resumable-stream/aisdk`**: a higher-level helper over `UIMessageChunk` streams for the AI SDK's `useChat`, with shared/session stream modes, server-side `stop`, and `requestId` retry rejoin. See the [AI SDK section](#ai-sdk) below.
+- **`@s2-dev/resumable-stream`**: a drop-in replacement for Vercel's `resumable-stream` (`createResumableStreamContext` with `resumableStream`, `createNewResumableStream`, `resumeExistingStream`, `hasExistingStream`, `resumeStream`, `stopStream`, and `close`). Use for plain text or SSE streams, including the AI SDK's `consumeSseStream` pattern.
+- **`@s2-dev/resumable-stream/aisdk`**: a higher-level helper over `UIMessageChunk` streams for the AI SDK's `useChat`, with shared/session stream modes, server-side `stop`, `requestId` retry rejoin, and `readStoredChunks`. See the [AI SDK section](#ai-sdk) below.
 - **`@s2-dev/resumable-stream/anthropic`**: persists and replays raw `client.messages.stream(...)` events. See the [Anthropic section](#anthropic) below.
 - **`@s2-dev/resumable-stream/anthropic/client`**: browser helpers for subscribing to and reconnecting against the replay.
 - **`@s2-dev/resumable-stream/tanstack-ai`**: a thin helper over TanStack AI stream chunks. See the [TanStack AI section](#tanstack-ai) below.
 - **`@s2-dev/resumable-stream/tanstack-ai/client`**: a TanStack AI `useChat` connection helper.
 
 All entry points automatically split payloads larger than S2's 1 MiB per-record limit (for example, 10 MiB+ files or tool outputs) across multiple S2 records and transparently reassemble them on read.
+
+## Migrating from Vercel `resumable-stream` + Upstash Redis
+
+If you are moving off Upstash Redis and Vercel's `resumable-stream` (for example, because of Redis request/payload size limits or pub/sub connection issues), you have two options:
+
+### 1. Drop-in swap (smallest diff)
+
+Replace `REDIS_URL` / `KV_URL` with `S2_ACCESS_TOKEN` and `S2_BASIN` (created with the `s2 create-basin` command above so streams expire automatically after 1 day like Redis's 24h TTL), then swap the package import:
+
+```diff
+- import { createResumableStreamContext } from "resumable-stream";
++ import { createResumableStreamContext } from "@s2-dev/resumable-stream";
+  import { after } from "next/server";
+
+  const streamContext = createResumableStreamContext({
+    waitUntil: after,
++   compression: "gzip", // optional; recommended for large tool outputs / files
+  });
+```
+
+Your existing `consumeSseStream` (`createNewResumableStream`) and resume (`resumeExistingStream` / `hasExistingStream`) routes work as shown in [Using with the AI SDK's `consumeSseStream`](#using-with-the-ai-sdks-consumessestream) below.
+
+### 2. Upgrade to `@s2-dev/resumable-stream/aisdk` (recommended for `useChat`)
+
+When you are ready to simplify further, the `./aisdk` adapter removes the `activeStreamId` column from your database (`mode: "shared"` reuses one `chat-${id}` stream per chat and returns `204` automatically when idle), adds cross-instance `chat.stop()` that aborts the upstream `streamText` call via `abortSignal`, and lets retry POSTs rejoin with `requestId`. See the [AI SDK section](#ai-sdk) below.
+
+### Upstash Redis vs S2 at a glance
+
+| Concern | Upstash Redis + `resumable-stream` | S2 + `@s2-dev/resumable-stream` |
+| --- | --- | --- |
+| Large chunks (>1 MiB / 10 MiB+) | Fails on Redis/REST payload limits unless you build custom chunking | Automatic transparent splitting across S2 records + reassembly on read; optional `compression: "gzip"` or `"zstd"` |
+| Connections | Separate `publisher` & `subscriber` Redis pub/sub clients | Single shared S2 client over HTTP/2 (`s2s`) or `fetch` |
+| Stream expiration | 24h Redis key TTL | Basin `--retention-policy` and `--delete-on-empty-min-age` |
+| Namespacing | `keyPrefix` option | S2 basin (and/or stream name prefix like `chat-${id}`) |
+| Active stream tracking | `activeStreamId` column in your DB | Same with drop-in, or none with `./aisdk` `mode: "shared"` |
+| Cross-instance stop | Not built in | `stopStream(streamId)` (drop-in) or `chat.stop(streamName)` with upstream `AbortSignal` (`./aisdk`) |
 
 ### Generic resumer (Vercel `resumable-stream` drop-in)
 
@@ -111,21 +164,44 @@ return new Response(stream.pipeThrough(new TextEncoderStream()), {
 
 `createNewResumableStream` writes directly from `makeStream()` to S2 without buffering an unread tee branch in memory, and only opens an S2 reader if you consume the returned `ReadableStream`. Call `streamContext.hasExistingStream(streamId)` to probe stream state (`null`, `true`, or `"DONE"`), or `streamContext.close()` to release owned S2 connections on shutdown.
 
+`createResumableStreamContext` options:
+
+| Option | Description |
+| --- | --- |
+| `waitUntil` | Keeps S2 persistence alive after the response returns (for example `after` from `next/server` on Vercel). Pass `null` or omit on long-running servers. |
+| `accessToken` | S2 access token. Defaults to `S2_ACCESS_TOKEN` (omit when passing `s2`). |
+| `basin` | S2 basin name. Defaults to `S2_BASIN`. |
+| `endpoints` | Optional endpoint overrides (e.g. for `s2-lite`). Defaults to `S2_ACCOUNT_ENDPOINT` / `S2_BASIN_ENDPOINT`. |
+| `compression` | Optional request/response compression (`"gzip"`, `"zstd"`, or `"none"`). |
+| `s2` | Existing `S2` client to reuse. The caller owns its lifecycle. |
+| `batchSize` | Max records per S2 append batch. Defaults to `S2_BATCH_SIZE` or `10`. |
+| `lingerDuration` | Max wait in ms before flushing a batch. Defaults to `S2_LINGER_DURATION_MS` or `500`. |
+| `onPersistError` | Called when background persistence fails. Defaults to `console.error`. |
+
+`ResumableStreamContext` methods:
+
+| Method | Description |
+| --- | --- |
+| `createNewResumableStream(streamId, makeStream, skipCharacters?)` | Claims a new stream and persists `makeStream()` directly to S2 without `.tee()`. Returns a lazy S2 reader (opens no read session if discarded, as in AI SDK `consumeSseStream`), or `null` if the stream already exists. |
+| `resumableStream(streamId, makeStream, skipCharacters?)` | Creates a new resumable stream, resumes it if already active, or returns `null` if already completed. |
+| `resumeExistingStream(streamId, skipCharacters?)` | Resumes an active stream from S2, or returns `null` if missing or already completed. |
+| `hasExistingStream(streamId)` | Probes stream state from the tail without reading payloads: `null` (missing), `true` (active), or `"DONE"` (completed). |
+| `resumeStream(streamId, skipCharacters?)` | Tails an S2 stream from `seqNum: 0`, replaying records even after completion. |
+| `stopStream(streamId)` | Appends a terminal fence to close an active stream for readers. |
+| `close()` | Closes the underlying `S2` client if created by this context (no-op when external `s2` was passed). |
+
 ## How the generic resumer works
 
-### Creation with `resumableStream`
-1. The input stream is immediately duplicated into two identical streams.
-2. One stream is returned to the caller for immediate consumption and the other stream is processed asynchronously:
-   - An initial fence command is appended to the S2 stream with a unique session token, claiming ownership of the stream to prevent any races. S2 streams are created on the first append (configured at the basin level).
-   - Data is continuously batched and flushed as it is read from the duplicated input stream to the S2 stream when the batch is full or a timeout occurs.
-   - When the input stream completes, a final fence command marking the stream as done is appended.
+### Creation
+1. The context claims ownership of the S2 stream by appending an initial fence command with a unique session token (`matchSeqNum: 0` for `createNewResumableStream`), preventing concurrent writer races. S2 creates the stream on first append.
+2. `createNewResumableStream` persists directly from `makeStream()` and returns a lazy reader (`highWaterMark: 0`) that only opens an S2 read session if consumed. `resumableStream` tees the source stream so one branch streams immediately to the caller while the other persists asynchronously.
+3. Chunks larger than S2's 1 MiB record limit are automatically split on UTF-8 code-point boundaries into multipart records (`["part", "first" | "more" | "last"]`), batched, and flushed to S2.
+4. When the input stream completes (or errors), a terminal fence command (`end-...` / `error-...`) marks the stream done.
 
 ### Resumption
-1. A caller requests to resume an existing stream by ID.
-2. A stream is returned that reads data from the S2 stream and processes it:
-   - Data is read from the S2 stream from the beginning. S2 streams are also created on read (configured at the basin level) if a read happens before an append to prevent any races.
-   - Data records are enqueued to the output stream controller for consumption.
-   - If a sentinel fence command is encountered, the stream is closed.
+1. `resumeExistingStream` checks the stream tail first (`hasExistingStream`) and returns `null` if missing or done; otherwise it opens an S2 read session from `seqNum: 0`. `resumeStream` tails from `seqNum: 0` even after completion.
+2. Multipart records are transparently reassembled before enqueuing to the output stream, and optional `skipCharacters` trims leading UTF-16 code units.
+3. When a terminal fence command is encountered, the output stream closes cleanly.
 
 ## Production notes
 
@@ -258,6 +334,8 @@ await requireChatAccess(id);
 await chat.stop(`chat-${id}`);
 return new Response(null, { status: 204 });
 ```
+
+For reading stored chunks directly without waiting for new records (for example to inspect or reconstruct history), `readStoredChunks(stream, fromSeqNum?)` from `@s2-dev/resumable-stream/aisdk` reassembles multipart chunks and yields `{ chunk, nextSeqNum }`.
 
 See the [runnable Bun example](../../examples/ai-sdk-resumable-chat/) for a text chat with a separate S2 transcript stream.
 
