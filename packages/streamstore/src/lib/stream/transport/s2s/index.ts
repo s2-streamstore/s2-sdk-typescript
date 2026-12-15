@@ -572,10 +572,6 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 				);
 			}
 		};
-		const waitForMessage = () => {
-			cancelDeadline?.();
-			cancelDeadline = scheduleTimeout(timeout, 20_000);
-		};
 
 		const open = async () => {
 			const query = readQueryString(args);
@@ -605,6 +601,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 				release();
 				return;
 			}
+			// The pool bounds connection setup separately. The request starts once it has a stream.
 			cancelDeadline = scheduleTimeout(timeout, requestTimeoutMillis);
 			active.on("response", (headers) => {
 				if (ending || cancelled) return;
@@ -615,7 +612,8 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						end(new ProtocolError("Unexpected HTTP encoding on s2s response"));
 						return;
 					}
-					waitForMessage();
+					cancelDeadline?.();
+					cancelDeadline = scheduleTimeout(timeout, 20_000);
 				} else if (responseCode < 300 || responseCode >= 600) {
 					end(
 						new ProtocolError(
@@ -712,6 +710,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 								);
 								if (tail) this._lastObservedTail = tail;
 								cancelDeadline?.();
+								cancelDeadline = undefined;
 								controller.enqueue({
 									ok: true,
 									batch: { records, ...(tail ? { tail } : {}) },
@@ -742,7 +741,8 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 								controller.close();
 								return;
 							}
-							if (responseCode === 200) waitForMessage();
+							if (responseCode === 200)
+								cancelDeadline ??= scheduleTimeout(timeout, 20_000);
 							await new Promise<void>((resolve) => {
 								wake = resolve;
 								stream?.resume();

@@ -308,25 +308,32 @@ describe("ReadSession caught-up signal (unit)", () => {
 			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 1 },
 		);
 		const pending = session.caughtUp();
-		const reader = session.getReader();
 
 		transport.push(readBatch([record(0), record(1)]));
 		transport.push(readBatch([], tailAt(2)));
 		expect(session.nextReadPosition()).toBeUndefined();
 
-		expect((await reader.read()).value?.seqNum).toBe(0);
+		for await (const first of session.untilCaughtUp()) {
+			expect(first.seqNum).toBe(0);
+			await expect(session.untilCaughtUp().next()).rejects.toBeInstanceOf(
+				TypeError,
+			);
+			break;
+		}
 		expect(session.nextReadPosition()?.seqNum).toBe(1);
 		expect(session.isCaughtUp()).toBe(false);
+		const reader = session.getReader();
 		expect((await reader.read()).value?.seqNum).toBe(1);
+		reader.releaseLock();
 		expect(session.nextReadPosition()?.seqNum).toBe(2);
 		expect(session.isCaughtUp()).toBe(false);
 
-		const next = reader.read();
-		void next.catch(() => {});
+		expect((await session.untilCaughtUp().next()).done).toBe(true);
 		await expect(pending).resolves.toMatchObject({ seqNum: 2 });
 		expect(session.isCaughtUp()).toBe(true);
 
-		await reader.cancel();
+		expect(session.isOpen()).toBe(true);
+		await session.cancel();
 	});
 
 	it("rejects a regressing tail before delivering any of its records", async () => {
@@ -456,6 +463,9 @@ describe("ReadSession caught-up signal (unit)", () => {
 		reader.releaseLock();
 
 		await expect(pending).rejects.toMatchObject({ status: 400 });
+		await expect(session.untilCaughtUp().next()).rejects.toMatchObject({
+			status: 400,
+		});
 		expect(session.isCaughtUp()).toBe(false);
 	});
 
