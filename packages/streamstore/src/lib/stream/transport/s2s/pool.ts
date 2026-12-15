@@ -246,10 +246,15 @@ export class Http2ConnectionPool {
 					endpoint.pending = undefined;
 				});
 			const connection = await endpoint.pending;
-			if (connection.dead) failures++;
+			if (connection.dead || connection.limit === 0) {
+				if (!connection.dead && connection.activeStreams === 0) {
+					this.evict(key, connection);
+				}
+				failures++;
+			}
 		}
 		throw new S2Error({
-			message: `HTTP/2 connections to ${origin} closed repeatedly before use`,
+			message: `No HTTP/2 connection to ${origin} accepted a new stream`,
 			status: 500,
 			origin: "sdk",
 		});
@@ -367,9 +372,9 @@ export class Http2ConnectionPool {
 				),
 			);
 			session.on("remoteSettings", (settings) => {
-				connection.limit = Math.max(
-					1,
-					Math.min(limit, settings.maxConcurrentStreams ?? limit),
+				connection.limit = Math.min(
+					limit,
+					settings.maxConcurrentStreams ?? limit,
 				);
 			});
 			session.once("remoteSettings", () => resolve(connection));
@@ -380,7 +385,7 @@ export class Http2ConnectionPool {
 				} catch {
 					// Without a connection window override, isolate readers.
 					limit = 1;
-					connection.limit = limit;
+					connection.limit = Math.min(connection.limit, limit);
 				}
 				this.startKeepAlive(connection);
 			});

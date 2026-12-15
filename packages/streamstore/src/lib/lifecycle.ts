@@ -1,11 +1,9 @@
 import { ClientClosedError } from "../error.js";
-import type { Http2ConnectionPool } from "./stream/transport/s2s/pool.js";
 
 /** Shared by the account client and every handle derived from it. */
 export class ClientLifecycle {
 	private closed = false;
 	private readonly active = new Set<() => void>();
-	pool?: Http2ConnectionPool;
 
 	ensureOpen(): void {
 		if (this.closed) throw new ClientClosedError();
@@ -39,6 +37,5 @@ export class ClientLifecycle {
 		this.closed = true;
 		for (const abort of this.active) abort();
 		this.active.clear();
-		this.pool?.destroy();
 	}
 }

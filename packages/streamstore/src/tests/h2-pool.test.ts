@@ -117,6 +117,21 @@ describe("Http2ConnectionPool", () => {
 		return server;
 	}
 
+	it("bounds connection attempts when the peer allows no streams", async () => {
+		const server = await serveHttp2(() => {}, { maxConcurrentStreams: 0 });
+		const pool = new Http2ConnectionPool();
+		pool.attach(server.origin);
+		try {
+			await expect(
+				withinDeadline(pool.request(server.origin, GET_HEADERS)),
+			).rejects.toThrow(/accepted a new stream/);
+			expect(server.sessionCount()).toBe(3);
+		} finally {
+			pool.destroy();
+			await server.close();
+		}
+	});
+
 	it(
 		"does not dial until the first request",
 		async () => {

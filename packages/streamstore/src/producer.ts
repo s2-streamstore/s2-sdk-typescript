@@ -142,6 +142,10 @@ export class Producer implements AsyncDisposable {
 	private sessionClosePromise: Promise<void> | null = null;
 	/** Writable records past this count were written after close() was called. */
 	private closeFence = Number.POSITIVE_INFINITY;
+	private readonly writes = new WriteSnapshots(
+		snapshotAppendRecord,
+		() => !this.writableEnded && this.writable.locked,
+	);
 
 	constructor(
 		batchTransform: BatchTransform,
@@ -169,10 +173,6 @@ export class Producer implements AsyncDisposable {
 		});
 
 		// Create writable stream that accepts individual records
-		const writes = new WriteSnapshots(
-			snapshotAppendRecord,
-			() => this.writable.locked,
-		);
 		this.writable = new WritableStream<AppendRecord>(
 			{
 				start: (controller) => {
@@ -182,7 +182,6 @@ export class Producer implements AsyncDisposable {
 					controller.signal?.addEventListener(
 						"abort",
 						() => {
-							writes.clear();
 							this.endWritable();
 							this.abortInternal(controller.signal.reason);
 						},
@@ -192,7 +191,7 @@ export class Producer implements AsyncDisposable {
 				write: async (chunk) => {
 					const afterClose = ++this.writableReceived > this.closeFence;
 					try {
-						const record = writes.take(chunk);
+						const record = this.writes.take(chunk);
 						const submitted = this.enqueueOperation(() =>
 							this.submitInternal(record, afterClose),
 						);
@@ -200,18 +199,15 @@ export class Producer implements AsyncDisposable {
 						await submitted;
 					} catch (err) {
 						if (!afterClose) this.writableError ??= toS2Error(err);
-						writes.clear();
 						this.endWritable();
 						throw err;
 					}
 				},
 				close: async () => {
-					writes.clear();
 					this.endWritable();
 					await this.close();
 				},
 				abort: async (reason) => {
-					writes.clear();
 					this.endWritable();
 					this.abortInternal(reason);
 					// Wait for teardown without replacing the abort reason (such as a
@@ -224,7 +220,7 @@ export class Producer implements AsyncDisposable {
 				// records one at a time, later. close() uses this count to wait for
 				// the records written before it.
 				size: (chunk) => {
-					this.writableAccepted += writes.size(chunk);
+					this.writableAccepted += this.writes.size(chunk);
 					return 1;
 				},
 			},
@@ -384,6 +380,7 @@ export class Producer implements AsyncDisposable {
 	/** The writable has closed, aborted or errored, and will hand over no more records. */
 	private endWritable(): void {
 		this.writableEnded = true;
+		this.writes.clear();
 		this.notifyWritableWaiters();
 	}
 
