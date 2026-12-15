@@ -1,4 +1,5 @@
 import { S2, S2Environment } from "@s2-dev/streamstore";
+import { createUIMessageStreamResponse, type UIMessageChunk } from "ai";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createResumableStreamContext } from "../index.js";
 
@@ -208,4 +209,83 @@ describeIf("resumable-stream", () => {
 		expect(readerData[2]).toEqual(messages);
 		await expect(publisherRead).resolves.toEqual(messages);
 	}, 30_000);
+
+	it("supports Vercel AI SDK consumeSseStream drop-in with 10 MiB payloads, hasExistingStream, resumeExistingStream, and skipCharacters", async () => {
+		let bgPromise: Promise<unknown> | undefined;
+		const context = createResumableStreamContext({
+			s2,
+			basin: basinName,
+			lingerDuration: 50,
+			waitUntil: (promise) => {
+				bgPromise = promise;
+			},
+		});
+
+		const streamId = `vercel-10mib-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+		expect(await context.hasExistingStream(streamId)).toBeNull();
+		expect(await context.resumeExistingStream(streamId)).toBeNull();
+
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const tenMiBPayload = "B".repeat(10 * 1024 * 1024);
+		const chunks: UIMessageChunk[] = [
+			{ type: "start" },
+			{
+				type: "file",
+				url: `data:application/octet-stream;base64,${tenMiBPayload}`,
+				mediaType: "application/octet-stream",
+			},
+			{ type: "finish", finishReason: "stop" },
+		];
+
+		let registered!: () => void;
+		const ready = new Promise<void>((resolve) => {
+			registered = resolve;
+		});
+
+		const uiStream = new ReadableStream<UIMessageChunk>({
+			async start(controller) {
+				controller.enqueue(chunks[0]!);
+				controller.enqueue(chunks[1]!);
+				await gate;
+				controller.enqueue(chunks[2]!);
+				controller.close();
+			},
+		});
+
+		const response = createUIMessageStreamResponse({
+			stream: uiStream,
+			async consumeSseStream({ stream }) {
+				await context.createNewResumableStream(streamId, () => stream);
+				registered();
+			},
+		});
+
+		await ready;
+		expect(await context.hasExistingStream(streamId)).toBe(true);
+
+		const resumed = await context.resumeExistingStream(streamId);
+		const resumedSkipped = await context.resumeExistingStream(streamId, 6);
+		expect(resumed).not.toBeNull();
+		expect(resumedSkipped).not.toBeNull();
+
+		release();
+		const [responseText, resumedParts, skippedParts] = await Promise.all([
+			response.text(),
+			readStreamToArray(resumed, 60_000),
+			readStreamToArray(resumedSkipped, 60_000),
+		]);
+		await bgPromise;
+
+		const resumedText = resumedParts.join("");
+		expect(resumedText).toBe(responseText);
+		expect(skippedParts.join("")).toBe(responseText.slice(6));
+		expect(resumedText).toContain(tenMiBPayload);
+
+		expect(await context.hasExistingStream(streamId)).toBe("DONE");
+		expect(await context.resumeExistingStream(streamId)).toBeNull();
+		await context.close();
+	}, 120_000);
 }); // describeIf

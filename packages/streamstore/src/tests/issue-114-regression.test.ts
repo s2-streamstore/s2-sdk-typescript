@@ -457,7 +457,9 @@ describe("cross-transport consistency: fetch/proto vs S2S produce same shapes", 
 		);
 	});
 
-	it("S2S string format matches fetch JSON shape for headers", () => {
+	it("S2S string format preserves headers and leading U+FEFF like fetch JSON", () => {
+		// A record may start in the middle of a multipart AI SDK payload.
+		const body = "\uFEFFcontinued";
 		// S2S string-format record
 		const s2sString = convertProtoRecord(
 			{
@@ -473,7 +475,7 @@ describe("cross-transport consistency: fetch/proto vs S2S produce same shapes", 
 						value: textEncoder.encode("val2"),
 					},
 				],
-				body: textEncoder.encode("body"),
+				body: textEncoder.encode(body),
 			},
 			"string",
 		);
@@ -485,7 +487,7 @@ describe("cross-transport consistency: fetch/proto vs S2S produce same shapes", 
 			["key", "val2"],
 		]);
 		expect(typeof s2sString.body).toBe("string");
-		expect(s2sString.body).toBe("body");
+		expect(s2sString.body).toBe(body);
 	});
 });
 

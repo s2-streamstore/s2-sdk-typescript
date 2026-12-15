@@ -1,10 +1,16 @@
 import type {
 	AppendAck,
-	AppendInput,
 	AppendRecord as AppendRecordType,
 	ReadRecord,
 } from "@s2-dev/streamstore";
+import {
+	AppendInput,
+	AppendRecord,
+	FencingTokenMismatchError,
+} from "@s2-dev/streamstore";
+import { ChatClient } from "@tanstack/ai-client";
 import { describe, expect, it, vi } from "vitest";
+import { createConnection } from "../tanstack-ai/client.js";
 
 interface SubmitTicket {
 	ack(): Promise<AppendAck>;
@@ -83,6 +89,19 @@ class FakeStream {
 				assignableSeqNum: 1,
 			});
 		}
+		const fencingToken =
+			this.currentRecords().findLast(
+				(record) => record.headers[0]?.[1] === "fence",
+			)?.body ?? "";
+		if (
+			input.fencingToken !== undefined &&
+			input.fencingToken !== fencingToken
+		) {
+			throw new FencingTokenMismatchError({
+				message: "writer has been fenced",
+				currentFencingToken: fencingToken,
+			});
+		}
 		this.directAppends.push(input);
 		const start = this.nextSeqOnAppend;
 		this.nextSeqOnAppend += input.records.length;
@@ -120,29 +139,33 @@ class FakeStream {
 		const stream = this;
 		const fromSeqNum = input?.start?.from?.seqNum ?? 0;
 		const snapshot = input?.stop?.waitSecs === 0;
-		return {
-			[Symbol.asyncIterator]: async function* () {
-				let nextSeqNum = fromSeqNum;
-				let idlePolls = 0;
-				while (true) {
-					const records = stream
+		let nextSeqNum = fromSeqNum;
+		let idlePolls = 0;
+		let cancelled = false;
+		return new ReadableStream<ReadRecord<"string">>({
+			async pull(controller) {
+				while (!cancelled) {
+					const record = stream
 						.currentRecords()
-						.filter((record) => record.seqNum >= nextSeqNum);
-					if (records.length > 0) {
-						for (const record of records) {
-							yield record;
-							nextSeqNum = record.seqNum + 1;
-						}
+						.find((record) => record.seqNum >= nextSeqNum);
+					if (record) {
+						controller.enqueue(record);
+						nextSeqNum = record.seqNum + 1;
 						idlePolls = 0;
-						continue;
+						return;
 					}
-					if (snapshot || stream.session.closeCount > 0) return;
 					idlePolls += 1;
-					if (idlePolls > 100) return;
+					if (snapshot || stream.session.closeCount > 0 || idlePolls > 100) {
+						controller.close();
+						return;
+					}
 					await new Promise((resolve) => setTimeout(resolve, 0));
 				}
 			},
-		};
+			cancel() {
+				cancelled = true;
+			},
+		});
 	}
 
 	async close(): Promise<void> {
@@ -238,7 +261,7 @@ function messageText(message: {
 function chunkReadRecord(
 	seqNum: number,
 	chunk: Record<string, unknown>,
-	timestamp = new Date(0),
+	timestamp = 0,
 ): ReadRecord<"string"> {
 	return {
 		seqNum,
@@ -251,7 +274,7 @@ function chunkReadRecord(
 function messageReadRecords(
 	startSeqNum: number,
 	message: { id: string; role: "user" | "assistant"; text: string },
-	timestamp = new Date(0),
+	timestamp = 0,
 ): ReadRecord<"string">[] {
 	return [
 		chunkReadRecord(
@@ -288,14 +311,19 @@ async function* okSource(): AsyncIterable<{
 	timestamp?: number;
 	[key: string]: unknown;
 }> {
-	yield { type: "RUN_STARTED", timestamp: 1 };
+	yield { type: "RUN_STARTED", timestamp: 1, runId: "run", threadId: "thread" };
 	yield {
 		type: "TEXT_MESSAGE_CONTENT",
 		timestamp: 2,
 		messageId: "m1",
 		delta: "hello",
 	};
-	yield { type: "RUN_FINISHED", timestamp: 3 };
+	yield {
+		type: "RUN_FINISHED",
+		timestamp: 3,
+		runId: "run",
+		threadId: "thread",
+	};
 }
 
 async function* failingSource(): AsyncIterable<{
@@ -303,7 +331,7 @@ async function* failingSource(): AsyncIterable<{
 	timestamp?: number;
 	[key: string]: unknown;
 }> {
-	yield { type: "RUN_STARTED", timestamp: 1 };
+	yield { type: "RUN_STARTED", timestamp: 1, runId: "run", threadId: "thread" };
 	yield {
 		type: "TEXT_MESSAGE_CONTENT",
 		timestamp: 2,
@@ -314,24 +342,199 @@ async function* failingSource(): AsyncIterable<{
 }
 
 describe("createResumableChat (tanstack-ai)", () => {
+	it.each([0, 2])(
+		"PR #398: stopping %i persisted active runs completes the real client",
+		async (runCount) => {
+			const { createResumableChat } = await import("../tanstack-ai/index.js");
+			const runs = Array.from({ length: runCount }, (_, i) => ({
+				runId: `run-${i}`,
+				threadId: `thread-${i}`,
+			}));
+			const lateRun = { runId: "late-run", threadId: "late-thread" };
+			const chunks = runCount
+				? [
+						{ type: "RUN_STARTED", runId: "completed", threadId: "old" },
+						{ type: "RUN_FINISHED", runId: "completed", threadId: "old" },
+						...runs.map((run) => ({ type: "RUN_STARTED", ...run })),
+						{ type: "TEXT_MESSAGE_START", messageId: "m", role: "assistant" },
+						{ type: "TEXT_MESSAGE_CONTENT", messageId: "m", delta: "Hello" },
+					]
+				: [];
+			const stream = new FakeStream({
+				readRecords: [
+					{
+						seqNum: 0,
+						body: "session-persisted",
+						headers: [["", "fence"]],
+						timestamp: Date.now(),
+					},
+					...chunks.map((chunk, index) => chunkReadRecord(index + 1, chunk)),
+				],
+			});
+			activeStreamRef.current = stream;
+			if (runCount) {
+				const append = stream.append.bind(stream);
+				const appendRun = (run: { runId: string; threadId: string }) =>
+					append(
+						AppendInput.create(
+							[
+								AppendRecord.string({
+									body: JSON.stringify({ type: "RUN_STARTED", ...run }),
+								}),
+							],
+							{ fencingToken: "session-persisted" },
+						),
+					);
+				stream.append = async (input) => {
+					const stopping = input.records.some((record) =>
+						recordBody(record).startsWith("stop-"),
+					);
+					// The stopping snapshot must include this run, and exclude later writes.
+					if (stopping) await appendRun(lateRun);
+					const ack = await append(input);
+					if (stopping) {
+						await expect(
+							appendRun({ runId: "blocked", threadId: "blocked" }),
+						).rejects.toBeInstanceOf(FencingTokenMismatchError);
+					}
+					return ack;
+				};
+			}
+			const config = {
+				waitUntil: null,
+				accessToken: "t",
+				basin: "b",
+				mode: "session" as const,
+			};
+			const reader = createResumableChat(config);
+			const stopper = createResumableChat(config);
+			const onFinish = vi.fn();
+			const client = new ChatClient({
+				id: "stop-test",
+				connection: createConnection({
+					sendUrl: "/chat",
+					subscribeUrl: "/chat/stream",
+					fetch: async (_input, init) =>
+						init?.method === "POST"
+							? new Response(null, { status: 202 })
+							: reader.replay("s"),
+				}),
+				onFinish,
+			});
+			try {
+				const pendingSend = runCount ? undefined : client.sendMessage("hello");
+				if (runCount) client.subscribe();
+				await expect
+					.poll(
+						() =>
+							runCount
+								? client.getStatus() === "streaming"
+								: client.getStatus() === "submitted",
+						{ interval: 1, timeout: 1000 },
+					)
+					.toBe(true);
+				expect(await stopper.stop("s")).toBe(true);
+				await expect
+					.poll(() => [client.getSessionGenerating(), client.getIsLoading()], {
+						interval: 1,
+						timeout: 1000,
+					})
+					.toEqual([false, false]);
+				await pendingSend;
+				if (runCount) expect(client.getStatus()).toBe("ready");
+				expect(onFinish).toHaveBeenCalledTimes(runCount ? 1 : 0);
+				const finished = stream.directReadRecords
+					.filter((record) => record.headers.length === 0)
+					.map((record) => JSON.parse(record.body))
+					.filter((chunk) => chunk.type === "RUN_FINISHED");
+				expect(finished).toMatchObject(
+					runCount
+						? [...runs, lateRun].map((run) => ({
+								type: "RUN_FINISHED",
+								...run,
+							}))
+						: [{ type: "RUN_FINISHED" }],
+				);
+			} finally {
+				client.unsubscribe();
+			}
+		},
+		5000,
+	);
+
+	it("PR #473: stale session takeover ends the pending send before the next run", async () => {
+		const { createResumableChat } = await import("../tanstack-ai/index.js");
+		activeStreamRef.current = new FakeStream({
+			readRecords: [
+				appendRecordToReadRecord(0, AppendRecord.fence("stale")),
+				chunkReadRecord(1, {
+					type: "RUN_STARTED",
+					runId: "abandoned",
+					threadId: "thread",
+				}),
+			],
+		});
+		const persisted: Promise<unknown>[] = [];
+		const chat = createResumableChat({
+			waitUntil: (p) => {
+				persisted.push(p);
+			},
+			accessToken: "t",
+			basin: "b",
+			mode: "session",
+		});
+		const received: string[] = [];
+		const client = new ChatClient({
+			id: "takeover-test",
+			connection: createConnection({
+				sendUrl: "/chat",
+				subscribeUrl: "/chat/stream",
+				fetch: async (_input, init) =>
+					init?.method === "POST"
+						? new Response(null, { status: 202 })
+						: chat.replay("s"),
+			}),
+			onChunk: (chunk) => received.push(chunk.type),
+		});
+		try {
+			const pendingSend = client.sendMessage("hello");
+			await expect
+				.poll(() => client.getSessionGenerating(), {
+					interval: 1,
+					timeout: 1000,
+				})
+				.toBe(true);
+			await chat.makeResumable("s", okSource(), { delivery: "replay" });
+			await Promise.all(persisted);
+			await expect
+				.poll(() => client.getIsSubscribed(), { interval: 1, timeout: 1000 })
+				.toBe(false);
+			expect(received).toEqual(["RUN_STARTED", "RUN_ERROR"]);
+			await pendingSend;
+			expect(client.getStatus()).toBe("error");
+			expect(client.getSessionGenerating()).toBe(false);
+		} finally {
+			client.unsubscribe();
+		}
+	}, 3000);
+
 	it("persists chunks verbatim and replays them as SSE", async () => {
 		const { createResumableChat } = await import("../tanstack-ai/index.js");
 		const stream = new FakeStream();
 		activeStreamRef.current = stream;
 
+		const persisted: Promise<unknown>[] = [];
 		const chat = createResumableChat({
+			waitUntil: (p) => {
+				persisted.push(p);
+			},
 			accessToken: "t",
 			basin: "b",
 			batchSize: 1,
 			lingerDuration: 0,
 		});
 
-		const persisted: Promise<unknown>[] = [];
-		const response = await chat.makeResumable("s", okSource(), {
-			waitUntil: (p) => {
-				persisted.push(p);
-			},
-		});
+		const response = await chat.makeResumable("s", okSource());
 		expect(response.status).toBe(200);
 		expect(response.headers.get("Content-Type")).toBe("text/event-stream");
 
@@ -357,7 +560,11 @@ describe("createResumableChat (tanstack-ai)", () => {
 		const { createResumableChat } = await import("../tanstack-ai/index.js");
 		activeStreamRef.current = new FakeStream({ failFenceClaim: true });
 
-		const chat = createResumableChat({ accessToken: "t", basin: "b" });
+		const chat = createResumableChat({
+			waitUntil: null,
+			accessToken: "t",
+			basin: "b",
+		});
 		const response = await chat.makeResumable("s", okSource());
 		expect(response.status).toBe(409);
 	});
@@ -366,7 +573,11 @@ describe("createResumableChat (tanstack-ai)", () => {
 		const { createResumableChat } = await import("../tanstack-ai/index.js");
 		activeStreamRef.current = new FakeStream();
 
+		const persisted: Promise<unknown>[] = [];
 		const chat = createResumableChat({
+			waitUntil: (p) => {
+				persisted.push(p.catch(() => {}));
+			},
 			accessToken: "t",
 			basin: "b",
 			batchSize: 1,
@@ -374,12 +585,7 @@ describe("createResumableChat (tanstack-ai)", () => {
 			onError: () => "model exploded",
 		});
 
-		const persisted: Promise<unknown>[] = [];
-		const response = await chat.makeResumable("s", failingSource(), {
-			waitUntil: (p) => {
-				persisted.push(p.catch(() => {}));
-			},
-		});
+		const response = await chat.makeResumable("s", failingSource());
 		expect(response.status).toBe(200);
 
 		const frames = await readSseFrames(response);
@@ -398,7 +604,11 @@ describe("createResumableChat (tanstack-ai)", () => {
 		const stream = new FakeStream();
 		activeStreamRef.current = stream;
 
+		const persisted: Promise<unknown>[] = [];
 		const chat = createResumableChat({
+			waitUntil: (p) => {
+				persisted.push(p);
+			},
 			accessToken: "t",
 			basin: "b",
 			batchSize: 1,
@@ -406,12 +616,8 @@ describe("createResumableChat (tanstack-ai)", () => {
 			mode: "session",
 		});
 
-		const persisted: Promise<unknown>[] = [];
 		const response = await chat.makeResumable("s", okSource(), {
 			delivery: "replay",
-			waitUntil: (p) => {
-				persisted.push(p);
-			},
 		});
 
 		expect(response.status).toBe(202);

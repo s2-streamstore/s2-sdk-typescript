@@ -257,4 +257,43 @@ describe("subscribe", () => {
 		await iter.return?.();
 		expect(didCancel).toBe(true);
 	});
+
+	it("surfaces errors thrown by lazy headers or url factories instead of retrying forever", async () => {
+		let fetchCalls = 0;
+		const fetch: typeof globalThis.fetch = async () => {
+			fetchCalls += 1;
+			return new Response(null, { status: 204 });
+		};
+
+		await expect(
+			(async () => {
+				for await (const _ of subscribe({
+					url: "/stream",
+					headers: async () => {
+						throw new Error("token builder failed");
+					},
+					fetch,
+					reconnectBackoffMs: [0, 10],
+				})) {
+					// should reject before yielding
+				}
+			})(),
+		).rejects.toThrow("token builder failed");
+
+		await expect(
+			(async () => {
+				for await (const _ of subscribe({
+					url: () => {
+						throw new Error("bad url factory");
+					},
+					fetch,
+					reconnectBackoffMs: [0, 10],
+				})) {
+					// should reject before yielding
+				}
+			})(),
+		).rejects.toThrow("bad url factory");
+
+		expect(fetchCalls).toBe(0);
+	}, 2_000);
 });

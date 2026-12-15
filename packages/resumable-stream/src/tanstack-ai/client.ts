@@ -86,13 +86,8 @@ function advanceCursor(
 ): void {
 	if (!id) return;
 	const parsed = Number.parseInt(id, 10);
-	if (
-		Number.isSafeInteger(parsed) &&
-		parsed >= 0 &&
-		(state.cursor === undefined || parsed > state.cursor)
-	) {
-		state.cursor = parsed;
-	}
+	// Not only forward: the server restarts a stale cursor from 0.
+	if (Number.isSafeInteger(parsed) && parsed >= 0) state.cursor = parsed;
 }
 
 async function* subscribeChunks(
@@ -114,18 +109,27 @@ async function* subscribeChunks(
 			if (signal.aborted) return;
 		}
 
+		// Resolve user-supplied url/headers outside the fetch retry block so a
+		// broken factory throws instead of silently spinning in the reconnect loop.
+		let url: string;
+		let headers: Record<string, string>;
+		try {
+			url = resolveCursorUrl(options.subscribeUrl, state.cursor);
+			headers = await resolveHeaders(options.headers);
+		} catch (err) {
+			if (signal.aborted) return;
+			throw err;
+		}
+		if (signal.aborted) return;
+
 		let response: Response;
 		try {
-			response = await fetchOk(
-				doFetch,
-				resolveCursorUrl(options.subscribeUrl, state.cursor),
-				{
-					method: "GET",
-					headers: await resolveHeaders(options.headers),
-					credentials,
-					signal,
-				},
-			);
+			response = await fetchOk(doFetch, url, {
+				method: "GET",
+				headers,
+				credentials,
+				signal,
+			});
 		} catch (err) {
 			if (signal.aborted) return;
 			// Permanent failures (e.g. 401/403/404) can't be fixed by reconnecting,
@@ -146,13 +150,23 @@ async function* subscribeChunks(
 			return;
 		}
 
+		let sawTerminal = false;
 		try {
 			for await (const frame of pipeSseFrames(response.body, signal)) {
 				advanceCursor(state, frame.id);
 				if (!frame.data) continue;
 				attempt = 0;
 				try {
-					yield JSON.parse(frame.data) as StreamChunk;
+					const chunk = JSON.parse(frame.data) as StreamChunk;
+					if (chunk.type === "RUN_STARTED") {
+						sawTerminal = false;
+					} else if (
+						chunk.type === "RUN_FINISHED" ||
+						chunk.type === "RUN_ERROR"
+					) {
+						sawTerminal = true;
+					}
+					yield chunk;
 				} catch {}
 			}
 		} catch (err) {
@@ -161,7 +175,13 @@ async function* subscribeChunks(
 		}
 
 		if (signal.aborted) return;
-		if (backoffMs.length === 0) return;
+		if (backoffMs.length === 0) {
+			// A 200 SSE body that ends cleanly without a terminal chunk (for
+			// example, an empty live replay before the first write creates the
+			// stream) would otherwise leave TanStack waiting on processingComplete.
+			if (!sawTerminal) yield makeSyntheticRunFinished();
+			return;
+		}
 		needsReconnect = true;
 	}
 }

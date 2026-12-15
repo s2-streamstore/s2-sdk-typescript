@@ -205,4 +205,38 @@ describe("createConnection", () => {
 		await drain(connection.subscribe(ac.signal));
 		expect(calls[0]!.init.signal).toBe(ac.signal);
 	});
+
+	it("yields a synthetic RUN_FINISHED on an empty 200 SSE body so TanStack does not hang", async () => {
+		const { fetch } = recordingFetch([sseResponse([])]);
+		const connection = createConnection({
+			sendUrl: "/api/chat",
+			subscribeUrl: "/api/chat/stream?live=1",
+			fetch,
+		});
+
+		const collected = await drain(connection.subscribe());
+		expect(collected).toHaveLength(1);
+		expect(collected[0]!.type).toBe("RUN_FINISHED");
+	});
+
+	it("surfaces errors thrown by lazy headers or subscribeUrl factories instead of retrying forever", async () => {
+		let fetchCalls = 0;
+		const fetch: typeof globalThis.fetch = async () => {
+			fetchCalls += 1;
+			return new Response(null, { status: 204 });
+		};
+
+		const connection = createConnection({
+			sendUrl: "/api/chat",
+			subscribeUrl: "/api/chat/stream",
+			headers: async () => {
+				throw new Error("auth failed");
+			},
+			fetch,
+			reconnectBackoffMs: [0, 10],
+		});
+
+		await expect(drain(connection.subscribe())).rejects.toThrow("auth failed");
+		expect(fetchCalls).toBe(0);
+	}, 2_000);
 });

@@ -211,11 +211,24 @@ export async function* subscribeSse<T>(
 			if (signal.aborted) return;
 		}
 
+		// Resolve user-supplied url/headers outside the fetch retry block so a
+		// broken factory throws instead of silently spinning in the reconnect loop.
+		let url: string;
+		let headers: Record<string, string>;
+		try {
+			url = resolveCursorUrl(options.url, cursor);
+			headers = await resolveHeaders(options.headers);
+		} catch (err) {
+			if (signal.aborted) return;
+			throw err;
+		}
+		if (signal.aborted) return;
+
 		let response: Response;
 		try {
-			response = await fetchOk(doFetch, resolveCursorUrl(options.url, cursor), {
+			response = await fetchOk(doFetch, url, {
 				method: "GET",
-				headers: await resolveHeaders(options.headers),
+				headers,
 				credentials,
 				signal,
 			});
@@ -234,13 +247,8 @@ export async function* subscribeSse<T>(
 			for await (const frame of pipeSseFrames(response.body, signal)) {
 				if (frame.id) {
 					const parsed = Number.parseInt(frame.id, 10);
-					if (
-						Number.isSafeInteger(parsed) &&
-						parsed >= 0 &&
-						(cursor === undefined || parsed > cursor)
-					) {
-						cursor = parsed;
-					}
+					// Not only forward: the server restarts a stale cursor from 0.
+					if (Number.isSafeInteger(parsed) && parsed >= 0) cursor = parsed;
 				}
 				if (!frame.data) continue;
 				attempt = 0;

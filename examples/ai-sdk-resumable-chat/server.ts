@@ -2,14 +2,10 @@
 
 import { dirname, join } from "node:path";
 import { openai } from "@ai-sdk/openai";
-import { type UIMessageChunk, streamText } from "ai";
-import {
-	AppendInput,
-	AppendRecord,
-	S2,
-	S2Environment,
-} from "@s2-dev/streamstore";
 import { createResumableChat } from "@s2-dev/resumable-stream/aisdk";
+import { S2, S2Environment, ServerError } from "@s2-dev/streamstore";
+import { serialization } from "@s2-dev/streamstore-patterns";
+import { streamText } from "ai";
 
 const PORT = Number.parseInt(process.env.PORT || "3457", 10);
 const PUBLIC_DIR = join(dirname(import.meta.path), "public");
@@ -18,10 +14,6 @@ const HISTORY_STREAM_PREFIX =
 const LIVE_STREAM_PREFIX =
 	process.env.S2_CHAT_LIVE_PREFIX || "resumable-chat-live";
 const CHAT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
-
-// Toggle between "shared" and "single-use"
-type StreamMode = "single-use" | "shared";
-const STREAM_MODE = "single-use" as StreamMode;
 
 type ChatMessage = {
 	role: "user" | "assistant";
@@ -39,39 +31,21 @@ const s2 = new S2({ accessToken, endpoints });
 const basinClient = s2.basin(basin);
 
 const chat = createResumableChat({
-	accessToken,
+	// Bun is long-running, so persistence continues after the response returns.
+	waitUntil: null,
+	s2,
 	basin,
-	endpoints,
-	mode: STREAM_MODE,
+	mode: "shared",
+	// Allow time to load history, run the model and store large messages.
+	leaseDurationMs: 60_000,
 });
 
 function historyStreamName(chatId: string): string {
 	return `${HISTORY_STREAM_PREFIX}-${chatId}`;
 }
 
-// Shared mode reuses one S2 stream across all turns of a chat; single-use
-// needs a fresh stream per turn so the `matchSeqNum: 0` re-claim guard
-// doesn't reject subsequent turns.
-function liveStreamName(chatId: string, turnIndex: number): string {
-	return STREAM_MODE === "shared"
-		? `${LIVE_STREAM_PREFIX}-${chatId}`
-		: `${LIVE_STREAM_PREFIX}-${chatId}-${turnIndex}`;
-}
-
-// The turn index for a new POST is the number of user messages written so
-// far (each completed turn contributes one user + one assistant). Reading
-// the transcript is the source of truth.
-function turnIndexForNewTurn(history: ChatMessage[]): number {
-	return history.filter((m) => m.role === "user").length;
-}
-
-// For reconnect: the "active" turn is one where the user message was
-// appended but the matching assistant hasn't landed yet. That index is
-// `userCount - 1`. If counts match, no active turn exists.
-function activeTurnIndex(history: ChatMessage[]): number | null {
-	const userCount = history.filter((m) => m.role === "user").length;
-	const assistantCount = history.filter((m) => m.role === "assistant").length;
-	return userCount > assistantCount ? userCount - 1 : null;
+function liveStreamName(chatId: string): string {
+	return `${LIVE_STREAM_PREFIX}-${chatId}`;
 }
 
 function isValidChatId(value: unknown): value is string {
@@ -89,33 +63,51 @@ function isChatMessage(value: unknown): value is ChatMessage {
 	);
 }
 
-async function readHistory(chatId: string): Promise<ChatMessage[]> {
-	const streamName = historyStreamName(chatId);
-
-	const stream = basinClient.stream(streamName);
+async function readHistory(chatId: string) {
+	const stream = basinClient.stream(historyStreamName(chatId));
+	const messages: ChatMessage[] = [];
 	try {
-		const messages: ChatMessage[] = [];
 		const session = await stream.readSession(
 			{
-				start: { from: { seqNum: 0 } },
+				start: { from: { seqNum: 0 }, clamp: true },
 				stop: { waitSecs: 0 },
 			},
-			{ as: "string" },
+			{ as: "bytes" },
 		);
-
-		for await (const record of session) {
-			if (typeof record.body !== "string") continue;
-			try {
-				const message = JSON.parse(record.body);
-				if (isChatMessage(message)) {
-					messages.push(message);
+		try {
+			const frames = new serialization.FrameAssembler();
+			const decoder = new TextDecoder();
+			for await (const record of session) {
+				// Older transcripts stored one unframed JSON message per record.
+				const payload = record.headers?.length
+					? frames.push({
+							headers: record.headers.map(([key, value]) => [key, value]),
+							body: record.body,
+						})[0]?.payload
+					: record.body;
+				if (!payload) continue;
+				try {
+					const message = JSON.parse(decoder.decode(payload));
+					if (isChatMessage(message)) {
+						messages.push(message);
+					}
+				} catch {
+					// Ignore malformed history records.
 				}
-			} catch {
-				// Ignore malformed history records.
 			}
+			return { messages, nextSeqNum: session.nextSeqNum() ?? 0 };
+		} finally {
+			await session[Symbol.asyncDispose]();
 		}
-
-		return messages;
+	} catch (error: unknown) {
+		if (
+			messages.length === 0 &&
+			error instanceof ServerError &&
+			error.status === 404
+		) {
+			return { messages, nextSeqNum: 0 };
+		}
+		throw error;
 	} finally {
 		await stream.close();
 	}
@@ -124,48 +116,25 @@ async function readHistory(chatId: string): Promise<ChatMessage[]> {
 async function appendHistoryMessage(
 	chatId: string,
 	message: ChatMessage,
-): Promise<void> {
-	const streamName = historyStreamName(chatId);
-
-	const stream = basinClient.stream(streamName);
+	matchSeqNum: number,
+): Promise<number> {
+	const stream = basinClient.stream(historyStreamName(chatId));
 	try {
-		await stream.append(
-			AppendInput.create([
-				AppendRecord.string({ body: JSON.stringify(message) }),
-			]),
+		// Guard each part against concurrent appends. Dedupe headers identify
+		// continuation records even if retention removes the start of a frame.
+		const writer = new serialization.SerializingAppendSession<ChatMessage>(
+			await stream.appendSession(),
+			(value) => new TextEncoder().encode(JSON.stringify(value)),
+			{ matchSeqNum, dedupeSeq: 0 },
 		);
+		try {
+			return (await writer.submit(message)).end;
+		} finally {
+			await writer.close();
+		}
 	} finally {
 		await stream.close();
 	}
-}
-
-function persistCompletedAssistantMessage(
-	chatId: string,
-	userMessage: ChatMessage,
-	source: AsyncIterable<UIMessageChunk>,
-): AsyncIterable<UIMessageChunk> {
-	let fullText = "";
-	let persisted = false;
-
-	return (async function* () {
-		await appendHistoryMessage(chatId, userMessage);
-
-		for await (const chunk of source) {
-			if (chunk.type === "text-delta") {
-				fullText += chunk.delta;
-			}
-
-			if (chunk.type === "finish" && !persisted) {
-				persisted = true;
-				await appendHistoryMessage(chatId, {
-					role: "assistant",
-					content: fullText,
-				});
-			}
-
-			yield chunk;
-		}
-	})();
 }
 
 async function handleChat(req: Request): Promise<Response> {
@@ -180,33 +149,41 @@ async function handleChat(req: Request): Promise<Response> {
 		});
 	}
 
-	const history = await readHistory(id);
-	const streamName = liveStreamName(id, turnIndexForNewTurn(history));
-	const result = streamText({
-		model: openai("gpt-4o-mini"),
-		messages: [...history, message],
+	return chat.makeResumable(liveStreamName(id), async function* (abortSignal) {
+		// Only the request that claimed the chat can write history or start the model.
+		const { messages, nextSeqNum } = await readHistory(id);
+		const afterUser = await appendHistoryMessage(id, message, nextSeqNum);
+		const result = streamText({
+			model: openai("gpt-4o-mini"),
+			messages: [...messages, message],
+			abortSignal,
+		});
+		let content = "";
+		for await (const chunk of result.toUIMessageStream()) {
+			if (chunk.type === "text-delta") content += chunk.delta;
+			if (chunk.type === "finish") {
+				await appendHistoryMessage(id, { role: "assistant", content }, afterUser);
+			}
+			yield chunk;
+		}
 	});
-
-	return chat.makeResumable(
-		streamName,
-		persistCompletedAssistantMessage(id, message, result.toUIMessageStream()),
-		{
-			waitUntil: (promise) => {
-				promise.catch((err) => {
-					console.error("[example] makeResumable failed:", err);
-				});
-			},
-		},
-	);
 }
 
-async function handleReplay(streamName: string): Promise<Response> {
-	return chat.replay(streamName);
+async function handleStream(chatId: string): Promise<Response> {
+	const { messages } = await readHistory(chatId);
+	// History can finish before the live stream's terminal fence is persisted.
+	if (messages.at(-1)?.role === "assistant") {
+		return new Response(null, {
+			status: 204,
+			headers: { "Cache-Control": "no-store" },
+		});
+	}
+	return chat.replay(liveStreamName(chatId));
 }
 
 async function handleHistory(chatId: string): Promise<Response> {
 	return Response.json(
-		{ messages: await readHistory(chatId) },
+		{ messages: (await readHistory(chatId)).messages },
 		{ headers: { "Cache-Control": "no-store" } },
 	);
 }
@@ -238,21 +215,7 @@ const server = Bun.serve({
 				return new Response("Missing id query parameter", { status: 400 });
 			}
 
-			let streamName: string;
-			if (STREAM_MODE === "shared") {
-				streamName = liveStreamName(chatId, 0);
-			} else {
-				const history = await readHistory(chatId);
-				const idx = activeTurnIndex(history);
-				if (idx === null) {
-					const res = new Response(null, { status: 204 });
-					res.headers.set("Access-Control-Allow-Origin", "*");
-					return res;
-				}
-				streamName = liveStreamName(chatId, idx);
-			}
-
-			const res = await handleReplay(streamName);
+			const res = await handleStream(chatId);
 			res.headers.set("Access-Control-Allow-Origin", "*");
 			return res;
 		}
