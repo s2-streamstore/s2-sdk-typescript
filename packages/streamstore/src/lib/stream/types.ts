@@ -81,7 +81,7 @@ export interface TransportAppendSession {
 	/**
 	 * If the transport has already received a non-2xx HTTP status whose error
 	 * body is still unfinished when the attempt times out, retire the connection,
-	 * abort the stream, and return the plain server error (`T7`/`T7b`).
+	 * abort the stream, and return the plain server error.
 	 */
 	takeStalledHttpError?(): S2Error | undefined;
 }

@@ -79,8 +79,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /**
  * The error for a failed read response. A `416` with a valid `tail` object
- * maps to `RangeNotSatisfiableError`; otherwise falls back to a plain `S2Error`
- * (`E2b`, `D4`).
+ * maps to `RangeNotSatisfiableError`; otherwise falls back to a plain `S2Error`.
  */
 export function readResponseError(
 	response: Parameters<typeof makeServerError>[0] & { status: number },

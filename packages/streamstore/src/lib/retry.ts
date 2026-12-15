@@ -2166,7 +2166,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		}
 
 		// Calculate backoff unless the caller supplied a delay; respect server
-		// `retry-after-ms` hints as a lower bound (`T3`).
+		// `retry-after-ms` hints as a lower bound.
 		const delay = Math.max(
 			backoffMillis ??
 				calculateDelay(

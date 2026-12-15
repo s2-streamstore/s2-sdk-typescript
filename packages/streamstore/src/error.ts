@@ -586,7 +586,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Verify a parsed JSON number is a representable non-negative safe integer (`D4`).
+ * Verify a parsed JSON number is a representable non-negative safe integer.
  * In IEEE-754 binary64, both `2^53 - 1` (`MAX_SAFE_INTEGER`) and `2^53` are exact,
  * so any JSON integer `>= 2^53` parses to `>= 2^53` and fails `Number.isSafeInteger`.
  */
@@ -640,7 +640,7 @@ function serverError(
 const MAX_RETRY_AFTER_MILLIS = 60_000;
 
 /**
- * Parse a single `retry-after-ms` header value (`T3`).
+ * Parse a single `retry-after-ms` header value.
  * Trims leading/trailing ASCII spaces and tabs; requires one or more ASCII
  * digits; saturates at 60 s regardless of digit count. Malformed values return
  * `undefined`.
@@ -659,7 +659,7 @@ function parseRetryAfterMillis(
 /**
  * Map 412 Precondition Failed append errors to rich error types when the body
  * carries a valid typed mismatch payload; otherwise fall back to a plain
- * server `S2Error` (`E2a`, `E4e`).
+ * server `S2Error`.
  */
 export function makeAppendPreconditionError(
 	status: number,

@@ -1,3 +1,5 @@
+import { constants as h2Constants } from "node:http2";
+import net, { type AddressInfo, type Socket } from "node:net";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
@@ -28,6 +30,72 @@ import {
 } from "./helpers.js";
 
 const cleanup = cleanupAfterEach();
+
+function rawRstStreamFrame(streamId: number, errorCode: number): Buffer {
+	const buf = Buffer.alloc(13);
+	buf[0] = 0;
+	buf[1] = 0;
+	buf[2] = 4;
+	buf[3] = 0x3;
+	buf[4] = 0x0;
+	buf.writeUInt32BE(streamId & 0x7fffffff, 5);
+	buf.writeUInt32BE(errorCode >>> 0, 9);
+	return buf;
+}
+
+/**
+ * TCP relay in front of a local HTTP/2 server for injecting authentic wire
+ * RST_STREAM frames and abrupt mid-body socket drops across Node and Bun.
+ */
+async function startFaultRelay(targetOrigin: string): Promise<{
+	origin: string;
+	sendRstStream: (streamId: number, errorCode: number) => void;
+	dropConnections: () => void;
+	close: () => Promise<void>;
+}> {
+	const { hostname, port } = new URL(targetOrigin);
+	const clientSockets = new Set<Socket>();
+	const allSockets = new Set<Socket>();
+	const server = net.createServer((client) => {
+		const upstream = net.connect(Number(port), hostname);
+		clientSockets.add(client);
+		for (const socket of [client, upstream]) {
+			allSockets.add(socket);
+			socket.on("error", () => {});
+			socket.on("close", () => {
+				clientSockets.delete(socket);
+				allSockets.delete(socket);
+			});
+		}
+		client.pipe(upstream);
+		upstream.pipe(client);
+	});
+	await new Promise<void>((resolve) =>
+		server.listen(0, "127.0.0.1", () => resolve()),
+	);
+	const relayPort = (server.address() as AddressInfo).port;
+	return {
+		origin: `http://127.0.0.1:${relayPort}`,
+		sendRstStream: (streamId, errorCode) => {
+			const frame = rawRstStreamFrame(streamId, errorCode);
+			for (const client of clientSockets) {
+				if (!client.destroyed) {
+					client.write(frame);
+				}
+			}
+		},
+		dropConnections: () => {
+			for (const socket of [...allSockets]) {
+				socket.destroy();
+			}
+		},
+		close: () =>
+			new Promise<void>((resolve) => {
+				for (const socket of allSockets) socket.destroy();
+				server.close(() => resolve());
+			}),
+	};
+}
 const batch = (body: string) =>
 	AppendInput.create([AppendRecord.string({ body })]);
 
@@ -171,7 +239,7 @@ describe("empty-body and split HTTP error responses", () => {
 
 			if (!retryable) {
 				expect(err).toBeInstanceOf(S2Error);
-				// Empty-body 416 carries no `tail`, so it falls back to a plain S2Error (E2b).
+				// Empty-body 416 carries no `tail`, so it falls back to a plain S2Error.
 				if (status === 416) {
 					expect(err).not.toBeInstanceOf(RangeNotSatisfiableError);
 				}
@@ -336,7 +404,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(requests).toBe(1);
 	});
 
-	it("classifies typed, non-representable, array, invalid UTF-8, oversized, and encoded error bodies per E2/C6/D4", async () => {
+	it("classifies typed, non-representable, array, invalid UTF-8, oversized, and encoded error bodies", async () => {
 		let spec: {
 			status: number;
 			headers?: Record<string, string | string[]>;
@@ -508,7 +576,7 @@ describe("empty-body and split HTTP error responses", () => {
 			message: "Request failed with status 400",
 		});
 
-		// Stacked Content-Encoding `gzip, identity` decodes on gzip transport (C6 / RFC 9110 §8.4)
+		// Stacked Content-Encoding `gzip, identity` decodes on gzip transport (RFC 9110 §8.4)
 		const gzipBody = gzipSync(
 			Buffer.from('{"code":"bad_request","message":"decoded"}'),
 		);
@@ -655,8 +723,8 @@ describe("empty-body and split HTTP error responses", () => {
 		});
 	});
 
-	it("honors retry-after-ms on both S2SReadSession and S2SAppendSession and parses/caps per T3", async () => {
-		// Unit verification of T3 parsing edge cases (ASCII space/tab trim, 60s saturation, rejection of invalid values)
+	it("honors retry-after-ms on both S2SReadSession and S2SAppendSession and parses/caps values", async () => {
+		// Unit verification of retry-after-ms parsing edge cases (ASCII space/tab trim, 60s cap, invalid values)
 		const hintFor = (value: string | null) =>
 			retryAfterMillis(
 				makeServerError({
@@ -739,7 +807,7 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(timestamps[1]! - timestamps[0]!).toBeLessThan(200);
 	});
 
-	it("handles stalled non-2xx bodies (T7b), hot_server retirement (T6c), truncated error bodies, and read cancel during error buffering (T10)", async () => {
+	it("handles stalled non-2xx bodies, hot_server retirement, truncated error bodies, and read cancel during error buffering", async () => {
 		const sessions = new Set<unknown>();
 		let mode:
 			| "stalled-400"
@@ -754,6 +822,7 @@ describe("empty-body and split HTTP error responses", () => {
 			drainingStarted = r;
 		});
 		let releaseDraining: (() => void) | undefined;
+		let relay!: Awaited<ReturnType<typeof startFaultRelay>>;
 
 		const server = await serveHttp2((stream, headers) => {
 			if (stream.session) sessions.add(stream.session);
@@ -782,16 +851,22 @@ describe("empty-body and split HTTP error responses", () => {
 					return;
 				}
 				if (mode === "truncated-rst" || mode === "truncated-drop") {
+					const sid = stream.id!;
+					const currentMode = mode;
 					stream.respond({ ":status": 503 });
-					stream.write('{"code":"server_draining","message":"draining"}');
-					// Abort stream mid-body without END_STREAM (either RST_STREAM or connection drop).
-					setTimeout(() => {
-						if (mode === "truncated-rst") {
-							stream.destroy(new Error("reset mid-body"));
-						} else {
-							stream.session?.destroy();
-						}
-					}, 10);
+					stream.write(
+						'{"code":"server_draining","message":"draining"}',
+						() => {
+							// Inject an authentic wire RST_STREAM or TCP drop without END_STREAM.
+							setTimeout(() => {
+								if (currentMode === "truncated-rst") {
+									relay.sendRstStream(sid, h2Constants.NGHTTP2_INTERNAL_ERROR);
+								} else {
+									relay.dropConnections();
+								}
+							}, 15);
+						},
+					);
 					return;
 				}
 				if (mode === "cancel-draining") {
@@ -815,6 +890,8 @@ describe("empty-body and split HTTP error responses", () => {
 			}
 		});
 		cleanup(server.close);
+		relay = await startFaultRelay(server.origin);
+		cleanup(relay.close);
 
 		// 1. Stalled 400 body times out at requestTimeoutMillis as plain 400 (not 408) and retires connection
 		const stalledTransport = makeS2STransport(server.origin, "all", {
@@ -869,11 +946,11 @@ describe("empty-body and split HTTP error responses", () => {
 		expect(attempts).toBe(2);
 		expect(sessions.size).toBe(2);
 
-		// 3. Truncated 503 error body (RST_STREAM or connection drop mid-body) discards partial body and does NOT claim noSideEffects
+		// 3. Truncated 503 error body (wire RST_STREAM or TCP drop mid-body) discards partial body and does NOT claim noSideEffects
 		for (const truncMode of ["truncated-rst", "truncated-drop"] as const) {
 			mode = truncMode;
 			attempts = 0;
-			const truncTransport = makeS2STransport(server.origin, "noSideEffects");
+			const truncTransport = makeS2STransport(relay.origin, "noSideEffects");
 			const truncSession = await truncTransport.makeAppendSession("e");
 			const truncErr = await withinDeadline(
 				(await truncSession.submit(batch("a"))).ack(),

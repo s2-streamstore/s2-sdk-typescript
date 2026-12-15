@@ -295,7 +295,7 @@ describe("read session premature EOF and stop-option handling", () => {
 			expect(h2Attempts).toBe(1);
 		}
 
-		// Terminal 3xx is a non-retryable server error with its status code (`E2`).
+		// Terminal 3xx is a non-retryable server error with its status code.
 		mode = "terminal-301";
 		h2Attempts = 0;
 		const redirectErr = await withinDeadline(
@@ -310,7 +310,7 @@ describe("read session premature EOF and stop-option handling", () => {
 		expect(isRetryable(redirectErr)).toBe(false);
 		expect(h2Attempts).toBe(1);
 
-		// Fetch SSE non-200 2xx (`204`) is a non-retryable protocol error (`T9`).
+		// Fetch SSE non-200 2xx (`204`) is a non-retryable protocol error.
 		let h1Attempts = 0;
 		const h1Server = await serveHttp1((_req, res) => {
 			h1Attempts++;

@@ -116,9 +116,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /**
  * Decode an error response body according to its `content-encoding` header(s).
- * Per `C6` and RFC 9110 §8.4, accepts only `identity` and the configured
- * `compression` algorithm (never `"none"`), applying stacked codings in
- * reverse order and bounding every decompression step to `MAX_ERROR_BODY_BYTES`.
+ * Accepts only `identity` and the configured `compression` algorithm (never
+ * `"none"`), applying stacked codings in reverse RFC 9110 §8.4 order and
+ * bounding every decompression step to `MAX_ERROR_BODY_BYTES`.
  * Returns `undefined` on any disallowed, malformed, corrupt, or oversized body.
  */
 function decodeErrorBody(
@@ -193,7 +193,7 @@ function parseHttpError(
 					}
 				}
 			} catch {
-				// Invalid UTF-8 falls back to a status-only server error (E2).
+				// Invalid UTF-8 falls back to a status-only server error.
 			}
 		}
 	}
@@ -236,7 +236,7 @@ function parseHttpError(
 }
 
 /**
- * Parse an s2s terminal frame (`s2s.md`, `E2`, `T9`).
+ * Parse an s2s terminal frame.
  * Terminal frames only carry HTTP error status codes (`300`–`599`); any other
  * status code is a non-retryable protocol error.
  */
@@ -650,7 +650,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					);
 				};
 
-				// Handshake & non-2xx error body deadline (`T7b`).
+				// Handshake & non-2xx error body deadline.
 				const startRequestTimeoutTimer = () => {
 					if (timeoutTimer) {
 						clearTimeout(timeoutTimer);
@@ -673,7 +673,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					}, requestTimeoutMillis);
 				};
 
-				// Heartbeat/tail deadline once HTTP 200 session is established (`T7d`).
+				// Heartbeat/tail deadline once HTTP 200 session is established.
 				const resetTimeoutTimer = () => {
 					if (timeoutTimer) {
 						clearTimeout(timeoutTimer);
@@ -1372,8 +1372,8 @@ class S2SAppendSession implements TransportAppendSession {
 		}
 		if (this.rejecting) {
 			// A non-2xx HTTP status already arrived and its error body is still
-			// being read. Do not write or mark this batch sent (`T10`/`A6a`);
-			// resolve it once the buffered error finishes.
+			// being read. Do not write or mark this batch sent; resolve it once
+			// the buffered error finishes.
 			return new Promise((resolve) => {
 				this.pendingAcks.push({
 					resolve,
