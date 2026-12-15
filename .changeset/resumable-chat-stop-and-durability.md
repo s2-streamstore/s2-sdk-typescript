@@ -5,7 +5,7 @@
 Vercel `resumable-stream` parity, automatic > 1 MiB payload chunking, chat stop, abortable sources, request rejoin, and durability fixes.
 
 - Automatic chunking and reassembly for payloads exceeding S2's 1 MiB record limit (such as 10 MiB+ tool outputs or files) across both `@s2-dev/resumable-stream` and all chat adapters (`./aisdk`, `./anthropic`, `./tanstack-ai`).
-- Vercel `resumable-stream` API parity on `createResumableStreamContext`: added `createNewResumableStream` (streaming directly to S2 without buffering an unread tee branch for AI SDK's `consumeSseStream`), `resumeExistingStream`, `hasExistingStream`, `skipCharacters` support, optional/nullable `waitUntil`, explicit config (`accessToken`, `basin`, `endpoints`, `compression`, `s2`, `onPersistError`), shared S2 client pooling, and `close()`.
+- Vercel `resumable-stream` API parity on `createResumableStreamContext`: added `createNewResumableStream` (streaming directly to S2 without buffering an unread tee branch for AI SDK's `consumeSseStream`), `resumeExistingStream`, `hasExistingStream`, `skipCharacters` support, explicit config (`accessToken`, `basin`, `endpoints`, `compression`, `s2`, `onPersistError`), shared S2 client pooling, and `close()`.
 - `chat.stop(streamName)` ends the active generation; readers get the adapter's stop events (`{ type: "abort" }` for AI SDK).
 - `makeResumable` accepts `(signal) => source` (and `ReadableStream` sources), called after the claim; `signal` aborts on stop or takeover.
 - `requestId`: a retry rejoins the active generation instead of getting 409.
@@ -25,5 +25,6 @@ Vercel `resumable-stream` parity, automatic > 1 MiB payload chunking, chat stop,
 - Fix: trims could truncate a lagging reader.
 - Fix: replay of long `session` streams slowed down as they grew.
 - Fix: a `fromSeqNum` past the tail failed instead of replaying from the start.
+- **Breaking:** `waitUntil` is a required `createResumableChat` config field (`fn | null`), no longer a `makeResumable` option, and `createResumableStreamContext` requires it as Vercel's does. `delivery: "replay"` no longer holds the POST open when `waitUntil` is absent; pass `null` on long-running servers.
 - **Breaking:** the `waitUntil` promise no longer rejects; use `onPersistError`.
 - **Breaking:** requires `@s2-dev/streamstore` >= 0.34.0.

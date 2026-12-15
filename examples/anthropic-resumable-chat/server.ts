@@ -54,6 +54,8 @@ const s2 = new S2({ accessToken, endpoints });
 const basinClient = s2.basin(basin);
 
 const chat = createResumableChat({
+	// Bun is long-running, so persistence continues after the response returns.
+	waitUntil: null,
 	accessToken,
 	basin,
 	endpoints,
@@ -248,15 +250,20 @@ async function handleChat(req: Request): Promise<Response> {
 	const response = await chat.makeResumable(
 		liveStreamName(chatId),
 		async function* (signal) {
-			// Only the winning claim may mutate history or start the provider.
-			const history = await readHistory(chatId);
-			const messages: MessageParam[] = [
-				...toMessageParams(history),
-				{ role: "user", content: userText },
-			];
-			await appendHistoryMessage(chatId, { role: "user", content: userText });
-			historyReady = true;
-			finishStarting();
+			let messages: MessageParam[];
+			try {
+				// Only the winning claim may mutate history or start the provider.
+				const history = await readHistory(chatId);
+				messages = [
+					...toMessageParams(history),
+					{ role: "user", content: userText },
+				];
+				await appendHistoryMessage(chatId, { role: "user", content: userText });
+				historyReady = true;
+			} finally {
+				// Release the POST even if history could not be written.
+				finishStarting();
+			}
 			yield* persistCompletedTurn(
 				chatId,
 				anthropic.messages.stream(
@@ -265,15 +272,7 @@ async function handleChat(req: Request): Promise<Response> {
 				),
 			);
 		},
-		{
-			delivery: "replay",
-			waitUntil: (promise) =>
-				promise
-					.catch((err) => {
-						console.error("[example] makeResumable failed:", err);
-					})
-					.finally(finishStarting),
-		},
+		{ delivery: "replay" },
 	);
 	if (response.status === 202) {
 		// A refresh after an accepted POST must already find its user message.

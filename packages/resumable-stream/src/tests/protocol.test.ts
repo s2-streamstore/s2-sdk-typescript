@@ -491,6 +491,7 @@ describe("Vercel resumable-stream drop-in context", () => {
 			} as unknown as S2;
 
 			const ctx = createResumableStreamContext({
+				waitUntil: null,
 				s2: fakeS2,
 				basin: "test-basin",
 			});

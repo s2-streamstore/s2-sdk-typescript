@@ -75,7 +75,12 @@ describeIf("resumable-stream/tanstack-ai stop", () => {
 		let background: Promise<unknown> = Promise.resolve();
 		const responses: Response[] = [];
 		try {
-			const writer = createResumableChat(config());
+			const writer = createResumableChat({
+				...config(),
+				waitUntil: (promise) => {
+					background = promise;
+				},
+			});
 			const response = await writer.makeResumable(
 				streamName,
 				async function* (signal) {
@@ -98,11 +103,6 @@ describeIf("resumable-stream/tanstack-ai stop", () => {
 						writerEnded = true;
 					}
 				},
-				{
-					waitUntil: (promise) => {
-						background = promise;
-					},
-				},
 			);
 			responses.push(response);
 			await expect
@@ -110,11 +110,15 @@ describeIf("resumable-stream/tanstack-ai stop", () => {
 					timeout: 5000,
 				})
 				.toBeGreaterThan(3);
-			const stop = () => createResumableChat(config()).stop(streamName);
+			const stop = () =>
+				createResumableChat({ ...config(), waitUntil: null }).stop(streamName);
 			await expect(within(stop())).rejects.toThrow(
 				"stop finalization interrupted",
 			);
-			const replay = await createResumableChat(config()).replay(streamName);
+			const replay = await createResumableChat({
+				...config(),
+				waitUntil: null,
+			}).replay(streamName);
 			responses.push(replay);
 			expect(await within(stop())).toBe(true);
 			await within(background);

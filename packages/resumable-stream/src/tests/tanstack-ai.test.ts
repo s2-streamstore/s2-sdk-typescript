@@ -400,7 +400,12 @@ describe("createResumableChat (tanstack-ai)", () => {
 					return ack;
 				};
 			}
-			const config = { accessToken: "t", basin: "b", mode: "session" as const };
+			const config = {
+				waitUntil: null,
+				accessToken: "t",
+				basin: "b",
+				mode: "session" as const,
+			};
 			const reader = createResumableChat(config);
 			const stopper = createResumableChat(config);
 			const onFinish = vi.fn();
@@ -469,7 +474,11 @@ describe("createResumableChat (tanstack-ai)", () => {
 				}),
 			],
 		});
+		const persisted: Promise<unknown>[] = [];
 		const chat = createResumableChat({
+			waitUntil: (p) => {
+				persisted.push(p);
+			},
 			accessToken: "t",
 			basin: "b",
 			mode: "session",
@@ -496,6 +505,7 @@ describe("createResumableChat (tanstack-ai)", () => {
 				})
 				.toBe(true);
 			await chat.makeResumable("s", okSource(), { delivery: "replay" });
+			await Promise.all(persisted);
 			await expect
 				.poll(() => client.getIsSubscribed(), { interval: 1, timeout: 1000 })
 				.toBe(false);
@@ -513,19 +523,18 @@ describe("createResumableChat (tanstack-ai)", () => {
 		const stream = new FakeStream();
 		activeStreamRef.current = stream;
 
+		const persisted: Promise<unknown>[] = [];
 		const chat = createResumableChat({
+			waitUntil: (p) => {
+				persisted.push(p);
+			},
 			accessToken: "t",
 			basin: "b",
 			batchSize: 1,
 			lingerDuration: 0,
 		});
 
-		const persisted: Promise<unknown>[] = [];
-		const response = await chat.makeResumable("s", okSource(), {
-			waitUntil: (p) => {
-				persisted.push(p);
-			},
-		});
+		const response = await chat.makeResumable("s", okSource());
 		expect(response.status).toBe(200);
 		expect(response.headers.get("Content-Type")).toBe("text/event-stream");
 
@@ -551,7 +560,11 @@ describe("createResumableChat (tanstack-ai)", () => {
 		const { createResumableChat } = await import("../tanstack-ai/index.js");
 		activeStreamRef.current = new FakeStream({ failFenceClaim: true });
 
-		const chat = createResumableChat({ accessToken: "t", basin: "b" });
+		const chat = createResumableChat({
+			waitUntil: null,
+			accessToken: "t",
+			basin: "b",
+		});
 		const response = await chat.makeResumable("s", okSource());
 		expect(response.status).toBe(409);
 	});
@@ -560,7 +573,11 @@ describe("createResumableChat (tanstack-ai)", () => {
 		const { createResumableChat } = await import("../tanstack-ai/index.js");
 		activeStreamRef.current = new FakeStream();
 
+		const persisted: Promise<unknown>[] = [];
 		const chat = createResumableChat({
+			waitUntil: (p) => {
+				persisted.push(p.catch(() => {}));
+			},
 			accessToken: "t",
 			basin: "b",
 			batchSize: 1,
@@ -568,12 +585,7 @@ describe("createResumableChat (tanstack-ai)", () => {
 			onError: () => "model exploded",
 		});
 
-		const persisted: Promise<unknown>[] = [];
-		const response = await chat.makeResumable("s", failingSource(), {
-			waitUntil: (p) => {
-				persisted.push(p.catch(() => {}));
-			},
-		});
+		const response = await chat.makeResumable("s", failingSource());
 		expect(response.status).toBe(200);
 
 		const frames = await readSseFrames(response);
@@ -592,7 +604,11 @@ describe("createResumableChat (tanstack-ai)", () => {
 		const stream = new FakeStream();
 		activeStreamRef.current = stream;
 
+		const persisted: Promise<unknown>[] = [];
 		const chat = createResumableChat({
+			waitUntil: (p) => {
+				persisted.push(p);
+			},
 			accessToken: "t",
 			basin: "b",
 			batchSize: 1,
@@ -600,12 +616,8 @@ describe("createResumableChat (tanstack-ai)", () => {
 			mode: "session",
 		});
 
-		const persisted: Promise<unknown>[] = [];
 		const response = await chat.makeResumable("s", okSource(), {
 			delivery: "replay",
-			waitUntil: (p) => {
-				persisted.push(p);
-			},
 		});
 
 		expect(response.status).toBe(202);

@@ -60,10 +60,11 @@ interface S2Config {
 
 export interface CreateResumableStreamContextOptions {
 	/**
-	 * Keeps S2 persistence alive after the response returns (for example `after`
-	 * from `next/server` on Vercel). Pass `null` or omit on long-running servers.
+	 * Keeps S2 persistence alive after the response returns, for example `after`
+	 * from `next/server`, `waitUntil` from `@vercel/functions`, or `waitUntil`
+	 * from `cloudflare:workers`. Pass `null` on long-running servers.
 	 */
-	waitUntil?: ((promise: Promise<unknown>) => void) | null;
+	waitUntil: ((promise: Promise<unknown>) => void) | null;
 	/** S2 access token. Defaults to `process.env.S2_ACCESS_TOKEN`. */
 	accessToken?: string;
 	/** Basin used for resumable streams. Defaults to `process.env.S2_BASIN`. */
@@ -83,7 +84,7 @@ export interface CreateResumableStreamContextOptions {
 }
 
 interface CreateResumableStreamContext {
-	waitUntil?: ((promise: Promise<unknown>) => void) | null;
+	waitUntil: ((promise: Promise<unknown>) => void) | null;
 	onPersistError?: (error: unknown) => void;
 	s2?: S2;
 	config?: S2Config;
@@ -394,20 +395,20 @@ function createLazyTailStream(
 }
 
 export function createResumableStreamContext(
-	options?: CreateResumableStreamContextOptions,
+	options: CreateResumableStreamContextOptions,
 ): ResumableStreamContext {
 	const config = getS2Config(options);
-	const ownedS2 = options?.s2
+	const ownedS2 = options.s2
 		? undefined
 		: new S2({
 				accessToken: config.accessToken!,
 				endpoints: config.endpoints,
 				compression: config.compression,
 			});
-	const s2 = options?.s2 ?? ownedS2!;
+	const s2 = options.s2 ?? ownedS2!;
 	const ctx: CreateResumableStreamContext = {
-		waitUntil: options?.waitUntil,
-		onPersistError: options?.onPersistError,
+		waitUntil: options.waitUntil,
+		onPersistError: options.onPersistError,
 		s2,
 		config,
 	};

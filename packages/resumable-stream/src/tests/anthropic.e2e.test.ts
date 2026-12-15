@@ -205,6 +205,7 @@ describeIf("resumable-stream/anthropic", () => {
 		"emits Anthropic-native SSE on the live response (event:, data:, id:)",
 		async () => {
 			const chat = createResumableChat({
+				waitUntil: null,
 				accessToken: process.env.S2_ACCESS_TOKEN!,
 				basin: basinName,
 				...s2EndpointsFromEnv(),
@@ -240,7 +241,11 @@ describeIf("resumable-stream/anthropic", () => {
 	it(
 		"replay during an active single-use generation yields the same events as live",
 		async () => {
+			let bg: Promise<unknown> | undefined;
 			const chat = createResumableChat({
+				waitUntil: (p) => {
+					bg = p;
+				},
 				accessToken: process.env.S2_ACCESS_TOKEN!,
 				basin: basinName,
 				...s2EndpointsFromEnv(),
@@ -250,18 +255,12 @@ describeIf("resumable-stream/anthropic", () => {
 			const releaseSource = deferred();
 
 			// Cancel the live response immediately — the persist branch keeps writing.
-			let bg: Promise<unknown> | undefined;
 			const live = await chat.makeResumable(
 				streamName,
 				heldOpenAsyncIterable(
 					events,
 					releaseSource.promise,
 				) as AsyncIterable<Chunk>,
-				{
-					waitUntil: (p) => {
-						bg = p;
-					},
-				},
 			);
 			await live.body?.cancel();
 
@@ -294,7 +293,11 @@ describeIf("resumable-stream/anthropic", () => {
 	it(
 		"session-mode cursor reconnect via ?from=N yields only later frames",
 		async () => {
+			let bg: Promise<unknown> | undefined;
 			const chat = createResumableChat({
+				waitUntil: (p) => {
+					bg = p;
+				},
 				accessToken: process.env.S2_ACCESS_TOKEN!,
 				basin: basinName,
 				mode: "session",
@@ -303,15 +306,9 @@ describeIf("resumable-stream/anthropic", () => {
 			const streamName = makeStreamName("anthr-cursor");
 			const events = textTurnEvents("msg_cursor", "Cursor reconnect");
 
-			let bg: Promise<unknown> | undefined;
 			const live = await chat.makeResumable(
 				streamName,
 				arrayToAsyncIterable(events) as AsyncIterable<Chunk>,
-				{
-					waitUntil: (p) => {
-						bg = p;
-					},
-				},
 			);
 			const liveFrames = await readAnthropicSse(live);
 			await bg;
@@ -376,7 +373,11 @@ describeIf("resumable-stream/anthropic", () => {
 	it(
 		"persists tool_use input_json_delta partials and replays them verbatim",
 		async () => {
+			let bg: Promise<unknown> | undefined;
 			const chat = createResumableChat({
+				waitUntil: (p) => {
+					bg = p;
+				},
 				accessToken: process.env.S2_ACCESS_TOKEN!,
 				basin: basinName,
 				...s2EndpointsFromEnv(),
@@ -428,15 +429,9 @@ describeIf("resumable-stream/anthropic", () => {
 				{ type: "message_stop" } as RawMessageStreamEvent,
 			];
 
-			let bg: Promise<unknown> | undefined;
 			const live = await chat.makeResumable(
 				streamName,
 				arrayToAsyncIterable(events) as AsyncIterable<Chunk>,
-				{
-					waitUntil: (p) => {
-						bg = p;
-					},
-				},
 			);
 			const frames = await readAnthropicSse(live);
 			await bg;
@@ -451,7 +446,13 @@ describeIf("resumable-stream/anthropic", () => {
 	it(
 		"emits an error event when the source throws mid-stream",
 		async () => {
+			// `persistToS2` re-throws the source error after writing the error
+			// chunk + terminal fence. Swallow the rejection on the bg promise.
+			let bg: Promise<unknown> | undefined;
 			const chat = createResumableChat({
+				waitUntil: (p) => {
+					bg = p.catch(() => {});
+				},
 				accessToken: process.env.S2_ACCESS_TOKEN!,
 				basin: basinName,
 				...s2EndpointsFromEnv(),
@@ -459,17 +460,9 @@ describeIf("resumable-stream/anthropic", () => {
 			const streamName = makeStreamName("anthr-error");
 			const partial = textTurnEvents("msg_err", "partial").slice(0, 3);
 
-			// `persistToS2` re-throws the source error after writing the error
-			// chunk + terminal fence. Swallow the rejection on the bg promise.
-			let bg: Promise<unknown> | undefined;
 			const live = await chat.makeResumable(
 				streamName,
 				throwingIterable(partial, new Error("boom")) as AsyncIterable<Chunk>,
-				{
-					waitUntil: (p) => {
-						bg = p.catch(() => {});
-					},
-				},
 			);
 			const liveFrames = await readAnthropicSse(live);
 			await bg;

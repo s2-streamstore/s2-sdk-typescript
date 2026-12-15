@@ -168,7 +168,7 @@ return new Response(stream.pipeThrough(new TextEncoderStream()), {
 
 | Option | Description |
 | --- | --- |
-| `waitUntil` | Keeps S2 persistence alive after the response returns (for example `after` from `next/server` on Vercel). Pass `null` or omit on long-running servers. |
+| `waitUntil` | Required. Keeps S2 persistence alive after the response returns: `after` from `next/server`, or `waitUntil` from `@vercel/functions` or `cloudflare:workers`. Pass `null` on long-running servers. |
 | `accessToken` | S2 access token. Defaults to `S2_ACCESS_TOKEN` (omit when passing `s2`). |
 | `basin` | S2 basin name. Defaults to `S2_BASIN`. |
 | `endpoints` | Optional endpoint overrides (e.g. for `s2-lite`). Defaults to `S2_ACCOUNT_ENDPOINT` / `S2_BASIN_ENDPOINT`. |
@@ -231,8 +231,10 @@ Use `mode: "shared"` when you reuse the stream name across turns. The default `s
 ```ts
 // lib/s2.ts
 import { createResumableChat } from "@s2-dev/resumable-stream/aisdk";
+import { after } from "next/server";
 
 export const chat = createResumableChat({
+  waitUntil: after,
   accessToken: process.env.S2_ACCESS_TOKEN!,
   basin: process.env.S2_BASIN!,
   mode: "shared",
@@ -244,7 +246,6 @@ The example handles new user turns. Supply your own `requireChatAccess`, `loadMe
 
 ```ts
 // app/api/chat/route.ts
-import { after } from "next/server";
 import { convertToModelMessages, generateId, streamText, toUIMessageStream, type UIMessage } from "ai";
 import { openai } from "@ai-sdk/openai";
 import { chat } from "@/lib/s2";
@@ -274,7 +275,7 @@ export async function POST(req: Request) {
         },
       });
     },
-    { requestId: message.id, waitUntil: after },
+    { requestId: message.id },
   );
 }
 ```
@@ -355,6 +356,7 @@ import { createResumableChat } from "@s2-dev/resumable-stream/anthropic";
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY! });
 
 const chat = createResumableChat({
+  waitUntil: null, // long-running server; pass `after` or `waitUntil` on serverless
   accessToken: process.env.S2_ACCESS_TOKEN!,
   basin: process.env.S2_BASIN!,
   mode: "session",
@@ -368,10 +370,7 @@ export async function POST(req: Request) {
     messages,
   }, { signal });
 
-  return chat.makeResumable(`chat-${id}`, source, {
-    delivery: "replay",
-    waitUntil: (p) => p.catch(console.error),
-  });
+  return chat.makeResumable(`chat-${id}`, source, { delivery: "replay" });
 }
 
 export async function GET(req: Request) {
@@ -416,6 +415,7 @@ Server fields:
 
 | Field | Description |
 | --- | --- |
+| `waitUntil` | Required. Keeps persistence running after the response returns: `after` from `next/server`, or `waitUntil` from `@vercel/functions` or `cloudflare:workers`. Pass `null` on long-running servers. |
 | `accessToken` | S2 access token (omit when passing `s2`). |
 | `s2` | Existing `S2` client to reuse instead of creating a new one. |
 | `basin` | S2 basin that stores chat streams. |
@@ -432,8 +432,8 @@ Server fields:
 
 | Field | Description |
 | --- | --- |
-| `delivery` | `response` streams on the POST response; `replay` returns `202` and expects clients to read from `replay`. Defaults to `response`. With `replay`, also pass `waitUntil`; otherwise the POST is held open until persistence finishes so background work isn't dropped by serverless runtimes. |
-| `waitUntil` | Keeps persistence running after the response returns. Pass your runtime's hook on Vercel/Cloudflare; on long-running servers, pass `(p) => p.catch(...)` so the POST returns immediately and the task continues. |
+| `delivery` | `response` streams on the POST response; `replay` returns `202` and expects clients to read from `replay`. Defaults to `response`. |
+| `requestId` | Id of the request, such as the last user message id. A retry with the same id rejoins the active generation instead of getting `409`. |
 
 `replay` fields:
 
@@ -464,6 +464,7 @@ import { openaiText } from "@tanstack/ai-openai";
 import { createResumableChat } from "@s2-dev/resumable-stream/tanstack-ai";
 
 const chat = createResumableChat({
+  waitUntil: null, // long-running server; pass `after` or `waitUntil` on serverless
   accessToken: process.env.S2_ACCESS_TOKEN!,
   basin: process.env.S2_BASIN!,
   mode: "session",
@@ -483,10 +484,7 @@ export async function POST(req: Request) {
       abortController,
     });
   };
-  return chat.makeResumable(`chat-${id}`, source, {
-    delivery: "replay",
-    waitUntil: (p) => p.catch(console.error),
-  });
+  return chat.makeResumable(`chat-${id}`, source, { delivery: "replay" });
 }
 
 export async function GET(req: Request) {

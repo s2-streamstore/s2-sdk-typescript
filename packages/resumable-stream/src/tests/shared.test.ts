@@ -43,7 +43,7 @@ it("PR #398: cancellation releases a reader while its transport is still opening
 		close: vi.fn(),
 	};
 	const chat = createChat(
-		{ accessToken: "t", basin: "b", mode: "session" },
+		{ waitUntil: null, accessToken: "t", basin: "b", mode: "session" },
 		{ makeErrorChunk: () => ({}), responseHeaders: {} },
 		{ basin: () => ({ stream: () => handle }) } as unknown as S2,
 	);

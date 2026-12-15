@@ -47,6 +47,12 @@ const STREAM_IN_USE_TEXT = "Stream already in use";
 export type ResumableChatMode = "single-use" | "shared" | "session";
 
 interface ResumableChatBaseConfig {
+	/**
+	 * Keeps S2 persistence alive after the response returns, for example `after`
+	 * from `next/server`, `waitUntil` from `@vercel/functions`, or `waitUntil`
+	 * from `cloudflare:workers`. Pass `null` on long-running servers.
+	 */
+	waitUntil: ((promise: Promise<unknown>) => void) | null;
 	/** Basin used for resumable streams. */
 	basin: string;
 	/** Number of chunks to batch together when appending to S2. Defaults to 10. */
@@ -111,11 +117,6 @@ export type ResumableSource<T> =
 
 /** Options for `makeResumable`. */
 export interface MakeResumableOptions {
-	/**
-	 * Keeps S2 persistence alive after the response returns.
-	 * Pass the platform-provided `waitUntil` (Vercel/Cloudflare).
-	 */
-	waitUntil?: (promise: Promise<unknown>) => void;
 	/**
 	 * Which path delivers chunks to the client.
 	 * - `response` streams S2 records on the request that starts generation.
@@ -536,11 +537,7 @@ export function createChat<T>(
 					await watchPromise;
 				});
 
-			if (options?.waitUntil) {
-				options.waitUntil(persisted);
-			} else if (delivery === "replay") {
-				await persisted;
-			}
+			config.waitUntil?.(persisted);
 
 			if (delivery === "replay") {
 				await handle.close();

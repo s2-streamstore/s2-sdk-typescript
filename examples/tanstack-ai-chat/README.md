@@ -34,6 +34,7 @@ bun run example:tanstack-ai-chat
 import { createResumableChat } from "@s2-dev/resumable-stream/tanstack-ai";
 
 const chat = createResumableChat({
+  waitUntil: null, // long-running server; pass `after` or `waitUntil` on serverless
   accessToken: process.env.S2_ACCESS_TOKEN!,
   basin: process.env.S2_BASIN!,
   mode: "session",
@@ -62,10 +63,7 @@ export async function POST(request: Request) {
     });
   };
 
-  return chat.makeResumable(name, source, {
-    delivery: "replay",
-    waitUntil: (p) => p.catch(console.error),
-  });
+  return chat.makeResumable(name, source, { delivery: "replay" });
 }
 ```
 

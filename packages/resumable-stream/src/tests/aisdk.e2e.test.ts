@@ -172,6 +172,7 @@ describeIf("resumable-stream/aisdk", () => {
 			"streams the source back to the client as SSE",
 			async () => {
 				const chat = createResumableChat({
+					waitUntil: null,
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					...s2EndpointsFromEnv(),
@@ -194,7 +195,11 @@ describeIf("resumable-stream/aisdk", () => {
 		it(
 			"runs persistence under waitUntil while the client consumes the body",
 			async () => {
+				let bgPromise: Promise<unknown> | undefined;
 				const chat = createResumableChat({
+					waitUntil: (promise) => {
+						bgPromise = promise;
+					},
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					...s2EndpointsFromEnv(),
@@ -202,16 +207,9 @@ describeIf("resumable-stream/aisdk", () => {
 				const streamName = makeStreamName("resumable-bg");
 				const chunks = sampleChunks();
 
-				let bgPromise: Promise<unknown> | undefined;
-
 				const res = await chat.makeResumable(
 					streamName,
 					arrayToAsyncIterable(chunks),
-					{
-						waitUntil: (promise) => {
-							bgPromise = promise;
-						},
-					},
 				);
 
 				expect(res.status).toBe(200);
@@ -230,7 +228,11 @@ describeIf("resumable-stream/aisdk", () => {
 		it(
 			"keeps a completed single-use generation readable",
 			async () => {
+				let bgPromise: Promise<unknown> | undefined;
 				const chat = createResumableChat({
+					waitUntil: (promise) => {
+						bgPromise = promise;
+					},
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					...s2EndpointsFromEnv(),
@@ -238,15 +240,9 @@ describeIf("resumable-stream/aisdk", () => {
 				const streamName = makeStreamName("single-use-trim");
 				const chunks = sampleChunks();
 
-				let bgPromise: Promise<unknown> | undefined;
 				const res = await chat.makeResumable(
 					streamName,
 					arrayToAsyncIterable(chunks),
-					{
-						waitUntil: (promise) => {
-							bgPromise = promise;
-						},
-					},
 				);
 				expect(res.status).toBe(200);
 				await res.text();
@@ -265,6 +261,7 @@ describeIf("resumable-stream/aisdk", () => {
 			"returns 409 when a single-use stream is already claimed",
 			async () => {
 				const chat = createResumableChat({
+					waitUntil: null,
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					...s2EndpointsFromEnv(),
@@ -292,7 +289,11 @@ describeIf("resumable-stream/aisdk", () => {
 		it(
 			"PR #398: disconnecting an idle reader releases it while oversized chunks remain replayable",
 			async () => {
+				let bgPromise: Promise<unknown> | undefined;
 				const chat = createResumableChat({
+					waitUntil: (promise) => {
+						bgPromise = promise;
+					},
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					batchSize: 1,
@@ -340,17 +341,12 @@ describeIf("resumable-stream/aisdk", () => {
 						return session;
 					});
 				const closeSpy = vi.spyOn(S2Stream.prototype, "close");
-				let bgPromise: Promise<unknown> | undefined;
 				let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 				try {
-					const postRes = await chat.makeResumable(
-						streamName,
-						(signal) => {
-							sourceSignal = signal;
-							return heldOpenAsyncIterable(chunks, releaseSource.promise);
-						},
-						{ waitUntil: (promise) => (bgPromise = promise) },
-					);
+					const postRes = await chat.makeResumable(streamName, (signal) => {
+						sourceSignal = signal;
+						return heldOpenAsyncIterable(chunks, releaseSource.promise);
+					});
 					reader = postRes.body!.getReader();
 					expect((await within(reader.read())).done).toBe(false);
 					const pendingRead = reader.read();
@@ -384,7 +380,7 @@ describeIf("resumable-stream/aisdk", () => {
 		it(
 			"PR #473: a remote stop cancels an idle ReadableStream and releases waitUntil",
 			async () => {
-				const config = { s2, basin: basinName };
+				const config = { s2, basin: basinName, waitUntil: null };
 				const name = makeStreamName("idle-stop");
 				const cancel = vi.fn();
 				let controller!: ReadableStreamDefaultController<UIMessageChunk>;
@@ -396,13 +392,12 @@ describeIf("resumable-stream/aisdk", () => {
 					cancel,
 				});
 				let background!: Promise<unknown>;
-				const response = await createResumableChat(config).makeResumable(
-					name,
-					source,
-					{
-						waitUntil: (promise) => (background = promise),
+				const response = await createResumableChat({
+					...config,
+					waitUntil: (promise) => {
+						background = promise;
 					},
-				);
+				}).makeResumable(name, source);
 				const reader = response.body!.getReader();
 				try {
 					expect((await within(reader.read())).done).toBe(false);
@@ -422,7 +417,11 @@ describeIf("resumable-stream/aisdk", () => {
 		it(
 			"ends the active generation for readers and the writer",
 			async () => {
+				let bg: Promise<unknown> | undefined;
 				const chat = createResumableChat({
+					waitUntil: (promise) => {
+						bg = promise;
+					},
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					...s2EndpointsFromEnv(),
@@ -439,10 +438,7 @@ describeIf("resumable-stream/aisdk", () => {
 					}
 				}
 
-				let bg: Promise<unknown> | undefined;
-				const res = await chat.makeResumable(streamName, endless(), {
-					waitUntil: (promise) => (bg = promise),
-				});
+				const res = await chat.makeResumable(streamName, endless());
 				await sleep(300);
 				expect(await chat.stop(streamName)).toBe(true);
 
@@ -465,13 +461,21 @@ describeIf("resumable-stream/aisdk", () => {
 			"keeps retries within their generation and delivery mode (PR #398)",
 			async () => {
 				const config = {
+					waitUntil: null,
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					mode: "shared" as const,
 					leaseDurationMs: 60_000,
 					...s2EndpointsFromEnv(),
 				};
-				const chat = createResumableChat(config);
+				let bg: Promise<unknown> | undefined;
+				// Retries rejoin without persisting, so only the first request reaches waitUntil.
+				const chat = createResumableChat({
+					...config,
+					waitUntil: (promise) => {
+						bg = promise;
+					},
+				});
 				const streamName = makeStreamName("request-id");
 				const chunks = sampleChunks();
 				const continueSource = deferred();
@@ -486,13 +490,11 @@ describeIf("resumable-stream/aisdk", () => {
 					yield chunks.at(-1)!;
 				};
 
-				let bg: Promise<unknown> | undefined;
 				const responses: Response[] = [];
 				const handle = s2.basin(basinName).stream(streamName);
 				try {
 					const first = await chat.makeResumable(streamName, source, {
 						requestId: "msg-1",
-						waitUntil: (promise) => (bg = promise),
 					});
 					responses.push(first);
 					await expect
@@ -562,7 +564,11 @@ describeIf("resumable-stream/aisdk", () => {
 		it(
 			"replay and stop find an idle generation far behind the tail and abort its source",
 			async () => {
+				let bg: Promise<unknown> | undefined;
 				const chat = createResumableChat({
+					waitUntil: (promise) => {
+						bg = promise;
+					},
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					mode: "session",
@@ -587,10 +593,7 @@ describeIf("resumable-stream/aisdk", () => {
 						abortSignal.addEventListener("abort", resolve, { once: true }),
 					);
 				}
-				let bg: Promise<unknown> | undefined;
-				const res = await chat.makeResumable(streamName, long, {
-					waitUntil: (promise) => (bg = promise),
-				});
+				const res = await chat.makeResumable(streamName, long);
 				const handle = s2.basin(basinName).stream(streamName);
 				await expect
 					.poll(async () => (await handle.checkTail()).tail.seqNum, {
@@ -618,7 +621,11 @@ describeIf("resumable-stream/aisdk", () => {
 		it(
 			"reuses a completed stream and replays the active generation",
 			async () => {
+				const background: Promise<unknown>[] = [];
 				const chat = createResumableChat({
+					waitUntil: (promise) => {
+						background.push(promise);
+					},
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					mode: "shared",
@@ -629,29 +636,18 @@ describeIf("resumable-stream/aisdk", () => {
 				const secondChunks = sampleChunks("Second pass");
 				const releaseSecondSource = deferred();
 
-				let firstBg: Promise<unknown> | undefined;
 				const res1 = await chat.makeResumable(
 					streamName,
 					arrayToAsyncIterable(firstChunks),
-					{
-						waitUntil: (promise) => {
-							firstBg = promise;
-						},
-					},
 				);
 				expect(res1.status).toBe(200);
 				await res1.text();
-				await firstBg;
+				expect(background).toHaveLength(1);
+				await background[0];
 
-				let secondBg: Promise<unknown> | undefined;
 				const res2 = await chat.makeResumable(
 					streamName,
 					heldOpenAsyncIterable(secondChunks, releaseSecondSource.promise),
-					{
-						waitUntil: (promise) => {
-							secondBg = promise;
-						},
-					},
 				);
 				expect(res2.status).toBe(200);
 				await res2.body?.cancel();
@@ -661,7 +657,8 @@ describeIf("resumable-stream/aisdk", () => {
 				expect(latest.status).toBe(200);
 				expect(await readSseResponse(latest)).toEqual(secondChunks);
 
-				await secondBg;
+				expect(background).toHaveLength(2);
+				await background[1];
 
 				const raw = await s2
 					.basin(basinName)
@@ -684,6 +681,7 @@ describeIf("resumable-stream/aisdk", () => {
 			"returns 409 when a non-terminal fence is still within its lease",
 			async () => {
 				const chat = createResumableChat({
+					waitUntil: null,
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					mode: "shared",
@@ -714,6 +712,7 @@ describeIf("resumable-stream/aisdk", () => {
 			async () => {
 				const leaseDurationMs = 60_000;
 				const chat = createResumableChat({
+					waitUntil: null,
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					mode: "shared",
@@ -749,7 +748,11 @@ describeIf("resumable-stream/aisdk", () => {
 		it(
 			"returns 204 once a shared stream is idle",
 			async () => {
+				let bgPromise: Promise<unknown> | undefined;
 				const chat = createResumableChat({
+					waitUntil: (promise) => {
+						bgPromise = promise;
+					},
 					accessToken: process.env.S2_ACCESS_TOKEN!,
 					basin: basinName,
 					mode: "shared",
@@ -757,15 +760,9 @@ describeIf("resumable-stream/aisdk", () => {
 				});
 				const streamName = makeStreamName("shared-idle");
 
-				let bgPromise: Promise<unknown> | undefined;
 				const res = await chat.makeResumable(
 					streamName,
 					arrayToAsyncIterable(sampleChunks("Idle latest")),
-					{
-						waitUntil: (promise) => {
-							bgPromise = promise;
-						},
-					},
 				);
 				expect(res.status).toBe(200);
 				await res.text();
@@ -780,7 +777,11 @@ describeIf("resumable-stream/aisdk", () => {
 		it(
 			"rebuilds a 10 MiB tool result after disconnect and tails UTF-8 text through DefaultChatTransport",
 			async () => {
+				let bg: Promise<unknown> | undefined;
 				const chat = createResumableChat({
+					waitUntil: (promise) => {
+						bg = promise;
+					},
 					s2,
 					basin: basinName,
 					mode: "shared",
@@ -813,14 +814,11 @@ describeIf("resumable-stream/aisdk", () => {
 				}
 
 				const chatId = "chat-10mib";
-				let bg: Promise<unknown> | undefined;
 				const transport = new DefaultChatTransport({
 					api: "/api/chat",
 					fetch: async (input, init) => {
 						if (init?.method === "POST") {
-							return chat.makeResumable(streamName, source, {
-								waitUntil: (promise) => (bg = promise),
-							});
+							return chat.makeResumable(streamName, source);
 						}
 						expect(String(input)).toBe(`/api/chat/${chatId}/stream`);
 						return chat.replay(streamName);

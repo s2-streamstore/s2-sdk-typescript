@@ -94,7 +94,14 @@ async function main() {
 		process.env.S2_STREAM ??
 		`tanstack-ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
+	const pending = new Set<Promise<unknown>>();
+	const trackPromise = (p: Promise<unknown>) => {
+		const tracked = p.finally(() => pending.delete(tracked));
+		pending.add(tracked);
+	};
 	const chat = createResumableChat({
+		// Lets the script wait for persistence before exiting.
+		waitUntil: trackPromise,
 		accessToken,
 		basin,
 		endpoints: S2Environment.parse().endpoints,
@@ -102,18 +109,11 @@ async function main() {
 	});
 
 	const source = await createSource(prompt);
-	const pending = new Set<Promise<unknown>>();
-	const trackPromise = (p: Promise<unknown>) => {
-		const tracked = p.finally(() => pending.delete(tracked));
-		pending.add(tracked);
-	};
 
 	console.log("S2 stream:", streamName);
 	console.log("Prompt:", prompt);
 
-	const response = await chat.makeResumable(streamName, source, {
-		waitUntil: trackPromise,
-	});
+	const response = await chat.makeResumable(streamName, source);
 	if (!response.ok) {
 		throw new Error(`makeResumable failed: ${response.status}`);
 	}

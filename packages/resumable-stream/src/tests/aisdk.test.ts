@@ -280,7 +280,11 @@ function makeFakeS2() {
 describe("AI SDK v6 end-to-end integration (in-memory S2)", () => {
 	it("streams a >1 MiB tool result and UTF-8 text via streamText, preserves onFinish across disconnect, and rebuilds via DefaultChatTransport", async () => {
 		const { s2, getStream } = makeFakeS2();
+		let bgPromise: Promise<unknown> | undefined;
 		const chat = createResumableChat({
+			waitUntil: (p) => {
+				bgPromise = p;
+			},
 			s2,
 			basin: "test-basin",
 			mode: "shared",
@@ -352,7 +356,6 @@ describe("AI SDK v6 end-to-end integration (in-memory S2)", () => {
 			parts: [{ type: "text", text: "Load the large artifact" }],
 		};
 
-		let bgPromise: Promise<unknown> | undefined;
 		let finishedMessage: UIMessage | undefined;
 		const chatId = "chat-large";
 		const streamName = `chat-${chatId}`;
@@ -393,12 +396,7 @@ describe("AI SDK v6 end-to-end integration (in-memory S2)", () => {
 									finishedMessage = responseMessage;
 								},
 							}),
-						{
-							requestId: messages.at(-1)?.id,
-							waitUntil: (p) => {
-								bgPromise = p;
-							},
-						},
+						{ requestId: messages.at(-1)?.id },
 					);
 				}
 				expect(String(input)).toBe(`/api/chat/${chatId}/stream`);
@@ -484,7 +482,11 @@ describe("AI SDK v6 end-to-end integration (in-memory S2)", () => {
 
 	it("server-side chat.stop() aborts streamText and terminates DefaultChatTransport with an abort chunk", async () => {
 		const { s2 } = makeFakeS2();
+		let bgPromise: Promise<unknown> | undefined;
 		const chat = createResumableChat({
+			waitUntil: (p) => {
+				bgPromise = p;
+			},
 			s2,
 			basin: "test-basin",
 			mode: "shared",
@@ -521,25 +523,17 @@ describe("AI SDK v6 end-to-end integration (in-memory S2)", () => {
 
 		const chatId = "chat-stop";
 		const streamName = `chat-${chatId}`;
-		let bgPromise: Promise<unknown> | undefined;
 
 		const transport = new DefaultChatTransport({
 			api: "/api/chat",
 			fetch: async (_input, init) => {
 				if (init?.method === "POST") {
-					return chat.makeResumable(
-						streamName,
-						(abortSignal) =>
-							streamText({
-								model,
-								prompt: "Run forever",
-								abortSignal,
-							}).toUIMessageStream(),
-						{
-							waitUntil: (p) => {
-								bgPromise = p;
-							},
-						},
+					return chat.makeResumable(streamName, (abortSignal) =>
+						streamText({
+							model,
+							prompt: "Run forever",
+							abortSignal,
+						}).toUIMessageStream(),
 					);
 				}
 				return chat.replay(streamName);
@@ -578,7 +572,11 @@ describe("AI SDK v6 end-to-end integration (in-memory S2)", () => {
 	it("surfaces upstream errors via DefaultChatTransport and closes the generation cleanly", async () => {
 		const { s2 } = makeFakeS2();
 		const onPersistError = vi.fn();
+		let bgPromise: Promise<unknown> | undefined;
 		const chat = createResumableChat({
+			waitUntil: (p) => {
+				bgPromise = p;
+			},
 			s2,
 			basin: "test-basin",
 			mode: "shared",
@@ -590,24 +588,15 @@ describe("AI SDK v6 end-to-end integration (in-memory S2)", () => {
 
 		const chatId = "chat-err";
 		const streamName = `chat-${chatId}`;
-		let bgPromise: Promise<unknown> | undefined;
 
 		const transport = new DefaultChatTransport({
 			api: "/api/chat",
 			fetch: async (_input, init) => {
 				if (init?.method === "POST") {
-					return chat.makeResumable(
-						streamName,
-						async function* () {
-							yield { type: "start" };
-							throw new Error("upstream boom");
-						},
-						{
-							waitUntil: (p) => {
-								bgPromise = p;
-							},
-						},
-					);
+					return chat.makeResumable(streamName, async function* () {
+						yield { type: "start" };
+						throw new Error("upstream boom");
+					});
 				}
 				return chat.replay(streamName);
 			},

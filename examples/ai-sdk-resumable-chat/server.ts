@@ -31,6 +31,8 @@ const s2 = new S2({ accessToken, endpoints });
 const basinClient = s2.basin(basin);
 
 const chat = createResumableChat({
+	// Bun is long-running, so persistence continues after the response returns.
+	waitUntil: null,
 	s2,
 	basin,
 	mode: "shared",

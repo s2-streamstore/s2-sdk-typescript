@@ -56,6 +56,8 @@ const basin = requireEnv("S2_BASIN");
 const { endpoints } = S2Environment.parse();
 
 const chat = createResumableChat({
+	// Bun is long-running, so persistence continues after the response returns.
+	waitUntil: null,
 	accessToken,
 	basin,
 	endpoints,
@@ -294,14 +296,7 @@ export async function postChat(request: Request): Promise<Response> {
 			streamName(threadId),
 			(signal) =>
 				withMessageHistory(messages, createChunks(messages, threadId, signal)),
-			{
-				delivery: "replay",
-				// Bun keeps persistence alive after this response returns.
-				waitUntil: (p) =>
-					p.catch((err) =>
-						console.error("[tanstack-ai-chat] persist failed:", err),
-					),
-			},
+			{ delivery: "replay" },
 		);
 	} catch (error) {
 		return routeError(error);
