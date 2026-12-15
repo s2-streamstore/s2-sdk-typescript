@@ -117,7 +117,6 @@ export type {
 	StreamInfo,
 	StreamMetricsInput,
 	StreamPosition,
-	StreamReconfiguration,
 	StringAppendRecord,
 	TailResponse,
 	TimestampingConfig,

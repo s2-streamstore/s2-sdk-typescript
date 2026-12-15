@@ -73,11 +73,11 @@ export class S2Streams {
 		args?: Types.ListStreamsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListStreamsResponse> {
-		const { items, hasMore } = await this.listing(options?.signal).list(args);
+		const { items, hasMore } = await this.#listing(options?.signal).list(args);
 		return { streams: items, hasMore };
 	}
 
-	private listing(signal?: AbortSignal) {
+	#listing(signal?: AbortSignal) {
 		return listing({
 			resource: "Streams",
 			basin: this.basin,
@@ -114,7 +114,7 @@ export class S2Streams {
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.StreamInfo> {
 		const { includeDeleted, ...filters } = args ?? {};
-		const allItems = this.listing(options?.signal).listAll(filters);
+		const allItems = this.#listing(options?.signal).listAll(filters);
 		return includeDeleted
 			? allItems
 			: filterAsync(allItems, (item) => !item.deletedAt);

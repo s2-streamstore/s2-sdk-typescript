@@ -529,13 +529,9 @@ export interface EnsureStreamInput {
 /**
  * Input for reconfiguring a stream.
  */
-export interface ReconfigureStreamInput extends StreamReconfiguration {
+export interface ReconfigureStreamInput {
 	/** Stream name. */
 	stream: string;
-}
-
-/** Omit a field to keep it or set it to null to restore its default. */
-export interface StreamReconfiguration {
 	/** Delete-on-empty configuration. */
 	deleteOnEmpty?: {
 		/** Set to null to restore the default minimum age. */
@@ -809,7 +805,7 @@ export interface ReconfigureBasinInput {
 	/** Create a stream on read. */
 	createStreamOnRead?: boolean | null;
 	/** Default stream configuration updates. */
-	defaultStreamConfig?: StreamReconfiguration | null;
+	defaultStreamConfig?: Omit<ReconfigureStreamInput, "stream"> | null;
 	/** Encryption algorithm to apply to newly created streams in this basin. */
 	streamCipher?: EncryptionAlgorithm | null;
 }

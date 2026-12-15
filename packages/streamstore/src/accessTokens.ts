@@ -61,11 +61,11 @@ export class S2AccessTokens {
 		args?: Types.ListAccessTokensInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListAccessTokensResponse> {
-		const { items, hasMore } = await this.listing(options?.signal).list(args);
+		const { items, hasMore } = await this.#listing(options?.signal).list(args);
 		return { accessTokens: items, hasMore };
 	}
 
-	private listing(signal?: AbortSignal) {
+	#listing(signal?: AbortSignal) {
 		return listing({
 			resource: "AccessTokens",
 			client: this.client,
@@ -99,7 +99,7 @@ export class S2AccessTokens {
 		args?: Types.ListAllAccessTokensInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.AccessTokenInfo> {
-		return this.listing(options?.signal).listAll(args);
+		return this.#listing(options?.signal).listAll(args);
 	}
 
 	/**

@@ -48,11 +48,11 @@ export class S2NetworkPolicies {
 		args?: Types.ListNetworkPoliciesInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListNetworkPoliciesResponse> {
-		const { items, hasMore } = await this.listing(options?.signal).list(args);
+		const { items, hasMore } = await this.#listing(options?.signal).list(args);
 		return { networkPolicies: items, hasMore };
 	}
 
-	private listing(signal?: AbortSignal) {
+	#listing(signal?: AbortSignal) {
 		return listing({
 			resource: "NetworkPolicies",
 			client: this.client,
@@ -82,7 +82,7 @@ export class S2NetworkPolicies {
 		args?: Types.ListAllNetworkPoliciesInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.NetworkPolicyInfo> {
-		return this.listing(options?.signal).listAll(args);
+		return this.#listing(options?.signal).listAll(args);
 	}
 
 	/**

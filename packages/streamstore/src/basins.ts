@@ -103,11 +103,11 @@ export class S2Basins {
 		args?: Types.ListBasinsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListBasinsResponse> {
-		const { items, hasMore } = await this.listing(options?.signal).list(args);
+		const { items, hasMore } = await this.#listing(options?.signal).list(args);
 		return { basins: items, hasMore };
 	}
 
-	private listing(signal?: AbortSignal) {
+	#listing(signal?: AbortSignal) {
 		return listing({
 			resource: "Basins",
 			client: this.client,
@@ -143,7 +143,7 @@ export class S2Basins {
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.BasinInfo> {
 		const { includeDeleted, ...filters } = args ?? {};
-		const allItems = this.listing(options?.signal).listAll(filters);
+		const allItems = this.#listing(options?.signal).listAll(filters);
 		return includeDeleted
 			? allItems
 			: filterAsync(allItems, (item) => !item.deletedAt);

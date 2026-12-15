@@ -283,7 +283,7 @@ function toSDKRetentionPolicy(
 
 /** Validate the delete-on-empty duration before sending it. */
 export function toAPIDeleteOnEmpty(
-	deleteOnEmpty: Types.StreamReconfiguration["deleteOnEmpty"],
+	deleteOnEmpty: Types.ReconfigureStreamInput["deleteOnEmpty"],
 	patch = false,
 ): any {
 	if (!deleteOnEmpty) return deleteOnEmpty;
@@ -302,7 +302,7 @@ export function toAPIDeleteOnEmpty(
 
 /** Convert SDK StreamConfig to API format (handles retentionPolicy.ageSecs → age). */
 export function toAPIStreamConfig(
-	config: Types.StreamReconfiguration | null | undefined,
+	config: Omit<Types.ReconfigureStreamInput, "stream"> | null | undefined,
 	patch = false,
 ): any {
 	if (config === null || config === undefined) return config;
