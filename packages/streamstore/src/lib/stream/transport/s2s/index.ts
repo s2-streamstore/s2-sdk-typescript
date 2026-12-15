@@ -171,7 +171,6 @@ function decodeErrorBody(
 }
 
 function parseHttpError(
-	_kind: "read" | "append",
 	status: number,
 	body: Uint8Array | undefined,
 	headers?: Record<string, unknown>,
@@ -198,22 +197,18 @@ function parseHttpError(
  * status code is a non-retryable protocol error.
  */
 function parseTerminalFrameError(
-	kind: "read" | "append",
 	statusCode: number | undefined,
 	body: Uint8Array,
 ): S2Error {
 	if (typeof statusCode === "number" && statusCode >= 300 && statusCode < 600) {
-		return parseHttpError(kind, statusCode, body);
+		return parseHttpError(statusCode, body);
 	}
 	return new ProtocolError(
 		`Unexpected status code in terminal frame: ${statusCode}`,
 	);
 }
 
-function createErrorBuffer(
-	kind: "read" | "append",
-	compression: CompressionType,
-) {
+function createErrorBuffer(compression: CompressionType) {
 	const chunks: Buffer[] = [];
 	let bytes = 0;
 	let overflow = false;
@@ -243,7 +238,7 @@ function createErrorBuffer(
 						? chunks[0]
 						: Buffer.concat(chunks);
 			chunks.length = 0;
-			return parseHttpError(kind, status, body, headers, compression);
+			return parseHttpError(status, body, headers, compression);
 		},
 	};
 }
@@ -570,7 +565,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 			start: async (controller) => {
 				let responseCode: number | undefined;
 				let responseHeaders: Record<string, unknown> | undefined;
-				const errorBody = createErrorBuffer("read", compression);
+				const errorBody = createErrorBuffer(compression);
 				let poisonConnection: (() => void) | undefined;
 
 				const safeClose = () => {
@@ -754,11 +749,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							while (frame) {
 								if (frame.terminal) {
 									handleServerError(
-										parseTerminalFrameError(
-											"read",
-											frame.statusCode,
-											frame.body,
-										),
+										parseTerminalFrameError(frame.statusCode, frame.body),
 									);
 									return;
 								} else {
@@ -1052,7 +1043,7 @@ class S2SAppendSession implements TransportAppendSession {
 
 		let responseCode: number | undefined;
 		let responseHeaders: Record<string, unknown> | undefined;
-		const errorBody = createErrorBuffer("append", this.compression);
+		const errorBody = createErrorBuffer(this.compression);
 
 		const safeError = (error: unknown) => {
 			if (this.terminalError) {
@@ -1175,7 +1166,7 @@ class S2SAppendSession implements TransportAppendSession {
 				while (frame) {
 					if (frame.terminal) {
 						handleServerError(
-							parseTerminalFrameError("append", frame.statusCode, frame.body),
+							parseTerminalFrameError(frame.statusCode, frame.body),
 						);
 						stream.close();
 						return;

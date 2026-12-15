@@ -24,7 +24,7 @@ describe("withS2Error response parsing", () => {
 
 		await expect(run()).rejects.toMatchObject({
 			name: "ServerError",
-			message: "Bad things",
+			message: "BAD_THING (HTTP 400): Bad things",
 			serverMessage: "Bad things",
 			code: "BAD_THING",
 			status: 400,

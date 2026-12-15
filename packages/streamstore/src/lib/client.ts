@@ -93,23 +93,18 @@ async function readNonOkError(
 		return decodeServerError(status, undefined, headers);
 	}
 
+	const fallback = decodeServerError(status, undefined, headers);
 	const encoding = headers.get("content-encoding");
-	let targetResponse = response;
+	let steps = 0;
 	if (encoding !== null && detectRuntime() !== "browser") {
-		const steps = decodingSteps(encoding, compression);
-		if (steps === undefined) {
+		const parsedSteps = decodingSteps(encoding, compression);
+		if (parsedSteps === undefined) {
 			void body?.cancel().catch(() => {});
-			return decodeServerError(status, undefined, headers);
+			return fallback;
 		}
-		if (steps > 0 && body && needsDecoder(encoding, compression)) {
-			let decoded: ReadableStream<Uint8Array> = body;
-			for (let i = 0; i < steps; i++)
-				decoded = decodeBody(decoded, compression);
-			targetResponse = new Response(decoded, response);
-		}
+		steps = parsedSteps;
 	}
 
-	const fallback = decodeServerError(status, undefined, headers);
 	const onAbort = () => {
 		if (signal?.reason instanceof TimeoutError) {
 			setStalledHttpError(signal.reason, fallback);
@@ -121,6 +116,18 @@ async function readNonOkError(
 		signal?.addEventListener("abort", onAbort, { once: true });
 	}
 	try {
+		let targetResponse = response;
+		if (
+			steps > 0 &&
+			body &&
+			encoding !== null &&
+			needsDecoder(encoding, compression)
+		) {
+			let decoded: ReadableStream<Uint8Array> = body;
+			for (let i = 0; i < steps; i++)
+				decoded = decodeBody(decoded, compression);
+			targetResponse = new Response(decoded, response);
+		}
 		const bytes = new Uint8Array(await targetResponse.arrayBuffer());
 		return decodeServerError(status, bytes, headers);
 	} catch {

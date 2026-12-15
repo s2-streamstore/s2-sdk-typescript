@@ -96,6 +96,9 @@ export interface ErrorContext {
 }
 
 const ERROR_CONTEXT = Symbol("s2.errorContext");
+const BASE_MESSAGE = Symbol("s2.baseMessage");
+const FORMAT_DETAIL = Symbol("s2.formatDetail");
+const WITH_CONTEXT = Symbol("s2.withContext");
 const NO_SIDE_EFFECTS = Symbol("s2.noSideEffects");
 const UNPROCESSED_H2 = Symbol("s2.unprocessedHttp2Stream");
 const RECONNECT_ADVISED = Symbol("s2.reconnectAdvised");
@@ -103,7 +106,7 @@ const RECONNECT_ADVISED = Symbol("s2.reconnectAdvised");
 // Kept off S2Error so the hint stays out of the public type and printed errors.
 const retryAfterHints = new WeakMap<S2Error, number>();
 
-/** The server's `retry-after-ms` hint for `error`, when its response carried one. */
+/** @internal The server's `retry-after-ms` hint for `error`, when its response carried one. */
 export function retryAfterMillis(error: S2Error): number | undefined {
 	return retryAfterHints.get(error);
 }
@@ -175,7 +178,7 @@ function messageWithin(
 	const nestedCtx: ErrorContext = hasDifferentAttempts
 		? { ...outerCtx, attempts: innerCtx.attempts }
 		: outerCtx;
-	return attemptsPrefix + inner.formatDetail(nestedCtx);
+	return attemptsPrefix + inner[FORMAT_DETAIL](nestedCtx);
 }
 
 function preserveStack<T extends S2Error>(from: S2Error, to: T): T {
@@ -184,7 +187,11 @@ function preserveStack<T extends S2Error>(from: S2Error, to: T): T {
 			? `${from.name}: ${from.message}`
 			: from.name;
 		const toHeader = to.message ? `${to.name}: ${to.message}` : to.name;
-		if (from.stack.startsWith(fromHeader)) {
+		const nextChar = from.stack[fromHeader.length];
+		if (
+			from.stack.startsWith(fromHeader) &&
+			(nextChar === "\n" || nextChar === "\r" || nextChar === undefined)
+		) {
 			to.stack = toHeader + from.stack.slice(fromHeader.length);
 		} else {
 			const frameIndex = from.stack.indexOf("\n    at ");
@@ -210,10 +217,13 @@ function preserveStack<T extends S2Error>(from: S2Error, to: T): T {
 export class S2Error extends Error {
 	/** @internal */
 	[ERROR_CONTEXT]?: ErrorContext;
+	/** @internal */
+	[BASE_MESSAGE]: string;
 
 	constructor(message: string, options?: ErrorOptions) {
 		super(message, options);
 		this.name = "S2Error";
+		this[BASE_MESSAGE] = message;
 	}
 
 	/** Whether repeating the operation may succeed. */
@@ -253,18 +263,19 @@ export class S2Error extends Error {
 	}
 
 	/** @internal Format this error's detail without its leading call prefix. */
-	formatDetail(_ctx?: ErrorContext): string {
-		return this.message;
+	[FORMAT_DETAIL](_ctx?: ErrorContext): string {
+		return this[BASE_MESSAGE];
 	}
 
 	/** @internal Return a copy of this error with operation context attached. */
-	withContext(ctx: ErrorContext): S2Error {
+	[WITH_CONTEXT](ctx: ErrorContext): S2Error {
 		const copy = new S2Error(
-			`${formatContextPrefix(ctx)}${this.formatDetail(ctx)}`,
+			this[BASE_MESSAGE],
 			this.cause !== undefined ? { cause: this.cause } : undefined,
 		);
 		copy.name = this.name;
 		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL](ctx)}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -287,7 +298,7 @@ export function attachErrorContext<T extends S2Error>(
 	if (error[ERROR_CONTEXT]?.op.operation) {
 		return error;
 	}
-	return error.withContext({ op, attempts }) as T;
+	return error[WITH_CONTEXT]({ op, attempts }) as T;
 }
 
 /**
@@ -304,6 +315,20 @@ export function withOpScope<T>(op: OpScope, fn: () => T): T {
 		}
 		throw error;
 	}
+}
+
+function formatServerErrorDetail(
+	status: number,
+	code: string | undefined,
+	serverMessage: string,
+): string {
+	if (code !== undefined) {
+		return `${code} (HTTP ${status}): ${serverMessage}`;
+	}
+	if (serverMessage === String(status)) {
+		return `HTTP ${status}`;
+	}
+	return `HTTP ${status}: ${serverMessage}`;
 }
 
 /**
@@ -334,7 +359,7 @@ export class ServerError extends S2Error {
 		cause?: unknown;
 	}) {
 		super(
-			options.message,
+			formatServerErrorDetail(options.status, options.code, options.message),
 			options.cause !== undefined ? { cause: options.cause } : undefined,
 		);
 		this.name = "ServerError";
@@ -390,17 +415,11 @@ export class ServerError extends S2Error {
 		return false;
 	}
 
-	override formatDetail(): string {
-		if (this.code !== undefined) {
-			return `${this.code} (HTTP ${this.status}): ${this.serverMessage}`;
-		}
-		if (this.serverMessage === String(this.status)) {
-			return `HTTP ${this.status}`;
-		}
-		return `HTTP ${this.status}: ${this.serverMessage}`;
+	override [FORMAT_DETAIL](): string {
+		return formatServerErrorDetail(this.status, this.code, this.serverMessage);
 	}
 
-	override withContext(ctx: ErrorContext): ServerError {
+	override [WITH_CONTEXT](ctx: ErrorContext): ServerError {
 		const copy = new ServerError({
 			status: this.status,
 			message: this.serverMessage,
@@ -409,7 +428,7 @@ export class ServerError extends S2Error {
 			cause: this.cause,
 		});
 		copy[ERROR_CONTEXT] = ctx;
-		copy.message = `${formatContextPrefix(ctx)}${this.formatDetail()}`;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -431,15 +450,14 @@ export class SeqNumMismatchError extends ServerError {
 		message?: string;
 		status?: number;
 	}) {
-		const serverMessage =
-			message ??
-			`sequence number mismatch (assignableSeqNum=${assignableSeqNum})`;
+		const detail = `sequence number mismatch (assignableSeqNum=${assignableSeqNum})`;
 		super({
 			status,
-			message: serverMessage,
+			message: message ?? detail,
 		});
 		this.name = "SeqNumMismatchError";
 		this.assignableSeqNum = assignableSeqNum;
+		this.message = detail;
 	}
 
 	override isRetryable(): boolean {
@@ -450,18 +468,18 @@ export class SeqNumMismatchError extends ServerError {
 		return true;
 	}
 
-	override formatDetail(): string {
+	override [FORMAT_DETAIL](): string {
 		return `sequence number mismatch (assignableSeqNum=${this.assignableSeqNum})`;
 	}
 
-	override withContext(ctx: ErrorContext): SeqNumMismatchError {
+	override [WITH_CONTEXT](ctx: ErrorContext): SeqNumMismatchError {
 		const copy = new SeqNumMismatchError({
 			assignableSeqNum: this.assignableSeqNum,
 			message: this.serverMessage,
 			status: this.status,
 		});
 		copy[ERROR_CONTEXT] = ctx;
-		copy.message = `${formatContextPrefix(ctx)}${this.formatDetail()}`;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -483,15 +501,14 @@ export class FencingTokenMismatchError extends ServerError {
 		message?: string;
 		status?: number;
 	}) {
-		const serverMessage =
-			message ??
-			`fencing token mismatch (currentFencingToken=${JSON.stringify(currentFencingToken)})`;
+		const detail = `fencing token mismatch (currentFencingToken=${JSON.stringify(currentFencingToken)})`;
 		super({
 			status,
-			message: serverMessage,
+			message: message ?? detail,
 		});
 		this.name = "FencingTokenMismatchError";
 		this.currentFencingToken = currentFencingToken;
+		this.message = detail;
 	}
 
 	override isRetryable(): boolean {
@@ -502,18 +519,18 @@ export class FencingTokenMismatchError extends ServerError {
 		return true;
 	}
 
-	override formatDetail(): string {
+	override [FORMAT_DETAIL](): string {
 		return `fencing token mismatch (currentFencingToken=${JSON.stringify(this.currentFencingToken)})`;
 	}
 
-	override withContext(ctx: ErrorContext): FencingTokenMismatchError {
+	override [WITH_CONTEXT](ctx: ErrorContext): FencingTokenMismatchError {
 		const copy = new FencingTokenMismatchError({
 			currentFencingToken: this.currentFencingToken,
 			message: this.serverMessage,
 			status: this.status,
 		});
 		copy[ERROR_CONTEXT] = ctx;
-		copy.message = `${formatContextPrefix(ctx)}${this.formatDetail()}`;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -535,15 +552,15 @@ export class ReadUnwrittenError extends ServerError {
 		message?: string;
 		status?: number;
 	}) {
-		const serverMessage =
-			message ?? `read from unwritten position (tail seqNum=${tail.seqNum})`;
+		const detail = `read from unwritten position (tail seqNum=${tail.seqNum})`;
 		super({
 			status,
-			message: serverMessage,
+			message: message ?? detail,
 			noSideEffects: true,
 		});
 		this.name = "ReadUnwrittenError";
 		this.tail = tail;
+		this.message = detail;
 	}
 
 	override isRetryable(): boolean {
@@ -554,18 +571,18 @@ export class ReadUnwrittenError extends ServerError {
 		return true;
 	}
 
-	override formatDetail(): string {
+	override [FORMAT_DETAIL](): string {
 		return `read from unwritten position (tail seqNum=${this.tail.seqNum})`;
 	}
 
-	override withContext(ctx: ErrorContext): ReadUnwrittenError {
+	override [WITH_CONTEXT](ctx: ErrorContext): ReadUnwrittenError {
 		const copy = new ReadUnwrittenError({
 			tail: this.tail,
 			message: this.serverMessage,
 			status: this.status,
 		});
 		copy[ERROR_CONTEXT] = ctx;
-		copy.message = `${formatContextPrefix(ctx)}${this.formatDetail()}`;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -581,13 +598,14 @@ export class ValidationError extends S2Error {
 		return true;
 	}
 
-	override withContext(ctx: ErrorContext): ValidationError {
+	override [WITH_CONTEXT](ctx: ErrorContext): ValidationError {
 		const copy = new ValidationError(
-			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
+			this[BASE_MESSAGE],
 			this.cause !== undefined ? { cause: this.cause } : undefined,
 		);
 		copy.name = this.name;
 		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -610,12 +628,13 @@ export class ConnectError extends S2Error {
 		return true;
 	}
 
-	override withContext(ctx: ErrorContext): ConnectError {
+	override [WITH_CONTEXT](ctx: ErrorContext): ConnectError {
 		const copy = new ConnectError(
-			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
+			this[BASE_MESSAGE],
 			this.cause !== undefined ? { cause: this.cause } : undefined,
 		);
 		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -651,15 +670,13 @@ export class ConnectionLostError extends S2Error {
 		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
 	}
 
-	override withContext(ctx: ErrorContext): ConnectionLostError {
-		const copy = new ConnectionLostError(
-			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
-			{
-				cause: this.cause,
-				noSideEffects: this[NO_SIDE_EFFECTS],
-			},
-		);
+	override [WITH_CONTEXT](ctx: ErrorContext): ConnectionLostError {
+		const copy = new ConnectionLostError(this[BASE_MESSAGE], {
+			cause: this.cause,
+			noSideEffects: this[NO_SIDE_EFFECTS],
+		});
 		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		if (this[UNPROCESSED_H2]) copy[UNPROCESSED_H2] = true;
 		if (this[RECONNECT_ADVISED]) copy[RECONNECT_ADVISED] = true;
 		return preserveStack(this, copy);
@@ -693,15 +710,13 @@ export class TimeoutError extends S2Error {
 		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
 	}
 
-	override withContext(ctx: ErrorContext): TimeoutError {
-		const copy = new TimeoutError(
-			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
-			{
-				cause: this.cause,
-				noSideEffects: this[NO_SIDE_EFFECTS],
-			},
-		);
+	override [WITH_CONTEXT](ctx: ErrorContext): TimeoutError {
+		const copy = new TimeoutError(this[BASE_MESSAGE], {
+			cause: this.cause,
+			noSideEffects: this[NO_SIDE_EFFECTS],
+		});
 		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -730,15 +745,13 @@ export class ProtocolError extends S2Error {
 		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
 	}
 
-	override withContext(ctx: ErrorContext): ProtocolError {
-		const copy = new ProtocolError(
-			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
-			{
-				cause: this.cause,
-				noSideEffects: this[NO_SIDE_EFFECTS],
-			},
-		);
+	override [WITH_CONTEXT](ctx: ErrorContext): ProtocolError {
+		const copy = new ProtocolError(this[BASE_MESSAGE], {
+			cause: this.cause,
+			noSideEffects: this[NO_SIDE_EFFECTS],
+		});
 		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -754,11 +767,10 @@ export class ClientClosedError extends S2Error {
 		return true;
 	}
 
-	override withContext(ctx: ErrorContext): ClientClosedError {
-		const copy = new ClientClosedError(
-			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
-		);
+	override [WITH_CONTEXT](ctx: ErrorContext): ClientClosedError {
+		const copy = new ClientClosedError(this[BASE_MESSAGE]);
 		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -787,15 +799,13 @@ export class AbortedError extends S2Error {
 		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
 	}
 
-	override withContext(ctx: ErrorContext): AbortedError {
-		const copy = new AbortedError(
-			`${formatContextPrefix(ctx)}${this.formatDetail()}`,
-			{
-				cause: this.cause,
-				noSideEffects: this[NO_SIDE_EFFECTS],
-			},
-		);
+	override [WITH_CONTEXT](ctx: ErrorContext): AbortedError {
+		const copy = new AbortedError(this[BASE_MESSAGE], {
+			cause: this.cause,
+			noSideEffects: this[NO_SIDE_EFFECTS],
+		});
 		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -825,17 +835,17 @@ export class SessionClosedError extends S2Error {
 		return true;
 	}
 
-	override formatDetail(ctx?: ErrorContext): string {
+	override [FORMAT_DETAIL](ctx?: ErrorContext): string {
 		if (this.failure) {
 			return `session closed: ${messageWithin(this.failure, ctx)}`;
 		}
 		return "session closed";
 	}
 
-	override withContext(ctx: ErrorContext): SessionClosedError {
+	override [WITH_CONTEXT](ctx: ErrorContext): SessionClosedError {
 		const copy = new SessionClosedError(this.failure);
 		copy[ERROR_CONTEXT] = ctx;
-		copy.message = `${formatContextPrefix(ctx)}${copy.formatDetail(ctx)}`;
+		copy.message = `${formatContextPrefix(ctx)}${copy[FORMAT_DETAIL](ctx)}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -869,17 +879,17 @@ export class IndefiniteAppendError extends S2Error {
 		return false;
 	}
 
-	override formatDetail(ctx?: ErrorContext): string {
+	override [FORMAT_DETAIL](ctx?: ErrorContext): string {
 		return `append may have taken effect in an earlier attempt; final attempt failed: ${messageWithin(this.finalAttemptError, ctx)}`;
 	}
 
-	override withContext(ctx: ErrorContext): IndefiniteAppendError {
+	override [WITH_CONTEXT](ctx: ErrorContext): IndefiniteAppendError {
 		const inner = this.finalAttemptError[ERROR_CONTEXT]?.op.operation
 			? this.finalAttemptError
-			: this.finalAttemptError.withContext(ctx);
+			: this.finalAttemptError[WITH_CONTEXT](ctx);
 		const copy = new IndefiniteAppendError(inner);
 		copy[ERROR_CONTEXT] = ctx;
-		copy.message = `${formatContextPrefix(ctx)}${copy.formatDetail(ctx)}`;
+		copy.message = `${formatContextPrefix(ctx)}${copy[FORMAT_DETAIL](ctx)}`;
 		return preserveStack(this, copy);
 	}
 }
@@ -1073,14 +1083,15 @@ export function isConnectionError(error: unknown): boolean {
 		return false;
 	}
 
+	// A decoder failure can also surface as TypeError("terminated") or
+	// TypeError("fetch failed") in Node; never classify zlib/zstd errors as network loss.
+	const code = getErrorCode(error);
+	if (code?.startsWith("Z_") || code?.startsWith("ZSTD_")) return false;
+
 	const msg = error.message.toLowerCase().replace(/[\s.!]+$/, "");
 	if (KNOWN_CONNECTION_MESSAGES.has(msg)) {
 		return true;
 	}
-
-	// A decoder failure can also surface as TypeError("terminated") in Node.
-	const code = getErrorCode(error);
-	if (code?.startsWith("Z_") || code?.startsWith("ZSTD_")) return false;
 
 	// undici reports a response body destroyed mid-stream as
 	// TypeError("terminated"). Restrict this generic message to TypeError so an

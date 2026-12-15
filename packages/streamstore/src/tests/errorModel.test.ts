@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
 	AbortedError,
+	attachErrorContext,
 	ClientClosedError,
 	ConnectError,
 	ConnectionLostError,
@@ -591,6 +592,40 @@ describe("Wrapper errors, rootCause(), and SessionClosedError", () => {
 		const aborted = new AbortedError("cancelled", { cause: trigger });
 		expect(aborted.cause).toBe(trigger);
 		expect(aborted.rootCause()).toBe(aborted);
+
+		// Wrapped SDK errors never duplicate operation/basin/stream/attempts prefixes.
+		const op = {
+			operation: "appendSession",
+			basin: "alpha-basin",
+			stream: "orders",
+			readOnly: false,
+		};
+		const timedOut = attachErrorContext(
+			new TimeoutError("Request timed out after 5000ms"),
+			op,
+			3,
+		);
+		const closedAfterTimeout = attachErrorContext(
+			new SessionClosedError(timedOut),
+			op,
+			1,
+		);
+		expect(closedAfterTimeout.message).toBe(
+			"appendSession (basin=alpha-basin, stream=orders): session closed: after 3 attempts: Request timed out after 5000ms",
+		);
+		const indefConnect = attachErrorContext(
+			new IndefiniteAppendError(
+				new ConnectError("Connection failed: ECONNREFUSED"),
+			),
+			op,
+			3,
+		);
+		expect(indefConnect.message).toBe(
+			"appendSession (basin=alpha-basin, stream=orders) after 3 attempts: append may have taken effect in an earlier attempt; final attempt failed: Connection failed: ECONNREFUSED",
+		);
+		expect(indefConnect.finalAttemptError.message).toBe(
+			"appendSession (basin=alpha-basin, stream=orders) after 3 attempts: Connection failed: ECONNREFUSED",
+		);
 	});
 });
 

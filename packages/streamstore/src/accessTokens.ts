@@ -61,30 +61,29 @@ export class S2AccessTokens {
 		args?: Types.ListAccessTokensInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListAccessTokensResponse> {
+		const op = { operation: "listAccessTokens", readOnly: true };
 		const query = toSnakeCase<typeof args>(args);
-		if (query?.limit !== undefined) integer("limit", query.limit, 0, 1000);
-		const response = await withRetries(
+		const limit = query?.limit;
+		if (limit !== undefined)
+			withOpScope(op, () => integer("limit", limit, 0, 1000));
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					listAccessTokens({
 						client: this.client,
 						query,
 						signal,
 					}),
 				);
+				const camelCased = toCamelCase<any>(response);
+				return {
+					...camelCased,
+					accessTokens: camelCased.accessTokens.map(transformTokenInfo),
+				};
 			},
-			{
-				client: this.client,
-				signal: options?.signal,
-				op: { operation: "listAccessTokens", readOnly: true },
-			},
+			{ client: this.client, signal: options?.signal, op },
 		);
-		const camelCased = toCamelCase<any>(response);
-		return {
-			...camelCased,
-			accessTokens: camelCased.accessTokens.map(transformTokenInfo),
-		};
 	}
 
 	/**

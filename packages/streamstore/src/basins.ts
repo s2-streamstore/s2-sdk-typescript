@@ -102,30 +102,29 @@ export class S2Basins {
 		args?: Types.ListBasinsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListBasinsResponse> {
+		const op = { operation: "listBasins", readOnly: true };
 		const query = toSnakeCase<typeof args>(args);
-		if (query?.limit !== undefined) integer("limit", query.limit, 0, 1000);
-		const response = await withRetries(
+		const limit = query?.limit;
+		if (limit !== undefined)
+			withOpScope(op, () => integer("limit", limit, 0, 1000));
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					listBasins({
 						client: this.client,
 						query,
 						signal,
 					}),
 				);
+				const camelCased = toCamelCase<any>(response);
+				return {
+					...camelCased,
+					basins: camelCased.basins.map(transformBasinInfo),
+				};
 			},
-			{
-				client: this.client,
-				signal: options?.signal,
-				op: { operation: "listBasins", readOnly: true },
-			},
+			{ client: this.client, signal: options?.signal, op },
 		);
-		const camelCased = toCamelCase<any>(response);
-		return {
-			...camelCased,
-			basins: camelCased.basins.map(transformBasinInfo),
-		};
 	}
 
 	/**
@@ -184,10 +183,10 @@ export class S2Basins {
 			config: withOpScope(op, () => toAPIBasinConfig(args.config)),
 		};
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
-		const response = await withRetries(
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					createBasin({
 						client: this.client,
 						body,
@@ -195,10 +194,10 @@ export class S2Basins {
 						signal,
 					}),
 				);
+				return transformBasinInfo(toCamelCase(response));
 			},
 			{ client: this.client, signal: options?.signal, op },
 		);
-		return transformBasinInfo(toCamelCase(response));
 	}
 
 	/**
@@ -213,21 +212,21 @@ export class S2Basins {
 		const basin = args?.basin;
 		const op = { operation: "getBasinConfig", basin, readOnly: true };
 		withOpScope(op, () => validateBasinName(basin));
-		const response = await withRetries(
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					getBasinConfig({
 						client: this.client,
 						path: { basin },
 						signal,
 					}),
 				);
+				// Convert API format to SDK (age → ageSecs)
+				return toSDKBasinConfig(toCamelCase(response));
 			},
 			{ client: this.client, signal: options?.signal, op },
 		);
-		// Convert API format to SDK (age → ageSecs)
-		return toSDKBasinConfig(toCamelCase(response));
 	}
 
 	/**
@@ -281,10 +280,10 @@ export class S2Basins {
 		const hasBody =
 			apiArgs.config !== undefined || apiArgs.location !== undefined;
 		const body = hasBody ? toSnakeCase<typeof apiArgs>(apiArgs) : undefined;
-		const response = await withRetries(
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2DataAndResponse<API.BasinInfo>(() =>
+				const response = await withS2DataAndResponse<API.BasinInfo>(() =>
 					ensureBasin({
 						client: this.client,
 						path: { basin },
@@ -292,13 +291,13 @@ export class S2Basins {
 						signal,
 					}),
 				);
+				return {
+					result: provisionResultFromResponse(response.response),
+					basin: transformBasinInfo(toCamelCase(response.data)),
+				};
 			},
 			{ client: this.client, signal: options?.signal, op },
 		);
-		return {
-			result: provisionResultFromResponse(response.response),
-			basin: transformBasinInfo(toCamelCase(response.data)),
-		};
 	}
 
 	/**
@@ -315,10 +314,10 @@ export class S2Basins {
 		withOpScope(op, () => validateBasinName(basin));
 		const apiArgs = withOpScope(op, () => toAPIBasinConfig(args));
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
-		const response = await withRetries(
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					reconfigureBasin({
 						client: this.client,
 						path: { basin },
@@ -326,10 +325,10 @@ export class S2Basins {
 						signal,
 					}),
 				);
+				// Convert API format to SDK (age → ageSecs)
+				return toSDKBasinConfig(toCamelCase(response));
 			},
 			{ client: this.client, signal: options?.signal, op },
 		);
-		// Convert API format to SDK (age → ageSecs)
-		return toSDKBasinConfig(toCamelCase(response));
 	}
 }

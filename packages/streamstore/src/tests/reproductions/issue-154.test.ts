@@ -13,7 +13,8 @@ describe("Issue #154: non-object error responses should not crash", () => {
 		);
 
 		expect(result).toBeInstanceOf(ServerError);
-		expect(result.message).toBe("Bad Gateway");
+		expect((result as ServerError).serverMessage).toBe("Bad Gateway");
+		expect(result.message).toBe("HTTP 502: Bad Gateway");
 		expect((result as ServerError).status).toBe(502);
 		expect((result as ServerError).code).toBeUndefined();
 	});
@@ -25,7 +26,10 @@ describe("Issue #154: non-object error responses should not crash", () => {
 		);
 
 		expect(result).toBeInstanceOf(ServerError);
-		expect(result.message).toBe("Stream not found");
+		expect((result as ServerError).serverMessage).toBe("Stream not found");
+		expect(result.message).toBe(
+			"stream_not_found (HTTP 404): Stream not found",
+		);
 		expect((result as ServerError).code).toBe("stream_not_found");
 		expect((result as ServerError).status).toBe(404);
 	});
@@ -39,7 +43,10 @@ describe("Issue #154: non-object error responses should not crash", () => {
 		expect(result).toBeInstanceOf(ServerError);
 		expect(result).not.toBeInstanceOf(ReadUnwrittenError);
 		expect((result as ServerError).status).toBe(416);
-		expect(result.message).toBe("Requested Range Not Satisfiable");
+		expect((result as ServerError).serverMessage).toBe(
+			"Requested Range Not Satisfiable",
+		);
+		expect(result.message).toBe("HTTP 416: Requested Range Not Satisfiable");
 	});
 
 	it("handles null error gracefully", () => {
@@ -50,7 +57,8 @@ describe("Issue #154: non-object error responses should not crash", () => {
 
 		expect(result).toBeInstanceOf(S2Error);
 		expect(result).toBeInstanceOf(ServerError);
-		expect(result.message).toBe("500");
+		expect((result as ServerError).serverMessage).toBe("500");
+		expect(result.message).toBe("HTTP 500");
 		expect((result as ServerError).status).toBe(500);
 	});
 });

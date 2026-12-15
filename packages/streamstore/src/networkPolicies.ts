@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { withS2Data } from "./error.js";
+import { withOpScope, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createNetworkPolicy,
@@ -48,29 +48,28 @@ export class S2NetworkPolicies {
 		args?: Types.ListNetworkPoliciesInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListNetworkPoliciesResponse> {
+		const op = { operation: "listNetworkPolicies", readOnly: true };
 		const query = toSnakeCase<typeof args>(args);
-		if (query?.limit !== undefined) integer("limit", query.limit, 0, 1000);
-		const response = await withRetries(
+		const limit = query?.limit;
+		if (limit !== undefined)
+			withOpScope(op, () => integer("limit", limit, 0, 1000));
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					listNetworkPolicies({
 						client: this.client,
 						query,
 						signal,
 					}),
 				);
+				return {
+					networkPolicies: response.network_policies.map(transformPolicyInfo),
+					hasMore: response.has_more,
+				};
 			},
-			{
-				client: this.client,
-				signal: options?.signal,
-				op: { operation: "listNetworkPolicies", readOnly: true },
-			},
+			{ client: this.client, signal: options?.signal, op },
 		);
-		return {
-			networkPolicies: response.network_policies.map(transformPolicyInfo),
-			hasMore: response.has_more,
-		};
 	}
 
 	/**
@@ -106,16 +105,17 @@ export class S2NetworkPolicies {
 		options?: S2RequestOptions,
 	): Promise<Types.NetworkPolicyInfo> {
 		const body = toSnakeCase<typeof args>(args);
-		const response = await withRetries(
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					createNetworkPolicy({
 						client: this.client,
 						body,
 						signal,
 					}),
 				);
+				return transformPolicyInfo(response);
 			},
 			{
 				client: this.client,
@@ -125,7 +125,6 @@ export class S2NetworkPolicies {
 			// Non-idempotent without a request token: only retry errors guaranteed to have no side effects.
 			(_config, error) => error.hasNoSideEffects(),
 		);
-		return transformPolicyInfo(response);
 	}
 
 	/**
@@ -138,16 +137,17 @@ export class S2NetworkPolicies {
 		options?: S2RequestOptions,
 	): Promise<Types.NetworkPolicyInfo> {
 		const path = { id: args.id };
-		const response = await withRetries(
+		return await withRetries(
 			this.retryConfig,
 			async (signal) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					getNetworkPolicy({
 						client: this.client,
 						path,
 						signal,
 					}),
 				);
+				return transformPolicyInfo(response);
 			},
 			{
 				client: this.client,
@@ -155,7 +155,6 @@ export class S2NetworkPolicies {
 				op: { operation: "getNetworkPolicy", readOnly: true },
 			},
 		);
-		return transformPolicyInfo(response);
 	}
 
 	/**

@@ -129,9 +129,7 @@ export function decompressFrameBody(
 		case "zstd": {
 			const z = getLoadedZlib(type);
 			if (!z.zstdDecompressSync) {
-				throw new ValidationError(
-					"zstd decompression requires Node.js v22.15+",
-				);
+				throw new ProtocolError("zstd decompression requires Node.js v22.15+");
 			}
 			return checked(z.zstdDecompressSync(body, { maxOutputLength }));
 		}

@@ -632,18 +632,23 @@ async function openInitialTransportSession<
 	args: ReadArgs<Format>,
 	config: RetryConfig | undefined,
 	options: SessionOptions | undefined,
+	defaultOperation: "readSession" | "readBatchSession",
 	construct: (
 		session: TransportReadSession<Format>,
 		abort: AbortController,
 		release: () => void,
-		op: OpScope | undefined,
+		op: OpScope,
 	) => Session,
 ): Promise<Session> {
 	const retryConfig = {
 		...DEFAULT_RETRY_CONFIG,
 		...config,
 	};
-	const op = options?.op;
+	const op: OpScope = options?.op ?? {
+		operation: defaultOperation,
+		readOnly: true,
+	};
+	const resolvedOptions: SessionOptions = { ...options, op };
 
 	// Ends this session. Transport attempts get its signal so an abort
 	// also cancels a request that is still connecting.
@@ -653,7 +658,7 @@ async function openInitialTransportSession<
 		abortErr ??= error;
 		abort.abort(error);
 	};
-	const release = attachSession(options, triggerAbort);
+	const release = attachSession(resolvedOptions, triggerAbort);
 
 	const getAbortError = () =>
 		attachErrorContext(abortErr ?? abortedError(), op, 1);
@@ -730,6 +735,7 @@ abstract class BaseRetryReadSession<
 
 	private readonly caughtUpTracker: CaughtUpTracker;
 	private readonly abortController: AbortController;
+	private readonly readOp: OpScope;
 
 	protected constructor(
 		args: ReadArgs<Format>,
@@ -1226,6 +1232,7 @@ abstract class BaseRetryReadSession<
 		);
 		this.caughtUpTracker = caughtUpTracker;
 		this.abortController = abort;
+		this.readOp = readOp;
 	}
 
 	async [Symbol.asyncDispose]() {
@@ -1301,7 +1308,12 @@ abstract class BaseRetryReadSession<
 	}
 
 	caughtUp(): Promise<Types.StreamPosition> {
-		return this.caughtUpTracker.caughtUp();
+		return this.caughtUpTracker.caughtUp().catch((error) => {
+			if (error instanceof S2Error) {
+				throw attachErrorContext(error, this.readOp, 1);
+			}
+			throw error;
+		});
 	}
 }
 
@@ -1329,6 +1341,7 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 			args,
 			config,
 			options,
+			"readSession",
 			(session, abort, release, op) =>
 				new RetryReadSession<Format>(
 					args,
@@ -1389,6 +1402,7 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 			args,
 			config,
 			options,
+			"readBatchSession",
 			(session, abort, release, op) =>
 				new RetryReadBatchSession<Format>(
 					args,
@@ -1626,6 +1640,9 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 						await this.submitOwned(writes.take(chunk));
 					} catch (error) {
 						writes.clear();
+						if (error instanceof S2Error) {
+							throw attachErrorContext(error, this.op, 1);
+						}
 						throw error;
 					}
 				},
@@ -1639,7 +1656,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		);
 
 		this.release = attachSession(
-			options,
+			{ ...options, op: this.op },
 			(error) => void this.abort(error),
 			() => this.close(),
 		);
