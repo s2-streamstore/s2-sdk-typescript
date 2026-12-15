@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { withOpScope, withS2Data } from "./error.js";
+import { withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createNetworkPolicy,
@@ -9,8 +9,8 @@ import {
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { responseDate } from "./internal/dates.js";
-import { integer } from "./internal/numbers.js";
-import { paginate } from "./lib/paginate.js";
+import { deleteResource } from "./internal/provisioning.js";
+import { listing } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
@@ -48,50 +48,41 @@ export class S2NetworkPolicies {
 		args?: Types.ListNetworkPoliciesInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListNetworkPoliciesResponse> {
-		const op = { operation: "listNetworkPolicies", readOnly: true };
-		const query = toSnakeCase<typeof args>(args);
-		const limit = query?.limit;
-		if (limit !== undefined)
-			withOpScope(op, () => integer("limit", limit, 0, 1000));
-		return await withRetries(
-			this.retryConfig,
-			async (signal) => {
-				const response = await withS2Data(() =>
-					listNetworkPolicies({
-						client: this.client,
-						query,
-						signal,
-					}),
-				);
+		const { items, hasMore } = await this.#listing(options?.signal).list(args);
+		return { networkPolicies: items, hasMore };
+	}
+
+	#listing(signal?: AbortSignal) {
+		return listing({
+			resource: "NetworkPolicies",
+			client: this.client,
+			retryConfig: this.retryConfig,
+			signal,
+			fetchPage: async (request) => {
+				const response = await withS2Data(() => listNetworkPolicies(request));
 				return {
-					networkPolicies: response.network_policies.map(transformPolicyInfo),
-					hasMore: response.has_more,
+					items: response?.network_policies,
+					hasMore: response?.has_more,
 				};
 			},
-			{ client: this.client, signal: options?.signal, op },
-		);
+			key: (item) => item?.slug,
+			transform: transformPolicyInfo,
+		});
 	}
 
 	/**
 	 * List all network policies with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional filtering options: `prefix` to filter by slug prefix, `limit` for max results per page
+	 * @param args.startAfter Resume after this slug
+	 * @param args.prefix Filter by slug prefix
+	 * @param args.limit Maximum items per page
 	 */
 	public listAll(
 		args?: Types.ListAllNetworkPoliciesInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.NetworkPolicyInfo> {
-		const signal = options?.signal;
-		return paginate(
-			(a) =>
-				this.list(a, { signal }).then((r) => ({
-					items: r.networkPolicies,
-					hasMore: r.hasMore,
-				})),
-			{ ...args },
-			(policy) => policy.slug,
-		);
+		return this.#listing(options?.signal).listAll(args);
 	}
 
 	/**
@@ -107,11 +98,12 @@ export class S2NetworkPolicies {
 		const body = toSnakeCase<typeof args>(args);
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					createNetworkPolicy({
 						client: this.client,
 						body,
+						headers,
 						signal,
 					}),
 				);
@@ -139,11 +131,12 @@ export class S2NetworkPolicies {
 		const path = { id: args.id };
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					getNetworkPolicy({
 						client: this.client,
 						path,
+						headers,
 						signal,
 					}),
 				);
@@ -158,7 +151,7 @@ export class S2NetworkPolicies {
 	}
 
 	/**
-	 * Delete a network policy.
+	 * Delete a network policy. Succeeds if it is already gone.
 	 *
 	 * @param args.id Slug, or full `<slug>.<nonce>` reference
 	 */
@@ -169,15 +162,15 @@ export class S2NetworkPolicies {
 		const path = { id: args.id };
 		await withRetries(
 			this.retryConfig,
-			async (signal) => {
-				return await withS2Data(() =>
+			(signal, headers) =>
+				deleteResource("network_policy_not_found", () =>
 					deleteNetworkPolicy({
 						client: this.client,
 						path,
+						headers,
 						signal,
 					}),
-				);
-			},
+				),
 			{
 				client: this.client,
 				signal: options?.signal,

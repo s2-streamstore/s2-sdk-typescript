@@ -412,11 +412,11 @@ describeIf("Streams spec parity", () => {
 		);
 
 		it(
-			"returns 404 for non-existent stream",
+			"succeeds if the stream is already gone",
 			async () => {
 				await expect(
 					basin.streams.delete({ stream: "nonexistent-stream-12345" }),
-				).rejects.toMatchObject({ status: 404 });
+				).resolves.toBeUndefined();
 			},
 			TEST_TIMEOUT_MS,
 		);
@@ -550,6 +550,11 @@ describeIf("Streams spec parity", () => {
 						deleteOnEmpty: { minAgeSecs: 3600 },
 					});
 					expect(cfg.deleteOnEmpty?.minAgeSecs).toBe(3600);
+					const reset = await basin.streams.reconfigure({
+						stream: streamName,
+						deleteOnEmpty: { minAgeSecs: null },
+					});
+					expect(reset.deleteOnEmpty?.minAgeSecs ?? 0).toBe(0);
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}

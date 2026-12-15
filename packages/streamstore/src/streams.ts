@@ -13,13 +13,13 @@ import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { optionalDate, responseDate } from "./internal/dates.js";
 import { toAPIStreamConfig, toSDKStreamConfig } from "./internal/mappers.js";
-import { integer } from "./internal/numbers.js";
 import {
+	deleteResource,
 	provisionResultFromResponse,
 	withS2DataAndResponse,
 } from "./internal/provisioning.js";
 import { randomToken } from "./lib/base64.js";
-import { filterAsync, paginate } from "./lib/paginate.js";
+import { filterAsync, listing } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 import { utf8ByteLength } from "./utils.js";
@@ -73,36 +73,34 @@ export class S2Streams {
 		args?: Types.ListStreamsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListStreamsResponse> {
-		const op = { operation: "listStreams", basin: this.basin, readOnly: true };
-		const query = toSnakeCase<typeof args>(args);
-		const limit = query?.limit;
-		if (limit !== undefined)
-			withOpScope(op, () => integer("limit", limit, 0, 1000));
-		return await withRetries(
-			this.retryConfig,
-			async (signal) => {
-				const response = await withS2Data(() =>
-					listStreams({
-						client: this.client,
-						query,
-						signal,
-					}),
-				);
-				const camelCased = toCamelCase<any>(response);
-				return {
-					...camelCased,
-					streams: camelCased.streams.map(transformStreamInfo),
-				};
+		const { items, hasMore } = await this.#listing(options?.signal).list(args);
+		return { streams: items, hasMore };
+	}
+
+	#listing(signal?: AbortSignal) {
+		return listing({
+			resource: "Streams",
+			basin: this.basin,
+			client: this.client,
+			retryConfig: this.retryConfig,
+			signal,
+			fetchPage: async (request) => {
+				const response = await withS2Data(() => listStreams(request));
+				return { items: response?.streams, hasMore: response?.has_more };
 			},
-			{ client: this.client, signal: options?.signal, op },
-		);
+			key: (item) => item?.name,
+			transform: (item) => transformStreamInfo(toCamelCase(item)),
+		});
 	}
 
 	/**
 	 * List all streams in the basin with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional options: `prefix` to filter by name prefix, `limit` for max results per page, `includeDeleted` to include streams pending deletion
+	 * @param args.startAfter Resume after this name
+	 * @param args.prefix Filter by name prefix
+	 * @param args.limit Maximum items per page
+	 * @param args.includeDeleted Include resources pending deletion
 	 *
 	 * @example
 	 * ```ts
@@ -115,21 +113,11 @@ export class S2Streams {
 		args?: Types.ListAllStreamsInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.StreamInfo> {
-		const signal = options?.signal;
-		const { includeDeleted, ...listArgs } = args ?? {};
-		const allItems = paginate(
-			(a) =>
-				this.list(a, { signal }).then((r) => ({
-					items: r.streams,
-					hasMore: r.hasMore,
-				})),
-			listArgs,
-			(stream) => stream.name,
-		);
-		if (includeDeleted) {
-			return allItems;
-		}
-		return filterAsync(allItems, (s) => !s.deletedAt);
+		const { includeDeleted, ...filters } = args ?? {};
+		const allItems = this.#listing(options?.signal).listAll(filters);
+		return includeDeleted
+			? allItems
+			: filterAsync(allItems, (item) => !item.deletedAt);
 	}
 
 	/**
@@ -158,12 +146,15 @@ export class S2Streams {
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					createStream({
 						client: this.client,
 						body,
-						headers: { "s2-request-token": requestToken },
+						headers: {
+							"s2-request-token": requestToken,
+							...headers,
+						},
 						signal,
 					}),
 				);
@@ -185,11 +176,12 @@ export class S2Streams {
 		const path = { stream: args.stream };
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					getStreamConfig({
 						client: this.client,
 						path,
+						headers,
 						signal,
 					}),
 				);
@@ -210,7 +202,7 @@ export class S2Streams {
 	}
 
 	/**
-	 * Delete a stream.
+	 * Delete a stream. Succeeds if it is already gone.
 	 *
 	 * @param args.stream Stream name
 	 */
@@ -221,15 +213,15 @@ export class S2Streams {
 		const path = { stream: args.stream };
 		await withRetries(
 			this.retryConfig,
-			async (signal) => {
-				return await withS2Data(() =>
+			(signal, headers) =>
+				deleteResource("stream_not_found", () =>
 					deleteStream({
 						client: this.client,
 						path,
+						headers,
 						signal,
 					}),
-				);
-			},
+				),
 			{
 				client: this.client,
 				signal: options?.signal,
@@ -271,12 +263,13 @@ export class S2Streams {
 		const path = { stream: name };
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2DataAndResponse<API.StreamInfo>(() =>
 					ensureStream({
 						client: this.client,
 						path,
 						body,
+						headers,
 						signal,
 					}),
 				);
@@ -306,16 +299,17 @@ export class S2Streams {
 			stream,
 			readOnly: false,
 		};
-		const apiArgs = withOpScope(op, () => toAPIStreamConfig(args));
+		const apiArgs = withOpScope(op, () => toAPIStreamConfig(args, true));
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		return await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				const response = await withS2Data(() =>
 					reconfigureStream({
 						client: this.client,
 						path: { stream },
 						body,
+						headers,
 						signal,
 					}),
 				);

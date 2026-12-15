@@ -437,24 +437,24 @@ describeIf("Access tokens spec parity", () => {
 		);
 
 		it(
-			"returns 404 for non-existent token",
+			"succeeds if the token is already gone",
 			async () => {
 				await expect(
 					s2.accessTokens.revoke({ id: makeTokenId("ts-missing") }),
-				).rejects.toMatchObject({ status: 404 });
+				).resolves.toBeUndefined();
 			},
 			TEST_TIMEOUT_MS,
 		);
 
 		it(
-			"returns 404 for already revoked token",
+			"succeeds for an already revoked token",
 			async () => {
 				const tokenId = makeTokenId("ts-revoke-twice");
 				await issueToken({ id: tokenId, scope: { ops: ["list-basins"] } });
 				await s2.accessTokens.revoke({ id: tokenId });
 				await expect(
 					s2.accessTokens.revoke({ id: tokenId }),
-				).rejects.toMatchObject({ status: 404 });
+				).resolves.toBeUndefined();
 			},
 			TEST_TIMEOUT_MS,
 		);

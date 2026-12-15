@@ -1,5 +1,9 @@
 import createDebug from "debug";
+import type { RetryConfig } from "../common.js";
+import { ProtocolError, withOpScope } from "../error.js";
+import type { Client } from "../generated/client/types.gen.js";
 import { integer } from "../internal/numbers.js";
+import { withRetries } from "./retry.js";
 
 const debug = createDebug("s2:paginate");
 
@@ -23,7 +27,7 @@ export interface Page<T> {
 /**
  * A function that fetches a single page of results.
  * @template TItem The type of items in the page
- * @template TArgs The query arguments type (excluding startAfter)
+ * @template TArgs The query arguments type
  */
 export type PageFetcher<TItem, TArgs> = (
 	args: TArgs & { startAfter?: string },
@@ -31,10 +35,9 @@ export type PageFetcher<TItem, TArgs> = (
 
 /**
  * Arguments for listAll pagination methods.
- * Omits startAfter since pagination is handled automatically.
  * Adds includeDeleted option to include resources pending deletion.
  */
-export type ListAllArgs<TArgs> = Omit<TArgs, "startAfter"> & {
+export type ListAllArgs<TArgs> = TArgs & {
 	/** Include resources that are pending deletion (default: false). */
 	includeDeleted?: boolean;
 };
@@ -45,8 +48,8 @@ export type ListAllArgs<TArgs> = Omit<TArgs, "startAfter"> & {
  * @template TItem The type of items being paginated
  * @template TArgs The query arguments type
  * @param fetcher Function that fetches a single page of results
- * @param args Query arguments (startAfter is managed internally)
- * @param getCursor Function to extract the cursor value from an item for the next page
+ * @param args Query arguments, including an optional initial startAfter
+ * @param getCursor Extract the item key. Page cursors must increase in UTF-8 byte order.
  * @returns An async iterable that yields items one at a time, fetching pages as needed
  *
  * @example
@@ -67,35 +70,133 @@ export function paginate<TItem, TArgs>(
 	args: TArgs,
 	getCursor: (item: TItem) => string,
 ): AsyncIterable<TItem> {
-	if (
-		args &&
-		typeof args === "object" &&
-		"limit" in args &&
-		args.limit !== undefined
-	) {
-		integer("limit", args.limit as number, 0, 1000);
+	const filters = { ...args } as TArgs & Filters;
+	if (filters.limit !== undefined) integer("limit", filters.limit, 0, 1000);
+	return iteratePages(filters.startAfter, async (startAfter) => {
+		const { items, hasMore } = await fetcher({ ...filters, startAfter });
+		return checkedPage(items, hasMore, getCursor, startAfter);
+	});
+}
+
+const encoder = new TextEncoder();
+
+// UTF-8 sorts by code point. JavaScript compares UTF-16 code units.
+function advances(key: string, cursor: string): boolean {
+	const a = encoder.encode(key);
+	const b = encoder.encode(cursor);
+	for (let i = 0; i < Math.min(a.length, b.length); i++) {
+		if (a[i] !== b[i]) return a[i]! > b[i]!;
 	}
+	return a.length > b.length;
+}
+
+function checkedPage<T>(
+	items: T[],
+	hasMore: boolean,
+	getCursor: (item: T) => string,
+	startAfter?: string,
+) {
+	if (!Array.isArray(items) || typeof hasMore !== "boolean") {
+		throw new ProtocolError("Expected a list of items and a boolean has_more");
+	}
+	if (!items.length && hasMore) {
+		throw new ProtocolError("List page has_more is true with no items");
+	}
+	let cursor: string | undefined;
+	if (items.length) {
+		cursor = getCursor(items[items.length - 1]!);
+		if (typeof cursor !== "string" || !cursor) {
+			throw new ProtocolError("Missing item key in list response");
+		}
+	}
+	if (startAfter && cursor && !advances(cursor, startAfter)) {
+		throw new ProtocolError("List page did not advance past start_after");
+	}
+	return { items, hasMore, cursor };
+}
+
+type Filters = { prefix?: string; startAfter?: string; limit?: number };
+
+type ListRequest = {
+	client: Client;
+	signal: AbortSignal;
+	headers: Record<string, string>;
+	query: { prefix?: string; start_after?: string; limit?: number };
+};
+
+export function listing<Raw, Item>(options: {
+	resource: "Basins" | "Streams" | "NetworkPolicies" | "AccessTokens";
+	basin?: string;
+	client: Client;
+	signal?: AbortSignal;
+	retryConfig?: RetryConfig;
+	fetchPage: (
+		request: ListRequest,
+	) => Promise<{ items: Raw[]; hasMore: boolean }>;
+	key: (item: Raw) => string;
+	transform: (item: Raw) => Item;
+}) {
+	const { client, signal, basin, retryConfig, resource } = options;
+
+	function prepare({ prefix, startAfter, limit }: Filters, all: boolean) {
+		const op = {
+			operation: all ? `listAll${resource}` : `list${resource}`,
+			basin,
+			readOnly: true,
+		};
+		if (limit !== undefined)
+			withOpScope(op, () => integer("limit", limit, 0, 1000));
+
+		const fetchPage = (cursor?: string) =>
+			withRetries(
+				retryConfig,
+				async (signal, headers) => {
+					const { items, hasMore } = await options.fetchPage({
+						client,
+						signal,
+						headers,
+						query: { prefix, start_after: cursor, limit },
+					});
+					const page = checkedPage(
+						items,
+						hasMore,
+						options.key,
+						all ? cursor : undefined,
+					);
+					return { ...page, items: items.map(options.transform) };
+				},
+				{ client, signal, op },
+			);
+		return { startAfter, fetchPage };
+	}
+
+	return {
+		list(args: Filters = {}) {
+			const { startAfter, fetchPage } = prepare(args, false);
+			return fetchPage(startAfter);
+		},
+		listAll(args: Filters = {}) {
+			const { startAfter, fetchPage } = prepare(args, true);
+			return iteratePages(startAfter, fetchPage);
+		},
+	};
+}
+
+function iteratePages<T>(
+	startAfter: string | undefined,
+	fetchPage: (
+		cursor?: string,
+	) => Promise<{ items: T[]; hasMore: boolean; cursor?: string }>,
+): AsyncIterable<T> {
 	return {
 		[Symbol.asyncIterator]: async function* () {
-			let cursor: string | undefined;
-
+			let cursor = startAfter;
 			while (true) {
-				debug({ args, cursor });
-				const { items, hasMore } = await fetcher({
-					...args,
-					startAfter: cursor,
-				});
-
-				for (const item of items) {
-					yield item;
-				}
-
-				if (!hasMore || items.length === 0) {
-					break;
-				}
-
-				// Safe: we just checked items.length > 0
-				cursor = getCursor(items[items.length - 1]!);
+				debug({ cursor });
+				const page = await fetchPage(cursor);
+				yield* page.items;
+				if (!page.hasMore) return;
+				cursor = page.cursor;
 			}
 		},
 	};

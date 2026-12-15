@@ -8,8 +8,8 @@ import {
 } from "./generated/index.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
 import { expiration, optionalDate } from "./internal/dates.js";
-import { integer } from "./internal/numbers.js";
-import { paginate } from "./lib/paginate.js";
+import { deleteResource } from "./internal/provisioning.js";
+import { listing } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 import { utf8ByteLength } from "./utils.js";
@@ -61,36 +61,32 @@ export class S2AccessTokens {
 		args?: Types.ListAccessTokensInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListAccessTokensResponse> {
-		const op = { operation: "listAccessTokens", readOnly: true };
-		const query = toSnakeCase<typeof args>(args);
-		const limit = query?.limit;
-		if (limit !== undefined)
-			withOpScope(op, () => integer("limit", limit, 0, 1000));
-		return await withRetries(
-			this.retryConfig,
-			async (signal) => {
-				const response = await withS2Data(() =>
-					listAccessTokens({
-						client: this.client,
-						query,
-						signal,
-					}),
-				);
-				const camelCased = toCamelCase<any>(response);
-				return {
-					...camelCased,
-					accessTokens: camelCased.accessTokens.map(transformTokenInfo),
-				};
+		const { items, hasMore } = await this.#listing(options?.signal).list(args);
+		return { accessTokens: items, hasMore };
+	}
+
+	#listing(signal?: AbortSignal) {
+		return listing({
+			resource: "AccessTokens",
+			client: this.client,
+			retryConfig: this.retryConfig,
+			signal,
+			fetchPage: async (request) => {
+				const response = await withS2Data(() => listAccessTokens(request));
+				return { items: response?.access_tokens, hasMore: response?.has_more };
 			},
-			{ client: this.client, signal: options?.signal, op },
-		);
+			key: (item) => item?.id,
+			transform: (item) => transformTokenInfo(toCamelCase(item)),
+		});
 	}
 
 	/**
 	 * List all access tokens with automatic pagination.
 	 * Returns a lazy async iterable that fetches pages as needed.
 	 *
-	 * @param args - Optional filtering options: `prefix` to filter by ID prefix, `limit` for max results per page
+	 * @param args.startAfter Resume after this ID
+	 * @param args.prefix Filter by ID prefix
+	 * @param args.limit Maximum items per page
 	 *
 	 * @example
 	 * ```ts
@@ -103,16 +99,7 @@ export class S2AccessTokens {
 		args?: Types.ListAllAccessTokensInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.AccessTokenInfo> {
-		const signal = options?.signal;
-		return paginate(
-			(a) =>
-				this.list(a, { signal }).then((r) => ({
-					items: r.accessTokens,
-					hasMore: r.hasMore,
-				})),
-			{ ...args },
-			(token) => token.id,
-		);
+		return this.#listing(options?.signal).listAll(args);
 	}
 
 	/**
@@ -139,11 +126,12 @@ export class S2AccessTokens {
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
 			this.retryConfig,
-			async (signal) => {
+			async (signal, headers) => {
 				return await withS2Data(() =>
 					issueAccessToken({
 						client: this.client,
 						body,
+						headers,
 						signal,
 					}),
 				);
@@ -156,7 +144,7 @@ export class S2AccessTokens {
 	}
 
 	/**
-	 * Revoke an access token by ID.
+	 * Revoke an access token by ID. Succeeds if it is already gone.
 	 *
 	 * @param args.id Token ID to revoke
 	 */
@@ -167,15 +155,15 @@ export class S2AccessTokens {
 		const path = { id: args.id };
 		await withRetries(
 			this.retryConfig,
-			async (signal) => {
-				return await withS2Data(() =>
+			(signal, headers) =>
+				deleteResource("access_token_not_found", () =>
 					revokeAccessToken({
 						client: this.client,
 						path,
+						headers,
 						signal,
 					}),
-				);
-			},
+				),
 			{
 				client: this.client,
 				signal: options?.signal,

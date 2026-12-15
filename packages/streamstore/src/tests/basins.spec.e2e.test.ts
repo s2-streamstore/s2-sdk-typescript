@@ -516,33 +516,23 @@ describeIf("Basins spec parity", () => {
 		);
 
 		it(
-			"returns 404 when deleting non-existent basin",
+			"succeeds if the basin is already gone",
 			async () => {
 				await expect(
 					s2.basins.delete({ basin: makeBasinName("ts-missing") }),
-				).rejects.toMatchObject({ status: 404 });
+				).resolves.toBeUndefined();
 			},
 			TEST_TIMEOUT_MS,
 		);
 
 		it(
-			"delete is idempotent or reports already deleted",
+			"delete is idempotent",
 			async () => {
 				const basin = trackBasin(makeBasinName("ts-deld"));
 				await s2.basins.create({ basin });
 				await waitForBasinReady(s2, basin);
 				await s2.basins.delete({ basin });
-				try {
-					await s2.basins.delete({ basin });
-				} catch (err) {
-					const status =
-						err && typeof err === "object" && "status" in err
-							? (err as { status?: number }).status
-							: undefined;
-					if (status !== 404) {
-						throw err;
-					}
-				}
+				await s2.basins.delete({ basin });
 			},
 			TEST_TIMEOUT_MS,
 		);
