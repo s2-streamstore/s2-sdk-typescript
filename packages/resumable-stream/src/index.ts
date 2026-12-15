@@ -225,6 +225,16 @@ async function resumeStream(
 			{ as: "string" },
 		);
 		const reader = session.getReader();
+		// A missing stream must resolve to null before we return a response.
+		const first = reader.read();
+		if (session.caughtUp) {
+			try {
+				await Promise.race([first, session.caughtUp()]);
+			} catch (error) {
+				reader.releaseLock();
+				throw error;
+			}
+		}
 		let cancelled = false;
 		let sessionDone = false;
 		let cleanupPromise: Promise<void> | undefined;
@@ -243,8 +253,8 @@ async function resumeStream(
 		return new ReadableStream({
 			async start(controller) {
 				try {
-					while (true) {
-						const { done, value: record } = await reader.read();
+					for (let next = first; ; next = reader.read()) {
+						const { done, value: record } = await next;
 						if (done) {
 							sessionDone = true;
 							break;
@@ -280,6 +290,7 @@ async function resumeStream(
 						controller.close();
 					}
 				} catch (error: unknown) {
+					sessionDone = true;
 					if (!cancelled) {
 						debugLog("Error processing stream:", streamId, error);
 						controller.error(error);

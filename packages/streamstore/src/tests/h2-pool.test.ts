@@ -575,10 +575,13 @@ describe("S2STransport read cancellation", () => {
 					accessToken: Redacted.make("test-token"),
 				});
 				const session = await transport.makeReadSession("test-stream");
+				const reader = session.getReader();
+				const pending = reader.read();
 				await streamStarted;
 				await sleep(50);
 
-				await session.cancel();
+				await reader.cancel();
+				await pending;
 				await sleep(50);
 				await transport.close();
 			} finally {

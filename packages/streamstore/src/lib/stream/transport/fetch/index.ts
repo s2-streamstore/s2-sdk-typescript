@@ -32,6 +32,8 @@ import type { AppendResult, CloseResult } from "../../../result.js";
 import { err, errClose, ok, okClose } from "../../../result.js";
 import {
 	RetryAppendSession as AppendSessionImpl,
+	createAttemptTimeout,
+	DEFAULT_RETRY_CONFIG,
 	RetryReadBatchSession as ReadBatchSessionImpl,
 	RetryReadSession as ReadSessionImpl,
 } from "../../../retry.js";
@@ -47,7 +49,6 @@ import type {
 	ReadArgs,
 	ReadBatch,
 	ReadBatchSession,
-	ReadRecord,
 	ReadSession,
 	SessionTransport,
 	TransportAppendSession,
@@ -102,9 +103,12 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 		name: string,
 		args?: ReadArgs<Format>,
 		options?: S2RequestOptions,
+		attempt = 1,
+		abortRequest?: () => void,
 	) {
 		debug("FetchReadSession.create stream=%s args=%o", name, args);
-		const { as, ignore_command_records, ...queryParams } = args ?? {};
+		const { as, ignore_command_records, retry_policy, ...queryParams } =
+			args ?? {};
 
 		const response = await read({
 			client,
@@ -113,6 +117,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			},
 			headers: {
 				accept: "text/event-stream",
+				"s2-attempt": String(attempt),
 				...(as === "bytes" ? { "s2-format": "base64" } : {}),
 			},
 			query: queryParams,
@@ -123,6 +128,8 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			throw readResponseError(response.response, response.error);
 		}
 		if (response.response.status !== 200) {
+			abortRequest?.();
+			void response.response.body?.cancel().catch(() => {});
 			throw new ProtocolError(
 				`Expected 200 OK for SSE read session, got ${response.response.status}`,
 			);
@@ -131,7 +138,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			throw new ProtocolError("No body in SSE response");
 		}
 		const format = (args?.as ?? "string") as Format;
-		return new FetchReadSession(response.response.body, format);
+		return new FetchReadSession(response.response.body, format, abortRequest);
 	}
 
 	/** @internal */
@@ -144,20 +151,17 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 
 	private _lastObservedTail: API.StreamPosition | undefined = undefined;
 
-	private constructor(stream: ReadableStream<Uint8Array>, format: Format) {
+	private constructor(
+		stream: ReadableStream<Uint8Array>,
+		format: Format,
+		abortRequest?: () => void,
+	) {
 		let parserError: S2Error | null = null;
 		let receivedDone = false;
-
-		// Heartbeats can be 15 seconds apart. Allow 10 seconds for delays.
-		let lastPingTimeMs = performance.now();
-		const PING_TIMEOUT_MS = 25000;
 
 		const eventStream = new EventStream<TransportReadEvent<Format>>(
 			stream,
 			(msg) => {
-				// Any event confirms the stream is active.
-				lastPingTimeMs = performance.now();
-
 				if (
 					(!msg.event || msg.event === "message" || msg.event === "done") &&
 					msg.data === "[DONE]"
@@ -167,30 +171,36 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 					return { done: true };
 				}
 
-				if (msg.event === "batch" && msg.data) {
+				if (msg.event === "batch") {
+					if (!msg.data) throw new ProtocolError("Missing read batch");
 					const rawBatch: API.ReadBatch = JSON.parse(msg.data);
-					const batch = (() => {
-						if (format === "bytes") {
-							return {
-								...rawBatch,
-								records: rawBatch.records.map((record) => ({
-									...record,
-									body: record.body ? decodeFromBase64(record.body) : undefined,
-									headers: record.headers?.map((header) =>
-										header.map((h) => decodeFromBase64(h)),
-									) as [Uint8Array, Uint8Array][],
-								})),
-							} satisfies ReadBatch<"bytes">;
-						} else {
-							return {
-								...rawBatch,
-								records: rawBatch.records.map((record) => ({
-									...record,
-									headers: record.headers || undefined,
-								})),
-							} satisfies ReadBatch<"string">;
-						}
-					})() as ReadBatch<Format>;
+					const records = rawBatch.records.map((record) => {
+						const { body, headers } = record;
+						if (body !== undefined && typeof body !== "string")
+							throw new ProtocolError("Invalid read record body");
+						if (
+							headers !== undefined &&
+							(!Array.isArray(headers) ||
+								headers.some(
+									(pair) =>
+										!Array.isArray(pair) ||
+										pair.length !== 2 ||
+										typeof pair[0] !== "string" ||
+										typeof pair[1] !== "string",
+								))
+						)
+							throw new ProtocolError("Invalid read record headers");
+						if (format === "string") return record;
+						return {
+							...record,
+							body: body === undefined ? undefined : decodeFromBase64(body),
+							headers: headers?.map(([name, value]) => [
+								decodeFromBase64(name),
+								decodeFromBase64(value),
+							]),
+						};
+					});
+					const batch = { records, tail: rawBatch.tail } as ReadBatch<Format>;
 					if (batch.tail) {
 						this._lastObservedTail = batch.tail;
 					}
@@ -202,177 +212,70 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 					return { done: true };
 				}
 				if (msg.event === "ping") {
-					debug("ping");
-					if (msg.data) {
-						try {
-							const ping: { tail?: API.StreamPosition } = JSON.parse(msg.data);
-							if (ping.tail) {
-								this._lastObservedTail = ping.tail;
-								return {
-									done: false,
-									value: {
-										ok: true,
-										batch: { records: [], tail: ping.tail },
-									},
-								};
-							}
-						} catch {}
-					}
+					const ping = JSON.parse(msg.data ?? "");
+					if (!ping?.tail) throw new ProtocolError("Missing heartbeat tail");
+					this._lastObservedTail = ping.tail;
+					return {
+						done: false,
+						value: { ok: true, batch: { records: [], tail: ping.tail } },
+					};
 				}
-
-				// Skip ping events and other events
 				return { done: false };
 			},
 		);
 
-		// Normalize stream failures as transport events.
 		const reader = eventStream.getReader();
-		const cancelReader = async (reason?: unknown) => {
-			try {
-				await reader.cancel(reason);
-			} catch {}
+		let ended = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const end = () => {
+			ended = true;
+			clearTimeout(timer);
+			// Canceling the body alone can leave the fetch connection open.
+			abortRequest?.();
 		};
-		let done = false;
-		let cancelled = false;
-		let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-		const clearTimer = () => {
-			if (timeoutHandle !== undefined) {
-				clearTimeout(timeoutHandle);
-				timeoutHandle = undefined;
-			}
-		};
-		// Track pending read to reuse across timeout retries
-		type ReaderResult = Awaited<ReturnType<typeof reader.read>>;
-		let pendingRead: Promise<ReaderResult> | null = null;
-
-		// Result type for Promise.race
-		type RaceResult =
-			| { type: "data"; value: ReaderResult }
-			| { type: "timeout" }
-			| { type: "stale" };
-
-		super({
-			pull: async (controller) => {
-				// Loop to retry when stale timeouts fire
-				while (true) {
-					if (cancelled) {
-						return;
-					}
-					if (done) {
+		super(
+			{
+				async pull(controller) {
+					const fail = (error: S2Error) => {
+						if (ended) return;
+						end();
+						controller.enqueue({ ok: false, error });
 						controller.close();
-						return;
-					}
-
-					// Capture current ping time to detect if activity happens during timeout
-					const capturedLastPingTime = lastPingTimeMs;
-					const remainingTimeMs =
-						PING_TIMEOUT_MS - (performance.now() - lastPingTimeMs);
-
-					// Reuse pending read if it exists (from previous stale timeout iteration)
-					if (!pendingRead) {
-						pendingRead = reader.read();
-					}
-					const currentRead = pendingRead;
-
+						void reader.cancel(error).catch(() => {});
+					};
+					timer = setTimeout(
+						() =>
+							fail(new TimeoutError("No read message received for 20 seconds")),
+						20_000,
+					);
 					try {
-						// Race reader.read() against timeout
-						// If timeout fires but activity happened since scheduling, it's "stale" and we retry
-						const result: RaceResult = await Promise.race([
-							currentRead.then((r) => {
-								pendingRead = null;
-								return { type: "data" as const, value: r };
-							}),
-							new Promise<RaceResult>((resolve) => {
-								timeoutHandle = setTimeout(() => {
-									if (lastPingTimeMs === capturedLastPingTime) {
-										// No activity since timeout was scheduled - actually timed out
-										debug("read session ping timeout");
-										resolve({ type: "timeout" });
-									} else {
-										// Activity happened - this timeout is stale, retry with new timeout.
-										resolve({ type: "stale" });
-									}
-								}, remainingTimeMs);
-							}),
-						]);
-
-						if (cancelled) {
-							return;
-						}
-
-						if (result.type === "stale") {
-							// Loop to create new timeout, reusing pendingRead
-							continue;
-						}
-
-						if (result.type === "timeout") {
-							const elapsed = performance.now() - lastPingTimeMs;
-							const timeoutError = new TimeoutError(
-								`No ping received for ${Math.floor(elapsed / 1000)}s (timeout: ${PING_TIMEOUT_MS / 1000}s)`,
+						const result = await reader.read();
+						if (ended) return;
+						if (!result.done) controller.enqueue(result.value);
+						else if (parserError) fail(parserError);
+						else if (!receivedDone)
+							fail(
+								new ConnectionLostError(
+									"SSE stream closed before [DONE] event",
+								),
 							);
-							debug(
-								"read session timeout elapsed_ms=%d timeout_ms=%d",
-								Math.floor(elapsed),
-								PING_TIMEOUT_MS,
-							);
-							controller.enqueue({ ok: false, error: timeoutError });
-							done = true;
-							await cancelReader(timeoutError);
-							if (!cancelled) {
-								controller.close();
-							}
-							return;
-						}
-
-						// Got data
-						if (result.value.done) {
-							done = true;
-							// Check if stream ended due to error or premature EOF without [DONE]
-							if (parserError) {
-								controller.enqueue({ ok: false, error: parserError });
-							} else if (!receivedDone) {
-								controller.enqueue({
-									ok: false,
-									error: new ConnectionLostError(
-										"SSE stream closed before [DONE] event",
-									),
-								});
-							}
+						else {
+							end();
 							controller.close();
-						} else {
-							controller.enqueue(result.value.value);
 						}
-						return;
 					} catch (error) {
-						if (cancelled) {
-							return;
-						}
-						// Convert unexpected errors to S2Error and emit as error result
-						const readError = s2Error(error);
-						debug(
-							"read session body error name=%s message=%s",
-							readError.name,
-							readError.message,
-						);
-						controller.enqueue({ ok: false, error: readError });
-						done = true;
-						await cancelReader(error);
-						if (!cancelled) {
-							controller.close();
-						}
-						return;
+						fail(s2Error(error));
 					} finally {
-						clearTimer();
+						clearTimeout(timer);
 					}
-				}
+				},
+				cancel(reason) {
+					end();
+					return reader.cancel(reason).catch(() => {});
+				},
 			},
-			cancel: async () => {
-				cancelled = true;
-				done = true;
-				clearTimer();
-				await cancelReader("cancelled");
-			},
-		});
+			{ highWaterMark: 0 },
+		);
 	}
 
 	public lastObservedTail(): API.StreamPosition | undefined {
@@ -751,11 +654,36 @@ export class FetchTransport implements SessionTransport {
 		stream: string,
 		options?: S2RequestOptions,
 	) {
-		return (myArgs: ReadArgs<Format>, signal: AbortSignal) =>
-			FetchReadSession.create(this.client, stream, myArgs, {
-				...options,
-				signal,
-			});
+		const timeout =
+			this.transportConfig.retry?.requestTimeoutMillis ??
+			this.transportConfig.requestTimeoutMillis ??
+			DEFAULT_RETRY_CONFIG.requestTimeoutMillis;
+		return async (
+			myArgs: ReadArgs<Format>,
+			signal: AbortSignal,
+			attempt: number,
+		) => {
+			const deadline = createAttemptTimeout(timeout, signal);
+			const opening = FetchReadSession.create(
+				this.client,
+				stream,
+				myArgs,
+				{ ...options, signal: deadline.signal },
+				attempt,
+				deadline.abort,
+			);
+			try {
+				return await Promise.race([opening, deadline.abortPromise]);
+			} catch (error) {
+				if (deadline.signal.aborted)
+					void opening.then((session) => session.cancel()).catch(() => {});
+				if (deadline.didTimeout())
+					throw takeStalledHttpError(deadline.error) ?? deadline.error;
+				throw error;
+			} finally {
+				deadline.cleanup();
+			}
+		};
 	}
 
 	async makeReadSession<Format extends "string" | "bytes" = "string">(

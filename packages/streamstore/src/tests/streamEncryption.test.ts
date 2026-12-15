@@ -56,9 +56,7 @@ describe("Stream encryption", () => {
 		expect(
 			(vi.mocked(SharedTransport.streamRead).mock.calls[0]?.[3] as any)
 				?.headers,
-		).toEqual({
-			"s2-encryption-key": KEY_B64,
-		});
+		).toEqual({ "s2-attempt": "1", "s2-encryption-key": KEY_B64 });
 	});
 
 	it("normalizes basin.stream encryptionKey options before creating a session transport", async () => {

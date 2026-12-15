@@ -243,7 +243,7 @@ describe.each(TRANSPORTS)("ReadBatchSession (%s)", (transport) => {
 				start: { from: { seqNum: 0 } },
 				stop: { limits: { count: 5 } },
 			});
-			const reader = session.getReader();
+			const catchingUp = session.untilCaughtUp()[Symbol.asyncIterator]();
 
 			// Pull-driven: nothing delivered before first pull.
 			await sleep(30);
@@ -251,9 +251,11 @@ describe.each(TRANSPORTS)("ReadBatchSession (%s)", (transport) => {
 			expect(session.lastObservedTail()).toBeUndefined();
 			expect(session.isCaughtUp()).toBe(false);
 
-			const first = await withinDeadline(reader.read());
-			expect(first.done).toBe(false);
-			expect(first.value!.records.map((r) => r.seqNum)).toEqual([0, 1, 2]);
+			const first = await withinDeadline(catchingUp.next());
+			expect(first).toMatchObject({
+				done: false,
+				value: { records: [{ seqNum: 0 }, { seqNum: 1 }, { seqNum: 2 }] },
+			});
 			expect(first.value!.tail).toBeUndefined();
 			expect(session.nextReadPosition()?.seqNum).toBe(3);
 			expect(session.lastObservedTail()).toBeUndefined();
@@ -261,8 +263,14 @@ describe.each(TRANSPORTS)("ReadBatchSession (%s)", (transport) => {
 
 			const heartbeatCaughtUp = session.caughtUp();
 
-			// Heartbeat between batches is skipped (never yielded empty), yet
-			// resolves caughtUp at tail 3; the same pull continues and yields batch 2.
+			await expect(
+				session.untilCaughtUp()[Symbol.asyncIterator]().next(),
+			).rejects.toBeInstanceOf(TypeError);
+			expect((await withinDeadline(catchingUp.next())).done).toBe(true);
+			expect(session.isCaughtUp()).toBe(true);
+			expect(session.isOpen()).toBe(true);
+
+			const reader = session.getReader();
 			const second = await withinDeadline(reader.read());
 			expect(second.done).toBe(false);
 			expect(second.value!.records.map((r) => r.seqNum)).toEqual([3, 4]);
@@ -695,14 +703,19 @@ describe("RetryReadBatchSession edge cases (unit)", () => {
 			},
 		});
 
-		const reader = session.getReader();
-		const first = await reader.read();
-		expect(first.done).toBe(false);
-		expect(first.value?.records.map((r) => r.seqNum)).toEqual([0]);
+		const view = session.untilCaughtUp();
+		const first = await view.next();
+		await view.return?.();
+		expect(first).toMatchObject({
+			done: false,
+			value: { records: [{ seqNum: 0 }] },
+		});
 		expect(session.nextReadPosition()?.seqNum).toBe(1);
 		expect(session.lastObservedTail()?.seqNum).toBe(1);
 		expect(session.isCaughtUp()).toBe(true);
 
+		expect((await session.untilCaughtUp().next()).done).toBe(true);
+		const reader = session.getReader();
 		await expect(reader.read()).rejects.toMatchObject({
 			name: "ProtocolError",
 		});

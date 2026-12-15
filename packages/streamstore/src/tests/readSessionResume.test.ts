@@ -189,11 +189,11 @@ describe.each(TRANSPORTS)(
 				});
 				const reader = session.getReader();
 
-				// Give the transport time to buffer frames before the consumer pulls.
+				// Acquiring a reader does not start the request.
 				await sleep(30);
 				expect(session.nextReadPosition()).toBeUndefined();
 				expect(session.lastObservedTail()).toBeUndefined();
-				expect(server.queries).toHaveLength(1);
+				expect(server.queries).toHaveLength(0);
 
 				// Deliver record 0; records 1 and 2 remain buffered.
 				const r0 = await withinDeadline(reader.read());

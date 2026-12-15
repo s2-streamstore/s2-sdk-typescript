@@ -308,28 +308,35 @@ describe("ReadSession caught-up signal (unit)", () => {
 			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 1 },
 		);
 		const pending = session.caughtUp();
-		const reader = session.getReader();
 
 		transport.push(readBatch([record(0), record(1)]));
 		transport.push(readBatch([], tailAt(2)));
 		expect(session.nextReadPosition()).toBeUndefined();
 
-		expect((await reader.read()).value?.seqNum).toBe(0);
+		for await (const first of session.untilCaughtUp()) {
+			expect(first.seqNum).toBe(0);
+			await expect(session.untilCaughtUp().next()).rejects.toBeInstanceOf(
+				TypeError,
+			);
+			break;
+		}
 		expect(session.nextReadPosition()?.seqNum).toBe(1);
 		expect(session.isCaughtUp()).toBe(false);
+		const reader = session.getReader();
 		expect((await reader.read()).value?.seqNum).toBe(1);
+		reader.releaseLock();
 		expect(session.nextReadPosition()?.seqNum).toBe(2);
 		expect(session.isCaughtUp()).toBe(false);
 
-		const next = reader.read();
-		void next.catch(() => {});
+		expect((await session.untilCaughtUp().next()).done).toBe(true);
 		await expect(pending).resolves.toMatchObject({ seqNum: 2 });
 		expect(session.isCaughtUp()).toBe(true);
 
-		await reader.cancel();
+		expect(session.isOpen()).toBe(true);
+		await session.cancel();
 	});
 
-	it("does not replace a newer observed tail when catching up", async () => {
+	it("rejects a regressing tail before delivering any of its records", async () => {
 		const transport = new ManualReadSession();
 		const session = await RetryReadSession.create(
 			async () => transport,
@@ -346,12 +353,13 @@ describe("ReadSession caught-up signal (unit)", () => {
 		expect(session.lastObservedTail()?.seqNum).toBe(7);
 		expect(session.isCaughtUp()).toBe(false);
 
-		expect((await reader.read()).value?.seqNum).toBe(4);
-		await expect(caughtUp).resolves.toMatchObject({ seqNum: 5 });
-		expect(session.isCaughtUp()).toBe(true);
+		await Promise.all([
+			expect(reader.read()).rejects.toMatchObject({ name: "ProtocolError" }),
+			expect(caughtUp).rejects.toMatchObject({ name: "ProtocolError" }),
+		]);
+		expect(session.nextSeqNum()).toBe(4);
+		expect(session.isCaughtUp()).toBe(false);
 		expect(session.lastObservedTail()?.seqNum).toBe(7);
-
-		await reader.cancel();
 	});
 
 	it("signals a heartbeat while a record read remains pending", async () => {
@@ -455,6 +463,9 @@ describe("ReadSession caught-up signal (unit)", () => {
 		reader.releaseLock();
 
 		await expect(pending).rejects.toMatchObject({ status: 400 });
+		await expect(session.untilCaughtUp().next()).rejects.toMatchObject({
+			status: 400,
+		});
 		expect(session.isCaughtUp()).toBe(false);
 	});
 
@@ -559,8 +570,9 @@ describe("ReadSession drain handoff (unit)", () => {
 		);
 
 		const reader = session.getReader();
+		const first = reader.read();
 		transports[0]!.push(readBatch([record(0)], tailAt(1)));
-		expect((await reader.read()).value?.seqNum).toBe(0);
+		expect((await first).value?.seqNum).toBe(0);
 		expect(session.isCaughtUp()).toBe(true);
 
 		const next = reader.read();
@@ -568,7 +580,7 @@ describe("ReadSession drain handoff (unit)", () => {
 		await vi.waitFor(() => {
 			expect(transports.length).toBe(2);
 		});
-		expect(session.isCaughtUp()).toBe(false);
+		expect(session.isCaughtUp()).toBe(true);
 		expect(capturedArgs[1]?.seq_num).toBe(1);
 
 		// A heartbeat on the new request restores the budget.
@@ -825,7 +837,7 @@ describe("ReadSession (unit)", () => {
 		expect(capturedArgs[1]?.bytes).toBeGreaterThan(350);
 	});
 
-	it("adjusts wait parameter based on elapsed time", async () => {
+	it("rounds a fractional remaining wait up to whole seconds", async () => {
 		const tail: StreamPosition = { seq_num: 100, timestamp: 0 };
 		const records: InternalReadRecord<"string">[] = [
 			{ seq_num: 0, timestamp: 0, body: "a" },
@@ -863,12 +875,7 @@ describe("ReadSession (unit)", () => {
 		// Verify we got the record (transport explicitly emits it as success before error)
 		expect(results).toHaveLength(1);
 
-		// Verify retry adjusted wait: should be less than original 10 seconds
-		expect(capturedArgs).toHaveLength(2);
-		expect(capturedArgs[0]?.wait).toBe(10);
-		// Should be less than original 10 seconds (since some time elapsed)
-		expect(capturedArgs[1]?.wait).toBeLessThan(10);
-		expect(capturedArgs[1]?.wait).toBeGreaterThanOrEqual(0);
+		expect(capturedArgs.map((args) => args.wait)).toEqual([10, 10]);
 	});
 
 	it("adjusts seq_num to resume from next position on retry", async () => {
@@ -1055,7 +1062,7 @@ describe("ReadSession (unit)", () => {
 		expect(secondArgs.count).toBe(8); // 10 - 2
 		expect(secondArgs.bytes).toBeLessThan(500); // Decremented by ~100
 		expect(secondArgs.bytes).toBeGreaterThan(350); // Should be around 400
-		expect(secondArgs.wait).toBeLessThan(30); // Decremented by elapsed time
+		expect(secondArgs.wait).toBe(30);
 		expect(secondArgs.until).toBe(1000); // Unchanged (absolute boundary)
 	});
 

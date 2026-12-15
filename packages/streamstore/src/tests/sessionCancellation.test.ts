@@ -376,16 +376,16 @@ describe.each(TRANSPORTS)(
 					signal: controller.signal,
 				});
 				if (when === "right after readSession() is called") controller.abort();
-				if (when === "while the server holds the response") {
-					await waitFor(() => server.requests() === 1);
-					controller.abort();
-				}
 				const reading = opening.then(async (session) => {
 					for await (const _ of session) {
 						setTimeout(() => controller.abort(), 10);
 					}
 				});
 
+				if (when === "while the server holds the response") {
+					await waitFor(() => server.requests() === 1);
+					controller.abort();
+				}
 				await expect(withinDeadline(reading)).rejects.toMatchObject(ABORTED);
 				expect(server.requests()).toBe(requests);
 			},
