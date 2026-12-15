@@ -12,9 +12,9 @@ import {
 export interface BatchTransformOptions {
 	/** Duration in milliseconds to wait before flushing a batch (default: 5ms) */
 	lingerDurationMillis?: number;
-	/** Maximum number of records in a batch (default: 1000, max: 1000) */
+	/** Maximum records per batch, from 1 to 1000. Defaults to 1000. */
 	maxBatchRecords?: number;
-	/** Maximum batch size in metered bytes (default: 1 MiB, max: 1 MiB) */
+	/** Maximum batch size, from 8 metered bytes to 1 MiB. Defaults to 1 MiB. */
 	maxBatchBytes?: number;
 	/** Optional fencing token to enforce (remains static across batches) */
 	fencingToken?: string;
@@ -33,7 +33,7 @@ export type BatchOutput = AppendInput;
  *
  * @example
  * ```typescript
- * const batcher = new BatchTransform<"string">({
+ * const batcher = new BatchTransform({
  *   lingerDurationMillis: 20,
  *   maxBatchRecords: 100,
  *   maxBatchBytes: 256 * 1024,

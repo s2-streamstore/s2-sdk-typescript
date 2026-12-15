@@ -350,7 +350,7 @@ export namespace AppendInput {
 // =============================================================================
 
 /**
- * Starting position for reading from a stream.
+ * Starting position for reading from a stream. Timestamps are integer milliseconds.
  */
 export type ReadFrom =
 	| { readonly seqNum: number }
@@ -367,7 +367,7 @@ export interface ReadStart {
 }
 
 /**
- * Limits on how much to read.
+ * Read limits must be positive safe integers. Omit a limit to leave it unbounded.
  */
 export interface ReadLimits {
 	readonly count?: number;
@@ -379,15 +379,9 @@ export interface ReadLimits {
  */
 export interface ReadStop {
 	readonly limits?: ReadLimits;
-	/**
-	 * Timestamp at which to stop (exclusive).
-	 * Integer milliseconds.
-	 */
+	/** Exclusive stop timestamp in integer milliseconds. */
 	readonly untilTimestamp?: number;
-	/**
-	 * Duration in seconds to wait for new records before stopping.
-	 * Non-integer values are floored when sent to the API.
-	 */
+	/** Wait for new records for 0 to 4,294,967,295 whole seconds, inclusive. */
 	readonly waitSecs?: number;
 }
 
@@ -452,9 +446,9 @@ export interface TailResponse {
  * Options for append sessions (backpressure control).
  */
 export interface AppendSessionOptions {
-	/** Max in-flight bytes before backpressure (default: 3 MiB). */
+	/** Maximum in-flight bytes. Minimum 1 MiB, default 3 MiB. */
 	readonly maxInflightBytes?: number;
-	/** Max in-flight batches before backpressure. */
+	/** Maximum in-flight batches. Must be a positive safe integer. */
 	readonly maxInflightBatches?: number;
 }
 
@@ -1234,7 +1228,7 @@ export interface LabelMetric {
 export interface RecordMetric {
 	/** Record name. */
 	name: string;
-	/** Record timestamp in integer milliseconds. */
+	/** Time of the metric observation as a Date. */
 	timestamp: Date;
 	/** Named string attributes of the record, keyed as returned by the service. */
 	fields: Record<string, string>;
