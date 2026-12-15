@@ -35,6 +35,7 @@ import {
 } from "../../../../error.js";
 import type * as API from "../../../../generated/index.js";
 import * as Proto from "../../../../generated/proto/s2.js";
+import { MAX_APPEND_BYTES, MAX_APPEND_RECORDS } from "../../../../limits.js";
 import type * as Types from "../../../../types.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
 import type { ClientLifecycle } from "../../../lifecycle.js";
@@ -1302,18 +1303,18 @@ class S2SAppendSession implements TransportAppendSession {
 
 		// Validate batch size limits
 		// Note: This should already be validated by AppendInput.create(), but we check defensively
-		if (input.records.length > 1000) {
+		if (input.records.length > MAX_APPEND_RECORDS) {
 			return err(
 				new ValidationError(
-					`Batch of ${input.records.length} exceeds maximum batch size of 1000 records`,
+					`Batch of ${input.records.length} exceeds maximum batch size of ${MAX_APPEND_RECORDS} records`,
 				),
 			);
 		}
 
-		if (input.meteredBytes > 1024 * 1024) {
+		if (input.meteredBytes > MAX_APPEND_BYTES) {
 			return err(
 				new ValidationError(
-					`Batch size ${input.meteredBytes} bytes exceeds maximum of 1 MiB (1048576 bytes)`,
+					`Batch size ${input.meteredBytes} bytes exceeds maximum of 1 MiB (${MAX_APPEND_BYTES} bytes)`,
 				),
 			);
 		}

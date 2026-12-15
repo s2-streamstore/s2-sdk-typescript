@@ -1,4 +1,5 @@
 import type { AppendRecord } from "./lib/stream/types.js";
+import { MIN_RECORD_BYTES } from "./limits.js";
 
 /**
  * Calculate the UTF-8 byte length of a string.
@@ -42,66 +43,44 @@ export function utf8ByteLength(str: string): number {
 	return bytes;
 }
 
-/**
- * Calculate the metered size in bytes of a record (append or read).
- * This includes the body and headers, but not metadata like timestamp.
- *
- * This function calculates how many bytes the record will occupy
- * after being received and deserialized as raw bytes on the S2 side.
- * For strings, it calculates UTF-8 byte length. For Uint8Array, it uses
- * the array length directly (same value as would be used when encoding
- * to base64 for transmission).
- *
- * @param record The record to measure
- * @returns The size in bytes
- */
-export function meteredBytes(record: {
+type MeteredRecord = {
 	readonly body?: string | Uint8Array;
 	readonly headers?: ReadonlyArray<
 		readonly [string | Uint8Array, string | Uint8Array]
 	>;
-}): number {
-	// Calculate header size based on actual data types
-	let numHeaders = 0;
-	let headersSize = 0;
+};
 
-	if (record.headers) {
-		numHeaders = record.headers.length;
-		headersSize = record.headers.reduce((sum, [k, v]) => {
-			// Infer format from key type: string = UTF-8 bytes, Uint8Array = byte length
-			const keySize = typeof k === "string" ? utf8ByteLength(k) : k.length;
-			const valueSize = typeof v === "string" ? utf8ByteLength(v) : v.length;
-			return sum + keySize + valueSize;
-		}, 0);
-	}
-
-	// Calculate body size based on actual data type
-	const bodySize = record.body
-		? typeof record.body === "string"
-			? utf8ByteLength(record.body)
-			: record.body.length
-		: 0;
-
-	return 8 + 2 * numHeaders + headersSize + bodySize;
+function fieldBytes(value: string | Uint8Array): number {
+	return typeof value === "string" ? utf8ByteLength(value) : value.byteLength;
 }
 
-/**
- * Whether this is a command record.
- * Command records have exactly one header with an empty name.
- */
-export function isCommandRecord(record: {
-	headers?:
-		| ReadonlyArray<readonly [string, string]>
-		| ReadonlyArray<readonly [Uint8Array, Uint8Array]>
-		| Array<[string, string]>
-		| Array<[Uint8Array, Uint8Array]>
-		| null;
-}): boolean {
-	if (!record.headers || !Array.isArray(record.headers)) return false;
-	if (record.headers.length !== 1) return false;
-	const [name] = record.headers[0]!;
-	if (typeof name === "string") return name === "";
-	return (name as Uint8Array).length === 0;
+function recordBytes({ body, headers }: MeteredRecord): number {
+	let size = MIN_RECORD_BYTES;
+	if (body) size += fieldBytes(body);
+	if (headers) {
+		for (const [name, value] of headers) {
+			size += 2 + fieldBytes(name) + fieldBytes(value);
+		}
+	}
+	return size;
+}
+
+/** Calculate metered bytes from a record or batch, counting strings as UTF-8. */
+export function meteredBytes(
+	input: MeteredRecord | { readonly records: readonly MeteredRecord[] },
+): number {
+	if ("records" in input) {
+		return input.records.reduce(
+			(size, record) => size + recordBytes(record),
+			0,
+		);
+	}
+	return recordBytes(input);
+}
+
+/** Command records have exactly one header with an empty name. */
+export function isCommandRecord({ headers }: MeteredRecord): boolean {
+	return headers?.length === 1 && headers[0]![0].length === 0;
 }
 
 export function computeAppendRecordFormat(

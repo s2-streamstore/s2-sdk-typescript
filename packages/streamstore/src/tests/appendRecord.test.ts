@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { S2Error } from "../error.js";
-import { S2 } from "../index.js";
+import { MAX_APPEND_BYTES, S2 } from "../index.js";
 import type { SessionTransports } from "../lib/stream/types.js";
 import {
 	AppendInput,
 	AppendRecord,
-	MAX_APPEND_BYTES,
 	type StringAppendRecord,
 } from "../types.js";
 import {

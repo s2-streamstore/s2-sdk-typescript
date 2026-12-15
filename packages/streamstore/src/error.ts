@@ -1103,10 +1103,9 @@ export function s2Error(error: unknown, source?: "transport"): S2Error {
 		return abortedError("Request cancelled", error);
 	}
 
+	// JSON parsers can include record contents in the exception message.
 	if (error instanceof SyntaxError) {
-		return new ProtocolError(`Invalid JSON response: ${error.message}`, {
-			cause: error,
-		});
+		return new ProtocolError("Invalid JSON response");
 	}
 
 	if (

@@ -1457,7 +1457,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		}
 
 		this.pumpPromise = this.runPump().catch((e) => {
-			debugSession("[%s] pump crashed unexpectedly: %s", this.streamName, e);
+			debugSession("[%s] pump crashed unexpectedly", this.streamName);
 			// Should never happen, but a session must fail rather than hang.
 			return this.abort(s2Error(e));
 		});
@@ -1552,7 +1552,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 						this.streamName,
 						this.currentAttempt + 1,
 						effectiveMax,
-						sessionError.message,
+						sessionError.name,
 					);
 					await this.abort(sessionError, this.currentAttempt + 1);
 					return;
@@ -1606,7 +1606,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					debugSession(
 						"[%s] non-2xx response body timed out for head entry: %s",
 						this.streamName,
-						stalledHttpError.message,
+						stalledHttpError.name,
 					);
 					appendResult = err(stalledHttpError);
 				} else {
@@ -1623,7 +1623,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					debugSession(
 						"[%s] ack timeout for head entry: %s",
 						this.streamName,
-						error.message,
+						error.name,
 					);
 					appendResult = err(error);
 				}
@@ -1656,8 +1656,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				// Emit to readable stream
 				try {
 					this.acksController?.enqueue(ack);
-				} catch (e) {
-					debugSession("[%s] failed to enqueue ack: %s", this.streamName, e);
+				} catch {
+					debugSession("[%s] failed to enqueue ack", this.streamName);
 				}
 
 				// Remove from inflight and release capacity
@@ -1677,12 +1677,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			} else {
 				// Error result
 				const error = appendResult.error;
-				debugSession(
-					"[%s] [PUMP] error: name=%s, message=%s",
-					this.streamName,
-					error.name,
-					error.message,
-				);
+				debugSession("[%s] [PUMP] error: %s", this.streamName, error.name);
 
 				// Check if retryable
 				if (!isRetryable(error)) {
@@ -1842,15 +1837,11 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					debugSession(
 						"[%s] error closing old session during recovery: %s",
 						this.streamName,
-						closeResult.error.message,
+						closeResult.error.name,
 					);
 				}
-			} catch (e) {
-				debugSession(
-					"[%s] exception closing old session: %s",
-					this.streamName,
-					e,
-				);
+			} catch {
+				debugSession("[%s] exception closing old session", this.streamName);
 			}
 			this.session = undefined;
 		}
@@ -1956,7 +1947,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			debugSession(
 				"[%s] failed to create session: %s",
 				this.streamName,
-				error.message,
+				error.name,
 			);
 			// Don't set this.session - runPump handles retry or terminal abort
 		}
@@ -1976,7 +1967,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		const effectiveAttempts = isOutOfBandError(rawError) ? 1 : attempts;
 		const error = attachErrorContext(rawError, this.op, effectiveAttempts);
 
-		debugSession("[%s] aborting session: %s", this.streamName, error.message);
+		debugSession("[%s] aborting session: %s", this.streamName, error.name);
 		this.release();
 
 		const anyUncertain = this.inflight.some((entry) => entry.priorUncertainty);
@@ -2023,12 +2014,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		// Error the readable stream
 		try {
 			this.acksController?.error(sessionError);
-		} catch (e) {
-			debugSession(
-				"[%s] failed to error acks controller: %s",
-				this.streamName,
-				e,
-			);
+		} catch {
+			debugSession("[%s] failed to error acks controller", this.streamName);
 		}
 
 		this.rejectCapacityWaiters();
@@ -2041,11 +2028,10 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				debugSession("[%s] closing inner session", this.streamName);
 				try {
 					await session.close({ cancel: true });
-				} catch (e) {
+				} catch {
 					debugSession(
-						"[%s] error closing session during abort: %s",
+						"[%s] error closing session during abort",
 						this.streamName,
-						e,
 					);
 				}
 			}
@@ -2099,27 +2085,19 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					debugSession(
 						"[%s] error closing inner session: %s",
 						this.streamName,
-						result.error.message,
+						result.error.name,
 					);
 				}
-			} catch (e) {
-				debugSession(
-					"[%s] exception closing inner session: %s",
-					this.streamName,
-					e,
-				);
+			} catch {
+				debugSession("[%s] exception closing inner session", this.streamName);
 			}
 		}
 
 		// Close readable stream
 		try {
 			this.acksController?.close();
-		} catch (e) {
-			debugSession(
-				"[%s] error closing acks controller: %s",
-				this.streamName,
-				e,
-			);
+		} catch {
+			debugSession("[%s] error closing acks controller", this.streamName);
 		}
 
 		this.closed = true;

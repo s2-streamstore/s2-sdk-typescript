@@ -204,13 +204,6 @@ export async function streamAppend(
 			...requestOptions,
 		});
 	} catch (error) {
-		if (error instanceof SyntaxError) {
-			const invalid = new ProtocolError(
-				"Failed to decode AppendAck JSON response",
-			);
-			invalid.cause = error;
-			throw invalid;
-		}
 		throw responseError(error);
 	}
 	if (response.error || !response.response.ok) {
