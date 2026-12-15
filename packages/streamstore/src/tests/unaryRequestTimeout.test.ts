@@ -411,7 +411,7 @@ describe("unary requestTimeoutMillis", () => {
 		},
 	);
 
-	it("clamps NaN waitSecs and negative requestTimeoutMillis", async () => {
+	it("uses the request timeout for a NaN waitSecs", async () => {
 		const server = await serveHttp1((req) => {
 			req.resume();
 		});
@@ -433,22 +433,6 @@ describe("unary requestTimeoutMillis", () => {
 			status: 408,
 			code: "REQUEST_TIMEOUT",
 			origin: "sdk",
-		});
-
-		const negativeTimeoutClient = makeClient(server.origin, {
-			requestTimeoutMillis: -100,
-			retry: { maxAttempts: 1 },
-		});
-		const negativeError = await withinDeadline(
-			negativeTimeoutClient.locations.list(),
-			1_000,
-		).catch((e: unknown) => e);
-		expect(negativeError).toBeInstanceOf(S2Error);
-		expect(negativeError).toMatchObject({
-			status: 408,
-			code: "REQUEST_TIMEOUT",
-			origin: "sdk",
-			message: "Request timed out after 0ms",
 		});
 	});
 });

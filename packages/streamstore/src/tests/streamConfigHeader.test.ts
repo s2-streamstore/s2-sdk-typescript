@@ -11,7 +11,7 @@ vi.mock("../lib/stream/transport/fetch/shared.js", () => ({
 }));
 
 import { S2Basin } from "../basin.js";
-import { S2Error } from "../error.js";
+import { ValidationError } from "../error.js";
 import * as Redacted from "../lib/redacted.js";
 import { createSessionTransport } from "../lib/stream/factory.js";
 import * as SharedTransport from "../lib/stream/transport/fetch/shared.js";
@@ -236,9 +236,9 @@ describe("s2-stream-config header", () => {
 		for (const bad of invalidConfigs) {
 			const cfg = bad as StreamConfig;
 			expect(() => basin.stream("events", { streamConfig: cfg })).toThrowError(
-				S2Error,
+				ValidationError,
 			);
-			expect(() => stream.withStreamConfig(cfg)).toThrowError(S2Error);
+			expect(() => stream.withStreamConfig(cfg)).toThrowError(ValidationError);
 		}
 	});
 
@@ -268,9 +268,11 @@ describe("s2-stream-config header", () => {
 
 		const crossRealmDate = vm.runInNewContext("new Date()") as StreamConfig;
 		const crossRealmArray = vm.runInNewContext("[]") as StreamConfig;
-		expect(() => streamConfigHeaderValue(crossRealmDate)).toThrowError(S2Error);
+		expect(() => streamConfigHeaderValue(crossRealmDate)).toThrowError(
+			ValidationError,
+		);
 		expect(() => streamConfigHeaderValue(crossRealmArray)).toThrowError(
-			S2Error,
+			ValidationError,
 		);
 	});
 });

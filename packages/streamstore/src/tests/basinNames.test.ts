@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { S2Basin } from "../basin.js";
-import { S2Error } from "../error.js";
+import { ValidationError } from "../error.js";
 import { S2 } from "../index.js";
 import * as Redacted from "../lib/redacted.js";
 import { cleanupAfterEach, serveHttp1 } from "./helpers.js";
@@ -52,7 +52,9 @@ describe("basin name validation (C9)", () => {
 		}
 
 		for (const bad of INVALID_BASIN_NAMES) {
-			expect(() => client.basin(bad), `S2.basin(${bad})`).toThrow(S2Error);
+			expect(() => client.basin(bad), `S2.basin(${bad})`).toThrow(
+				ValidationError,
+			);
 			expect(
 				() =>
 					new S2Basin(bad, {
@@ -61,7 +63,7 @@ describe("basin name validation (C9)", () => {
 						includeBasinHeader: false,
 					}),
 				`new S2Basin(${bad})`,
-			).toThrow(S2Error);
+			).toThrow(ValidationError);
 
 			const ops: Array<[string, () => Promise<unknown>]> = [
 				["basins.create", () => client.basins.create({ basin: bad })],
@@ -92,17 +94,18 @@ describe("basin name validation (C9)", () => {
 					error = e;
 				}
 				expect(error, `${label}(${JSON.stringify(bad)})`).toBeInstanceOf(
-					S2Error,
+					ValidationError,
 				);
 				expect(
-					(error as S2Error).origin,
+					(error as ValidationError).origin,
 					`${label}(${JSON.stringify(bad)})`,
 				).toBe("sdk");
 			}
 		}
 
-		// Non-string JS inputs (including null-prototype objects) throw SDK S2Error, not TypeError.
-		expect(() => client.basin(Object.create(null) as string)).toThrow(S2Error);
+		expect(() => client.basin(Object.create(null) as string)).toThrow(
+			ValidationError,
+		);
 
 		expect(requests).toBe(0);
 	});

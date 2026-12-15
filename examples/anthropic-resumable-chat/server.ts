@@ -25,7 +25,12 @@ import type {
 	MessageParam,
 	RawMessageStreamEvent,
 } from "@anthropic-ai/sdk/resources/messages";
-import { AppendInput, AppendRecord, S2 } from "@s2-dev/streamstore";
+import {
+	AppendInput,
+	AppendRecord,
+	S2,
+	S2Environment,
+} from "@s2-dev/streamstore";
 import { createResumableChat } from "@s2-dev/resumable-stream/anthropic";
 
 const PORT = Number.parseInt(process.env.PORT || "3458", 10);
@@ -37,19 +42,12 @@ const CHAT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001";
 const MAX_TOKENS = Number.parseInt(process.env.ANTHROPIC_MAX_TOKENS || "1024", 10);
 
-const accessToken = process.env.S2_ACCESS_TOKEN;
+const { accessToken, endpoints } = S2Environment.parse();
 if (!accessToken) throw new Error("Set S2_ACCESS_TOKEN");
 const basin = process.env.S2_BASIN;
 if (!basin) throw new Error("Set S2_BASIN");
 const anthropicKey = process.env.ANTHROPIC_API_KEY;
 if (!anthropicKey) throw new Error("Set ANTHROPIC_API_KEY");
-
-const endpointsInit = {
-	account: process.env.S2_ACCOUNT_ENDPOINT || undefined,
-	basin: process.env.S2_BASIN_ENDPOINT || undefined,
-};
-const endpoints =
-	endpointsInit.account || endpointsInit.basin ? endpointsInit : undefined;
 
 const s2 = new S2({ accessToken, endpoints });
 const basinClient = s2.basin(basin);

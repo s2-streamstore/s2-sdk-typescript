@@ -1,4 +1,4 @@
-import { S2Error } from "../error.js";
+import { ValidationError } from "../error.js";
 import { encodeToBase64 } from "./base64.js";
 import * as Redacted from "./redacted.js";
 
@@ -29,15 +29,14 @@ export const S2_ENCRYPTION_KEY_HEADER = "s2-encryption-key";
  * Key length validation beyond non-emptiness is left to the server, since the
  * required length depends on the stream's cipher.
  */
-export class EncryptionKeyLengthError extends S2Error {
+export class EncryptionKeyLengthError extends ValidationError {
 	/** Length of the supplied key material (characters for strings, bytes for `Uint8Array`). */
 	public readonly length: number;
 
 	constructor(length: number) {
-		super({
-			message: `invalid encryption key: key material length ${length} is out of range`,
-			origin: "sdk",
-		});
+		super(
+			`invalid encryption key: key material length ${length} is out of range`,
+		);
 		this.length = length;
 		this.name = "EncryptionKeyLengthError";
 	}
@@ -46,12 +45,9 @@ export class EncryptionKeyLengthError extends S2Error {
 /**
  * Thrown when a string encryption key is not valid standard padded base64.
  */
-export class EncryptionKeyFormatError extends S2Error {
+export class EncryptionKeyFormatError extends ValidationError {
 	constructor() {
-		super({
-			message: "invalid encryption key: key material is not valid base64",
-			origin: "sdk",
-		});
+		super("invalid encryption key: key material is not valid base64");
 		this.name = "EncryptionKeyFormatError";
 	}
 }

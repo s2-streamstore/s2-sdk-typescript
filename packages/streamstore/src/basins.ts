@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { S2Error, withS2Data } from "./error.js";
+import { ValidationError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createBasin,
@@ -113,16 +113,14 @@ const BASIN_NAME_REGEX = /^[a-z0-9][a-z0-9-]{6,46}[a-z0-9]$/;
  * Validate a basin name against `BasinNameStr` (8-48 lowercase alphanumeric
  * characters and hyphens, no leading or trailing hyphen).
  *
- * @throws {S2Error} If the basin name is invalid.
+ * @throws {ValidationError} If the basin name is invalid.
  */
 export function validateBasinName(name: string): void {
 	if (typeof name !== "string" || !BASIN_NAME_REGEX.test(name)) {
-		throw new S2Error({
-			message:
-				`Invalid basin name${typeof name === "string" ? `: ${JSON.stringify(name)}` : ": expected a string"}. Basin names must be 8-48 characters, ` +
+		throw new ValidationError(
+			`Invalid basin name${typeof name === "string" ? `: ${JSON.stringify(name)}` : ": expected a string"}. Basin names must be 8-48 characters, ` +
 				`contain only lowercase letters, numbers, and hyphens, and cannot start or end with a hyphen.`,
-			origin: "sdk",
-		});
+		);
 	}
 }
 

@@ -189,6 +189,7 @@ export {
 	RangeNotSatisfiableError,
 	S2Error,
 	SeqNumMismatchError,
+	ValidationError,
 } from "./error.js";
 
 // =============================================================================
