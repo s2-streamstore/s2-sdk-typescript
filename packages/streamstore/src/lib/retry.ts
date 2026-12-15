@@ -1243,7 +1243,10 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					this.onAbort(() => {
 						writes.clear();
 						if (!controller.signal?.aborted) {
-							controller.error(this.fatalError ?? appendSessionClosedError());
+							controller.error(
+								this.fatalError ??
+									attachErrorContext(appendSessionClosedError(), this.op, 1),
+							);
 						}
 					});
 					// controller.signal aborts immediately even while sink.write() is

@@ -127,14 +127,15 @@ describe("Issue #138: Producer.runPump exits before awaiting acks", () => {
 			session,
 		);
 
+		// Access readable before submitting so every ack is buffered.
+		const reader = producer.readable.getReader();
+
 		const tickets = [];
 		for (let i = 0; i < 3; i++) {
 			tickets.push(producer.submit(AppendRecord.string({ body: "rec-" + i })));
 		}
 		await Promise.all(tickets);
 
-		// Start reading before close
-		const reader = producer.readable.getReader();
 		const acks = [];
 
 		// Close in the background

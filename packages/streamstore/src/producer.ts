@@ -438,13 +438,20 @@ export class Producer implements AsyncDisposable {
 		});
 		// Suppress unhandled rejection if write fails before we return the ticket
 		ackPromise.catch(() => {});
-		// Track this record
-		const entry: InflightRecord = { ackPromise, resolveAck, rejectAck };
+		// Track this record; remove synchronously on settlement so an abort right
+		// after the final ack cannot observe stale pending entries.
+		const entry: InflightRecord = {
+			ackPromise,
+			resolveAck: (ack) => {
+				this.pendingAckEntries.delete(entry);
+				resolveAck(ack);
+			},
+			rejectAck: (err) => {
+				this.pendingAckEntries.delete(entry);
+				rejectAck(err);
+			},
+		};
 		this.pendingAckEntries.add(entry);
-		void ackPromise.then(
-			() => this.pendingAckEntries.delete(entry),
-			() => this.pendingAckEntries.delete(entry),
-		);
 		this.inflightRecords.push(entry);
 
 		debugProducer(
@@ -574,9 +581,10 @@ export class Producer implements AsyncDisposable {
 				// Fall through to closeSession() below.
 			}
 		}
-		// If the session did not abort synchronously via writable.abort() (e.g.
-		// locked writable or a custom AppendSession without a writable abort
-		// handler), close it now so a parked submit() cannot block the pump.
+		// If the session does not report a failure after writable.abort() (e.g. a
+		// clean idle abort, a locked writable, or a custom AppendSession without a
+		// writable abort handler), close it now so teardown finishes and a parked
+		// submit() cannot block the pump.
 		if (!this.appendSession.failureCause()) {
 			this.closeSession();
 		}
