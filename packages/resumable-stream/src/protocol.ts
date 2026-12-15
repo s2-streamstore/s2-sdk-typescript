@@ -5,11 +5,17 @@ import {
 	BatchTransform,
 	Producer,
 	type ReadRecord,
+	randomToken,
 	S2,
 	S2Error,
 	type S2Stream,
 	SeqNumMismatchError,
+	utf8ByteLength,
 } from "@s2-dev/streamstore";
+
+const PART_HEADER = "part";
+const MAX_PLAIN_BODY_BYTES = AppendRecord.maxBodyBytes();
+const MAX_PART_BODY_BYTES = AppendRecord.maxBodyBytes([[PART_HEADER, "first"]]);
 
 export function isFenceRecord(
 	record: Pick<ReadRecord<"string">, "headers">,
@@ -39,6 +45,36 @@ export function isTerminalFence(
 	);
 }
 
+/** A stop first fences the writer while retaining the generation's opening position. */
+export function stoppingGenerationStart(token: string): number | undefined {
+	const match = /^stop-([0-9a-z]+)-/.exec(token);
+	const seqNum = match ? Number.parseInt(match[1]!, 36) : Number.NaN;
+	return Number.isSafeInteger(seqNum) ? seqNum : undefined;
+}
+
+/**
+ * Format a terminal fence token, optionally encoding the generation's opening
+ * fence seqNum so shared-mode claims can trim older generations from a single
+ * tail read without scanning previous payloads.
+ */
+export function terminalFenceToken(
+	kind: "end" | "error",
+	generationStartSeqNum?: number,
+): string {
+	const prefix =
+		generationStartSeqNum !== undefined
+			? `${kind}-${generationStartSeqNum.toString(36)}-`
+			: `${kind}-`;
+	return `${prefix}${randomToken(4)}`;
+}
+
+/** Extract the generation's opening fence seqNum from a terminal fence token, if encoded. */
+export function terminalGenerationStart(token: string): number | undefined {
+	const match = /^(?:end|error)-([0-9a-z]+)-/.exec(token);
+	const seqNum = match ? Number.parseInt(match[1]!, 36) : Number.NaN;
+	return Number.isSafeInteger(seqNum) ? seqNum : undefined;
+}
+
 export async function appendFenceCommand(
 	stream: S2Stream,
 	currentToken: string | null | undefined,
@@ -65,20 +101,115 @@ export async function appendTrimCommand(
 	);
 }
 
-export function createTerminalRecords({
-	errorRecord,
-	terminalFenceToken,
-	trim,
-}: {
-	errorRecord?: AppendRecord;
-	terminalFenceToken: string;
-	trim: boolean;
-}): AppendRecord[] {
-	const records: AppendRecord[] = [];
-	if (errorRecord) records.push(errorRecord);
-	if (trim) records.push(AppendRecord.trim(Number.MAX_SAFE_INTEGER));
-	records.push(AppendRecord.fence(terminalFenceToken));
-	return records;
+function splitUtf8(text: string, maxBytes: number): string[] {
+	const parts: string[] = [];
+	let start = 0;
+	let bytes = 0;
+	for (let i = 0; i < text.length; ) {
+		const code = text.charCodeAt(i);
+		let size: number;
+		let step = 1;
+		if (code <= 0x7f) {
+			size = 1;
+		} else if (code <= 0x7ff) {
+			size = 2;
+		} else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+			const next = text.charCodeAt(i + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				size = 4;
+				step = 2;
+			} else {
+				size = 3;
+			}
+		} else {
+			size = 3;
+		}
+		if (bytes + size > maxBytes) {
+			parts.push(text.slice(start, i));
+			start = i;
+			bytes = 0;
+		}
+		bytes += size;
+		i += step;
+	}
+	parts.push(text.slice(start));
+	return parts;
+}
+
+export function dataRecords(body: string): AppendRecord[] {
+	// Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs
+	// take 2 code units for 4 bytes), so short strings never need a full scan.
+	if (body.length * 3 <= MAX_PLAIN_BODY_BYTES) {
+		return [AppendRecord.string({ body })];
+	}
+	const byteLength = utf8ByteLength(body);
+	if (byteLength <= MAX_PLAIN_BODY_BYTES) {
+		return [AppendRecord.string({ body })];
+	}
+	// Since utf8ByteLength(s) >= s.length for all JS strings, equality means
+	// pure ASCII and we can slice directly in O(parts) instead of scanning.
+	const parts =
+		byteLength === body.length
+			? (() => {
+					const out: string[] = [];
+					for (let i = 0; i < body.length; i += MAX_PART_BODY_BYTES) {
+						out.push(body.slice(i, i + MAX_PART_BODY_BYTES));
+					}
+					return out;
+				})()
+			: splitUtf8(body, MAX_PART_BODY_BYTES);
+	return parts.map((part, i) =>
+		AppendRecord.string({
+			body: part,
+			headers: [
+				[
+					PART_HEADER,
+					i === 0 ? "first" : i === parts.length - 1 ? "last" : "more",
+				],
+			],
+		}),
+	);
+}
+
+export interface PartAssembler {
+	push(
+		record: Pick<ReadRecord<"string">, "headers" | "body">,
+	): string | undefined;
+	/** Drop any incomplete multipart payload (for example at a generation fence). */
+	reset(): void;
+}
+
+export function createPartAssembler(): PartAssembler {
+	let pending: string[] | null = null;
+	return {
+		push(record) {
+			const header = record.headers?.[0];
+			if (record.headers?.length !== 1 || header?.[0] !== PART_HEADER) {
+				pending = null;
+				return record.body;
+			}
+			if (header[1] === "first") {
+				pending = [record.body];
+				return undefined;
+			}
+			if (pending === null) return undefined;
+			if (header[1] === "more") {
+				pending.push(record.body);
+				return undefined;
+			}
+			if (header[1] === "last") {
+				pending.push(record.body);
+				const body = pending.join("");
+				pending = null;
+				return body;
+			}
+			pending = null;
+			return undefined;
+		},
+		reset() {
+			pending = null;
+		},
+	};
 }
 
 export interface PersistToS2Options<T> {
@@ -93,6 +224,10 @@ export interface PersistToS2Options<T> {
 	finalRecords: (sourceError: unknown) => ReadonlyArray<AppendRecord>;
 	matchSeqNumStart?: number;
 	onSeqNumMismatch?: (error: SeqNumMismatchError) => void;
+	/** Called when an append fails while the source is still running. */
+	abortSource?: () => void;
+	/** Called with a source record's sequence number once it is durable. */
+	onAppended?: (seqNum: number) => void;
 }
 
 function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
@@ -140,6 +275,8 @@ export async function persistToS2<T>({
 	finalRecords,
 	matchSeqNumStart,
 	onSeqNumMismatch,
+	abortSource,
+	onAppended,
 }: PersistToS2Options<T>): Promise<void> {
 	const handle = s2.basin(basin).stream(stream);
 	try {
@@ -155,7 +292,12 @@ export async function persistToS2<T>({
 		let sourceError: unknown | undefined;
 		try {
 			for await (const value of source) {
-				await producer.submit(toRecord(value));
+				const ticket = await producer.submit(toRecord(value));
+				// A failed append must stop an idle source, not wait for its next chunk.
+				ticket.ack().then(
+					(ack) => onAppended?.(ack.seqNum()),
+					() => abortSource?.(),
+				);
 			}
 		} catch (err) {
 			sourceError = err;
@@ -185,6 +327,16 @@ export async function persistToS2<T>({
 			if (mismatch && onSeqNumMismatch) {
 				onSeqNumMismatch(mismatch);
 				return;
+			}
+			if (finalizationError !== undefined || closeError !== undefined) {
+				const records = finalRecords(failure);
+				const appendDirect = async (batch: AppendRecord[]) => {
+					await handle.append(AppendInput.create(batch, { fencingToken }));
+				};
+				// If the error chunk doesn't fit, the fence alone still ends readers.
+				await appendDirect([...records])
+					.catch(() => appendDirect(records.slice(-1)))
+					.catch(() => {});
 			}
 			throw failure;
 		}

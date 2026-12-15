@@ -8,6 +8,7 @@ import {
 	AppendRecord,
 	S2,
 	S2Environment,
+	ServerError,
 } from "@s2-dev/streamstore";
 import { createResumableChat } from "@s2-dev/resumable-stream/aisdk";
 
@@ -93,29 +94,41 @@ async function readHistory(chatId: string): Promise<ChatMessage[]> {
 	const streamName = historyStreamName(chatId);
 
 	const stream = basinClient.stream(streamName);
+	const messages: ChatMessage[] = [];
 	try {
-		const messages: ChatMessage[] = [];
 		const session = await stream.readSession(
 			{
-				start: { from: { seqNum: 0 } },
+				start: { from: { seqNum: 0 }, clamp: true },
 				stop: { waitSecs: 0 },
 			},
 			{ as: "string" },
 		);
-
-		for await (const record of session) {
-			if (typeof record.body !== "string") continue;
-			try {
-				const message = JSON.parse(record.body);
-				if (isChatMessage(message)) {
-					messages.push(message);
+		try {
+			for await (const record of session) {
+				if (typeof record.body !== "string") continue;
+				try {
+					const message = JSON.parse(record.body);
+					if (isChatMessage(message)) {
+						messages.push(message);
+					}
+				} catch {
+					// Ignore malformed history records.
 				}
-			} catch {
-				// Ignore malformed history records.
 			}
+		} finally {
+			await session[Symbol.asyncDispose]?.();
 		}
 
 		return messages;
+	} catch (error: unknown) {
+		if (
+			messages.length === 0 &&
+			error instanceof ServerError &&
+			error.status === 404
+		) {
+			return [];
+		}
+		throw error;
 	} finally {
 		await stream.close();
 	}
@@ -182,14 +195,19 @@ async function handleChat(req: Request): Promise<Response> {
 
 	const history = await readHistory(id);
 	const streamName = liveStreamName(id, turnIndexForNewTurn(history));
-	const result = streamText({
-		model: openai("gpt-4o-mini"),
-		messages: [...history, message],
-	});
 
 	return chat.makeResumable(
 		streamName,
-		persistCompletedAssistantMessage(id, message, result.toUIMessageStream()),
+		(abortSignal) =>
+			persistCompletedAssistantMessage(
+				id,
+				message,
+				streamText({
+					model: openai("gpt-4o-mini"),
+					messages: [...history, message],
+					abortSignal,
+				}).toUIMessageStream(),
+			),
 		{
 			waitUntil: (promise) => {
 				promise.catch((err) => {

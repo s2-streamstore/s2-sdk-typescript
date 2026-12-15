@@ -1,0 +1,26 @@
+---
+"@s2-dev/resumable-stream": minor
+---
+
+Vercel `resumable-stream` parity, automatic > 1 MiB payload chunking, chat stop, abortable sources, request rejoin, and durability fixes.
+
+- Automatic chunking and reassembly for payloads exceeding S2's 1 MiB record limit (such as 10 MiB+ tool outputs or files) across both `@s2-dev/resumable-stream` and all chat adapters (`./aisdk`, `./anthropic`, `./tanstack-ai`).
+- Vercel `resumable-stream` API parity on `createResumableStreamContext`: added `createNewResumableStream` (streaming directly to S2 without buffering an unread tee branch for AI SDK's `consumeSseStream`), `resumeExistingStream`, `hasExistingStream`, `skipCharacters` support, optional/nullable `waitUntil`, explicit config (`accessToken`, `basin`, `endpoints`, `compression`, `s2`, `onPersistError`), shared S2 client pooling, and `close()`.
+- `chat.stop(streamName)` ends the active generation; readers get the adapter's stop events (`{ type: "abort" }` for AI SDK).
+- `makeResumable` accepts `(signal) => source` (and `ReadableStream` sources), called after the claim; `signal` aborts on stop or takeover.
+- `requestId`: a retry rejoins the active generation instead of getting 409.
+- `ResumableChatConfig` accepts `onPersistError`, `compression`, or an existing `s2` client, and `Chat` exposes `close()`.
+- `readStoredChunks` exported from `./aisdk` and `./tanstack-ai` to read stored chunks with multipart reassembly and safe replay cursors.
+- `session` mode honors `leaseDurationMs`, so a crashed writer no longer locks the stream.
+- Tail-first fence lookups and generation-start encoding in terminal fences keep idle replays, stops, and shared-mode claims O(1) without scanning large previous payloads.
+- Fix: session takeovers respect intervening writes, and request retries preserve delivery mode and generation boundaries.
+- Fix: TanStack stop finishes the persisted active runs, including when called from another server instance.
+- Fix: disconnecting an idle SSE reader releases its S2 subscription without stopping generation.
+- Fix: concurrent Anthropic example requests cannot append duplicate user turns before claiming a generation.
+- Fix: chunks over 1 MiB hung the response and replays.
+- Fix: readers hung when persistence failed.
+- Fix: trims could truncate a lagging reader.
+- Fix: replay of long `session` streams slowed down as they grew.
+- Fix: a `fromSeqNum` past the tail failed instead of replaying from the start.
+- **Breaking:** the `waitUntil` promise no longer rejects; use `onPersistError`.
+- **Breaking:** requires `@s2-dev/streamstore` >= 0.34.0.

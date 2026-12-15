@@ -22,33 +22,32 @@ The incoming stream is batched and the batch size can be changed by setting `S2_
 
 The package exposes these entry points:
 
-- **`@s2-dev/resumable-stream`**: a generic `ReadableStream<string>` resumer (`createResumableStreamContext`). Use for plain text streams.
-- **`@s2-dev/resumable-stream/aisdk`**: a thin helper over `UIMessageChunk` streams for the AI SDK's `useChat`. See the [AI SDK section](#ai-sdk) below.
+- **`@s2-dev/resumable-stream`**: a drop-in replacement for Vercel's `resumable-stream` (`createResumableStreamContext` with `resumableStream`, `createNewResumableStream`, `resumeExistingStream`, `hasExistingStream`, `resumeStream`, and `stopStream`). Use for plain text or SSE streams, including the AI SDK's `consumeSseStream` pattern.
+- **`@s2-dev/resumable-stream/aisdk`**: a higher-level helper over `UIMessageChunk` streams for the AI SDK's `useChat`, with shared/session stream modes, server-side `stop`, and `requestId` retry rejoin. See the [AI SDK section](#ai-sdk) below.
 - **`@s2-dev/resumable-stream/anthropic`**: persists and replays raw `client.messages.stream(...)` events. See the [Anthropic section](#anthropic) below.
 - **`@s2-dev/resumable-stream/anthropic/client`**: browser helpers for subscribing to and reconnecting against the replay.
 - **`@s2-dev/resumable-stream/tanstack-ai`**: a thin helper over TanStack AI stream chunks. See the [TanStack AI section](#tanstack-ai) below.
 - **`@s2-dev/resumable-stream/tanstack-ai/client`**: a TanStack AI `useChat` connection helper.
 
-### Generic resumer
+All entry points automatically split payloads larger than S2's 1 MiB per-record limit (for example, 10 MiB+ files or tool outputs) across multiple S2 records and transparently reassemble them on read.
+
+### Generic resumer (Vercel `resumable-stream` drop-in)
 
 ```ts
 import { createResumableStreamContext } from "@s2-dev/resumable-stream";
 import { after } from "next/server";
 
 const streamContext = createResumableStreamContext({
-  waitUntil: (promise) => {
-    after(async () => {
-      await promise;
-    });
-  },
+  waitUntil: after,
+  // Optional: accessToken, basin, endpoints, compression ("gzip" | "zstd"), or an existing s2 client.
+  // Defaults to S2_ACCESS_TOKEN, S2_BASIN, and S2_ACCOUNT_ENDPOINT / S2_BASIN_ENDPOINT env vars.
 });
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ streamId: string }> }) {
   const { streamId } = await params;
-  const inputStream = makeTestStream();
   const stream = await streamContext.resumableStream(
     streamId,
-    () => inputStream,
+    () => makeTestStream(),
   );
   return new Response(stream, {
     headers: {
@@ -59,13 +58,13 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ str
 
 export async function GET(req: NextRequest, { params }: { params: Promise<{ streamId: string }> }) {
   const { streamId } = await params;
-  const stream = await streamContext.resumeStream(
+  const resumeAt = req.nextUrl.searchParams.get("resumeAt");
+  const stream = await streamContext.resumeExistingStream(
     streamId,
+    resumeAt ? Number.parseInt(resumeAt, 10) : undefined,
   );
   if (!stream) {
-    return new Response("Stream is already done", {
-      status: 422,
-    });
+    return new Response(null, { status: 204 });
   }
   return new Response(stream, {
     headers: {
@@ -74,6 +73,39 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ stre
   });
 }
 ```
+
+#### Using with the AI SDK's `consumeSseStream`
+
+If you already follow the [AI SDK resumable streams guide](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams), swap `resumable-stream` for `@s2-dev/resumable-stream`:
+
+```ts
+// app/api/chat/route.ts
+import { createResumableStreamContext } from "@s2-dev/resumable-stream";
+import { after } from "next/server";
+
+const streamContext = createResumableStreamContext({ waitUntil: after });
+
+// Inside POST:
+return result.toUIMessageStreamResponse({
+  originalMessages: messages,
+  async consumeSseStream({ stream }) {
+    const streamId = generateId();
+    await streamContext.createNewResumableStream(streamId, () => stream);
+    await saveActiveStreamId(chatId, streamId);
+  },
+});
+```
+
+```ts
+// app/api/chat/[id]/stream/route.ts
+import { UI_MESSAGE_STREAM_HEADERS } from "ai";
+
+const stream = await streamContext.resumeExistingStream(activeStreamId);
+if (!stream) return new Response(null, { status: 204 });
+return new Response(stream, { headers: UI_MESSAGE_STREAM_HEADERS });
+```
+
+`createNewResumableStream` writes directly from `makeStream()` to S2 without buffering an unread tee branch in memory, and only opens an S2 reader if you consume the returned `ReadableStream`. Call `streamContext.hasExistingStream(streamId)` to probe stream state (`null`, `true`, or `"DONE"`), or `streamContext.close()` to release owned S2 connections on shutdown.
 
 ## How it works
 
@@ -91,11 +123,22 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ stre
    - Data records are enqueued to the output stream controller for consumption.
    - If a sentinel fence command is encountered, the stream is closed.
 
+## Production notes
+
+- **Large payloads:** chunks larger than S2's 1 MiB record limit (such as 10 MiB+ base64 files or tool outputs) are automatically split across S2 records and reassembled on replay. Pass `compression: "gzip"` or `"zstd"` (or share a configured `s2` client) to compress large payloads on the wire.
+- **Retention:** chat adapters keep each stream in `single-use`, the last two generations in `shared`, and all generations in `session`. Set basin retention to bound storage.
+- **Auth:** check that the caller owns the chat before `replay` or `stop`.
+- **Leases:** a generation idle longer than `leaseDurationMs` can be taken over. Raise it for long tool calls.
+- **Failures:** persistence errors go to `onPersistError` (default: `console.error`).
+- **Shutdown:** call `chat.close()` (or `streamContext.close()`) when shutting down to release owned S2 connections.
+
 ## AI SDK
 
 The `./aisdk` subpath makes AI SDK `useChat` streams resumable via S2. `makeResumable` writes `UIMessageChunk`s to S2 and streams the response by reading those records. The wire format matches the AI SDK's `createUIMessageStreamResponse`, so the stock `DefaultChatTransport` works out of the box.
 
 Demo (Bun server + vanilla-JS client): [`examples/ai-sdk-resumable-chat`](../../examples/ai-sdk-resumable-chat/).
+
+Use `mode: "shared"` to reuse one stream per chat across turns.
 
 ```ts
 // lib/s2.ts
@@ -104,33 +147,41 @@ import { createResumableChat } from "@s2-dev/resumable-stream/aisdk";
 export const chat = createResumableChat({
   accessToken: process.env.S2_ACCESS_TOKEN!,
   basin: process.env.S2_BASIN!,
+  mode: "shared",
 });
 ```
 
 ```ts
 // app/api/chat/route.ts
 import { after } from "next/server";
-import { convertToModelMessages, streamText, type UISnapshotMessage } from "ai";
+import { convertToModelMessages, streamText, type UIMessage } from "ai";
 import { openai } from "@ai-sdk/openai";
 import { chat } from "@/lib/s2";
 
 export async function POST(req: Request) {
-  const { id, messages } = (await req.json()) as { id: string; messages: UISnapshotMessage[] };
-  const streamName = `chat-${id}`;
-  const result = streamText({
-    model: openai("gpt-4o-mini"),
-    messages: await convertToModelMessages(messages),
-  });
+  const { id, messages } = (await req.json()) as { id: string; messages: UIMessage[] };
 
-  return chat.makeResumable(streamName, result.toUIMessageStream(), {
-    waitUntil: (promise) => {
-      after(async () => {
-        await promise;
-      });
+  return chat.makeResumable(
+    `chat-${id}`,
+    async (abortSignal) =>
+      streamText({
+        model: openai("gpt-4o-mini"),
+        messages: await convertToModelMessages(messages),
+        abortSignal,
+      }).toUIMessageStream(),
+    {
+      requestId: messages.at(-1)?.id,
+      waitUntil: (promise) => {
+        after(async () => {
+          await promise;
+        });
+      },
     },
-  });
+  );
 }
 ```
+
+A function source starts the model only after the claim; `abortSignal` fires on stop or takeover. `requestId` lets a retry rejoin the running generation instead of getting 409.
 
 ```ts
 // app/api/chat/[id]/stream/route.ts
@@ -143,6 +194,13 @@ export async function GET(
   const { id } = await params;
   return chat.replay(`chat-${id}`);
 }
+```
+
+With `resume: true`, `useChat`'s `stop()` only disconnects. To end the generation, add a `POST /api/chat/[id]/stop` route with this handler body, using `id` from the route params:
+
+```ts
+await chat.stop(`chat-${id}`);
+return new Response(null, { status: 204 });
 ```
 
 ```tsx
@@ -159,6 +217,12 @@ const transport = new DefaultChatTransport({
 
 export default function Chat() {
   const chat = useChat({ transport, resume: true });
+
+  async function stop() {
+    await fetch(`/api/chat/${chat.id}/stop`, { method: "POST" });
+    chat.stop();
+  }
+
   return null;
 }
 ```
@@ -186,11 +250,11 @@ const chat = createResumableChat({
 
 export async function POST(req: Request) {
   const { id, messages } = await req.json();
-  const source = anthropic.messages.stream({
+  const source = (signal: AbortSignal) => anthropic.messages.stream({
     model: "claude-haiku-4-5-20251001",
     max_tokens: 1024,
     messages,
-  });
+  }, { signal });
 
   return chat.makeResumable(`chat-${id}`, source, {
     delivery: "replay",
@@ -240,14 +304,17 @@ Server fields:
 
 | Field | Description |
 | --- | --- |
-| `accessToken` | S2 access token. |
+| `accessToken` | S2 access token (omit when passing `s2`). |
+| `s2` | Existing `S2` client to reuse instead of creating a new one. |
 | `basin` | S2 basin that stores chat streams. |
 | `endpoints` | Optional S2 endpoint overrides, commonly used with `s2-lite`. |
+| `compression` | Optional S2 request/response compression (`"gzip"`, `"zstd"`, or `"none"`). |
 | `mode` | Storage layout: `single-use`, `shared`, or `session`. Use `session` for multi-turn chats and multi-tab replay. |
 | `batchSize` | Maximum number of chunks to append to S2 at once. Defaults to `10`. |
 | `lingerDuration` | Maximum batching delay in milliseconds. Defaults to `50`. |
-| `leaseDurationMs` | `shared` mode takeover window for stale active generations. Defaults to `5000`. |
+| `leaseDurationMs` | `shared` and `session` mode takeover window for stale active generations. Defaults to `5000`. |
 | `onError` | Maps upstream errors to the stored/rendered error message. |
+| `onPersistError` | Called when persisting a generation fails. Defaults to `console.error`. |
 
 `makeResumable` fields:
 
@@ -292,10 +359,18 @@ const chat = createResumableChat({
 
 export async function POST(req: Request) {
   const { id, messages } = await req.json();
-  const source = tanstackChat({
-    adapter: openaiText("gpt-4o-mini"),
-    messages: convertMessagesToModelMessages(messages),
-  });
+  const source = (signal: AbortSignal) => {
+    const abortController = new AbortController();
+    const abort = () => abortController.abort(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    return tanstackChat({
+      adapter: openaiText("gpt-4o-mini"),
+      messages: convertMessagesToModelMessages(messages),
+      threadId: id,
+      abortController,
+    });
+  };
   return chat.makeResumable(`chat-${id}`, source, {
     delivery: "replay",
     waitUntil: (p) => p.catch(console.error),
@@ -315,6 +390,11 @@ export async function GET(req: Request) {
 }
 ```
 
+For history loading, `readStoredChunks(stream)` from `./tanstack-ai` reads the
+currently stored chunks without waiting. It reassembles large chunks and yields
+`{ chunk, nextSeqNum }`; use `nextSeqNum` to resume replay, and close the S2 stream
+handle when finished.
+
 The `./tanstack-ai/client` subpath builds a `SubscribeConnectionAdapter` for
 TanStack `useChat`. It tracks the last seen SSE `id:` internally, so repeated
 `subscribe()` calls resume from the previous chunk without exposing cursor
@@ -333,8 +413,9 @@ const connection = createConnection({
 const chat = useChat({ connection, live: true });
 ```
 
-Server-side stop/cancel remains application code. For example, keep a
-process-local `Map<string, AbortController>` and expose a `DELETE` route that
-aborts the active model call. See
+Stop a generation from a server route with `await chat.stop(streamName)`.
+The stop is stored in S2, so it works even when another server owns the
+generation; the source's signal then aborts the upstream model call. Retry a
+failed stop request to finish closing the generation. See
 [`examples/tanstack-ai-chat`](../../examples/tanstack-ai-chat) for a complete
 TanStack `useChat` setup.

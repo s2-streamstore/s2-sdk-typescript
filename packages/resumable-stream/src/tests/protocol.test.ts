@@ -2,11 +2,17 @@ import type {
 	AppendAck,
 	AppendInput,
 	AppendRecord as AppendRecordType,
+	ReadRecord,
 	S2,
 } from "@s2-dev/streamstore";
-import { AppendRecord } from "@s2-dev/streamstore";
-import { describe, expect, it } from "vitest";
-import { createTerminalRecords, persistToS2 } from "../protocol.js";
+import {
+	AppendRecord,
+	MAX_APPEND_BYTES,
+	ReadUnwrittenError,
+} from "@s2-dev/streamstore";
+import { describe, expect, it, vi } from "vitest";
+import { createResumableStreamContext } from "../index.js";
+import { createPartAssembler, dataRecords, persistToS2 } from "../protocol.js";
 
 interface SubmitTicket {
 	ack(): Promise<AppendAck>;
@@ -197,7 +203,7 @@ describe("persistToS2", () => {
 		expect(handle.directAppends).toHaveLength(0);
 	});
 
-	it("throws when final producer submission fails", async () => {
+	it("appends final records directly and throws when final producer submission fails", async () => {
 		const handle = new RecordingStreamHandle(2);
 
 		await expect(
@@ -217,7 +223,11 @@ describe("persistToS2", () => {
 		expect(summarizeRecords(handle.session.records)).toEqual([
 			{ body: "alpha", headers: [] },
 		]);
-		expect(handle.directAppends).toHaveLength(0);
+		expect(handle.directAppends).toHaveLength(1);
+		expect(handle.directAppends[0]?.fencingToken).toBe("session-1");
+		expect(summarizeRecords(handle.directAppends[0]!.records)).toEqual([
+			{ body: "end-token", headers: [["", "fence"]] },
+		]);
 	});
 
 	it("passes producer submit failures to finalRecords", async () => {
@@ -245,35 +255,189 @@ describe("persistToS2", () => {
 	});
 });
 
-describe("createTerminalRecords", () => {
-	it("places single-use cleanup before the terminal fence token rotates", () => {
-		const records = createTerminalRecords({
-			terminalFenceToken: "end-token",
-			trim: true,
-		});
+describe("multipart chunking and reassembly", () => {
+	it("splits 10 MiB ASCII and multi-byte UTF-8 payloads within S2 limits and drops interrupted fragments", () => {
+		const tenMiB = "A".repeat(10 * 1024 * 1024);
+		const asciiParts = dataRecords(tenMiB);
+		expect(asciiParts.length).toBe(11);
+		for (const record of asciiParts) {
+			expect(record.meteredBytes).toBeLessThanOrEqual(MAX_APPEND_BYTES);
+		}
 
-		const summary = summarizeRecords(records);
-		expect(summary[0]?.headers).toEqual([["", "trim"]]);
-		expect(summary[1]).toEqual({
-			body: "end-token",
-			headers: [["", "fence"]],
-		});
+		// 4-byte emoji straddling the 1 MiB record boundary must never split a surrogate pair.
+		const emojiPayload = `x${"🚀".repeat(300_000)}`;
+		const emojiParts = dataRecords(emojiPayload);
+		expect(emojiParts.length).toBeGreaterThan(1);
+		for (const record of emojiParts) {
+			expect(record.meteredBytes).toBeLessThanOrEqual(MAX_APPEND_BYTES);
+			const text = toText(record.body);
+			// No unpaired surrogate at chunk edges.
+			const first = text.charCodeAt(0);
+			const last = text.charCodeAt(text.length - 1);
+			expect(first >= 0xdc00 && first <= 0xdfff).toBe(false);
+			expect(last >= 0xd800 && last <= 0xdbff).toBe(false);
+		}
+
+		const assembler = createPartAssembler();
+		const pushRecord = (record: AppendRecordType) =>
+			assembler.push({
+				body: toText(record.body),
+				headers: (record.headers ?? []).map(([k, v]) => [toText(k), toText(v)]),
+			});
+
+		// Round-trip 10 MiB ASCII payload.
+		const asciiOut = asciiParts.map(pushRecord).filter((v) => v !== undefined);
+		expect(asciiOut).toEqual([tenMiB]);
+
+		// Interrupted multipart chunk followed by an unchunked record (e.g. stop/abort)
+		// must discard the stale fragment and not corrupt a later orphaned "last".
+		expect(pushRecord(emojiParts[0]!)).toBeUndefined();
+		expect(pushRecord(AppendRecord.string({ body: "abort" }))).toBe("abort");
+		expect(pushRecord(emojiParts.at(-1)!)).toBeUndefined();
+
+		// Fence reset also clears incomplete fragments before the next payload.
+		expect(pushRecord(emojiParts[0]!)).toBeUndefined();
+		assembler.reset();
+		const emojiOut = emojiParts.map(pushRecord).filter((v) => v !== undefined);
+		expect(emojiOut).toEqual([emojiPayload]);
 	});
+});
 
-	it("keeps error chunks before cleanup and terminal fence", () => {
-		const errorRecord = AppendRecord.string({ body: "stream-error" });
-		const records = createTerminalRecords({
-			errorRecord,
-			terminalFenceToken: "error-token",
-			trim: true,
+describe("Vercel resumable-stream drop-in context", () => {
+	it("persists >1 MiB chunks lazily via createNewResumableStream without opening a reader when discarded, and supports hasExistingStream/resumeExistingStream/skipCharacters", async () => {
+		const stored: ReadRecord<"string">[] = [];
+		const readSessionSpy = vi.fn();
+
+		const toReadRecord = (
+			seqNum: number,
+			record: AppendRecordType,
+		): ReadRecord<"string"> => ({
+			seqNum,
+			body: toText(record.body),
+			headers: (record.headers ?? []).map(([k, v]) => [toText(k), toText(v)]),
+			timestamp: Date.now(),
 		});
 
-		const summary = summarizeRecords(records);
-		expect(summary[0]).toEqual({ body: "stream-error", headers: [] });
-		expect(summary[1]?.headers).toEqual([["", "trim"]]);
-		expect(summary[2]).toEqual({
-			body: "error-token",
-			headers: [["", "fence"]],
+		let releaseSource!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			releaseSource = resolve;
 		});
+
+		const fakeHandle = {
+			async read(input?: {
+				start?: { from?: { tailOffset?: number } };
+				stop?: { limits?: { count?: number } };
+			}) {
+				if (stored.length === 0) {
+					throw new ReadUnwrittenError({ tail: { seqNum: 0, timestamp: 0 } });
+				}
+				const tailOffset = input?.start?.from?.tailOffset ?? stored.length;
+				const start = Math.max(0, stored.length - tailOffset);
+				const count = input?.stop?.limits?.count ?? stored.length;
+				return { records: stored.slice(start, start + count) };
+			},
+			async append(input: AppendInput): Promise<AppendAck> {
+				const start = stored.length;
+				for (const record of input.records) {
+					stored.push(toReadRecord(stored.length, record));
+				}
+				return makeAck(start, stored.length);
+			},
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					lastAckedPosition: () => undefined,
+					failureCause: () => undefined,
+					async submit(input: AppendInput) {
+						const start = stored.length;
+						for (const record of input.records) {
+							stored.push(toReadRecord(stored.length, record));
+						}
+						const ack = makeAck(start, stored.length);
+						return {
+							ack: async () => ack,
+							bytes: 0,
+							numRecords: input.records.length,
+						};
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			async readSession(input?: { start?: { from?: { seqNum?: number } } }) {
+				readSessionSpy();
+				const from = input?.start?.from?.seqNum ?? 0;
+				const snapshot = stored.filter((r) => r.seqNum >= from);
+				return new ReadableStream<ReadRecord<"string">>({
+					start(controller) {
+						for (const record of snapshot) controller.enqueue(record);
+						controller.close();
+					},
+				});
+			},
+			async close() {},
+		};
+
+		const fakeS2 = {
+			basin: () => ({ stream: () => fakeHandle }),
+			close: vi.fn(async () => {}),
+		} as unknown as S2;
+
+		let bg!: Promise<unknown>;
+		const ctx = createResumableStreamContext({
+			s2: fakeS2,
+			basin: "test-basin",
+			batchSize: 1,
+			lingerDuration: 0,
+			waitUntil: (p) => {
+				bg = p;
+			},
+		});
+
+		expect(await ctx.hasExistingStream("s1")).toBeNull();
+		expect(await ctx.resumeExistingStream("s1")).toBeNull();
+
+		const largeChunk = `PREFIX:${"Z".repeat(1_200_000)}:END`;
+		// Simulate AI SDK consumeSseStream: discard returned ReadableStream.
+		const created = await ctx.createNewResumableStream("s1", () => {
+			return new ReadableStream<string>({
+				async start(controller) {
+					controller.enqueue(largeChunk);
+					await gate;
+					controller.enqueue("!TAIL");
+					controller.close();
+				},
+			});
+		});
+		expect(created).not.toBeNull();
+		// Wait for the first >1 MiB chunk to be persisted (split into 2 part records + opening fence).
+		await vi.waitFor(() => expect(stored.length).toBeGreaterThanOrEqual(3));
+		// Discarded return value must never open an S2 readSession.
+		expect(readSessionSpy).not.toHaveBeenCalled();
+		expect(await ctx.hasExistingStream("s1")).toBe(true);
+
+		// Resume mid-stream with skipCharacters=7 (skips "PREFIX:").
+		const resumed = await ctx.resumeExistingStream("s1", 7);
+		expect(resumed).not.toBeNull();
+		const reader = resumed!.getReader();
+		const parts: string[] = [];
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			parts.push(value);
+		}
+		expect(parts.join("")).toBe(`${"Z".repeat(1_200_000)}:END`);
+
+		// Finish persistence -> hasExistingStream is "DONE", resumeExistingStream is null.
+		releaseSource();
+		await bg;
+		expect(await ctx.hasExistingStream("s1")).toBe("DONE");
+		expect(await ctx.resumeExistingStream("s1")).toBeNull();
+
+		// External S2 client is not closed by ctx.close().
+		await ctx.close();
+		expect(fakeS2.close).not.toHaveBeenCalled();
 	});
 });

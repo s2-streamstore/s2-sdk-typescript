@@ -1,5 +1,8 @@
 import {
 	AppendInput,
+	AppendRecord,
+	type ReadInput,
+	type ReadRecord,
 	ReadUnwrittenError,
 	type S2Stream,
 	ServerError,
@@ -7,9 +10,13 @@ import {
 import {
 	appendFenceCommand,
 	appendTrimCommand,
+	createPartAssembler,
 	isFenceRecord,
 	isTerminalFence,
 	isTrimRecord,
+	stoppingGenerationStart,
+	terminalFenceToken,
+	terminalGenerationStart,
 } from "./protocol.js";
 
 export interface TailedStringRecord {
@@ -43,6 +50,7 @@ export function tailAsSse(
 	source: AsyncIterable<TailedStringRecord>,
 	headers: Readonly<Record<string, string>>,
 	formatter?: (body: string) => SseFrame,
+	cancelRead?: () => void | Promise<void>,
 ): Response {
 	const iterator = source[Symbol.asyncIterator]();
 	const encoder = new TextEncoder();
@@ -63,7 +71,9 @@ export function tailAsSse(
 			}
 		},
 		async cancel() {
-			await iterator.return?.();
+			// Generator.return() alone queues behind an idle read's pending next().
+			const cancelled = cancelRead?.();
+			await Promise.all([cancelled, iterator.return?.()]);
 		},
 	});
 	return new Response(body, { headers });
@@ -71,27 +81,31 @@ export function tailAsSse(
 
 async function* readStringRecords(
 	stream: S2Stream,
-	fromSeqNum: number,
-	snapshot = false,
-) {
+	input: ReadInput,
+	signal?: AbortSignal,
+): AsyncIterable<ReadRecord<"string">> {
+	signal?.throwIfAborted();
 	let delivered = false;
 	try {
-		const session = await stream.readSession(
-			{
-				start: {
-					from: { seqNum: fromSeqNum },
-					...(snapshot && { clamp: true }),
-				},
-				...(snapshot && { stop: { waitSecs: 0 } }),
-			},
-			{ as: "string" },
-		);
+		const session = await stream.readSession(input, { as: "string", signal });
+		const reader = session.getReader();
+		const cancel = () => {
+			// Cancel the owned reader even if the transport has not attached its signal yet.
+			void reader.cancel(signal?.reason).catch(() => {});
+		};
+		signal?.addEventListener("abort", cancel, { once: true });
+		if (signal?.aborted) cancel();
 		try {
-			for await (const record of session) {
+			while (true) {
+				const next = await reader.read();
+				if (next.done) return;
 				delivered = true;
-				yield record;
+				yield next.value;
 			}
 		} finally {
+			signal?.removeEventListener("abort", cancel);
+			await reader.cancel().catch(() => {});
+			reader.releaseLock();
 			await session[Symbol.asyncDispose]?.();
 		}
 	} catch (error) {
@@ -103,9 +117,18 @@ async function* tailDataRecords(
 	stream: S2Stream,
 	fromSeqNum: number,
 	fencePolicy: FencePolicy,
+	signal?: AbortSignal,
 ): AsyncIterable<TailedStringRecord> {
-	for await (const record of readStringRecords(stream, fromSeqNum)) {
+	const records = readStringRecords(
+		stream,
+		{ start: { from: { seqNum: fromSeqNum } } },
+		signal,
+	);
+	const assembler = createPartAssembler();
+	for await (const record of records) {
 		if (isFenceRecord(record)) {
+			assembler.reset();
+			if (stoppingGenerationStart(record.body) !== undefined) continue;
 			if (
 				fencePolicy === "stop" ||
 				(fencePolicy === "stop-terminal" && isTerminalFence(record))
@@ -115,58 +138,44 @@ async function* tailDataRecords(
 			continue;
 		}
 		if (isTrimRecord(record) || !record.body) continue;
-		yield { body: record.body, nextSeqNum: record.seqNum + 1 };
+		const body = assembler.push(record);
+		if (body !== undefined) yield { body, nextSeqNum: record.seqNum + 1 };
 	}
 }
 
-async function* readAvailableDataRecords(
+export async function* readAvailableDataRecords(
 	stream: S2Stream,
 	fromSeqNum: number,
 	untilSeqNum = Number.POSITIVE_INFINITY,
+	signal?: AbortSignal,
 ): AsyncIterable<TailedStringRecord> {
-	for await (const record of readStringRecords(stream, fromSeqNum, true)) {
+	const records = readStringRecords(
+		stream,
+		{
+			start: { from: { seqNum: fromSeqNum }, clamp: true },
+			stop: { waitSecs: 0 },
+		},
+		signal,
+	);
+	const assembler = createPartAssembler();
+	for await (const record of records) {
 		if (record.seqNum >= untilSeqNum) break;
-		if (isFenceRecord(record) || isTrimRecord(record) || !record.body) {
+		if (isFenceRecord(record)) {
+			assembler.reset();
 			continue;
 		}
-		yield { body: record.body, nextSeqNum: record.seqNum + 1 };
+		if (isTrimRecord(record) || !record.body) {
+			continue;
+		}
+		const body = assembler.push(record);
+		if (body !== undefined) yield { body, nextSeqNum: record.seqNum + 1 };
 	}
-}
-
-interface SharedStreamState {
-	reusableFenceToken: string | null;
-	/**
-	 * Token of the current holder when there is an active generation. Used
-	 * to promote to the reusable slot after the lease expires.
-	 */
-	heldFenceToken: string | null;
-	activeGenerationStartSeqNum: number | null;
-	hasActiveGeneration: boolean;
-	nextSeqNum: number;
-	/**
-	 * Unix-ms timestamp of the most recent record of any kind, or null if the
-	 * stream is empty. Used as the liveness signal for the lease check: as
-	 * long as the generation keeps writing records, the lease keeps sliding
-	 * forward.
-	 */
-	lastRecordTimestamp: number | null;
 }
 
 export interface SessionReplayState {
 	hasActiveGeneration: boolean;
 	activeGenerationStartSeqNum: number | null;
 	nextSeqNum: number;
-}
-
-function createEmptySharedStreamState(): SharedStreamState {
-	return {
-		reusableFenceToken: "",
-		heldFenceToken: null,
-		activeGenerationStartSeqNum: null,
-		hasActiveGeneration: false,
-		nextSeqNum: 0,
-		lastRecordTimestamp: null,
-	};
 }
 
 export function isMissingStreamError(error: unknown): boolean {
@@ -177,28 +186,37 @@ export function isMissingStreamError(error: unknown): boolean {
 	);
 }
 
-async function readSharedStreamState(
+async function readTailRecord(
 	stream: S2Stream,
-): Promise<SharedStreamState> {
-	const state = createEmptySharedStreamState();
-	for await (const record of readStringRecords(stream, 0, true)) {
-		state.nextSeqNum = record.seqNum + 1;
-		state.lastRecordTimestamp = Number(record.timestamp);
-		if (!isFenceRecord(record)) {
-			continue;
-		}
-		if (isTerminalFence(record)) {
-			state.hasActiveGeneration = false;
-			state.reusableFenceToken = record.body;
-			continue;
-		}
-		state.activeGenerationStartSeqNum = record.seqNum;
-		state.hasActiveGeneration = true;
-		state.reusableFenceToken = null;
-		state.heldFenceToken = record.body;
-	}
+): Promise<ReadRecord<"string"> | null> {
+	const batch = await stream
+		.read(
+			{
+				start: { from: { tailOffset: 1 } },
+				stop: { limits: { count: 1 }, waitSecs: 0 },
+			},
+			{ as: "string" },
+		)
+		.catch((error: unknown) => {
+			if (isMissingStreamError(error) || error instanceof ReadUnwrittenError) {
+				return null;
+			}
+			throw error;
+		});
+	return batch?.records.at(-1) ?? null;
+}
 
-	return state;
+function parseFenceRecord(
+	record: Pick<ReadRecord<"string">, "seqNum" | "body">,
+): LastFence {
+	const active = !isTerminalFence(record);
+	return {
+		seqNum: active
+			? (stoppingGenerationStart(record.body) ?? record.seqNum)
+			: (terminalGenerationStart(record.body) ?? record.seqNum),
+		body: record.body,
+		active,
+	};
 }
 
 export async function claimSharedGeneration({
@@ -214,9 +232,9 @@ export async function claimSharedGeneration({
 	/** Time source override for tests. */
 	now?: () => number;
 	/**
-	 * Trim records before the new fence after claiming. `true` for one-shot
-	 * generations (`createResumableGeneration` `shared` mode). `false` for
-	 * session logs that need to preserve history across generations.
+	 * Trim generations older than the previous one after claiming, so slow
+	 * readers of the previous generation are not cut off. `false` for session
+	 * logs that need to preserve history across generations.
 	 *
 	 * @default true
 	 */
@@ -225,32 +243,42 @@ export async function claimSharedGeneration({
 	fromSeqNum: number;
 	matchSeqNumStart: number;
 } | null> {
-	const state = await readSharedStreamState(stream);
-
-	let currentToken = state.reusableFenceToken;
-	if (
-		currentToken === null &&
-		state.heldFenceToken !== null &&
-		state.lastRecordTimestamp !== null &&
-		now() - state.lastRecordTimestamp >= leaseDurationMs
-	) {
-		// Active generation hasn't written anything for at least
-		// leaseDurationMs, so treat it as abandoned and take it over.
-		currentToken = state.heldFenceToken;
+	const lastRecord = await readTailRecord(stream);
+	if (!lastRecord) {
+		const fenceAck = await appendFenceCommand(stream, "", fencingToken);
+		return {
+			fromSeqNum: fenceAck.start.seqNum,
+			matchSeqNumStart: fenceAck.end.seqNum,
+		};
 	}
 
-	if (currentToken === null) {
-		return null;
+	let currentToken: string | null = null;
+	let trimBeforeSeqNum: number | undefined;
+
+	if (isFenceRecord(lastRecord) && isTerminalFence(lastRecord)) {
+		currentToken = lastRecord.body;
+		trimBeforeSeqNum = terminalGenerationStart(lastRecord.body);
+	} else {
+		// Check liveness from the tail record before scanning older data records.
+		if (now() - Number(lastRecord.timestamp) < leaseDurationMs) {
+			return null;
+		}
+		const fence = isFenceRecord(lastRecord)
+			? parseFenceRecord(lastRecord)
+			: (await readLastFence(stream)).fence;
+		if (!fence) return null;
+		currentToken = fence.body;
+		trimBeforeSeqNum = fence.seqNum;
 	}
 
 	const fenceAck = await appendFenceCommand(stream, currentToken, fencingToken);
 	let matchSeqNumStart = fenceAck.end.seqNum;
 
-	if (trim && state.nextSeqNum > 0) {
+	if (trim && trimBeforeSeqNum && trimBeforeSeqNum > 0) {
 		const trimAck = await appendTrimCommand(
 			stream,
 			fencingToken,
-			fenceAck.start.seqNum,
+			trimBeforeSeqNum,
 		);
 		matchSeqNumStart = trimAck.end.seqNum;
 	}
@@ -264,27 +292,17 @@ export async function claimSharedGeneration({
 export async function claimSessionGeneration({
 	stream,
 	fencingToken,
+	leaseDurationMs,
 }: {
 	stream: S2Stream;
 	fencingToken: string;
+	/** Take over an active generation that hasn't written for this long. */
+	leaseDurationMs?: number;
 }): Promise<{
 	fromSeqNum: number;
 	matchSeqNumStart: number;
 } | null> {
-	const batch = await stream
-		.read(
-			{
-				start: { from: { tailOffset: 1 } },
-				stop: { limits: { count: 1 }, waitSecs: 0 },
-			},
-			{ as: "string" },
-		)
-		.catch((error: unknown) => {
-			if (isMissingStreamError(error)) return null;
-			if (error instanceof ReadUnwrittenError) return null;
-			throw error;
-		});
-	const lastRecord = batch?.records.at(-1);
+	const lastRecord = await readTailRecord(stream);
 
 	if (!lastRecord) {
 		const fenceAck = await appendFenceCommand(stream, "", fencingToken, {
@@ -297,7 +315,34 @@ export async function claimSessionGeneration({
 	}
 
 	if (!isFenceRecord(lastRecord) || !isTerminalFence(lastRecord)) {
-		return null;
+		if (
+			leaseDurationMs === undefined ||
+			Date.now() - Number(lastRecord.timestamp) < leaseDurationMs
+		) {
+			return null;
+		}
+		// End the abandoned generation so its readers finish, and claim atomically.
+		const fence = isFenceRecord(lastRecord)
+			? parseFenceRecord(lastRecord)
+			: (await readLastFence(stream)).fence;
+		if (!fence?.active) return null;
+		const ack = await stream.append(
+			AppendInput.create(
+				[
+					AppendRecord.fence(terminalFenceToken("error", fence.seqNum)),
+					AppendRecord.fence(fencingToken),
+				],
+				{
+					fencingToken: fence.body,
+					// The fence lookup may observe a writer newer than our stale tail.
+					matchSeqNum: lastRecord.seqNum + 1,
+				},
+			),
+		);
+		return {
+			fromSeqNum: ack.start.seqNum + 1,
+			matchSeqNumStart: ack.end.seqNum,
+		};
 	}
 
 	const fenceAck = await appendFenceCommand(
@@ -311,36 +356,142 @@ export async function claimSessionGeneration({
 	};
 }
 
+export interface LastFence {
+	seqNum: number;
+	body: string;
+	active: boolean;
+}
+
+export async function readLastFence(
+	stream: S2Stream,
+): Promise<{ fence: LastFence | null; nextSeqNum: number }> {
+	let prevFirstSeqNum: number | undefined;
+	let tailNextSeqNum = 0;
+
+	// Probe the tail record first so idle streams (ending in a terminal fence)
+	// and freshly claimed streams resolve in one tiny read without downloading
+	// preceding multi-MiB payloads.
+	if (typeof stream.read === "function") {
+		const lastRecord = await readTailRecord(stream);
+		if (!lastRecord) return { fence: null, nextSeqNum: 0 };
+		tailNextSeqNum = lastRecord.seqNum + 1;
+		if (isFenceRecord(lastRecord)) {
+			return {
+				fence: parseFenceRecord(lastRecord),
+				nextSeqNum: tailNextSeqNum,
+			};
+		}
+		if (lastRecord.seqNum === 0) {
+			return { fence: null, nextSeqNum: tailNextSeqNum };
+		}
+		prevFirstSeqNum = lastRecord.seqNum;
+	}
+
+	for (let window = 64; ; window *= 4) {
+		let fence: LastFence | null = null;
+		let count = 0;
+		let firstSeqNum: number | undefined;
+		let nextSeqNum = tailNextSeqNum;
+		try {
+			const session = await stream.readSession(
+				{ start: { from: { tailOffset: window } }, stop: { waitSecs: 0 } },
+				{ as: "string" },
+			);
+			try {
+				for await (const record of session) {
+					if (firstSeqNum === undefined) firstSeqNum = record.seqNum;
+					if (
+						prevFirstSeqNum !== undefined &&
+						record.seqNum >= prevFirstSeqNum
+					) {
+						break;
+					}
+					count += 1;
+					nextSeqNum = Math.max(nextSeqNum, record.seqNum + 1);
+					if (isFenceRecord(record)) {
+						fence = parseFenceRecord(record);
+					}
+				}
+			} finally {
+				await session[Symbol.asyncDispose]?.();
+			}
+		} catch (error: unknown) {
+			if (
+				count === 0 &&
+				(isMissingStreamError(error) || error instanceof ReadUnwrittenError)
+			) {
+				return { fence: null, nextSeqNum: tailNextSeqNum };
+			}
+			throw error;
+		}
+		if (fence) return { fence, nextSeqNum };
+		if (
+			firstSeqNum === undefined ||
+			firstSeqNum === 0 ||
+			firstSeqNum === prevFirstSeqNum ||
+			(prevFirstSeqNum === undefined && count < window)
+		) {
+			return { fence: null, nextSeqNum };
+		}
+		prevFirstSeqNum =
+			prevFirstSeqNum === undefined
+				? firstSeqNum
+				: Math.min(prevFirstSeqNum, firstSeqNum);
+	}
+}
+
 export async function* replayActiveGenerationStringRecords(
 	stream: S2Stream,
 	fromSeqNum = 0,
+	signal?: AbortSignal,
 ): AsyncIterable<TailedStringRecord> {
-	const state = await readSharedStreamState(stream);
-	if (state.activeGenerationStartSeqNum === null) return;
-	if (!state.hasActiveGeneration) return;
+	const { fence, nextSeqNum } = await readLastFence(stream);
+	if (!fence?.active) return;
 
 	yield* tailDataRecords(
 		stream,
-		Math.max(state.activeGenerationStartSeqNum, fromSeqNum),
+		Math.max(fence.seqNum, cursorWithin(fromSeqNum, nextSeqNum)),
 		"stop-terminal",
+		signal,
 	);
+}
+
+/** A cursor past the tail is from a deleted and recreated stream: start over. */
+function cursorWithin(fromSeqNum: number, nextSeqNum: number): number {
+	return fromSeqNum > nextSeqNum ? 0 : fromSeqNum;
 }
 
 export async function* tailStringRecords(
 	stream: S2Stream,
 	fromSeqNum = 0,
+	signal?: AbortSignal,
 ): AsyncIterable<TailedStringRecord> {
-	yield* tailDataRecords(stream, fromSeqNum, "skip");
+	const nextSeqNum =
+		fromSeqNum > 0
+			? await stream.checkTail().then(
+					({ tail }) => tail.seqNum,
+					(error: unknown) => {
+						if (isMissingStreamError(error)) return 0;
+						throw error;
+					},
+				)
+			: 0;
+	yield* tailDataRecords(
+		stream,
+		cursorWithin(fromSeqNum, nextSeqNum),
+		"skip",
+		signal,
+	);
 }
 
 export async function readSessionReplayState(
 	stream: S2Stream,
 ): Promise<SessionReplayState> {
-	const state = await readSharedStreamState(stream);
+	const { fence, nextSeqNum } = await readLastFence(stream);
 	return {
-		hasActiveGeneration: state.hasActiveGeneration,
-		activeGenerationStartSeqNum: state.activeGenerationStartSeqNum,
-		nextSeqNum: state.nextSeqNum,
+		hasActiveGeneration: fence?.active ?? false,
+		activeGenerationStartSeqNum: fence?.active ? fence.seqNum : null,
+		nextSeqNum,
 	};
 }
 
@@ -348,27 +499,31 @@ export async function* replaySessionStringRecords(
 	stream: S2Stream,
 	fromSeqNum = 0,
 	state?: SessionReplayState,
+	signal?: AbortSignal,
 ): AsyncIterable<TailedStringRecord> {
 	const replayState = state ?? (await readSessionReplayState(stream));
+	fromSeqNum = cursorWithin(fromSeqNum, replayState.nextSeqNum);
 	if (!replayState.hasActiveGeneration) {
 		if (fromSeqNum >= replayState.nextSeqNum) return;
-		yield* readAvailableDataRecords(stream, fromSeqNum);
+		yield* readAvailableDataRecords(stream, fromSeqNum, undefined, signal);
 		return;
 	}
 	const activeStart = replayState.activeGenerationStartSeqNum ?? fromSeqNum;
 	if (fromSeqNum < activeStart) {
-		yield* readAvailableDataRecords(stream, fromSeqNum, activeStart);
+		yield* readAvailableDataRecords(stream, fromSeqNum, activeStart, signal);
 	}
 	yield* tailDataRecords(
 		stream,
 		Math.max(fromSeqNum, activeStart),
 		"stop-terminal",
+		signal,
 	);
 }
 
 export async function* tailGenerationStringRecords(
 	stream: S2Stream,
 	fromSeqNum: number,
+	signal?: AbortSignal,
 ): AsyncIterable<TailedStringRecord> {
-	yield* tailDataRecords(stream, fromSeqNum, "stop");
+	yield* tailDataRecords(stream, fromSeqNum, "stop", signal);
 }
