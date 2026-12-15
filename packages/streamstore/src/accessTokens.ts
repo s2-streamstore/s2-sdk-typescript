@@ -78,19 +78,19 @@ export class S2AccessTokens {
 		args?: Types.ListAccessTokensInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListAccessTokensResponse> {
+		const query = toSnakeCase<typeof args>(args);
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2Data(() =>
 					listAccessTokens({
 						client: this.client,
-						query: toSnakeCase(args),
-						...options,
+						query,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		const camelCased = toCamelCase<any>(response);
 		return {
@@ -116,13 +116,14 @@ export class S2AccessTokens {
 		args?: Types.ListAllAccessTokensInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.AccessTokenInfo> {
+		const signal = options?.signal;
 		return paginate(
 			(a) =>
-				this.list(a, options).then((r) => ({
+				this.list(a, { signal }).then((r) => ({
 					items: r.accessTokens,
 					hasMore: r.hasMore,
 				})),
-			args ?? {},
+			{ ...args },
 			(token) => token.id,
 		);
 	}
@@ -146,19 +147,19 @@ export class S2AccessTokens {
 			...args,
 			expiresAt: toISOString(args.expiresAt),
 		};
+		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2Data(() =>
 					issueAccessToken({
 						client: this.client,
-						body: toSnakeCase(apiArgs),
-						...options,
+						body,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 			// Non-idempotent without a request token: only retry errors guaranteed to have no side effects.
 			(_config, error) => error.hasNoSideEffects(),
 		);
@@ -174,19 +175,19 @@ export class S2AccessTokens {
 		args: Types.RevokeAccessTokenInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
+		const path = { ...args };
 		await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2Data(() =>
 					revokeAccessToken({
 						client: this.client,
-						path: args,
-						...options,
+						path,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 	}
 }

@@ -162,8 +162,10 @@ describe("hand-built AppendInput validation (bug_b68786e2)", () => {
 			).rejects.toBeInstanceOf(S2Error);
 			await expect(
 				session.submit({
-					records: [AppendRecord.string({ body: "ok" })],
-					meteredBytes: MAX_APPEND_BYTES + 1,
+					records: [
+						{ body: new Uint8Array(MAX_APPEND_BYTES), meteredBytes: 8 },
+					],
+					meteredBytes: 8,
 				}),
 			).rejects.toBeInstanceOf(S2Error);
 			expect(requests).toBe(0);

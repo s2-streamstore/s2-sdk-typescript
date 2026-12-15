@@ -86,7 +86,7 @@ import {
 	MAX_FRAME_PAYLOAD_BYTES,
 	S2SFrameParser,
 } from "./framing.js";
-import { type PooledStream, sharedConnectionPool } from "./pool.js";
+import { Http2ConnectionPool, type PooledStream } from "./pool.js";
 
 const debug = createDebug("s2:s2s");
 
@@ -366,12 +366,17 @@ export class S2STransport implements SessionTransport {
 	private readonly transportConfig: TransportConfig;
 	private readonly compression: CompressionType;
 	private readonly endpointOrigin: string;
-	private readonly sessions = new OpenSessions();
+	private readonly sessions: OpenSessions;
+	private readonly pool: Http2ConnectionPool;
 	private attached = false;
 	private closed = false;
 	private closingPromise?: Promise<void>;
 
 	constructor(config: TransportConfig) {
+		this.sessions = new OpenSessions(config.lifecycle);
+		this.pool = config.lifecycle
+			? (config.lifecycle.pool ??= new Http2ConnectionPool())
+			: new Http2ConnectionPool();
 		const { streamConfig: rawStreamConfig, ...restConfig } = config;
 		const streamConfig = resolveStreamConfig(rawStreamConfig);
 		this.transportConfig =
@@ -478,14 +483,12 @@ export class S2STransport implements SessionTransport {
 				origin: "sdk",
 			});
 		}
+		this.transportConfig.lifecycle?.ensureOpen();
 		if (!this.attached) {
-			sharedConnectionPool.attach(
-				this.endpointOrigin,
-				this.transportConfig.http2,
-			);
+			this.pool.attach(this.endpointOrigin, this.transportConfig.http2);
 			this.attached = true;
 		}
-		return sharedConnectionPool.request(this.endpointOrigin, headers, {
+		return this.pool.request(this.endpointOrigin, headers, {
 			connectionTimeoutMillis: this.transportConfig.connectionTimeoutMillis,
 			http2: this.transportConfig.http2,
 		});
@@ -502,10 +505,7 @@ export class S2STransport implements SessionTransport {
 			await this.sessions.closeAll();
 			this.closed = true;
 			if (this.attached) {
-				await sharedConnectionPool.detach(
-					this.endpointOrigin,
-					this.transportConfig.http2,
-				);
+				await this.pool.detach(this.endpointOrigin, this.transportConfig.http2);
 			}
 		})();
 		return this.closingPromise;

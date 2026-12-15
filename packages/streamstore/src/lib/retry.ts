@@ -18,6 +18,7 @@ import {
 import type * as API from "../generated/index.js";
 import * as Types from "../types.js";
 import { isCommandRecord, meteredBytes } from "../utils.js";
+import type { ApiClient } from "./client.js";
 import { FifoQueue } from "./queue.js";
 import type { AppendResult, CloseResult } from "./result.js";
 import { err, errClose, ok, okClose } from "./result.js";
@@ -40,6 +41,7 @@ import type {
 	TransportReadSession,
 } from "./stream/types.js";
 import { BatchSubmitTicket } from "./stream/types.js";
+import { WriteSnapshots } from "./write-snapshots.js";
 
 const debugWith = createDebug("s2:retry:with");
 const debugRead = createDebug("s2:retry:read");
@@ -101,38 +103,8 @@ export const DEFAULT_RETRY_CONFIG: Required<RetryConfig> = {
 	connectionTimeoutMillis: 3000, // 3 seconds
 };
 
-const RETRYABLE_STATUS_CODES = new Set([
-	408, // request_timeout
-	429, // too_many_requests
-	500, // internal_server_error
-	502, // bad_gateway
-	503, // service_unavailable
-	504, // gateway_timeout
-]);
-
-/**
- * Determines if an error should be retried based on its characteristics.
- * 400-level errors (except 408, 429) are non-retryable validation/client errors.
- */
 export function isRetryable(error: S2Error): boolean {
-	if (!error.status) return false;
-
-	// Explicit retryable codes (including some 4xx like 408, 429)
-	if (RETRYABLE_STATUS_CODES.has(error.status)) {
-		return true;
-	}
-
-	// Transaction conflicts are transiently retryable
-	if (error.status === 409 && error.code === "transaction_conflict") {
-		return true;
-	}
-
-	// 400-level errors are generally non-retryable (validation, bad request)
-	if (error.status >= 400 && error.status < 500) {
-		return false;
-	}
-
-	return false;
+	return error.isRetryable();
 }
 
 /**
@@ -301,7 +273,7 @@ function createAttemptTimeout(
  *
  * @param retryConfig Retry configuration (max attempts, backoff duration, request timeout)
  * @param fn The async function to execute; receives the per-attempt abort signal
- * @param signal The caller's abort signal; aborting cancels the in-flight attempt or backoff wait
+ * @param request The client and caller that can cancel the attempt or backoff
  * @param isPolicyCompliant Additional per-error retry gate (append retry policy)
  * @param trackAppendUncertainty When set, remember that a retried attempt may
  *   have taken effect so a later definite error is not reported as side-effect free
@@ -312,11 +284,32 @@ function createAttemptTimeout(
 export async function withRetries<T>(
 	retryConfig: RetryConfig | undefined,
 	fn: (signal: AbortSignal) => Promise<T>,
-	signal?: AbortSignal,
+	request?: { client: ApiClient; signal?: AbortSignal },
 	isPolicyCompliant: (config: RetryConfig, error: S2Error) => boolean = () =>
 		true,
 	trackAppendUncertainty: boolean = false,
 	extraTimeoutMillis: number = 0,
+): Promise<T> {
+	const run = (signal?: AbortSignal) =>
+		runAttempts(
+			retryConfig,
+			fn,
+			signal,
+			isPolicyCompliant,
+			trackAppendUncertainty,
+			extraTimeoutMillis,
+		);
+	const { client, signal } = request ?? {};
+	return client?.lifecycle ? client.lifecycle.run(run, signal) : run(signal);
+}
+
+async function runAttempts<T>(
+	retryConfig: RetryConfig | undefined,
+	fn: (signal: AbortSignal) => Promise<T>,
+	signal: AbortSignal | undefined,
+	isPolicyCompliant: (config: RetryConfig, error: S2Error) => boolean,
+	trackAppendUncertainty: boolean,
+	extraTimeoutMillis: number,
 ): Promise<T> {
 	const config = {
 		...DEFAULT_RETRY_CONFIG,
@@ -364,6 +357,7 @@ export async function withRetries<T>(
 			attempt.cleanup();
 		}
 
+		if (signal?.aborted) throw abortedError("Request cancelled", signal.reason);
 		if (outcome.ok) {
 			if (attemptNo > 1) {
 				debugWith("succeeded after %d retries", attemptNo - 1);
@@ -372,9 +366,6 @@ export async function withRetries<T>(
 		}
 
 		let error: unknown = outcome.error;
-		if (signal?.aborted) {
-			throw withPriorUncertainty(abortedError(), priorUncertainty);
-		}
 		if (
 			outcome.timedOut &&
 			!(error instanceof S2Error && error.origin === "server")
@@ -450,7 +441,7 @@ function attachSession(
 	if (signal?.aborted) {
 		throw abortedError();
 	}
-	const unregister = options?.sessions?.register(onClose);
+	const unregister = options?.sessions?.register(onClose, onAbort);
 	signal?.addEventListener("abort", onAbort);
 	return () => {
 		signal?.removeEventListener("abort", onAbort);
@@ -1478,6 +1469,15 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		return this.fatalError;
 	}
 
+	/** @internal Notify a producer even when it has no batch in flight. */
+	onFailure(fail: (error: S2Error) => void): void {
+		const notify = () => {
+			if (this.fatalError) fail(this.fatalError);
+		};
+		if (this.pumpStopped) notify();
+		else this.stopped.signal.addEventListener("abort", notify, { once: true });
+	}
+
 	constructor(
 		private readonly generator: (
 			options?: AppendSessionOptions,
@@ -1526,35 +1526,43 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		const abortFromWritable = (reason: unknown) =>
 			this.abort(abortedFromReason("AppendSession aborted", reason));
 
-		this.writable = new WritableStream<Types.AppendInput>({
-			start: (controller) => {
-				// controller.signal aborts immediately even while sink.write() is
-				// blocked on submit() capacity, whereas sink.abort() waits for it.
-				controller.signal?.addEventListener(
-					"abort",
-					() => {
-						void abortFromWritable(controller.signal.reason);
-					},
-					{ once: true },
-				);
+		const writes = new WriteSnapshots<Types.AppendInput>(
+			Types.snapshotAppendInput,
+			() => this.writable.locked,
+		);
+		this.writable = new WritableStream<Types.AppendInput>(
+			{
+				start: (controller) => {
+					this.onFailure((error) => {
+						writes.clear();
+						if (!controller.signal?.aborted) controller.error(error);
+					});
+					// controller.signal aborts immediately even while sink.write() is
+					// blocked on submit() capacity, whereas sink.abort() waits for it.
+					controller.signal?.addEventListener(
+						"abort",
+						() => {
+							void abortFromWritable(controller.signal.reason);
+						},
+						{ once: true },
+					);
+				},
+				write: async (chunk) => {
+					try {
+						await this.submitOwned(writes.take(chunk));
+					} catch (error) {
+						writes.clear();
+						throw error;
+					}
+				},
+				close: () => this.close(),
+				abort: (reason) => {
+					writes.clear();
+					return abortFromWritable(reason);
+				},
 			},
-			write: async (chunk) => {
-				// chunk is already AppendInput with meteredBytes computed
-				// Reuse submit() to leverage shared backpressure/pump logic.
-				const ticket = await this.submit(chunk);
-				// Writable stream API only needs enqueue semantics, so drop ack but
-				// suppress rejection noise (pump surfaces fatal errors elsewhere).
-				ticket.ack().catch(() => {
-					// Intentionally ignored.
-				});
-			},
-			close: async () => {
-				await this.close();
-			},
-			abort: async (reason) => {
-				await abortFromWritable(reason);
-			},
-		});
+			{ size: writes.size },
+		);
 
 		this.release = attachSession(
 			options,
@@ -1601,22 +1609,14 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		if (this.fatalError || this.closing) {
 			throw appendSessionClosedError(this.fatalError);
 		}
-		// A NaN here would stick in queuedBytes and stall capacity for good.
-		if (!Number.isSafeInteger(input.meteredBytes) || input.meteredBytes < 0) {
-			throw new S2Error({
-				message:
-					"AppendInput meteredBytes must be a non-negative safe integer; create inputs with AppendInput.create()",
-				origin: "sdk",
-			});
-		}
-		if (input.meteredBytes > Types.MAX_APPEND_BYTES) {
-			throw new S2Error({
-				message: `AppendInput exceeds maximum of ${Types.MAX_APPEND_BYTES} bytes (got ${input.meteredBytes} bytes)`,
-				origin: "sdk",
-			});
-		}
-		Types.validateAppendInput(input);
+		return this.submitOwned(Types.snapshotAppendInput(input));
+	}
 
+	private async submitOwned(
+		input: Types.AppendInput,
+	): Promise<BatchSubmitTicket> {
+		if (this.fatalError || this.closing)
+			throw appendSessionClosedError(this.fatalError);
 		// This needs to happen in the sync path.
 		this.ensurePump();
 

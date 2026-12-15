@@ -155,7 +155,7 @@ export type S2ClientOptions = {
 	/**
 	 * HTTP/2 flow-control tuning for sessions using the s2s transport.
 	 *
-	 * The defaults (10 MiB windows) suit most workloads; raise the windows to
+	 * The per-stream window defaults to 10 MiB. Raise it to
 	 * keep high-throughput reads saturated over high-latency links. Ignored
 	 * by the fetch transport.
 	 */

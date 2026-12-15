@@ -81,19 +81,19 @@ export class S2Streams {
 		args?: Types.ListStreamsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ListStreamsResponse> {
+		const query = toSnakeCase<typeof args>(args);
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2Data(() =>
 					listStreams({
 						client: this.client,
-						query: toSnakeCase(args),
-						...options,
+						query,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		const camelCased = toCamelCase<any>(response);
 		return {
@@ -119,10 +119,11 @@ export class S2Streams {
 		args?: Types.ListAllStreamsInput,
 		options?: S2RequestOptions,
 	): AsyncIterable<Types.StreamInfo> {
+		const signal = options?.signal;
 		const { includeDeleted, ...listArgs } = args ?? {};
 		const allItems = paginate(
 			(a) =>
-				this.list(a, options).then((r) => ({
+				this.list(a, { signal }).then((r) => ({
 					items: r.streams,
 					hasMore: r.hasMore,
 				})),
@@ -152,20 +153,20 @@ export class S2Streams {
 			...args,
 			config: toAPIStreamConfig(args.config),
 		};
+		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2Data(() =>
 					createStream({
 						client: this.client,
-						body: toSnakeCase(apiArgs),
+						body,
 						headers: { "s2-request-token": requestToken },
-						...options,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		return transformStreamInfo(toCamelCase<any>(response));
 	}
@@ -179,19 +180,19 @@ export class S2Streams {
 		args: Types.GetStreamConfigInput,
 		options?: S2RequestOptions,
 	): Promise<Types.StreamConfig> {
+		const path = { ...args };
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2Data(() =>
 					getStreamConfig({
 						client: this.client,
-						path: args,
-						...options,
+						path,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		// Convert API format to SDK (age → ageSecs)
 		return toSDKStreamConfig(toCamelCase(response));
@@ -206,19 +207,19 @@ export class S2Streams {
 		args: Types.DeleteStreamInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
+		const path = { ...args };
 		await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2Data(() =>
 					deleteStream({
 						client: this.client,
-						path: args,
-						...options,
+						path,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 	}
 
@@ -243,20 +244,20 @@ export class S2Streams {
 				: (toSnakeCase(
 						toAPIStreamConfig(args.config),
 					) as API.StreamConfig | null);
+		const path = { stream: args.stream };
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2DataAndResponse<API.StreamInfo>(() =>
 					ensureStream({
 						client: this.client,
-						path: { stream: args.stream },
+						path,
 						body,
-						...options,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		const stream = toCamelCase<any>(response.data);
 		return {
@@ -281,6 +282,7 @@ export class S2Streams {
 			deleteOnEmpty: toAPIDeleteOnEmpty(reconfigArgs.deleteOnEmpty),
 			retentionPolicy: toAPIRetentionPolicy(args.retentionPolicy),
 		};
+		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
@@ -288,13 +290,12 @@ export class S2Streams {
 					reconfigureStream({
 						client: this.client,
 						path: { stream },
-						body: toSnakeCase(apiArgs),
-						...options,
+						body,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		// Convert API format to SDK (age → ageSecs)
 		const camelCased = toCamelCase<any>(response);

@@ -1,8 +1,10 @@
 import { S2Error } from "./error.js";
+import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
-	AppendInput,
+	type AppendInput,
 	type AppendRecord,
-	validateAppendRecord,
+	batchFromOwnedRecords,
+	snapshotAppendRecord,
 } from "./types.js";
 
 export interface BatchTransformOptions {
@@ -62,83 +64,87 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 	private nextMatchSeqNum?: number;
 
 	constructor(args?: BatchTransformOptions) {
+		const writes = new WriteSnapshots(
+			snapshotAppendRecord,
+			() => this.writable.locked,
+		);
 		let controller!: TransformStreamDefaultController<BatchOutput>;
-		super({
-			start: (c) => {
-				controller = c;
-			},
-			transform: (chunk) => {
-				try {
-					this.handleRecord(chunk);
-				} catch (err) {
-					// The throw errors the stream, so the timer must not fire on it.
+		super(
+			{
+				start: (c) => {
+					controller = c;
+				},
+				transform: (chunk) => {
+					try {
+						this.handleRecord(writes.take(chunk));
+					} catch (err) {
+						// The throw errors the stream, so the timer must not fire on it.
+						writes.clear();
+						this.cancelLingerTimer();
+						throw err;
+					}
+				},
+				flush: () => {
+					this.flushCurrentBatch();
+				},
+				cancel: () => {
+					writes.clear();
 					this.cancelLingerTimer();
-					throw err;
-				}
-			},
-			flush: () => {
-				this.flushCurrentBatch();
-			},
-			cancel: () => {
-				this.cancelLingerTimer();
-			},
-		} as Transformer<AppendRecord, BatchOutput> & { cancel: () => void });
+				},
+			} as Transformer<AppendRecord, BatchOutput> & { cancel: () => void },
+			{ size: writes.size },
+		);
 
 		// Set controller reference captured during start
 		this.controller = controller;
 
+		const {
+			maxBatchRecords = 1000,
+			maxBatchBytes = 1024 * 1024,
+			lingerDurationMillis = 5,
+			fencingToken,
+			matchSeqNum,
+		} = args ?? {};
 		// Validate configuration
-		if (args?.maxBatchRecords !== undefined) {
-			if (
-				!Number.isFinite(args.maxBatchRecords) ||
-				args.maxBatchRecords < 1 ||
-				args.maxBatchRecords > 1000
-			) {
-				throw new S2Error({
-					message: `maxBatchRecords must be a finite number between 1 and 1000 (inclusive); got ${args.maxBatchRecords}`,
-					status: 400,
-					origin: "sdk",
-				});
-			}
+		if (
+			!Number.isFinite(maxBatchRecords) ||
+			maxBatchRecords < 1 ||
+			maxBatchRecords > 1000
+		) {
+			throw new S2Error({
+				message: `maxBatchRecords must be a finite number between 1 and 1000 (inclusive); got ${maxBatchRecords}`,
+				status: 400,
+				origin: "sdk",
+			});
 		}
-		if (args?.maxBatchBytes !== undefined) {
-			const max = 1024 * 1024;
-			if (
-				!Number.isFinite(args.maxBatchBytes) ||
-				args.maxBatchBytes < 1 ||
-				args.maxBatchBytes > max
-			) {
-				throw new S2Error({
-					message: `maxBatchBytes must be a finite number between 1 and ${max} (1 MiB) bytes (inclusive); got ${args.maxBatchBytes}`,
-					status: 400,
-					origin: "sdk",
-				});
-			}
+		const max = 1024 * 1024;
+		if (
+			!Number.isFinite(maxBatchBytes) ||
+			maxBatchBytes < 1 ||
+			maxBatchBytes > max
+		) {
+			throw new S2Error({
+				message: `maxBatchBytes must be a finite number between 1 and ${max} (1 MiB) bytes (inclusive); got ${maxBatchBytes}`,
+				status: 400,
+				origin: "sdk",
+			});
 		}
-		if (args?.lingerDurationMillis !== undefined) {
-			if (
-				!Number.isFinite(args.lingerDurationMillis) ||
-				args.lingerDurationMillis < 0
-			) {
-				throw new S2Error({
-					message: `lingerDurationMillis must be a finite number >= 0; got ${args.lingerDurationMillis}`,
-					status: 400,
-					origin: "sdk",
-				});
-			}
+		if (!Number.isFinite(lingerDurationMillis) || lingerDurationMillis < 0) {
+			throw new S2Error({
+				message: `lingerDurationMillis must be a finite number >= 0; got ${lingerDurationMillis}`,
+				status: 400,
+				origin: "sdk",
+			});
 		}
 
-		// Apply defaults
-		this.maxBatchRecords = args?.maxBatchRecords ?? 1000;
-		this.maxBatchBytes = args?.maxBatchBytes ?? 1024 * 1024;
-		this.lingerDuration = args?.lingerDurationMillis ?? 5;
-		this.fencingToken = args?.fencingToken;
-		this.nextMatchSeqNum = args?.matchSeqNum;
+		this.maxBatchRecords = maxBatchRecords;
+		this.maxBatchBytes = maxBatchBytes;
+		this.lingerDuration = lingerDurationMillis;
+		this.fencingToken = fencingToken;
+		this.nextMatchSeqNum = matchSeqNum;
 	}
 
 	private handleRecord(record: AppendRecord): void {
-		// Reject an invalid record on its own write, not when its batch flushes.
-		validateAppendRecord(record);
 		const recordSize = record.meteredBytes;
 		if (recordSize > this.maxBatchBytes) {
 			throw new S2Error({
@@ -214,10 +220,12 @@ export class BatchTransform extends TransformStream<AppendRecord, BatchOutput> {
 
 		// Emit the batch downstream with optional fencing token and matchSeqNum
 		if (this.controller) {
-			const batch = AppendInput.create(this.currentBatch, {
-				fencingToken: this.fencingToken,
+			const batch = batchFromOwnedRecords(
+				this.currentBatch,
+				this.currentBatchSize,
 				matchSeqNum,
-			});
+				this.fencingToken,
+			);
 			this.controller.enqueue(batch);
 		}
 

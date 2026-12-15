@@ -1,5 +1,5 @@
 /**
- * Shared HTTP/2 connection pool for the s2s transport.
+ * Client HTTP/2 connection pool for the s2s transport.
  *
  * Connections are pooled per endpoint and HTTP/2 settings, opened lazily on
  * the first request. Each connection carries up to
@@ -10,7 +10,7 @@
 import type { OutgoingHttpHeaders } from "node:http";
 import type { ClientHttp2Session, ClientHttp2Stream } from "node:http2";
 import createDebug from "debug";
-import { S2Error } from "../../../../error.js";
+import { ClientClosedError, S2Error } from "../../../../error.js";
 import {
 	type ResolvedHttp2Settings,
 	resolveHttp2Settings,
@@ -19,14 +19,13 @@ import type { Http2Settings } from "../../types.js";
 
 const debug = createDebug("s2:s2s:pool");
 
-// S2 advertises SETTINGS_MAX_CONCURRENT_STREAMS = 100; not a user knob.
-const MAX_CONCURRENT_STREAMS_PER_CONNECTION = 100;
+const DEFAULT_CONCURRENT_STREAMS = 50;
+const MAX_WINDOW = 2 ** 31 - 1;
 const DEFAULT_CONNECTION_TIMEOUT_MS = 3000;
 // Matches the Rust SDK's `http2_keep_alive_interval` / `_timeout`.
 const DEFAULT_KEEP_ALIVE_INTERVAL_MS = 20_000;
 const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 10_000;
 
-// Clients with equal resolved settings share connections to an origin.
 function endpointKey(origin: string, settings: ResolvedHttp2Settings): string {
 	return `${origin}|isw=${settings.initialStreamWindowSize}|cw=${settings.connectionWindowSize}`;
 }
@@ -51,17 +50,15 @@ interface PooledConnection {
 	activeStreams: number;
 	dead: boolean;
 	goawayLastStreamId?: number;
-}
-
-interface PendingConnection {
-	promise: Promise<PooledConnection>;
-	reservations: number;
+	idleTimer?: NodeJS.Timeout;
+	idleSince?: number;
+	limit: number;
 }
 
 interface Endpoint {
 	refCount: number;
 	connections: PooledConnection[];
-	pending: PendingConnection[];
+	pending?: Promise<PooledConnection>;
 	origin: string;
 	settings: ResolvedHttp2Settings;
 }
@@ -89,6 +86,10 @@ export interface PooledStream {
 }
 
 export class Http2ConnectionPool {
+	private destroyed = false;
+	// Includes sessions still connecting or draining after GOAWAY.
+	private readonly sessions = new Set<ClientHttp2Session>();
+	private readonly idleTimeoutMillis: number;
 	private readonly endpoints = new Map<string, Endpoint>();
 	private readonly maxStreamsPerConnection: number;
 	private readonly keepAliveIntervalMillis: number;
@@ -96,16 +97,35 @@ export class Http2ConnectionPool {
 
 	constructor(options?: {
 		maxConcurrentStreamsPerConnection?: number;
+		idleTimeoutMillis?: number;
 		keepAliveIntervalMillis?: number;
 		keepAliveTimeoutMillis?: number;
 	}) {
+		this.idleTimeoutMillis = options?.idleTimeoutMillis ?? 90_000;
 		this.maxStreamsPerConnection =
-			options?.maxConcurrentStreamsPerConnection ??
-			MAX_CONCURRENT_STREAMS_PER_CONNECTION;
+			options?.maxConcurrentStreamsPerConnection ?? DEFAULT_CONCURRENT_STREAMS;
 		this.keepAliveIntervalMillis =
 			options?.keepAliveIntervalMillis ?? DEFAULT_KEEP_ALIVE_INTERVAL_MS;
 		this.keepAliveTimeoutMillis =
 			options?.keepAliveTimeoutMillis ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+	}
+
+	destroy(): void {
+		this.destroyed = true;
+		this.endpoints.clear();
+		for (const session of this.sessions) session.destroy();
+		this.sessions.clear();
+	}
+
+	private watchIdle(key: string, connection: PooledConnection): void {
+		if (connection.dead || connection.activeStreams !== 0) return;
+		connection.idleSince = performance.now();
+		connection.session.unref?.();
+		connection.idleTimer = setTimeout(
+			() => this.evict(key, connection),
+			this.idleTimeoutMillis,
+		);
+		connection.idleTimer.unref?.();
 	}
 
 	/**
@@ -114,6 +134,7 @@ export class Http2ConnectionPool {
 	 * with equal settings and closed on last detach.
 	 */
 	attach(origin: string, http2?: Http2Settings): void {
+		if (this.destroyed) throw new ClientClosedError();
 		const settings = resolveHttp2Settings(http2);
 		const key = endpointKey(origin, settings);
 		const endpoint = this.endpoints.get(key);
@@ -123,7 +144,6 @@ export class Http2ConnectionPool {
 			this.endpoints.set(key, {
 				refCount: 1,
 				connections: [],
-				pending: [],
 				origin,
 				settings,
 			});
@@ -149,9 +169,7 @@ export class Http2ConnectionPool {
 		this.endpoints.delete(key);
 
 		// Wait for in-progress connects; successful ones land in `connections`.
-		await Promise.all(
-			endpoint.pending.map((p) => p.promise.catch(() => undefined)),
-		);
+		await endpoint.pending?.catch(() => undefined);
 		debug(
 			"closing %d connection(s) to %s",
 			endpoint.connections.length,
@@ -180,41 +198,56 @@ export class Http2ConnectionPool {
 		options?: RequestStreamOptions,
 	): Promise<PooledStream> {
 		const key = endpointKey(origin, resolveHttp2Settings(options?.http2));
-		for (let attempt = 0; attempt < 3; attempt++) {
-			const endpoint = this.endpoints.get(key);
-			if (!endpoint) {
-				throw new S2Error({
-					message: `HTTP/2 connection pool is not attached to ${origin}`,
-					status: 500,
-					origin: "sdk",
-				});
-			}
-
+		const endpoint = this.endpoints.get(key);
+		if (!endpoint)
+			throw new S2Error({
+				message: "HTTP/2 connection pool is not attached to " + origin,
+				status: 500,
+			});
+		let failures = 0;
+		while (failures < 3) {
+			if (this.destroyed) throw new ClientClosedError();
+			if (this.endpoints.get(key) !== endpoint)
+				throw new S2Error({ message: "HTTP/2 transport closed" });
 			const usable = endpoint.connections.find(
 				(c) =>
 					!c.dead &&
 					!c.session.closed &&
 					!c.session.destroyed &&
-					c.activeStreams < this.maxStreamsPerConnection,
+					c.activeStreams < c.limit,
 			);
 			if (usable) {
-				return this.pooledStream(key, usable, headers);
+				if (
+					usable.idleSince !== undefined &&
+					performance.now() - usable.idleSince >= this.idleTimeoutMillis
+				) {
+					this.evict(key, usable);
+					continue;
+				}
+				try {
+					return this.pooledStream(key, usable, headers);
+				} catch (error) {
+					if (!usable.dead) throw error;
+					failures++;
+					continue;
+				}
 			}
 
-			// Join an in-progress connect if it still has room for this stream.
-			let pending = endpoint.pending.find(
-				(p) => p.reservations < this.maxStreamsPerConnection,
-			);
-			if (!pending) {
-				pending = this.startConnect(key, endpoint, options);
-			}
-			pending.reservations += 1;
-			const connection = await pending.promise;
-			if (connection.dead) {
-				continue;
-			}
-			// The reservation was already counted into activeStreams on connect.
-			return this.pooledStream(key, connection, headers, { reserved: true });
+			// Wait for peer SETTINGS before assigning streams. Each waiter takes
+			// a slot synchronously, so a low peer limit cannot be oversubscribed.
+			endpoint.pending ??= this.connect(key, endpoint, options)
+				.then((connection) => {
+					if (!connection.dead && !this.destroyed) {
+						endpoint.connections.push(connection);
+						this.watchIdle(key, connection);
+					}
+					return connection;
+				})
+				.finally(() => {
+					endpoint.pending = undefined;
+				});
+			const connection = await endpoint.pending;
+			if (connection.dead) failures++;
 		}
 		throw new S2Error({
 			message: `HTTP/2 connections to ${origin} closed repeatedly before use`,
@@ -227,9 +260,8 @@ export class Http2ConnectionPool {
 		key: string,
 		connection: PooledConnection,
 		headers: OutgoingHttpHeaders,
-		opts?: { reserved: boolean },
 	): PooledStream {
-		const stream = this.openStream(key, connection, headers, opts);
+		const stream = this.openStream(key, connection, headers);
 		let streamId = typeof stream.id === "number" ? stream.id : undefined;
 		const isUnprocessedByGoaway = (): boolean => {
 			if (typeof stream.id === "number") {
@@ -258,15 +290,11 @@ export class Http2ConnectionPool {
 		key: string,
 		connection: PooledConnection,
 		headers: OutgoingHttpHeaders,
-		opts?: { reserved: boolean },
 	): ClientHttp2Stream {
 		let stream: ClientHttp2Stream;
 		try {
 			stream = connection.session.request(headers);
 		} catch (err) {
-			if (opts?.reserved) {
-				connection.activeStreams -= 1;
-			}
 			if (
 				connection.session.closed ||
 				connection.session.destroyed ||
@@ -279,41 +307,15 @@ export class Http2ConnectionPool {
 			}
 			throw err;
 		}
-		if (!opts?.reserved) {
-			connection.activeStreams += 1;
-		}
+		clearTimeout(connection.idleTimer);
+		connection.idleSince = undefined;
+		connection.session.ref?.();
+		connection.activeStreams++;
 		stream.once("close", () => {
-			connection.activeStreams -= 1;
+			connection.activeStreams--;
+			this.watchIdle(key, connection);
 		});
 		return stream;
-	}
-
-	private startConnect(
-		key: string,
-		endpoint: Endpoint,
-		options?: RequestStreamOptions,
-	): PendingConnection {
-		const connectPromise = this.connect(key, endpoint, options);
-		const pending: PendingConnection = {
-			reservations: 0,
-			promise: connectPromise,
-		};
-		pending.promise = (async () => {
-			try {
-				const connection = await connectPromise;
-				// Count reservations up front so requests arriving between now
-				// and the reserved openStream calls cannot oversubscribe it.
-				connection.activeStreams = pending.reservations;
-				if (!connection.dead) {
-					endpoint.connections.push(connection);
-				}
-				return connection;
-			} finally {
-				removeFrom(endpoint.pending, pending);
-			}
-		})();
-		endpoint.pending.push(pending);
-		return pending;
 	}
 
 	private async connect(
@@ -324,6 +326,16 @@ export class Http2ConnectionPool {
 		const { origin, settings } = endpoint;
 		debug("connecting to %s", origin);
 		const http2 = await loadHttp2();
+		if (this.destroyed) throw new ClientClosedError();
+		// A paused reader can hold its entire window. Leave room for every sibling.
+		let limit = Math.min(
+			this.maxStreamsPerConnection,
+			Math.floor(MAX_WINDOW / settings.initialStreamWindowSize),
+		);
+		const windowSize = Math.max(
+			settings.connectionWindowSize,
+			limit * settings.initialStreamWindowSize,
+		);
 		const session = http2.connect(origin, {
 			// Headroom above the flow-control windows so Node's session memory
 			// cap (default 10 MB) does not refuse streams when windows are raised.
@@ -331,32 +343,50 @@ export class Http2ConnectionPool {
 			// Bun doesn't support this setting.
 			maxSessionMemory: Math.max(
 				10, // default maxSessionMemory
-				Math.ceil(
-					(settings.connectionWindowSize + settings.initialStreamWindowSize) /
-						2 ** 20,
-				) + 8, // 8 is a fixed overhead
+				Math.ceil((windowSize + settings.initialStreamWindowSize) / 2 ** 20) +
+					8, // 8 is a fixed overhead
 			),
 			settings: {
 				initialWindowSize: settings.initialStreamWindowSize,
 			},
 		});
 
+		this.sessions.add(session);
+		session.once("close", () => this.sessions.delete(session));
 		const connection: PooledConnection = {
+			limit,
 			session,
 			activeStreams: 0,
 			dead: false,
 		};
 
 		const connectPromise = new Promise<PooledConnection>((resolve, reject) => {
+			session.once("close", () =>
+				reject(
+					new S2Error({
+						message: "Connection closed during setup",
+						code: "ECONNRESET",
+						status: 502,
+					}),
+				),
+			);
+			session.on("remoteSettings", (settings) => {
+				connection.limit = Math.max(
+					1,
+					Math.min(limit, settings.maxConcurrentStreams ?? limit),
+				);
+			});
+			session.once("remoteSettings", () => resolve(connection));
 			session.once("connect", () => {
 				if (session.destroyed) return;
 				try {
-					session.setLocalWindowSize(settings.connectionWindowSize);
+					session.setLocalWindowSize(windowSize);
 				} catch {
-					// Not available in every runtime; performance-only.
+					// Without a connection window override, isolate readers.
+					limit = 1;
+					connection.limit = limit;
 				}
 				this.startKeepAlive(connection);
-				resolve(connection);
 			});
 			session.once("error", (err) => {
 				reject(err);
@@ -413,13 +443,12 @@ export class Http2ConnectionPool {
 	 */
 	private startKeepAlive(connection: PooledConnection): void {
 		const { session } = connection;
-		let awaitingPong = false;
+		let pending: NodeJS.Timeout | undefined;
 		const interval = setInterval(() => {
-			if (awaitingPong || connection.activeStreams === 0) {
+			if (pending || connection.activeStreams === 0) {
 				return;
 			}
-			awaitingPong = true;
-			const timeout = setTimeout(() => {
+			pending = setTimeout(() => {
 				debug("keep-alive ping timed out, destroying connection");
 				session.destroy(
 					new S2Error({
@@ -430,10 +459,10 @@ export class Http2ConnectionPool {
 					}),
 				);
 			}, this.keepAliveTimeoutMillis);
-			timeout.unref?.();
+			pending.unref?.();
 			const settle = () => {
-				clearTimeout(timeout);
-				awaitingPong = false;
+				clearTimeout(pending);
+				pending = undefined;
 			};
 			try {
 				session.ping(settle);
@@ -443,7 +472,10 @@ export class Http2ConnectionPool {
 			}
 		}, this.keepAliveIntervalMillis);
 		interval.unref?.();
-		session.once("close", () => clearInterval(interval));
+		session.once("close", () => {
+			clearInterval(interval);
+			clearTimeout(pending);
+		});
 	}
 
 	private evict(
@@ -451,6 +483,7 @@ export class Http2ConnectionPool {
 		connection: PooledConnection,
 		opts?: { close?: boolean },
 	): void {
+		clearTimeout(connection.idleTimer);
 		connection.dead = true;
 		const endpoint = this.endpoints.get(key);
 		if (endpoint) {
@@ -474,6 +507,3 @@ function removeFrom<T>(list: T[], item: T): void {
 		list.splice(index, 1);
 	}
 }
-
-/** Process-wide pool shared by all s2s transports. */
-export const sharedConnectionPool = new Http2ConnectionPool();

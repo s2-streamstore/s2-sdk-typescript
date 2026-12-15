@@ -40,12 +40,11 @@ export class S2Locations {
 				return await withS2Data(() =>
 					listLocations({
 						client: this.client,
-						...options,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		return response.map(transformLocationInfo);
 	}
@@ -62,12 +61,11 @@ export class S2Locations {
 				return await withS2Data(() =>
 					getDefaultLocation({
 						client: this.client,
-						...options,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		return transformLocationInfo(response);
 	}
@@ -81,19 +79,19 @@ export class S2Locations {
 		args: Types.SetDefaultLocationInput,
 		options?: S2RequestOptions,
 	): Promise<Types.SetDefaultLocationResponse> {
+		const body = args.location;
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2Data(() =>
 					setDefaultLocation({
 						client: this.client,
-						body: args.location,
-						...options,
+						body,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		return transformLocationInfo(response);
 	}

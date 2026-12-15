@@ -1,10 +1,11 @@
 import type { ServerHttp2Session, ServerHttp2Stream } from "node:http2";
 import net, { type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
+import { S2 } from "../index.js";
 import * as Redacted from "../lib/redacted.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import { Http2ConnectionPool } from "../lib/stream/transport/s2s/pool.js";
-import { serveHttp2, sleep, waitFor } from "./helpers.js";
+import { serveHttp2, sleep, waitFor, withinDeadline } from "./helpers.js";
 
 const TEST_TIMEOUT_MS = 15_000;
 
@@ -58,6 +59,7 @@ interface BlackholeProxy {
 	origin: string;
 	/** Silently drop all traffic from now on, in both directions. */
 	blackhole: () => void;
+	clients: () => number;
 	close: () => Promise<void>;
 }
 
@@ -66,12 +68,15 @@ async function startProxy(target: string): Promise<BlackholeProxy> {
 	const { hostname, port } = new URL(target);
 	const sockets = new Set<net.Socket>();
 	let dropping = false;
+	let clients = 0;
 	const pipe = (from: net.Socket, to: net.Socket) => {
 		from.on("data", (chunk) => {
 			if (!dropping) to.write(chunk);
 		});
 	};
 	const server = net.createServer((client) => {
+		clients++;
+		client.on("close", () => clients--);
 		const upstream = net.connect(Number(port), hostname);
 		for (const socket of [client, upstream]) {
 			sockets.add(socket);
@@ -87,6 +92,7 @@ async function startProxy(target: string): Promise<BlackholeProxy> {
 	const proxyPort = (server.address() as AddressInfo).port;
 	return {
 		origin: `http://127.0.0.1:${proxyPort}`,
+		clients: () => clients,
 		blackhole: () => {
 			dropping = true;
 		},
@@ -282,7 +288,8 @@ describe("Http2ConnectionPool", () => {
 					http2.initialStreamWindowSize,
 			);
 			await waitFor(
-				() => session.state.remoteWindowSize === http2.connectionWindowSize,
+				() =>
+					session.state.remoteWindowSize === 50 * http2.initialStreamWindowSize,
 			);
 
 			stream.close();
@@ -399,6 +406,34 @@ describe("Http2ConnectionPool", () => {
 			second.close();
 			server.endAllStreams();
 			await pool.detach(server.origin);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"honors peer concurrency during checkout and only reaps idle connections",
+		async () => {
+			const server = await serveHttp2(
+				(stream) => stream.respond({ ":status": 200 }),
+				{ maxConcurrentStreams: 1 },
+			);
+			const pool = new Http2ConnectionPool({ idleTimeoutMillis: 50 });
+			try {
+				pool.attach(server.origin);
+				const [a, b] = await Promise.all([
+					pool.request(server.origin, GET_HEADERS),
+					pool.request(server.origin, GET_HEADERS),
+				]);
+				await waitFor(() => server.open() === 2);
+				expect(server.sessionCount()).toBe(2);
+				a.stream.close();
+				await waitFor(() => server.openSessions.size === 1);
+				expect(b.stream.closed).toBe(false);
+				b.stream.close();
+				await pool.detach(server.origin);
+			} finally {
+				await server.close();
+			}
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -540,56 +575,75 @@ describe("S2STransport read cancellation", () => {
 	);
 });
 
-describe("S2STransport connection sharing", () => {
-	it(
-		"shares one connection across transports and closes it on last close",
-		async () => {
-			// Clean s2s end is HTTP/2 END_STREAM without a terminal frame.
-			const server = await startServer((stream) => {
-				stream.end();
-			});
-
-			try {
-				const makeTransport = () =>
-					new S2STransport({
-						baseUrl: `${server.origin}/v1`,
-						accessToken: Redacted.make("test-token"),
-					});
-				const transport1 = makeTransport();
-				const transport2 = makeTransport();
-
-				const drain = async (transport: S2STransport) => {
-					const session = await transport.makeReadSession("test-stream", {
-						wait: 0,
-					});
-					for await (const _record of session) {
-						// terminal frame carries no records
-					}
-				};
-
-				await drain(transport1);
-				await drain(transport2);
-				expect(server.sessionCount()).toBe(1);
-
-				await transport1.close();
-				await sleep(50);
-				expect(server.openSessions().size).toBe(1);
-
-				// The surviving transport still works over the pooled connection.
-				await drain(transport2);
-				expect(server.sessionCount()).toBe(1);
-
-				await transport2.close();
-				await waitFor(() => server.openSessions().size === 0);
-
-				// A closed transport must not re-attach to the pool.
-				await expect(drain(transport2)).rejects.toThrow(/closed/);
-				await sleep(50);
-				expect(server.openSessions().size).toBe(0);
-			} finally {
-				await server.close().catch(() => {});
-			}
-		},
-		TEST_TIMEOUT_MS,
-	);
+it("client close cancels a connection waiting for HTTP/2 settings", async () => {
+	const server = await startServer();
+	const proxy = await startProxy(server.origin);
+	const client = new S2({
+		accessToken: "test",
+		endpoints: { account: proxy.origin, basin: proxy.origin },
+		connectionTimeoutMillis: 30_000,
+	});
+	try {
+		proxy.blackhole();
+		const stream = client
+			.basin("test-basin")
+			.stream("events", { forceTransport: "s2s" });
+		const pending = stream
+			.readSession()
+			.then((session) => session.getReader().read());
+		await waitFor(() => server.sessionCount() === 1);
+		client.close();
+		await expect(withinDeadline(pending)).rejects.toMatchObject({
+			name: "AbortedError",
+		});
+		await waitFor(() => proxy.clients() === 0);
+	} finally {
+		client.close();
+		await proxy.close();
+		await server.close();
+	}
 });
+
+it(
+	"shares HTTP/2 connections within one client and isolates other clients",
+	async () => {
+		const server = await startServer((stream) => stream.end());
+		const client = () =>
+			new S2({
+				accessToken: "test",
+				endpoints: { account: server.origin, basin: server.origin },
+			});
+		const first = client();
+		const second = client();
+		const handle = (sdk: S2) =>
+			sdk.basin("test-basin").stream("events", { forceTransport: "s2s" });
+		const drain = async (stream: ReturnType<typeof handle>) => {
+			const session = await stream.readSession({ stop: { waitSecs: 0 } });
+			for await (const _ of session) {
+			}
+		};
+		try {
+			const stream = handle(first);
+			const other = handle(second);
+			await drain(stream);
+			await drain(stream.withStreamConfig({}));
+			expect(server.sessionCount()).toBe(1);
+			await drain(other);
+			expect(server.sessionCount()).toBe(2);
+			first.close();
+			await waitFor(() => server.openSessions().size === 1);
+			await expect(drain(stream)).rejects.toMatchObject({
+				name: "ClientClosedError",
+			});
+			await drain(other);
+			expect(server.sessionCount()).toBe(2);
+			second.close();
+			await waitFor(() => server.openSessions().size === 0);
+		} finally {
+			first.close();
+			second.close();
+			await server.close();
+		}
+	},
+	TEST_TIMEOUT_MS,
+);

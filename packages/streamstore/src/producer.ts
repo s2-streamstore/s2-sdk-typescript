@@ -1,15 +1,18 @@
 import createDebug from "debug";
 import { type BatchOutput, BatchTransform } from "./batch-transform.js";
 import {
+	AbortedError,
 	abortedFromReason,
 	appendSessionClosedError,
 	S2Error,
 } from "./error.js";
+import { RetryAppendSession } from "./lib/retry.js";
 import type { AppendSession, BatchSubmitTicket } from "./lib/stream/types.js";
+import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
 	type AppendAck,
 	type AppendRecord,
-	validateAppendRecord,
+	snapshotAppendRecord,
 } from "./types.js";
 
 const debugProducer = createDebug("s2:producer");
@@ -122,6 +125,7 @@ export class Producer implements AsyncDisposable {
 	/** Records the writable has handed to its sink. */
 	private writableReceived = 0;
 	private writableEnded = false;
+	private writableError?: S2Error;
 	private readonly writableWaiters = new Set<() => void>();
 
 	private terminalError: S2Error | null = null;
@@ -165,6 +169,10 @@ export class Producer implements AsyncDisposable {
 		});
 
 		// Create writable stream that accepts individual records
+		const writes = new WriteSnapshots(
+			snapshotAppendRecord,
+			() => this.writable.locked,
+		);
 		this.writable = new WritableStream<AppendRecord>(
 			{
 				start: (controller) => {
@@ -174,30 +182,36 @@ export class Producer implements AsyncDisposable {
 					controller.signal?.addEventListener(
 						"abort",
 						() => {
+							writes.clear();
 							this.endWritable();
 							this.abortInternal(controller.signal.reason);
 						},
 						{ once: true },
 					);
 				},
-				write: async (record) => {
+				write: async (chunk) => {
 					const afterClose = ++this.writableReceived > this.closeFence;
-					const submitted = this.enqueueOperation(() =>
-						this.submitInternal(record, afterClose),
-					);
-					this.notifyWritableWaiters();
 					try {
+						const record = writes.take(chunk);
+						const submitted = this.enqueueOperation(() =>
+							this.submitInternal(record, afterClose),
+						);
+						this.notifyWritableWaiters();
 						await submitted;
 					} catch (err) {
+						if (!afterClose) this.writableError ??= toS2Error(err);
+						writes.clear();
 						this.endWritable();
 						throw err;
 					}
 				},
 				close: async () => {
+					writes.clear();
 					this.endWritable();
 					await this.close();
 				},
 				abort: async (reason) => {
+					writes.clear();
 					this.endWritable();
 					this.abortInternal(reason);
 					// Wait for teardown without replacing the abort reason (such as a
@@ -209,14 +223,22 @@ export class Producer implements AsyncDisposable {
 				// writer.write() calls size() synchronously, but the sink sees queued
 				// records one at a time, later. close() uses this count to wait for
 				// the records written before it.
-				size: () => {
-					this.writableAccepted += 1;
+				size: (chunk) => {
+					this.writableAccepted += writes.size(chunk);
 					return 1;
 				},
 			},
 		);
 
 		this.pump = this.runPump();
+		if (appendSession instanceof RetryAppendSession) {
+			appendSession.onFailure((error) => {
+				if (!this.terminalError) {
+					this.fail(error);
+					this.fenceWritable(error);
+				}
+			});
+		}
 	}
 
 	/**
@@ -349,11 +371,14 @@ export class Producer implements AsyncDisposable {
 	 * accepted. The promise blocks if the underlying AppendSession is at capacity
 	 * (backpressure is applied via the transform stream).
 	 *
-	 * @throws S2Error if the Producer has failed, close() was called before this, or `record` has an invalid `meteredBytes` or `timestamp` (only this record is rejected)
+	 * @throws S2Error if the Producer has failed, close() was called before this, or `record` has an invalid `timestamp` (only this record is rejected)
 	 */
-	submit(record: AppendRecord): Promise<RecordSubmitTicket> {
+	async submit(record: AppendRecord): Promise<RecordSubmitTicket> {
 		const afterClose = this.closePromise !== null;
-		return this.enqueueOperation(() => this.submitInternal(record, afterClose));
+		if (this.terminalError) throw this.submissionError(this.terminalError);
+		if (afterClose) throw producerClosedError();
+		const copy = snapshotAppendRecord(record);
+		return this.enqueueOperation(() => this.submitInternal(copy, afterClose));
 	}
 
 	/** The writable has closed, aborted or errored, and will hand over no more records. */
@@ -389,6 +414,14 @@ export class Producer implements AsyncDisposable {
 		});
 	}
 
+	// Unsent records are safe after cancellation. Other failures must keep
+	// their type so callers can detect a fencing token mismatch (#236).
+	private submissionError(error: S2Error): S2Error {
+		return error instanceof AbortedError
+			? appendSessionClosedError(error)
+			: error;
+	}
+
 	private async submitInternal(
 		record: AppendRecord,
 		afterClose: boolean,
@@ -402,23 +435,19 @@ export class Producer implements AsyncDisposable {
 			this.inflightRecords.length,
 		);
 
-		// The Producer already failed: rethrow the original error (as close() does)
-		// so its type is preserved.
+		// A record still waiting here never reached the session.
 		if (this.terminalError) {
 			debugProducer(
 				"[%s] submit #%d: producer already failed",
 				this.debugName,
 				submitId,
 			);
-			throw this.terminalError;
+			throw this.submissionError(this.terminalError);
 		}
 
 		if (afterClose) {
 			throw producerClosedError();
 		}
-
-		// Fails only this record: once batched, it would fail the whole batch.
-		validateAppendRecord(record);
 
 		// Create the ack promise (resolved later by pump)
 		let resolveAck!: (ack: IndexedAppendAck) => void;
@@ -498,10 +527,8 @@ export class Producer implements AsyncDisposable {
 				throw error;
 			}
 			await Promise.allSettled(pendingAckPromises);
-
-			if (this.terminalError) {
-				throw this.terminalError;
-			}
+			const error = this.terminalError ?? this.writableError;
+			if (error) throw error;
 		});
 	}
 
@@ -684,10 +711,8 @@ export class Producer implements AsyncDisposable {
 		this.closed = true;
 		debugProducer("[%s] close complete", this.debugName);
 
-		// If an error occurred, throw it
-		if (this.terminalError) {
-			throw this.terminalError;
-		}
+		const error = this.terminalError ?? this.writableError;
+		if (error) throw error;
 	}
 
 	async [Symbol.asyncDispose](): Promise<void> {

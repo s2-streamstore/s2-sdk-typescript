@@ -7,7 +7,7 @@ import {
 	basinMetrics,
 	streamMetrics,
 } from "./generated/index.js";
-import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { toCamelCase } from "./internal/case-transform.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 import { epochMillis } from "./utils.js";
@@ -102,25 +102,25 @@ export class S2Metrics {
 		args: Types.AccountMetricsInput,
 		options?: S2RequestOptions,
 	): Promise<Types.MetricSetResponse> {
+		const query = {
+			set: args.set,
+			start: toEpochSeconds(args.start),
+			end: toEpochSeconds(args.end),
+			interval: args.interval,
+			token_id: args.tokenIds?.slice(),
+		};
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2Data(() =>
 					accountMetrics({
 						client: this.client,
-						query: {
-							set: args.set,
-							start: toEpochSeconds(args.start),
-							end: toEpochSeconds(args.end),
-							interval: args.interval,
-							token_id: args.tokenIds,
-						},
-						...options,
+						query,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		return fromAPIMetricSetResponse(response);
 	}
@@ -140,6 +140,12 @@ export class S2Metrics {
 	): Promise<Types.MetricSetResponse> {
 		const basin = args?.basin;
 		validateBasinName(basin);
+		const query = {
+			set: args.set,
+			start: toEpochSeconds(args.start),
+			end: toEpochSeconds(args.end),
+			interval: args.interval,
+		};
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
@@ -147,18 +153,12 @@ export class S2Metrics {
 					basinMetrics({
 						client: this.client,
 						path: { basin },
-						query: toSnakeCase({
-							set: args.set,
-							start: toEpochSeconds(args.start),
-							end: toEpochSeconds(args.end),
-							interval: args.interval,
-						}),
-						...options,
+						query,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		return fromAPIMetricSetResponse(response);
 	}
@@ -179,25 +179,26 @@ export class S2Metrics {
 	): Promise<Types.MetricSetResponse> {
 		const basin = args?.basin;
 		validateBasinName(basin);
+		const query = {
+			set: args.set,
+			start: toEpochSeconds(args.start),
+			end: toEpochSeconds(args.end),
+			interval: args.interval,
+		};
+		const stream = args.stream;
 		const response = await withRetries(
 			this.retryConfig,
 			async (signal) => {
 				return await withS2Data(() =>
 					streamMetrics({
 						client: this.client,
-						path: { basin, stream: args.stream },
-						query: toSnakeCase({
-							set: args.set,
-							start: toEpochSeconds(args.start),
-							end: toEpochSeconds(args.end),
-							interval: args.interval,
-						}),
-						...options,
+						path: { basin, stream },
+						query,
 						signal,
 					}),
 				);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 		return fromAPIMetricSetResponse(response);
 	}

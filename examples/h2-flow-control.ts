@@ -21,8 +21,8 @@ const s2 = new S2({
 	http2: {
 		// Per read session (HTTP/2 stream); S2 read batches are up to 1 MiB.
 		initialStreamWindowSize: 32 * 1024 * 1024,
-		// Per connection, shared by up to 100 sessions multiplexed on it.
-		connectionWindowSize: 64 * 1024 * 1024,
+		// Minimum across all streams on the connection.
+		connectionWindowSize: 1600 * 1024 * 1024,
 	},
 });
 // snippet-region h2-flow-control end

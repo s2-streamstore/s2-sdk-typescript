@@ -1,0 +1,114 @@
+import { afterEach, expect, it, vi } from "vitest";
+import * as Proto from "../generated/proto/s2.js";
+import { S2 } from "../index.js";
+import { waitFor, withinDeadline } from "./helpers.js";
+
+afterEach(() => {
+	vi.unstubAllGlobals();
+});
+
+function client() {
+	return new S2({
+		accessToken: "test",
+		retry: { minBaseDelayMillis: 0, maxBaseDelayMillis: 0, maxAttempts: 2 },
+	});
+}
+
+it("retries the original body, headers and timestamp even if a Buffer is reused", async () => {
+	const bytes = Buffer.from([5, 6, 7]);
+	const timestamp = new Date(123);
+	class RecordInput {
+		get body() {
+			return bytes.subarray(1);
+		}
+		headers = [[bytes.subarray(0, 1), bytes]] as const;
+		timestamp = timestamp;
+		meteredBytes = 1;
+	}
+	const sent: Proto.AppendInput[] = [];
+	vi.stubGlobal("fetch", async (request: Request) => {
+		sent.push(
+			Proto.AppendInput.fromBinary(new Uint8Array(await request.arrayBuffer())),
+		);
+		bytes.fill(0);
+		timestamp.setTime(999);
+		return Response.json(
+			{ code: "rate_limited", message: "slow down" },
+			{ status: 429 },
+		);
+	});
+	const sdk = client();
+	const stream = sdk.basin("test-basin").stream("events");
+	await expect(
+		stream.append({ records: [new RecordInput()], meteredBytes: 1 }),
+	).rejects.toMatchObject({ status: 429 });
+	expect(sent).toHaveLength(2);
+	expect(sent[1]).toEqual(sent[0]);
+	expect(sent[1]?.records[0]).toMatchObject({
+		timestamp: 123n,
+		body: new Uint8Array([6, 7]),
+		headers: [{ name: new Uint8Array([5]), value: new Uint8Array([5, 6, 7]) }],
+	});
+});
+
+it("keeps nested management settings and a lazy list's original filters", async () => {
+	const sdk = client();
+	const filters = { prefix: "before" };
+	const list = sdk.accessTokens.listAll(filters);
+	filters.prefix = "after";
+	const config = { timestamping: { uncapped: true } };
+	const bodies: string[] = [];
+	const requests: Request[] = [];
+	vi.stubGlobal("fetch", async (request: Request) => {
+		requests.push(request);
+		if (request.method === "GET")
+			return Response.json({ access_tokens: [], has_more: false });
+		bodies.push(await request.text());
+		config.timestamping.uncapped = false;
+		return Response.json(
+			{ code: "rate_limited", message: "slow down" },
+			{ status: 429 },
+		);
+	});
+	await expect(
+		sdk.basin("test-basin").streams.create({ stream: "events", config }),
+	).rejects.toMatchObject({ status: 429 });
+	expect(bodies).toHaveLength(2);
+	expect(JSON.parse(bodies[0]!)).toMatchObject({
+		config: { timestamping: { uncapped: true } },
+	});
+	expect(bodies[1]).toEqual(bodies[0]);
+	await list[Symbol.asyncIterator]().next();
+	expect(new URL(requests[2]!.url).searchParams.get("prefix")).toBe("before");
+});
+
+it("closes active calls even if fetch ignores cancellation and rejects new requests locally", async () => {
+	const sdk = client();
+	const stream = sdk.basin("test-basin").stream("events");
+	const list = sdk.basins.listAll();
+	const requests: Request[] = [];
+	vi.stubGlobal("fetch", (request: Request) => {
+		requests.push(request);
+		return new Promise(() => {});
+	});
+	const pending = Promise.allSettled([
+		sdk.locations.list(),
+		stream.checkTail(),
+	]);
+	await waitFor(() => requests.length === 2);
+	sdk.close();
+	for (const result of await withinDeadline(pending)) {
+		expect(result).toMatchObject({
+			status: "rejected",
+			reason: { name: "AbortedError" },
+		});
+	}
+	expect(requests.every((r) => r.signal.aborted)).toBe(true);
+	await expect(list[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+		name: "ClientClosedError",
+	});
+	await expect(stream.checkTail()).rejects.toMatchObject({
+		name: "ClientClosedError",
+	});
+	expect(requests).toHaveLength(2);
+});

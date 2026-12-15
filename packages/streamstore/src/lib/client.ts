@@ -10,6 +10,7 @@ import {
 	createClient,
 	createConfig,
 } from "../generated/client/index.js";
+import type { ClientLifecycle } from "./lifecycle.js";
 import {
 	canSetUserAgentHeader,
 	DEFAULT_USER_AGENT,
@@ -126,6 +127,7 @@ async function fetchReportingAborts(
 	try {
 		if (compression !== "none" && request.body)
 			request = await compressRequest(request, compression);
+		request.signal?.throwIfAborted();
 		// Following a redirect could forward the encryption key to another host.
 		response = await fetch(request, {
 			redirect: "manual",
@@ -148,14 +150,17 @@ async function fetchReportingAborts(
 	return checkResponse(response, compression);
 }
 
+export type ApiClient = Client & { readonly lifecycle?: ClientLifecycle };
+
 /** A client for the generated API whose aborted requests fail with `ABORTED`. */
 export function createApiClient(
 	baseUrl: string,
 	auth: () => string,
 	headers: Record<string, string>,
 	compression: S2Compression = "none",
-): Client {
-	return createClient(
+	lifecycle?: ClientLifecycle,
+): ApiClient {
+	const client = createClient(
 		createConfig({
 			baseUrl,
 			auth,
@@ -171,4 +176,5 @@ export function createApiClient(
 				fetchReportingAborts(request, compression)) as typeof fetch,
 		}),
 	);
+	return Object.assign(client, { lifecycle });
 }

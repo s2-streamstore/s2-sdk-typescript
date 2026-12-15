@@ -89,6 +89,7 @@ export class S2Stream {
 	}
 
 	private ensureOpen(): void {
+		this.transportConfig.lifecycle?.ensureOpen();
 		if (this.closed) {
 			throw new S2Error({ message: "S2Stream is closed" });
 		}
@@ -102,7 +103,7 @@ export class S2Stream {
 			this.transportConfig.streamConfig,
 		);
 		if (!encryptionKey && !configHeaders) {
-			return options;
+			return options && { ...options };
 		}
 
 		const requestOptions = (options ?? {}) as RequestOptionsWithHeaders;
@@ -125,7 +126,7 @@ export class S2Stream {
 			this.transportConfig.streamConfig,
 		);
 		if (!configHeaders) {
-			return options;
+			return options && { ...options };
 		}
 
 		const requestOptions = (options ?? {}) as RequestOptionsWithHeaders;
@@ -219,7 +220,7 @@ export class S2Stream {
 				);
 				return fromAPITailResponse(response);
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 		);
 	}
 
@@ -277,7 +278,7 @@ export class S2Stream {
 					records: batch.records.filter((r) => !isCommandRecord(r)),
 				};
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 			undefined,
 			false,
 			waitMillis,
@@ -304,7 +305,7 @@ export class S2Stream {
 		options?: S2RequestOptions,
 	): Promise<Types.AppendAck> {
 		this.ensureOpen();
-		Types.validateAppendInput(input);
+		input = Types.snapshotAppendInput(input);
 		const callOptions = this.withDataPlaneHeaders(options);
 		return await withRetries(
 			this.retryConfig,
@@ -314,7 +315,7 @@ export class S2Stream {
 					signal,
 				});
 			},
-			options?.signal,
+			{ client: this.client, signal: options?.signal },
 			(config, error) => {
 				if ((config.appendRetryPolicy ?? "all") === "noSideEffects") {
 					return error.hasNoSideEffects();
@@ -414,13 +415,19 @@ export class S2Stream {
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
 		this.ensureOpen();
-		const snapshotOptions = sessionOptions ? { ...sessionOptions } : undefined;
+		const signal = requestOptions?.signal;
+		const snapshotOptions = sessionOptions
+			? {
+					maxInflightBytes: sessionOptions.maxInflightBytes,
+					maxInflightBatches: sessionOptions.maxInflightBatches,
+				}
+			: undefined;
 		const transport = await this.getTransport();
 		this.ensureOpen(); // Re-check after async gap
 		return await transport.makeAppendSession(
 			this.name,
 			snapshotOptions,
-			requestOptions,
+			signal ? { signal } : undefined,
 		);
 	}
 	/**
