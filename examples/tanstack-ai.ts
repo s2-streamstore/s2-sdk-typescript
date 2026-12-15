@@ -2,6 +2,7 @@ import {
 	type Chunk,
 	createResumableChat,
 } from "@s2-dev/resumable-stream/tanstack-ai";
+import { S2Environment } from "@s2-dev/streamstore";
 
 type Importer = (specifier: string) => Promise<any>;
 const importOptional: Importer = (specifier) => import(specifier);
@@ -57,14 +58,6 @@ function requireEnv(name: string): string {
 	return value;
 }
 
-function endpointsFromEnv() {
-	const account = process.env.S2_ACCOUNT_ENDPOINT;
-	const basin = process.env.S2_BASIN_ENDPOINT;
-	return account || basin
-		? { account: account || undefined, basin: basin || undefined }
-		: undefined;
-}
-
 async function* readSse(response: Response): AsyncIterable<Chunk> {
 	const reader = response.body!.getReader();
 	const decoder = new TextDecoder();
@@ -104,7 +97,7 @@ async function main() {
 	const chat = createResumableChat({
 		accessToken,
 		basin,
-		endpoints: endpointsFromEnv(),
+		endpoints: S2Environment.parse().endpoints,
 		mode: "single-use",
 	});
 

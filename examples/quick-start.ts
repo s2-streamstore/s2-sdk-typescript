@@ -1,18 +1,9 @@
-import {
-	AppendAck,
-	AppendInput,
-	AppendRecord,
-	S2,
-	S2Environment,
-} from "@s2-dev/streamstore";
+import { AppendAck, AppendInput, AppendRecord, S2 } from "@s2-dev/streamstore";
 
 const basinName = process.env.S2_BASIN ?? "my-existing-basin";
 const streamName = process.env.S2_STREAM ?? "my-new-stream";
 
-const s2 = new S2({
-	...S2Environment.parse(),
-	accessToken: process.env.S2_ACCESS_TOKEN ?? "my-access-token",
-});
+const s2 = S2.fromEnv();
 
 // Create a basin (namespace) client for basin-level operations.
 const basin = s2.basin(basinName);

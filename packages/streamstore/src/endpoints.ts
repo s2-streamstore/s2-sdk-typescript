@@ -1,168 +1,111 @@
-type Scheme = "http" | "https";
+import { ValidationError } from "./error.js";
 
-const DEFAULT_SCHEME: Scheme = "https";
-const DEFAULT_API_PATH = "/v1";
-const BASIN_PLACEHOLDER_SENTINEL = "__basin__";
+const DEFAULTS = { account: "a.s2.dev", basin: "{basin}.b.s2.dev" };
+const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const MIN_BASIN_PREFIX_LENGTH = 8 + 1; // Shortest basin name and its dot.
+const IPV4 = /^\d+\.\d+\.\d+\.\d+$/;
 
-function hasScheme(input: string): boolean {
-	return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(input);
-}
-
-function firstDelimiterIndex(value: string, fromIndex: number): number {
-	const slash = value.indexOf("/", fromIndex);
-	const query = value.indexOf("?", fromIndex);
-	const hash = value.indexOf("#", fromIndex);
-	const candidates = [slash, query, hash].filter((idx) => idx !== -1);
-	return candidates.length ? Math.min(...candidates) : -1;
-}
-
-function hasExplicitPath(input: string): boolean {
-	const trimmed = input.trim();
-	const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
-	const authorityStart = schemeMatch ? schemeMatch[0].length : 0;
-	const delim = firstDelimiterIndex(trimmed, authorityStart);
-	return delim !== -1 && trimmed[delim] === "/";
-}
-
-function normalizeForUrlParsing(input: string): string {
-	const trimmed = input.trim();
-	const withScheme = hasScheme(trimmed)
-		? trimmed
-		: `${DEFAULT_SCHEME}://${trimmed}`;
-	return withScheme.replaceAll("{basin}", BASIN_PLACEHOLDER_SENTINEL);
-}
-
-function asScheme(protocol: string): Scheme {
-	const normalized = protocol.replace(":", "").toLowerCase();
-	if (normalized === "http" || normalized === "https") return normalized;
-	throw new Error(`Unsupported scheme: ${protocol}`);
-}
-
-export type EndpointTemplateInit = {
-	/**
-	 * Endpoint string. May be:
-	 * - `host`
-	 * - `host:port`
-	 * - `https://host[:port][/path]`
-	 * - `http://host[:port][/path]`
-	 *
-	 * For basin endpoints, may include `{basin}` placeholder in hostname and/or path.
-	 */
-	endpoint: string;
+export type S2EndpointsInit = {
+	/** Account host with an optional scheme and port. */
+	account: string;
+	/** Use a leading {basin}. for a separate host per basin. */
+	basin: string;
 };
 
 export class EndpointTemplate {
-	public readonly raw: string;
-	public readonly scheme: Scheme;
-	public readonly hostTemplate: string;
-	public readonly port: string;
-	public readonly pathTemplate: string;
-	public readonly hasBasinPlaceholder: boolean;
-	public readonly explicitPathProvided: boolean;
+	readonly scheme: "http" | "https";
+	readonly hostTemplate: string;
+	readonly port: string;
+	readonly hasBasinPlaceholder: boolean;
+	readonly raw: string;
+	readonly pathTemplate = "/v1";
+	readonly explicitPathProvided: boolean;
 
-	constructor({ endpoint }: EndpointTemplateInit) {
-		const raw = endpoint.trim();
-		if (!raw) {
-			throw new Error("Endpoint cannot be empty");
-		}
-
-		const explicitPathProvided = hasExplicitPath(raw);
-		const parsed = new URL(normalizeForUrlParsing(raw));
-
-		this.raw = raw;
-		this.scheme = asScheme(parsed.protocol);
-		this.hostTemplate = parsed.hostname.replaceAll(
-			BASIN_PLACEHOLDER_SENTINEL,
-			"{basin}",
-		);
-		this.port = parsed.port;
-
-		if (parsed.search || parsed.hash) {
-			throw new Error(
-				`Endpoint cannot include query string or hash fragment: "${raw}". ` +
-					`Use headers for authentication or path prefixes for routing.`,
+	constructor({ endpoint }: { endpoint: string }) {
+		// Check the original spelling before URL can discard paths or rewrite short IPv4 addresses.
+		const match =
+			typeof endpoint === "string" &&
+			/^(?:(https?):\/\/)?(\{basin\}\.)?(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::(\d+))?\/?$/i.exec(
+				endpoint,
 			);
+		if (!match)
+			throw new ValidationError(
+				"Expected an HTTP or HTTPS endpoint with a host and optional port",
+			);
+		const [, scheme = "https", prefix = "", host = "", port = ""] = match;
+		if (port && (Number(port) < 1 || Number(port) > 65535))
+			throw new ValidationError("Endpoint port must be between 1 and 65535");
+		this.hasBasinPlaceholder = prefix !== "";
+		const ipv6 = host.startsWith("[");
+		const ip = ipv6 || IPV4.test(host);
+		if (this.hasBasinPlaceholder && (prefix !== "{basin}." || ip)) {
+			throw new ValidationError("The {basin}. prefix requires a DNS name");
 		}
-
-		const parsedPath = parsed.pathname.replaceAll(
-			BASIN_PLACEHOLDER_SENTINEL,
-			"{basin}",
-		);
-
-		this.pathTemplate = explicitPathProvided ? parsedPath : DEFAULT_API_PATH;
-		this.explicitPathProvided = explicitPathProvided;
-		this.hasBasinPlaceholder =
-			this.raw.includes("{basin}") ||
-			this.hostTemplate.includes("{basin}") ||
-			this.pathTemplate.includes("{basin}");
+		if (!ip) {
+			const name = host.replace(/\.$/, "");
+			if (
+				name.length + (this.hasBasinPlaceholder ? MIN_BASIN_PREFIX_LENGTH : 0) >
+					253 ||
+				!name.split(".").every((label) => DNS_LABEL.test(label))
+			) {
+				throw new ValidationError("Invalid endpoint DNS name");
+			}
+		}
+		this.scheme = scheme.toLowerCase() === "http" ? "http" : "https";
+		let url: URL;
+		try {
+			url = new URL(
+				`${this.scheme}://${host}${port ? `:${Number(port)}` : ""}`,
+			);
+		} catch {
+			throw new ValidationError("Invalid endpoint host or port");
+		}
+		if (!ipv6 && url.hostname !== host.toLowerCase()) {
+			throw new ValidationError("Invalid endpoint host");
+		}
+		this.raw = endpoint;
+		this.hostTemplate = prefix + url.hostname;
+		this.port = url.port;
+		this.explicitPathProvided = endpoint.endsWith("/");
+		Object.freeze(this);
 	}
 
-	/**
-	 * Resolve the template into a base URL string.
-	 *
-	 * - If `{basin}` appears in the hostname, it is substituted verbatim (basin names are validated by S2.basin()).
-	 * - If `{basin}` appears in the path/query/hash, it is substituted via `encodeURIComponent`.
-	 */
-	public baseUrl(basin?: string): string {
+	baseUrl(basin?: string): string {
 		const host = basin
-			? this.hostTemplate.replaceAll("{basin}", basin)
+			? this.hostTemplate.replace("{basin}", basin)
 			: this.hostTemplate;
-
-		const path = basin
-			? this.pathTemplate.replaceAll("{basin}", encodeURIComponent(basin))
-			: this.pathTemplate;
-
-		const authority = this.port ? `${host}:${this.port}` : host;
-		return `${this.scheme}://${authority}${path}`;
+		if (host.replace(/\.$/, "").length > 253)
+			throw new ValidationError("Basin hostname exceeds 253 characters");
+		return `${this.scheme}://${host}${this.port ? `:${this.port}` : ""}${this.pathTemplate}`;
 	}
 }
 
-export type S2EndpointsInit = {
-	/**
-	 * Account endpoint (authority with optional scheme/port, optional path).
-	 * If no path is present, `/v1` is used.
-	 */
-	account?: string;
-	/**
-	 * Basin endpoint (authority with optional scheme/port, optional path).
-	 * Supports `{basin}` placeholder anywhere. If no path is present, `/v1` is used.
-	 */
-	basin?: string;
-};
-
-const DEFAULT_ACCOUNT_ENDPOINT = "a.s2.dev";
-const DEFAULT_BASIN_ENDPOINT = "{basin}.b.s2.dev";
-
-/**
- * Endpoint configuration for the S2 environment.
- *
- * The basin endpoint may include `{basin}` anywhere (hostname and/or path).
- */
+/** Paired account and basin endpoints. Both default to HTTPS. */
 export class S2Endpoints {
-	public readonly account: EndpointTemplate;
-	public readonly basin: EndpointTemplate;
-	/**
-	 * When true, include `s2-basin: <name>` header on basin-scoped requests.
-	 *
-	 * Per project convention: enabled whenever a non-default basin endpoint is provided.
-	 */
-	public readonly includeBasinHeader: boolean;
+	readonly account: EndpointTemplate;
+	readonly basin: EndpointTemplate;
+	readonly includeBasinHeader: boolean;
 
-	constructor(init?: S2EndpointsInit) {
-		this.account = new EndpointTemplate({
-			endpoint: init?.account ?? DEFAULT_ACCOUNT_ENDPOINT,
-		});
-		this.basin = new EndpointTemplate({
-			endpoint: init?.basin ?? DEFAULT_BASIN_ENDPOINT,
-		});
-		this.includeBasinHeader = init?.basin !== undefined;
+	constructor(init: S2EndpointsInit = DEFAULTS) {
+		const { account, basin } = init ?? {};
+		if (!account || !basin)
+			throw new ValidationError("Provide both account and basin endpoints");
+		this.account = new EndpointTemplate({ endpoint: account });
+		this.basin = new EndpointTemplate({ endpoint: basin });
+		if (this.account.hasBasinPlaceholder)
+			throw new ValidationError("Only the basin endpoint can contain {basin}");
+		if (this.account.scheme !== this.basin.scheme)
+			throw new ValidationError(
+				"Account and basin endpoints must use the same scheme",
+			);
+		this.includeBasinHeader = !this.basin.hasBasinPlaceholder;
+		Object.freeze(this);
 	}
 
-	public accountBaseUrl(): string {
+	accountBaseUrl(): string {
 		return this.account.baseUrl();
 	}
-
-	public basinBaseUrl(basin: string): string {
+	basinBaseUrl(basin: string): string {
 		return this.basin.baseUrl(basin);
 	}
 }

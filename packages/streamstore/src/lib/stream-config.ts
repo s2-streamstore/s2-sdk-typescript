@@ -1,4 +1,4 @@
-import { S2Error } from "../error.js";
+import { ValidationError } from "../error.js";
 import { toSnakeCase } from "../internal/case-transform.js";
 import { toAPIStreamConfig } from "../internal/mappers.js";
 import type * as Types from "../types.js";
@@ -20,10 +20,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function validateWholeSeconds(value: unknown, field: string): number {
 	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-		throw new S2Error({
-			message: `Invalid ${field}: expected a non-negative safe integer number of seconds`,
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			`Invalid ${field}: expected a non-negative safe integer number of seconds`,
+		);
 	}
 	return value === 0 ? 0 : value;
 }
@@ -35,10 +34,9 @@ function validateAndSnapshotDeleteOnEmpty(
 		return value;
 	}
 	if (!isPlainObject(value)) {
-		throw new S2Error({
-			message: "Invalid streamConfig.deleteOnEmpty: expected an object or null",
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			"Invalid streamConfig.deleteOnEmpty: expected an object or null",
+		);
 	}
 	if (value.minAgeSecs === undefined) {
 		return {};
@@ -58,28 +56,22 @@ function validateAndSnapshotRetentionPolicy(
 		return value;
 	}
 	if (!isPlainObject(value)) {
-		throw new S2Error({
-			message:
-				"Invalid streamConfig.retentionPolicy: expected an object or null",
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			"Invalid streamConfig.retentionPolicy: expected an object or null",
+		);
 	}
 	const definedKeys = Object.keys(value).filter(
 		(key) => value[key] !== undefined,
 	);
 	if (definedKeys.length === 0) {
-		throw new S2Error({
-			message:
-				"Invalid streamConfig.retentionPolicy: must specify either ageSecs or infinite",
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			"Invalid streamConfig.retentionPolicy: must specify either ageSecs or infinite",
+		);
 	}
 	if (definedKeys.length > 1) {
-		throw new S2Error({
-			message:
-				"Invalid streamConfig.retentionPolicy: must specify exactly one variant (ageSecs or infinite)",
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			"Invalid streamConfig.retentionPolicy: must specify exactly one variant (ageSecs or infinite)",
+		);
 	}
 	const [tag] = definedKeys;
 	if (tag === "ageSecs") {
@@ -92,18 +84,15 @@ function validateAndSnapshotRetentionPolicy(
 	}
 	if (tag === "infinite") {
 		if (!isPlainObject(value.infinite)) {
-			throw new S2Error({
-				message:
-					"Invalid streamConfig.retentionPolicy.infinite: expected an object",
-				origin: "sdk",
-			});
+			throw new ValidationError(
+				"Invalid streamConfig.retentionPolicy.infinite: expected an object",
+			);
 		}
 		return { infinite: { ...value.infinite } };
 	}
-	throw new S2Error({
-		message: `Invalid streamConfig.retentionPolicy: unrecognized variant ${JSON.stringify(tag)}`,
-		origin: "sdk",
-	});
+	throw new ValidationError(
+		`Invalid streamConfig.retentionPolicy: unrecognized variant ${JSON.stringify(tag)}`,
+	);
 }
 
 function validateAndSnapshotTimestamping(
@@ -113,29 +102,24 @@ function validateAndSnapshotTimestamping(
 		return value;
 	}
 	if (!isPlainObject(value)) {
-		throw new S2Error({
-			message: "Invalid streamConfig.timestamping: expected an object or null",
-			origin: "sdk",
-		});
+		throw new ValidationError(
+			"Invalid streamConfig.timestamping: expected an object or null",
+		);
 	}
 	const snapshot: Types.TimestampingConfig = {};
 	for (const key of Object.keys(value)) {
 		if (key === "mode" && value.mode !== undefined) {
 			if (value.mode !== null && typeof value.mode !== "string") {
-				throw new S2Error({
-					message:
-						"Invalid streamConfig.timestamping.mode: expected a string or null",
-					origin: "sdk",
-				});
+				throw new ValidationError(
+					"Invalid streamConfig.timestamping.mode: expected a string or null",
+				);
 			}
 			snapshot.mode = value.mode as Types.TimestampingConfig["mode"];
 		} else if (key === "uncapped" && value.uncapped !== undefined) {
 			if (value.uncapped !== null && typeof value.uncapped !== "boolean") {
-				throw new S2Error({
-					message:
-						"Invalid streamConfig.timestamping.uncapped: expected a boolean or null",
-					origin: "sdk",
-				});
+				throw new ValidationError(
+					"Invalid streamConfig.timestamping.uncapped: expected a boolean or null",
+				);
 			}
 			snapshot.uncapped = value.uncapped;
 		}
@@ -148,7 +132,7 @@ function validateAndSnapshotTimestamping(
  *
  * Returns `undefined` when unset (`undefined` or `null`).
  *
- * @throws {S2Error} If `config` is not a plain object, contains an invalid
+ * @throws {ValidationError} If `config` is not a plain object, contains an invalid
  * whole-second duration, or specifies a missing, ambiguous, or unrecognized
  * `retentionPolicy` variant.
  */
@@ -159,10 +143,7 @@ export function resolveStreamConfig(
 		return undefined;
 	}
 	if (!isPlainObject(config)) {
-		throw new S2Error({
-			message: "Invalid streamConfig: expected an object",
-			origin: "sdk",
-		});
+		throw new ValidationError("Invalid streamConfig: expected an object");
 	}
 
 	const snapshot: Types.StreamConfig = {};
@@ -183,11 +164,9 @@ export function resolveStreamConfig(
 				config.storageClass !== null &&
 				typeof config.storageClass !== "string"
 			) {
-				throw new S2Error({
-					message:
-						"Invalid streamConfig.storageClass: expected a string or null",
-					origin: "sdk",
-				});
+				throw new ValidationError(
+					"Invalid streamConfig.storageClass: expected a string or null",
+				);
 			}
 			snapshot.storageClass = config.storageClass;
 		} else if (key === "timestamping" && config.timestamping !== undefined) {
@@ -203,10 +182,7 @@ export function resolveStreamConfig(
 export function streamConfigHeaderValue(config: Types.StreamConfig): string {
 	const validated = resolveStreamConfig(config);
 	if (!validated) {
-		throw new S2Error({
-			message: "Invalid streamConfig: expected an object",
-			origin: "sdk",
-		});
+		throw new ValidationError("Invalid streamConfig: expected an object");
 	}
 	const json = JSON.stringify(toSnakeCase(toAPIStreamConfig(validated)));
 	return json.replace(

@@ -1,4 +1,5 @@
 import { S2Endpoints, type S2EndpointsInit } from "./endpoints.js";
+import { ValidationError } from "./error.js";
 import type { CompressionType } from "./lib/stream/transport/s2s/framing.js";
 import type { Http2Settings } from "./lib/stream/types.js";
 
@@ -87,21 +88,17 @@ export class S2Environment {
 	public static parse(): S2EnvironmentConfig {
 		const config: S2EnvironmentConfig = {};
 
-		const token = process.env.S2_ACCESS_TOKEN;
-		if (token) {
-			config.accessToken = token;
+		const env = typeof process === "undefined" ? undefined : process.env;
+		if (env?.S2_ACCESS_TOKEN) config.accessToken = env.S2_ACCESS_TOKEN;
+		const account = env?.S2_ACCOUNT_ENDPOINT;
+		const basin = env?.S2_BASIN_ENDPOINT;
+		if (account || basin) {
+			if (!account || !basin)
+				throw new ValidationError(
+					"Set S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT together",
+				);
+			config.endpoints = new S2Endpoints({ account, basin });
 		}
-
-		const accountEndpoint = process.env.S2_ACCOUNT_ENDPOINT;
-		const basinEndpoint = process.env.S2_BASIN_ENDPOINT;
-		if (accountEndpoint || basinEndpoint) {
-			const endpointsInit: S2EndpointsInit = {
-				account: accountEndpoint || undefined,
-				basin: basinEndpoint || undefined,
-			};
-			config.endpoints = new S2Endpoints(endpointsInit);
-		}
-
 		return config;
 	}
 }
@@ -120,7 +117,8 @@ export type S2ClientOptions = {
 	/**
 	 * Endpoint configuration for the S2 environment.
 	 *
-	 * Defaults to AWS (`a.s2.dev` and `{basin}.b.s2.dev`) with the API base path inferred as `/v1`.
+	 * Provide both hosts with the same scheme and no path. The SDK adds `/v1`.
+	 * Defaults to `a.s2.dev` and `{basin}.b.s2.dev` over HTTPS.
 	 */
 	endpoints?: S2Endpoints | S2EndpointsInit;
 	/**

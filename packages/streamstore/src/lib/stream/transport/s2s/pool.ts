@@ -11,6 +11,10 @@ import type { OutgoingHttpHeaders } from "node:http";
 import type { ClientHttp2Session, ClientHttp2Stream } from "node:http2";
 import createDebug from "debug";
 import { S2Error } from "../../../../error.js";
+import {
+	type ResolvedHttp2Settings,
+	resolveHttp2Settings,
+} from "../../http2-settings.js";
 import type { Http2Settings } from "../../types.js";
 
 const debug = createDebug("s2:s2s:pool");
@@ -21,38 +25,6 @@ const DEFAULT_CONNECTION_TIMEOUT_MS = 3000;
 // Matches the Rust SDK's `http2_keep_alive_interval` / `_timeout`.
 const DEFAULT_KEEP_ALIVE_INTERVAL_MS = 20_000;
 const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 10_000;
-const DEFAULT_WINDOW_SIZE = 10 * 1024 * 1024; // 10 MiB
-const MIN_WINDOW_SIZE = 65_535; // HTTP/2 default window
-const MAX_WINDOW_SIZE = 2 ** 31 - 1; // RFC 9113 (https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2-2.8.3)
-
-interface ResolvedHttp2Settings {
-	initialStreamWindowSize: number;
-	connectionWindowSize: number;
-}
-
-function validateWindowSize(name: string, value: number): void {
-	if (
-		!Number.isInteger(value) ||
-		value < MIN_WINDOW_SIZE ||
-		value > MAX_WINDOW_SIZE
-	) {
-		throw new S2Error({
-			message: `http2.${name} must be an integer between ${MIN_WINDOW_SIZE} and ${MAX_WINDOW_SIZE}, got ${value}`,
-			status: 400,
-			origin: "sdk",
-		});
-	}
-}
-
-function resolveHttp2Settings(settings?: Http2Settings): ResolvedHttp2Settings {
-	const initialStreamWindowSize =
-		settings?.initialStreamWindowSize ?? DEFAULT_WINDOW_SIZE;
-	const connectionWindowSize =
-		settings?.connectionWindowSize ?? DEFAULT_WINDOW_SIZE;
-	validateWindowSize("initialStreamWindowSize", initialStreamWindowSize);
-	validateWindowSize("connectionWindowSize", connectionWindowSize);
-	return { initialStreamWindowSize, connectionWindowSize };
-}
 
 // Clients with equal resolved settings share connections to an origin.
 function endpointKey(origin: string, settings: ResolvedHttp2Settings): string {

@@ -58,21 +58,12 @@ From there, you can run the following snippet (or any of the other [examples](./
 
 <!-- snippet:start quick-start -->
 ```ts
-import {
-	AppendAck,
-	AppendInput,
-	AppendRecord,
-	S2,
-	S2Environment,
-} from "@s2-dev/streamstore";
+import { AppendAck, AppendInput, AppendRecord, S2 } from "@s2-dev/streamstore";
 
 const basinName = process.env.S2_BASIN ?? "my-existing-basin";
 const streamName = process.env.S2_STREAM ?? "my-new-stream";
 
-const s2 = new S2({
-	...S2Environment.parse(),
-	accessToken: process.env.S2_ACCESS_TOKEN ?? "my-access-token",
-});
+const s2 = S2.fromEnv();
 
 // Create a basin (namespace) client for basin-level operations.
 const basin = s2.basin(basinName);
@@ -123,6 +114,8 @@ for (const record of batch.records) {
 ```
 <!-- snippet:end quick-start -->
 
+`S2.fromEnv()` reads `S2_ACCESS_TOKEN`. To use custom endpoints, set both `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT` with the same scheme and no path. `new S2({ accessToken })` ignores environment variables.
+
 ## Development
 
 Run examples:
@@ -137,6 +130,7 @@ npx tsx examples/<example>.ts
 Run tests:
 
 ```bash
+git submodule update --init
 bun run test
 ```
 

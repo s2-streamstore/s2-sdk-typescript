@@ -287,6 +287,18 @@ export class S2Error extends Error {
 	}
 }
 
+/** Invalid input rejected before sending a request. */
+export class ValidationError extends S2Error {
+	constructor(message: string) {
+		super({ message });
+		this.name = "ValidationError";
+	}
+
+	override hasNoSideEffects(): boolean {
+		return true;
+	}
+}
+
 /**
  * The final append attempt failed definitively, but an earlier attempt may have
  * taken effect, so the entire append operation is indefinite.
