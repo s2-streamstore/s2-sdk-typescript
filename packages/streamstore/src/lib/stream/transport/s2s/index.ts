@@ -23,10 +23,12 @@ import {
 	isServerDraining,
 	makeAppendPreconditionError,
 	makeServerError,
+	ProtocolError,
 	RangeNotSatisfiableError,
 	reconnectAdvisedError,
 	requestTimeoutError,
 	S2Error,
+	ServerError,
 	s2Error,
 } from "../../../../error.js";
 import type * as API from "../../../../generated/index.js";
@@ -73,19 +75,21 @@ import {
 import {
 	acceptEncodingHeader,
 	assertCompressionSupported,
-	compressFrameBody,
+	compressIfSmaller,
+	decodeFrameBody,
+	decodingSteps,
 	decompressFrameBody,
 } from "./compression.js";
 import {
 	type CompressionType,
 	frameMessage,
+	MAX_FRAME_PAYLOAD_BYTES,
 	S2SFrameParser,
 } from "./framing.js";
 import { type PooledStream, sharedConnectionPool } from "./pool.js";
 
 const debug = createDebug("s2:s2s");
 
-const COMPRESSION_THRESHOLD_BYTES = 1024;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 // `http2.constants.NGHTTP2_*`; node:http2 is only imported for types here.
@@ -110,17 +114,17 @@ function singleHeader(
 	return null;
 }
 
+// Successful s2s responses compress individual frames, never the HTTP body.
+function validSessionEncoding(headers: Record<string, unknown>): boolean {
+	const value = singleHeader(headers, "content-encoding");
+	return value === undefined || value?.trim().toLowerCase() === "identity";
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/**
- * Decode an error response body according to its `content-encoding` header(s).
- * Accepts only `identity` and the configured `compression` algorithm (never
- * `"none"`), applying stacked codings in reverse RFC 9110 §8.4 order and
- * bounding every decompression step to `MAX_ERROR_BODY_BYTES`.
- * Returns `undefined` on any disallowed, malformed, corrupt, or oversized body.
- */
+// Unreadable error bodies must not hide the HTTP status.
 function decodeErrorBody(
 	body: Uint8Array,
 	headers: Record<string, unknown> | undefined,
@@ -140,32 +144,15 @@ function decodeErrorBody(
 	if (!values || values.length === 0) {
 		return undefined;
 	}
-	const codings: string[] = [];
-	for (const value of values) {
-		for (const part of value.split(",")) {
-			const coding = part.trim().toLowerCase();
-			if (!coding) {
-				return undefined;
-			}
-			if (
-				coding !== "identity" &&
-				(compression === "none" || coding !== compression)
-			) {
-				return undefined;
-			}
-			codings.push(coding);
-		}
-	}
+	const steps = decodingSteps(values.join(","), compression);
+	if (steps === undefined) return undefined;
 	let bytes = body;
-	for (let i = codings.length - 1; i >= 0; i--) {
-		if (codings[i] === "identity") {
-			continue;
-		}
-		try {
+	try {
+		for (let i = 0; i < steps; i++) {
 			bytes = decompressFrameBody(bytes, compression, MAX_ERROR_BODY_BYTES);
-		} catch {
-			return undefined;
 		}
+	} catch {
+		return undefined;
 	}
 	return bytes;
 }
@@ -208,6 +195,8 @@ function parseHttpError(
 					}
 				: undefined,
 	};
+	if (rawText === undefined)
+		return makeServerError(responseLike, String(status));
 	if (kind === "read" && status === 416 && isPlainObject(parsed)) {
 		const tail = parsed.tail;
 		if (
@@ -248,12 +237,9 @@ function parseTerminalFrameError(
 	if (typeof statusCode === "number" && statusCode >= 300 && statusCode < 600) {
 		return parseHttpError(kind, statusCode, body);
 	}
-	return new S2Error({
-		message: `Unexpected status code in terminal frame: ${statusCode}`,
-		code: "INVALID_RESPONSE",
-		status: 0,
-		origin: "sdk",
-	});
+	return new ProtocolError(
+		`Unexpected status code in terminal frame: ${statusCode}`,
+	);
 }
 
 function createErrorBuffer(
@@ -340,10 +326,9 @@ function http2StreamError(
 /** S2 never redirects, so a 3xx response fails the attempt. */
 function redirectError(status: number): S2Error | undefined {
 	if (status >= 300 && status < 400) {
-		return new S2Error({
-			message: "unexpected HTTP redirect",
+		return new ServerError({
+			message: String(status),
 			status,
-			origin: "server",
 		});
 	}
 }
@@ -698,8 +683,6 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					const { as } = args ?? {};
 					const queryString = readQueryString(args);
 					const path = `${recordsPath(url, streamName)}${queryString ? `?${queryString}` : ""}`;
-
-					const acceptEncoding = await acceptEncodingHeader(compression);
 					if (controllerClosed) {
 						return;
 					}
@@ -712,7 +695,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						authorization: `Bearer ${Redacted.value(authToken)}`,
 						accept: "application/protobuf",
 						"content-type": "s2s/proto",
-						...(acceptEncoding ? { "accept-encoding": acceptEncoding } : {}),
+						"accept-encoding": acceptEncodingHeader(compression),
 						...(basinName ? { "s2-basin": basinName } : {}),
 						...(encryptionKey
 							? {
@@ -745,6 +728,13 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						responseCode = headers[":status"] ?? 500;
 						responseHeaders = headers;
 						if (responseCode === 200) {
+							if (!validSessionEncoding(headers)) {
+								safeError(
+									new ProtocolError("Unexpected HTTP encoding on s2s response"),
+									NGHTTP2_CANCEL,
+								);
+								return;
+							}
 							resetTimeoutTimer();
 							return;
 						}
@@ -755,12 +745,9 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						}
 						if (responseCode < 400 || responseCode >= 600) {
 							safeError(
-								new S2Error({
-									message: `Expected 200 OK for s2s read session, got ${responseCode}`,
-									code: "INVALID_RESPONSE",
-									status: 0,
-									origin: "sdk",
-								}),
+								new ProtocolError(
+									`Expected 200 OK for s2s read session, got ${responseCode}`,
+								),
 								NGHTTP2_CANCEL,
 							);
 						}
@@ -801,59 +788,46 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 									);
 									return;
 								} else {
-									try {
-										const batchBytes =
-											frame.compression === "none"
-												? frame.body
-												: decompressFrameBody(frame.body, frame.compression);
-										const protoBatch = Proto.ReadBatch.fromBinary(batchBytes);
+									const batchBytes = decodeFrameBody(frame, compression);
+									const protoBatch = Proto.ReadBatch.fromBinary(batchBytes);
 
-										resetTimeoutTimer();
+									resetTimeoutTimer();
 
-										let tail: API.StreamPosition | undefined;
-										if (protoBatch.tail) {
-											tail = convertStreamPosition(protoBatch.tail);
-											this._lastObservedTail = tail;
-											debug("received tail");
-										}
+									let tail: API.StreamPosition | undefined;
+									if (protoBatch.tail) {
+										tail = convertStreamPosition(protoBatch.tail);
+										this._lastObservedTail = tail;
+										debug("received tail");
+									}
 
-										const records = protoBatch.records.map((record) => {
-											const converted = this.convertRecord(
-												record,
-												as ?? ("string" as Format),
-												textDecoder,
-											);
-
-											return converted;
-										});
-
-										controller.enqueue({
-											ok: true,
-											batch: { records, ...(tail ? { tail } : {}) },
-										});
-
-										// Checked after delivery so the resume position already
-										// accounts for this batch. Poisoning here rather than on
-										// reconnect keeps the pool clean whatever the retry layer
-										// goes on to do.
-										if (frame.reconnectAdvised && !declinedAdvice) {
-											poison();
-											if (this.advisedReconnects.shouldReconnect()) {
-												this.advisedReconnects.record();
-												debug("reconnect advised, ending read session");
-												safeError(reconnectAdvisedError());
-												return;
-											}
-											declinedAdvice = true;
-										}
-									} catch (err) {
-										safeError(
-											new S2Error({
-												message: `Failed to parse ReadBatch: ${err}`,
-												status: 500,
-												origin: "sdk",
-											}),
+									const records = protoBatch.records.map((record) => {
+										const converted = this.convertRecord(
+											record,
+											as ?? ("string" as Format),
+											textDecoder,
 										);
+
+										return converted;
+									});
+
+									controller.enqueue({
+										ok: true,
+										batch: { records, ...(tail ? { tail } : {}) },
+									});
+
+									// Checked after delivery so the resume position already
+									// accounts for this batch. Poisoning here rather than on
+									// reconnect keeps the pool clean whatever the retry layer
+									// goes on to do.
+									if (frame.reconnectAdvised && !declinedAdvice) {
+										poison();
+										if (this.advisedReconnects.shouldReconnect()) {
+											this.advisedReconnects.record();
+											debug("reconnect advised, ending read session");
+											safeError(reconnectAdvisedError());
+											return;
+										}
+										declinedAdvice = true;
 									}
 								}
 
@@ -863,11 +837,8 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							safeError(
 								error instanceof S2Error
 									? error
-									: new S2Error({
-											message: `Failed to process read data: ${error}`,
-											status: 500,
-											origin: "sdk",
-										}),
+									: new ProtocolError("Invalid s2s read batch"),
+								NGHTTP2_CANCEL,
 							);
 						}
 					};
@@ -1089,8 +1060,6 @@ class S2SAppendSession implements TransportAppendSession {
 		const url = new URL(this.baseUrl);
 
 		const path = recordsPath(url, this.streamName);
-
-		const acceptEncoding = await acceptEncodingHeader(this.compression);
 		const { stream, poison, isUnprocessedByGoaway } = await this.openH2Stream({
 			":method": "POST",
 			":path": path,
@@ -1100,7 +1069,7 @@ class S2SAppendSession implements TransportAppendSession {
 			authorization: `Bearer ${Redacted.value(this.authToken)}`,
 			"content-type": "s2s/proto",
 			accept: "application/protobuf",
-			...(acceptEncoding ? { "accept-encoding": acceptEncoding } : {}),
+			"accept-encoding": acceptEncodingHeader(this.compression),
 			...(this.basinName ? { "s2-basin": this.basinName } : {}),
 			...(this.encryptionKey
 				? {
@@ -1187,6 +1156,12 @@ class S2SAppendSession implements TransportAppendSession {
 			responseCode = headers[":status"] ?? 500;
 			responseHeaders = headers;
 			if (responseCode === 200) {
+				if (!validSessionEncoding(headers)) {
+					safeError(
+						new ProtocolError("Unexpected HTTP encoding on s2s response"),
+					);
+					stream.close(NGHTTP2_CANCEL);
+				}
 				return;
 			}
 			this.rejecting = true;
@@ -1198,12 +1173,9 @@ class S2SAppendSession implements TransportAppendSession {
 			}
 			if (responseCode < 400 || responseCode >= 600) {
 				safeError(
-					new S2Error({
-						message: `Expected 200 OK for s2s append session, got ${responseCode}`,
-						code: "INVALID_RESPONSE",
-						status: 0,
-						origin: "sdk",
-					}),
+					new ProtocolError(
+						`Expected 200 OK for s2s append session, got ${responseCode}`,
+					),
 				);
 				stream.close(NGHTTP2_CANCEL);
 			}
@@ -1247,47 +1219,36 @@ class S2SAppendSession implements TransportAppendSession {
 								this.reconnectDeclined = true;
 							}
 						}
-						// Parse AppendAck
-						try {
-							const ackBytes =
-								frame.compression === "none"
-									? frame.body
-									: decompressFrameBody(frame.body, frame.compression);
-							const protoAck = Proto.AppendAck.fromBinary(ackBytes);
-							const ack = convertAppendAck(protoAck);
+						const ackBytes = decodeFrameBody(frame, this.compression);
+						const protoAck = Proto.AppendAck.fromBinary(ackBytes);
+						const ack = convertAppendAck(protoAck);
 
-							// Resolve the pending ack promise (FIFO)
-							const pending = this.pendingAcks.shift();
-							if (pending) {
-								pending.resolve(ok(ack));
+						// Resolve the pending ack promise (FIFO)
+						const pending = this.pendingAcks.shift();
+						if (pending) {
+							pending.resolve(ok(ack));
+						}
+						if (this.pendingAcks.length === 0) {
+							// Everything submitted was acknowledged; half-close so the
+							// draining server can end the response cleanly.
+							if (
+								this.reconnectAdvised &&
+								!this.reconnectDeclined &&
+								!stream.writableEnded
+							) {
+								stream.end();
 							}
-							if (this.pendingAcks.length === 0) {
-								// Everything submitted was acknowledged; half-close so the
-								// draining server can end the response cleanly.
-								if (
-									this.reconnectAdvised &&
-									!this.reconnectDeclined &&
-									!stream.writableEnded
-								) {
-									stream.end();
-								}
-							}
-						} catch (parseErr) {
-							queueMicrotask(() =>
-								safeError(
-									new S2Error({
-										message: `Failed to parse AppendAck: ${parseErr}`,
-										status: 500,
-									}),
-								),
-							);
 						}
 					}
-
 					frame = this.parser.parseFrame();
 				}
 			} catch (error) {
-				queueMicrotask(() => safeError(error));
+				safeError(
+					error instanceof S2Error
+						? error
+						: new ProtocolError("Invalid s2s append acknowledgement"),
+				);
+				stream.close(NGHTTP2_CANCEL);
 			}
 		};
 
@@ -1388,20 +1349,14 @@ class S2SAppendSession implements TransportAppendSession {
 		}
 
 		const protoBytes = encodeProtoAppendInput(input);
-		const shouldCompress =
-			this.compression !== "none" &&
-			protoBytes.byteLength >= COMPRESSION_THRESHOLD_BYTES;
-		const frameCompression: CompressionType = shouldCompress
-			? this.compression
-			: "none";
-		const bodyBytes = shouldCompress
-			? compressFrameBody(protoBytes, this.compression)
-			: protoBytes;
-
+		if (protoBytes.byteLength > MAX_FRAME_PAYLOAD_BYTES) {
+			return err(new ProtocolError("Append exceeds the s2s frame limit"));
+		}
+		const body = compressIfSmaller(protoBytes, this.compression);
 		const frame = frameMessage({
 			terminal: false,
-			compression: frameCompression,
-			body: bodyBytes,
+			compression: body === protoBytes ? "none" : this.compression,
+			body,
 		});
 
 		// Track pending ack - this promise resolves when the ack is received (FIFO)

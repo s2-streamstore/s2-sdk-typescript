@@ -23,7 +23,7 @@ describe("withS2Error response parsing", () => {
 			}));
 
 		await expect(run()).rejects.toMatchObject({
-			name: "S2Error",
+			name: "ServerError",
 			message: "Bad things",
 			code: "BAD_THING",
 			status: 400,
@@ -39,7 +39,7 @@ describe("withS2Error response parsing", () => {
 			}));
 
 		await expect(run()).rejects.toMatchObject({
-			name: "S2Error",
+			name: "ServerError",
 			message: "Bad Gateway",
 			status: 502,
 		});

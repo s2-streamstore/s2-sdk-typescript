@@ -1,15 +1,17 @@
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import * as zlib from "node:zlib";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
+import { ProtocolError } from "../error.js";
 import {
-	acceptEncodingHeader,
 	assertCompressionSupported,
-	compressFrameBody,
+	compressIfSmaller,
+	decodeFrameBody,
 	decompressFrameBody,
 } from "../lib/stream/transport/s2s/compression.js";
 import {
 	type CompressionType,
 	frameMessage,
-	MAX_DECOMPRESSED_PAYLOAD_BYTES,
 	MAX_FRAME_BYTES,
 	MAX_FRAME_PAYLOAD_BYTES,
 	S2SFrameParser,
@@ -41,7 +43,7 @@ describe("s2s frame compression round-trip", () => {
 		);
 
 		await assertCompressionSupported(alg);
-		const compressed = compressFrameBody(payload, alg);
+		const compressed = compressIfSmaller(payload, alg);
 		expect(compressed).not.toEqual(payload);
 
 		const frame = frameMessage({
@@ -63,16 +65,14 @@ describe("s2s frame compression round-trip", () => {
 		);
 	});
 
-	it("passes through none compression unchanged", async () => {
-		const payload = new Uint8Array([1, 2, 3, 4, 5]);
-		expect(compressFrameBody(payload, "none")).toBe(payload);
-		expect(decompressFrameBody(payload, "none")).toBe(payload);
-	});
-
-	it("advertises only the configured response compression", async () => {
-		expect(await acceptEncodingHeader("none")).toBeUndefined();
-		expect(await acceptEncodingHeader("gzip")).toBe("gzip");
-		expect(await acceptEncodingHeader("zstd")).toBe("zstd");
+	it("keeps a full frame uncompressed when gzip would exceed the limit", async () => {
+		await assertCompressionSupported("gzip");
+		const payload = randomBytes(MAX_FRAME_PAYLOAD_BYTES);
+		const body = compressIfSmaller(payload, "gzip");
+		expect(body).toBe(payload);
+		expect(frameMessage({ terminal: false, body }).length).toBe(
+			MAX_FRAME_BYTES + 3,
+		);
 	});
 
 	it.each(algorithms)(
@@ -103,7 +103,7 @@ describe("s2s frame compression round-trip", () => {
 		},
 	);
 
-	it("enforces the 2 MiB frame encode limit", () => {
+	it("enforces the 2.5 MiB frame encode limit", () => {
 		expect(() =>
 			frameMessage({
 				terminal: false,
@@ -119,7 +119,7 @@ describe("s2s frame compression round-trip", () => {
 		).toThrow("Message too large");
 	});
 
-	it("rejects frames over the 2 MiB decode limit", () => {
+	it("rejects frames over the 2.5 MiB decode limit", () => {
 		const parser = new S2SFrameParser();
 		parser.push(rawFrame(MAX_FRAME_BYTES + 1, 0));
 		expect(() => parser.parseFrame()).toThrow("frame exceeds decode limit");
@@ -138,22 +138,48 @@ describe("s2s frame compression round-trip", () => {
 			"terminal message missing status code",
 		);
 	});
+});
 
-	it("reports a protocol error for unnegotiated compressed frames", async () => {
-		// Fresh module so zlib is unloaded, as it would be with compression "none".
-		vi.resetModules();
-		const fresh = await import("../lib/stream/transport/s2s/compression.js");
-		const compressed = zlib.gzipSync(new Uint8Array([1, 2, 3]));
-		expect(() => fresh.decompressFrameBody(compressed, "gzip")).toThrow(
-			/unexpected gzip-compressed frame/,
+const frames = JSON.parse(
+	readFileSync(
+		new URL(
+			"../../../../s2-specs/sdk/vectors/s2s-frames.json",
+			import.meta.url,
+		),
+		"utf8",
+	),
+).cases as {
+	rule: string;
+	name: string;
+	bytes: ({ hex: string } | { zeros: number })[];
+	expect: {
+		messages: { payload_len: number; payload_sha256: string }[];
+		end: { type: string };
+	};
+}[];
+
+// spec: r1 C6
+for (const test of frames.filter(
+	(c) => c.rule === "C6" || c.name === "message of the largest length",
+)) {
+	const encoding = test.name.startsWith("zstd") ? "zstd" : "gzip";
+	it.skipIf(encoding === "zstd" && !hasZstd)(test.name, async () => {
+		await assertCompressionSupported(encoding);
+		const parser = new S2SFrameParser();
+		for (const part of test.bytes)
+			parser.push(
+				"hex" in part ? Buffer.from(part.hex, "hex") : Buffer.alloc(part.zeros),
+			);
+		const decode = () => decodeFrameBody(parser.parseFrame()!, encoding);
+		if (test.expect.end.type === "ProtocolError") {
+			expect(decode).toThrow(ProtocolError);
+			return;
+		}
+		const payload = decode();
+		const expected = test.expect.messages[0]!;
+		expect(payload.byteLength).toBe(expected.payload_len);
+		expect(createHash("sha256").update(payload).digest("hex")).toBe(
+			expected.payload_sha256,
 		);
 	});
-
-	it("rejects decompressed payloads over the 2 MiB payload limit", async () => {
-		await assertCompressionSupported("gzip");
-		const oversized = new Uint8Array(MAX_DECOMPRESSED_PAYLOAD_BYTES + 1);
-		const compressed = zlib.gzipSync(oversized);
-
-		expect(() => decompressFrameBody(compressed, "gzip")).toThrow();
-	});
-});
+}

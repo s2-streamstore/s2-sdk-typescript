@@ -8,6 +8,7 @@ type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 import type { S2RequestOptions } from "../../../../common.js";
 import {
 	appendSessionClosedError,
+	ProtocolError,
 	S2Error,
 	s2Error,
 } from "../../../../error.js";
@@ -34,7 +35,6 @@ import {
 	streamConfigHeaders,
 } from "../../../stream-config.js";
 import { OpenSessions } from "../../open-sessions.js";
-import { canSetUserAgentHeader, DEFAULT_USER_AGENT } from "../../runtime.js";
 import type {
 	AppendRecord,
 	AppendSession,
@@ -84,12 +84,9 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			throw readResponseError(response.response, response.error);
 		}
 		if (response.response.status !== 200) {
-			throw new S2Error({
-				message: `Expected 200 OK for SSE read session, got ${response.response.status}`,
-				code: "INVALID_RESPONSE",
-				status: 0,
-				origin: "sdk",
-			});
+			throw new ProtocolError(
+				`Expected 200 OK for SSE read session, got ${response.response.status}`,
+			);
 		}
 		if (!response.response.body) {
 			throw new S2Error({
@@ -455,13 +452,11 @@ export class FetchAppendSession implements TransportAppendSession {
 			);
 		}
 		Object.assign(headers, streamConfigHeaders(transportConfig.streamConfig));
-		if (canSetUserAgentHeader()) {
-			headers["user-agent"] = DEFAULT_USER_AGENT;
-		}
 		this.client = createApiClient(
 			transportConfig.baseUrl,
 			() => Redacted.value(transportConfig.accessToken),
 			headers,
+			transportConfig.compression,
 		);
 	}
 
@@ -669,13 +664,11 @@ export class FetchTransport implements SessionTransport {
 			headers[S2_ENCRYPTION_KEY_HEADER] = Redacted.value(config.encryptionKey);
 		}
 		Object.assign(headers, streamConfigHeaders(streamConfig));
-		if (canSetUserAgentHeader()) {
-			headers["user-agent"] = DEFAULT_USER_AGENT;
-		}
 		this.client = createApiClient(
 			config.baseUrl,
 			() => Redacted.value(config.accessToken),
 			headers,
+			config.compression,
 		);
 		this.transportConfig =
 			streamConfig !== undefined ? { ...restConfig, streamConfig } : restConfig;

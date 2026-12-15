@@ -4,11 +4,11 @@ import type { CompressionType } from "./lib/stream/transport/s2s/framing.js";
 import type { Http2Settings } from "./lib/stream/types.js";
 
 /**
- * Compression algorithm for s2s session frame bodies.
+ * Compression for unary requests and sessions on Node.js and Bun.
  *
  * - `"none"` (default): no compression.
- * - `"gzip"`: requires Node.js with `zlib` (always available).
- * - `"zstd"`: requires Node.js v22.15+ for built-in zstd support.
+ * - `"gzip"`: uses built-in gzip support.
+ * - `"zstd"`: requires built-in zstd support.
  */
 export type S2Compression = CompressionType;
 
@@ -148,12 +148,8 @@ export type S2ClientOptions = {
 	 */
 	retry?: RetryConfig;
 	/**
-	 * Compression for s2s session frame bodies. The configured algorithm is
-	 * applied to outgoing frame bodies and advertised via `Accept-Encoding`
-	 * so the server may compress responses. Incoming frames are always
-	 * decompressed based on the per-frame flag, regardless of this setting.
-	 *
-	 * Defaults to `"none"`.
+	 * Compress requests and session messages of at least 1 KiB when it saves space.
+	 * Accept uncompressed responses and the selected encoding. Defaults to `"none"`.
 	 */
 	compression?: S2Compression;
 	/**

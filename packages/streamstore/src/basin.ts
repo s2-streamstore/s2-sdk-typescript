@@ -5,10 +5,6 @@ import { createApiClient } from "./lib/client.js";
 import type { EncryptionKeyInput } from "./lib/encryption.js";
 import { resolveEncryptionKey } from "./lib/encryption.js";
 import * as Redacted from "./lib/redacted.js";
-import {
-	canSetUserAgentHeader,
-	DEFAULT_USER_AGENT,
-} from "./lib/stream/runtime.js";
 import type {
 	Http2Settings,
 	SessionTransports,
@@ -61,13 +57,11 @@ export class S2Basin {
 		if (options.includeBasinHeader) {
 			headers["s2-basin"] = name;
 		}
-		if (canSetUserAgentHeader()) {
-			headers["user-agent"] = DEFAULT_USER_AGENT;
-		}
 		this.client = createApiClient(
 			options.baseUrl,
 			() => Redacted.value(this.transportConfig.accessToken),
 			headers,
+			options.compression,
 		);
 
 		this.streams = new S2Streams(this.client, this.retryConfig);

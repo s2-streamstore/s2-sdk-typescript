@@ -349,6 +349,12 @@ console.dir(tail, { depth: null });
 - `appendRetryPolicy: "noSideEffects"` only retries appends that are naturally idempotent via `matchSeqNum`.
 - `appendRetryPolicy: "all"` can retry any failure (higher durability, but can duplicate data without idempotency).
 
+### Compression
+
+On Node.js and Bun, set `compression` to `"gzip"` or `"zstd"` on the client. The default is `"none"`. The SDK compresses request bodies and session messages of at least 1 KiB when this reduces their size. Zstd requires a runtime with built-in zstd support.
+
+Browsers manage response compression themselves. Leave `compression` unset in browsers.
+
 ### Session transports
 
 Sessions can use either:

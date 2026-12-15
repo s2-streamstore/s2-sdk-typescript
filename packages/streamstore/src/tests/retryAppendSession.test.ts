@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AppendIndefiniteFailureError, S2Error } from "../error.js";
+import {
+	AppendIndefiniteFailureError,
+	S2Error,
+	ServerError,
+} from "../error.js";
 import { AppendInput, AppendRecord } from "../index.js";
 import type { AppendResult, CloseResult } from "../lib/result.js";
 import { err, errClose, ok, okClose } from "../lib/result.js";
@@ -279,7 +283,7 @@ describe("AppendSessionImpl (unit)", () => {
 	});
 
 	it("fails immediately when retries are disabled and send-phase errors persist", async () => {
-		const error = new S2Error({ message: "boom", status: 500 });
+		const error = new ServerError({ message: "boom", status: 500 });
 		const session = await AppendSessionImpl.create(
 			async () => new FakeTransportAppendSession({ submitError: error }),
 			undefined,
@@ -294,7 +298,8 @@ describe("AppendSessionImpl (unit)", () => {
 		const ticket = await session.submit(
 			AppendInput.create([AppendRecord.string({ body: "x" })]),
 		);
-		await expect(ticket.ack()).rejects.toMatchObject({
+		await expect(ticket.ack()).rejects.toBeInstanceOf(ServerError);
+		expect(session.failureCause()).toMatchObject({
 			message: "Max attempts (1) exhausted: boom",
 			status: 500,
 		});

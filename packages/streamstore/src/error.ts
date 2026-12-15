@@ -21,7 +21,7 @@ function getErrorCode(error: unknown): string | undefined {
 	return undefined;
 }
 
-function isConnectionError(error: unknown): boolean {
+export function isConnectionError(error: unknown): boolean {
 	if (!(error instanceof Error)) {
 		return false;
 	}
@@ -47,14 +47,16 @@ function isConnectionError(error: unknown): boolean {
 		return true;
 	}
 
+	// A decoder failure can also surface as TypeError("terminated") in Node.
+	const code = getErrorCode(error);
+	if (code?.startsWith("Z_") || code?.startsWith("ZSTD_")) return false;
+
 	// undici reports a response body destroyed mid-stream as
 	// TypeError("terminated"). Restrict this generic message to TypeError so an
 	// unrelated application Error("terminated") is not made retryable.
 	if (error instanceof TypeError && msg === "terminated") {
 		return true;
 	}
-
-	const code = getErrorCode(error);
 
 	// Common connection error codes from Node.js net/http2 modules and undici
 	const connectionErrorCodes = [
@@ -287,6 +289,22 @@ export class S2Error extends Error {
 	}
 }
 
+/** The server sent a response the SDK cannot interpret. */
+export class ProtocolError extends S2Error {
+	constructor(message: string) {
+		super({ message, code: "INVALID_RESPONSE" });
+		this.name = "ProtocolError";
+	}
+}
+
+/** An unsuccessful HTTP response or session error from S2. */
+export class ServerError extends S2Error {
+	constructor(options: { status: number; message: string; code?: string }) {
+		super({ ...options, origin: "server" });
+		this.name = "ServerError";
+	}
+}
+
 /** Invalid input rejected before sending a request. */
 export class ValidationError extends S2Error {
 	constructor(message: string) {
@@ -469,14 +487,14 @@ export function reconnectAdvisedError(): S2Error {
  * The `expectedSeqNum` property contains the actual next sequence number
  * that should be used for a successful append.
  */
-export class SeqNumMismatchError extends S2Error {
+export class SeqNumMismatchError extends ServerError {
 	/** The expected next sequence number for the stream. */
 	public readonly expectedSeqNum: number;
 
 	constructor({
 		message,
 		code,
-		status,
+		status = 412,
 		expectedSeqNum,
 	}: {
 		message: string;
@@ -488,7 +506,6 @@ export class SeqNumMismatchError extends S2Error {
 			message: `${message}\nExpected sequence number: ${expectedSeqNum}`,
 			code,
 			status,
-			origin: "server",
 		});
 		this.name = "SeqNumMismatchError";
 		this.expectedSeqNum = expectedSeqNum;
@@ -504,14 +521,14 @@ export class SeqNumMismatchError extends S2Error {
  * The `expectedFencingToken` property contains the actual fencing token
  * that should be used for a successful append.
  */
-export class FencingTokenMismatchError extends S2Error {
+export class FencingTokenMismatchError extends ServerError {
 	/** The expected fencing token for the stream. */
 	public readonly expectedFencingToken: string;
 
 	constructor({
 		message,
 		code,
-		status,
+		status = 412,
 		expectedFencingToken,
 	}: {
 		message: string;
@@ -523,7 +540,6 @@ export class FencingTokenMismatchError extends S2Error {
 			message: `${message}\nExpected fencing token: ${expectedFencingToken}`,
 			code,
 			status,
-			origin: "server",
 		});
 		this.name = "FencingTokenMismatchError";
 		this.expectedFencingToken = expectedFencingToken;
@@ -538,7 +554,7 @@ export class FencingTokenMismatchError extends S2Error {
  *
  * @see https://s2.dev/docs/api/records/read#starting-point-out-of-range
  */
-export class RangeNotSatisfiableError extends S2Error {
+export class RangeNotSatisfiableError extends ServerError {
 	/** The current tail position of the stream. */
 	public readonly tail?: StreamPosition;
 
@@ -558,7 +574,6 @@ export class RangeNotSatisfiableError extends S2Error {
 			message,
 			code,
 			status,
-			origin: "server",
 		});
 		this.name = "RangeNotSatisfiableError";
 		this.tail = tail;
@@ -627,14 +642,13 @@ function serverError(
 			message?: unknown;
 			code?: unknown;
 		};
-		return new S2Error({
+		return new ServerError({
 			message:
 				typeof structured.message === "string" && structured.message.length > 0
 					? structured.message
 					: fallbackMessage,
 			code: typeof structured.code === "string" ? structured.code : undefined,
 			status,
-			origin: "server",
 		});
 	}
 	// Fallbacks
@@ -642,10 +656,9 @@ function serverError(
 	if (typeof payload === "string" && payload.trim().length > 0) {
 		message = payload;
 	}
-	return new S2Error({
+	return new ServerError({
 		message: message ?? fallbackMessage,
 		status,
-		origin: "server",
 	});
 }
 

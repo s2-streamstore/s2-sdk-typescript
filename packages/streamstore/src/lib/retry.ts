@@ -2042,15 +2042,9 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 						this.streamName,
 						effectiveMax,
 					);
-					const wrappedError = new S2Error({
-						message: `Max attempts (${effectiveMax}) exhausted: ${error.message}`,
-						status: error.status,
-						code: error.code,
-						// Keep the origin so hasNoSideEffects() matches the final error.
-						origin: error.origin,
-						data: error.data,
-					});
-					await this.abort(wrappedError);
+					// Keep the final error's type and retry-after hint.
+					error.message = `Max attempts (${effectiveMax}) exhausted: ${error.message}`;
+					await this.abort(error);
 					return;
 				}
 
