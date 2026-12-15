@@ -12,7 +12,6 @@ import {
 	retryAfterMillis,
 	S2Error,
 	s2Error,
-	streamClosedPrematurelyError,
 	withPriorUncertainty,
 	withS2Error,
 } from "../error.js";
@@ -993,9 +992,13 @@ abstract class BaseRetryReadSession<
 							}
 							result = {
 								ok: false,
-								error: streamClosedPrematurelyError(
-									"Read stream closed unexpectedly without a stop condition",
-								),
+								error: new S2Error({
+									message:
+										"Read stream closed unexpectedly without a stop condition",
+									status: 502,
+									code: "STREAM_CLOSED_PREMATURELY",
+									origin: "sdk",
+								}),
 							};
 						} else {
 							result = read.value;

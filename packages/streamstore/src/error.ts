@@ -343,19 +343,6 @@ export function invariantViolation(
 	});
 }
 
-/**
- * Helper: construct a retryable connection-lost error (502) when a streaming
- * response ends unexpectedly before its expected terminator or stop condition.
- */
-export function streamClosedPrematurelyError(message: string): S2Error {
-	return new S2Error({
-		message,
-		status: 502,
-		code: "STREAM_CLOSED_PREMATURELY",
-		origin: "sdk",
-	});
-}
-
 /** Helper: construct a client-side request timeout error (408, retryable). */
 export function requestTimeoutError(timeoutMillis: number): S2Error {
 	return new S2Error({

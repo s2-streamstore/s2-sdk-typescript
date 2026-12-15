@@ -10,7 +10,6 @@ import {
 	appendSessionClosedError,
 	S2Error,
 	s2Error,
-	streamClosedPrematurelyError,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
 import type * as API from "../../../../generated/index.js";
@@ -121,9 +120,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 				lastPingTimeMs = performance.now();
 
 				if (
-					(msg.event === undefined ||
-						msg.event === "message" ||
-						msg.event === "done") &&
+					(!msg.event || msg.event === "message" || msg.event === "done") &&
 					msg.data === "[DONE]"
 				) {
 					debug("received [DONE]");
@@ -217,9 +214,6 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			pull: async (controller) => {
 				// Loop to retry when stale timeouts fire
 				while (true) {
-					if (cancelled) {
-						return;
-					}
 					if (done) {
 						controller.close();
 						return;
@@ -259,10 +253,6 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 							}),
 						]);
 
-						if (cancelled) {
-							return;
-						}
-
 						if (result.type === "stale") {
 							// Loop to create new timeout, reusing pendingRead
 							continue;
@@ -292,15 +282,19 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 						// Got data
 						if (result.value.done) {
 							done = true;
+							if (cancelled) return;
 							// Check if stream ended due to error or premature EOF without [DONE]
 							if (parserError) {
 								controller.enqueue({ ok: false, error: parserError });
 							} else if (!receivedDone) {
 								controller.enqueue({
 									ok: false,
-									error: streamClosedPrematurelyError(
-										"SSE stream closed before [DONE] event",
-									),
+									error: new S2Error({
+										message: "SSE stream closed before [DONE] event",
+										status: 502,
+										code: "STREAM_CLOSED_PREMATURELY",
+										origin: "sdk",
+									}),
 								});
 							}
 							controller.close();
@@ -309,9 +303,6 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 						}
 						return;
 					} catch (error) {
-						if (cancelled) {
-							return;
-						}
 						// Convert unexpected errors to S2Error and emit as error result
 						const readError = s2Error(error);
 						debug(
