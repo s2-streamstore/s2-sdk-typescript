@@ -1,6 +1,6 @@
 ---
 "@s2-dev/streamstore": minor
-"@s2-dev/patterns": patch
+"@s2-dev/streamstore-patterns": patch
 "@s2-dev/resumable-stream": patch
 ---
 

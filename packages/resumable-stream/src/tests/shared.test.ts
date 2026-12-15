@@ -350,11 +350,16 @@ describe("claimSharedGeneration lease takeover", () => {
 	});
 });
 
-describe("claimSessionGeneration", () => {
+const takeoverError = () => AppendRecord.string({ body: "error" });
+
+describe.each([
+	["session", claimSessionGeneration],
+	["shared", claimSharedGeneration],
+] as const)("%s lease takeover", (_mode, claim) => {
 	const ts = 10_000_000;
 
 	it.each(["takeover", "append"] as const)(
-		"PR #398: a stale claim cannot fence an intervening %s",
+		"PR #473: a stale claim cannot fence an intervening %s",
 		async (intervening) => {
 			const records = [
 				readRecord({
@@ -374,9 +379,10 @@ describe("claimSessionGeneration", () => {
 						this.interleave = false;
 						// Advance after the claimant's tail snapshot, before its fence lookup.
 						if (intervening === "takeover") {
-							await claimSessionGeneration({
+							await claim({
 								stream: this as any,
 								fencingToken: "winner",
+								takeoverError,
 								leaseDurationMs: 5000,
 							});
 						} else {
@@ -429,9 +435,10 @@ describe("claimSessionGeneration", () => {
 			})(records);
 
 			await expect(
-				claimSessionGeneration({
+				claim({
 					stream: handle as any,
 					fencingToken: "loser",
+					takeoverError,
 					leaseDurationMs: 5000,
 				}),
 			).rejects.toBeInstanceOf(SeqNumMismatchError);
@@ -439,6 +446,10 @@ describe("claimSessionGeneration", () => {
 		},
 		1000,
 	);
+});
+
+describe("claimSessionGeneration", () => {
+	const ts = 10_000_000;
 
 	it("claims an empty session with matchSeqNum 0", async () => {
 		const handle = new MockStreamHandle([]);
@@ -446,6 +457,7 @@ describe("claimSessionGeneration", () => {
 		const result = await claimSessionGeneration({
 			stream: handle as any,
 			fencingToken: "session-new",
+			takeoverError,
 		});
 
 		expect(result).toMatchObject({ fromSeqNum: 0, matchSeqNumStart: 1 });
@@ -473,6 +485,7 @@ describe("claimSessionGeneration", () => {
 		const result = await claimSessionGeneration({
 			stream: handle as any,
 			fencingToken: "session-new",
+			takeoverError,
 		});
 
 		expect(result).toMatchObject({ fromSeqNum: 3, matchSeqNumStart: 4 });
@@ -493,6 +506,7 @@ describe("claimSessionGeneration", () => {
 		const result = await claimSessionGeneration({
 			stream: handle as any,
 			fencingToken: "session-new",
+			takeoverError,
 		});
 
 		expect(result).toBeNull();

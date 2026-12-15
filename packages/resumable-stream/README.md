@@ -16,7 +16,7 @@ To use this package, create an S2 [access token](https://s2.dev/docs/access-cont
 
 1. Sign up [here](https://s2.dev/dashboard), generate an access token and set it as `S2_ACCESS_TOKEN` in your env.
 
-2. Create a new basin from the `Basins` tab with the `Create Stream on Append` and `Create Stream on Read` option enabled, and set it as `S2_BASIN` in your env.
+2. Create a basin with **Create Stream on Append** enabled and set its name as `S2_BASIN`. Enable **Create Stream on Read** if you want a read before the first append to create an empty stream.
 
 The incoming stream is batched and the batch size can be changed by setting `S2_BATCH_SIZE`. The maximum time to wait before flushing a batch can be tweaked by setting `S2_LINGER_DURATION_MS` to a duration in milliseconds.
 
@@ -35,7 +35,7 @@ All entry points automatically split payloads larger than S2's 1 MiB per-record 
 
 ```ts
 import { createResumableStreamContext } from "@s2-dev/resumable-stream";
-import { after } from "next/server";
+import { after, type NextRequest } from "next/server";
 
 const streamContext = createResumableStreamContext({
   waitUntil: after,
@@ -49,7 +49,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ str
     streamId,
     () => makeTestStream(),
   );
-  return new Response(stream, {
+  if (!stream) return new Response(null, { status: 204 });
+  return new Response(stream.pipeThrough(new TextEncoderStream()), {
     headers: {
       "Content-Type": "text/event-stream",
     },
@@ -66,7 +67,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ stre
   if (!stream) {
     return new Response(null, { status: 204 });
   }
-  return new Response(stream, {
+  return new Response(stream.pipeThrough(new TextEncoderStream()), {
     headers: {
       "Content-Type": "text/event-stream",
     },
@@ -76,22 +77,23 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ stre
 
 #### Using with the AI SDK's `consumeSseStream`
 
-If you already follow the [AI SDK resumable streams guide](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams), swap `resumable-stream` for `@s2-dev/resumable-stream`:
+If you already follow the [AI SDK resumable streams guide](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams), use `@s2-dev/resumable-stream` to persist the serialized SSE. Use one unique stream ID per generation. The following excerpts use AI SDK 7.
 
 ```ts
 // app/api/chat/route.ts
 import { createResumableStreamContext } from "@s2-dev/resumable-stream";
+import { createUIMessageStreamResponse, generateId, toUIMessageStream } from "ai";
 import { after } from "next/server";
 
 const streamContext = createResumableStreamContext({ waitUntil: after });
 
 // Inside POST:
-return result.toUIMessageStreamResponse({
-  originalMessages: messages,
+return createUIMessageStreamResponse({
+  stream: toUIMessageStream({ stream: result.stream, originalMessages: messages }),
   async consumeSseStream({ stream }) {
     const streamId = generateId();
-    await streamContext.createNewResumableStream(streamId, () => stream);
-    await saveActiveStreamId(chatId, streamId);
+    const created = await streamContext.createNewResumableStream(streamId, () => stream);
+    if (created) await saveActiveStreamId(chatId, streamId);
   },
 });
 ```
@@ -102,14 +104,16 @@ import { UI_MESSAGE_STREAM_HEADERS } from "ai";
 
 const stream = await streamContext.resumeExistingStream(activeStreamId);
 if (!stream) return new Response(null, { status: 204 });
-return new Response(stream, { headers: UI_MESSAGE_STREAM_HEADERS });
+return new Response(stream.pipeThrough(new TextEncoderStream()), {
+  headers: UI_MESSAGE_STREAM_HEADERS,
+});
 ```
 
 `createNewResumableStream` writes directly from `makeStream()` to S2 without buffering an unread tee branch in memory, and only opens an S2 reader if you consume the returned `ReadableStream`. Call `streamContext.hasExistingStream(streamId)` to probe stream state (`null`, `true`, or `"DONE"`), or `streamContext.close()` to release owned S2 connections on shutdown.
 
-## How it works
+## How the generic resumer works
 
-### Creation
+### Creation with `resumableStream`
 1. The input stream is immediately duplicated into two identical streams.
 2. One stream is returned to the caller for immediate consumption and the other stream is processed asynchronously:
    - An initial fence command is appended to the S2 stream with a unique session token, claiming ownership of the stream to prevent any races. S2 streams are created on the first append (configured at the basin level).
@@ -134,11 +138,19 @@ return new Response(stream, { headers: UI_MESSAGE_STREAM_HEADERS });
 
 ## AI SDK
 
-The `./aisdk` subpath makes AI SDK `useChat` streams resumable via S2. `makeResumable` writes `UIMessageChunk`s to S2 and streams the response by reading those records. The wire format matches the AI SDK's `createUIMessageStreamResponse`, so the stock `DefaultChatTransport` works out of the box.
+Use `@s2-dev/resumable-stream/aisdk` with the AI SDK's stock `DefaultChatTransport`. Each chat gets a stable ID and one shared S2 stream. The POST starts an assistant response and reads it back from S2. On refresh, `useChat` requests the active response from the beginning, then follows new events. An idle chat returns HTTP 204. Keep completed messages in your application history.
 
-Demo (Bun server + vanilla-JS client): [`examples/ai-sdk-resumable-chat`](../../examples/ai-sdk-resumable-chat/).
+### Large tool results and files
 
-Use `mode: "shared"` to reuse one stream per chat across turns.
+A **single 10 MiB tool result** works without a custom transport. The adapter splits its serialized UI event into records within [S2's 1 MiB limit](https://s2.dev/docs/platform/limits) and reassembles it before emitting the event. Readers receive the whole result once per replay. Budget memory for a complete event on the server and client. Compression is optional.
+
+If you deploy on [Vercel Functions](https://vercel.com/docs/functions/limitations#request-body-size), streamed responses are exempt from the response size limit. Requests default to 4.5 MB. By default the transport posts the full chat again on the next turn, including large tool results. [Send only the new user message](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence#sending-only-the-last-message) and load history on the server. For large user uploads, send a file reference. Keep large results out of the model prompt if they exceed its context window.
+
+### Next.js with AI SDK 7
+
+Install `@s2-dev/resumable-stream`, `@s2-dev/streamstore`, `ai`, `@ai-sdk/react` and your model provider. Set `S2_ACCESS_TOKEN` and `S2_BASIN` on the server. Enable **Create Stream on Append**. Set retention long enough to cover the generation and reconnect window.
+
+Use `mode: "shared"` when you reuse the stream name across turns. The default `single-use` mode needs a new name every turn. Choose a lease longer than the longest expected pause between model or tool events.
 
 ```ts
 // lib/s2.ts
@@ -148,84 +160,106 @@ export const chat = createResumableChat({
   accessToken: process.env.S2_ACCESS_TOKEN!,
   basin: process.env.S2_BASIN!,
   mode: "shared",
+  leaseDurationMs: 60_000,
 });
 ```
+
+The example handles new user turns. Supply your own `requireChatAccess`, `loadMessages` and `saveMessage` helpers. Validate incoming messages against your application's schemas and store each message by ID. The history store must also support the size of your messages.
 
 ```ts
 // app/api/chat/route.ts
 import { after } from "next/server";
-import { convertToModelMessages, streamText, type UIMessage } from "ai";
+import { convertToModelMessages, generateId, streamText, toUIMessageStream, type UIMessage } from "ai";
 import { openai } from "@ai-sdk/openai";
 import { chat } from "@/lib/s2";
+import { loadMessages, requireChatAccess, saveMessage } from "@/lib/chat-store";
 
 export async function POST(req: Request) {
-  const { id, messages } = (await req.json()) as { id: string; messages: UIMessage[] };
+  const { id, message } = (await req.json()) as { id: string; message: UIMessage };
+  await requireChatAccess(id);
+  if (message?.role !== "user") return new Response(null, { status: 400 });
 
   return chat.makeResumable(
     `chat-${id}`,
-    async (abortSignal) =>
-      streamText({
+    async (abortSignal) => {
+      await saveMessage(id, message);
+      const messages = await loadMessages(id);
+      const result = streamText({
         model: openai("gpt-4o-mini"),
         messages: await convertToModelMessages(messages),
         abortSignal,
-      }).toUIMessageStream(),
-    {
-      requestId: messages.at(-1)?.id,
-      waitUntil: (promise) => {
-        after(async () => {
-          await promise;
-        });
-      },
+      });
+      return toUIMessageStream({
+        stream: result.stream,
+        originalMessages: messages,
+        generateMessageId: generateId,
+        async onEnd({ outcome, responseMessage }) {
+          if (outcome.status === "completed") await saveMessage(id, responseMessage);
+        },
+      });
     },
+    { requestId: message.id, waitUntil: after },
   );
 }
 ```
 
-A function source starts the model only after the claim; `abortSignal` fires on stop or takeover. `requestId` lets a retry rejoin the running generation instead of getting 409.
+On AI SDK 6, use `result.toUIMessageStream({ originalMessages: messages, generateMessageId: generateId, onFinish: ... })` in place of the standalone helper. See the [AI SDK migration guide](https://ai-sdk.dev/docs/migration-guides/migration-guide-7-0#stream-response-helpers).
+
+The function source starts only after S2 grants the claim. A retry with the same `requestId` can rejoin an active generation. Use the supplied `abortSignal` for the model so a browser disconnect leaves generation running. Next.js `after` keeps persistence alive within the function's execution time limit.
 
 ```ts
 // app/api/chat/[id]/stream/route.ts
 import { chat } from "@/lib/s2";
+import { requireChatAccess } from "@/lib/chat-store";
 
 export async function GET(
   _req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
   const { id } = await params;
+  await requireChatAccess(id);
   return chat.replay(`chat-${id}`);
 }
 ```
 
-With `resume: true`, `useChat`'s `stop()` only disconnects. To end the generation, add a `POST /api/chat/[id]/stop` route with this handler body, using `id` from the route params:
+Pass the same ID on every page load, along with saved messages. Leave the partial assistant response out of the initial history so replay can rebuild it.
+
+```tsx
+// app/chat/[id]/chat.tsx
+"use client";
+import { useChat } from "@ai-sdk/react";
+import { DefaultChatTransport, type UIMessage } from "ai";
+
+const transport = new DefaultChatTransport({
+  api: "/api/chat",
+  prepareSendMessagesRequest: ({ id, messages }) => ({
+    body: { id, message: messages.at(-1) },
+  }),
+});
+
+export function Chat({ id, messages }: { id: string; messages: UIMessage[] }) {
+  const chat = useChat({ id, messages, transport, resume: true });
+
+  async function stop() {
+    const response = await fetch(`/api/chat/${encodeURIComponent(id)}/stop`, { method: "POST" });
+    if (response.ok) await chat.stop();
+  }
+
+  // Render chat.messages and wire up chat.sendMessage and stop.
+  return null;
+}
+```
+
+With `resume: true`, client `stop()` disconnects the reader. To end generation, add a `POST /api/chat/[id]/stop` handler using the same route params as the GET handler.
 
 ```ts
+const { id } = await params;
+await requireChatAccess(id);
 await chat.stop(`chat-${id}`);
 return new Response(null, { status: 204 });
 ```
 
-```tsx
-// app/page.tsx
-"use client";
-import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport } from "ai";
-
-const transport = new DefaultChatTransport({
-  api: "/api/chat",
-  // `DefaultChatTransport` defaults reconnect to `${api}/${chatId}/stream`;
-  // override via `prepareReconnectToStreamRequest` if your route shape differs.
-});
-
-export default function Chat() {
-  const chat = useChat({ transport, resume: true });
-
-  async function stop() {
-    await fetch(`/api/chat/${chat.id}/stop`, { method: "POST" });
-    chat.stop();
-  }
-
-  return null;
-}
-```
+See the [runnable Bun example](../../examples/ai-sdk-resumable-chat/) for a text chat with a separate S2 transcript stream.
 
 ## Anthropic
 

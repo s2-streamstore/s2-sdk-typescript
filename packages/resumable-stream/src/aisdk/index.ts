@@ -46,6 +46,7 @@ const adapter: ChatAdapter<Chunk> = {
 	},
 	stopChunks: [{ type: "abort" }],
 	responseHeaders: UI_MESSAGE_STREAM_HEADERS,
+	sseTerminator: "data: [DONE]\n\n",
 };
 
 /** Persists AI SDK UI message chunks to S2 and replays them. */

@@ -533,7 +533,6 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		attempt = 1,
 	) {
 		const parser = new S2SFrameParser();
-		const textDecoder = new TextDecoder();
 		const errorBody = createErrorBuffer(compression);
 		let stream: ClientHttp2Stream | undefined;
 		let responseCode: number | undefined;
@@ -702,11 +701,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 									? convertStreamPosition(proto.tail)
 									: undefined;
 								const records = proto.records.map((record) =>
-									convertProtoRecord(
-										record,
-										args?.as ?? ("string" as Format),
-										textDecoder,
-									),
+									convertProtoRecord(record, args?.as ?? ("string" as Format)),
 								);
 								if (tail) this._lastObservedTail = tail;
 								cancelDeadline?.();

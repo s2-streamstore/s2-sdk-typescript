@@ -27,7 +27,7 @@ import {
 	readSessionReplayState,
 	replayActiveGenerationStringRecords,
 	replaySessionStringRecords,
-	type SseFrame,
+	type SseOptions,
 	type TailedStringRecord,
 	tailAsSse,
 	tailGenerationStringRecords,
@@ -170,7 +170,7 @@ export interface Chat<T> {
 }
 
 /** Adapter contract for plugging a chunk shape into the shared chat implementation. */
-export interface ChatAdapter<T> {
+export interface ChatAdapter<T> extends SseOptions {
 	/** Synthesize an error chunk to surface upstream failures to the client. */
 	makeErrorChunk(err: unknown, onError?: (err: unknown) => string): T;
 	/** Stop events, optionally derived from the active generation's stored chunks. */
@@ -179,12 +179,6 @@ export interface ChatAdapter<T> {
 		| ((chunks: AsyncIterable<T>) => Promise<ReadonlyArray<T>>);
 	/** Prepare a chunk before storage. */
 	prepareForStorage?: (chunk: T) => T;
-	/** SSE response headers. */
-	responseHeaders: Readonly<Record<string, string>>;
-	/**
-	 * Adds an `event:` line to SSE frames when the format needs one.
-	 */
-	formatSseFrame?: (storedBody: string) => SseFrame;
 }
 
 /** Retries of one request share this prefix; each writer adds a unique suffix. */
@@ -217,8 +211,7 @@ async function* closeHandleWhenDone(
 
 async function replayResponse(
 	source: AsyncIterable<TailedStringRecord>,
-	headers: Readonly<Record<string, string>>,
-	formatter?: (body: string) => SseFrame,
+	options: SseOptions,
 	cancelRead?: () => void | Promise<void>,
 ): Promise<Response> {
 	const iterator = source[Symbol.asyncIterator]();
@@ -244,31 +237,37 @@ async function replayResponse(
 				await iterator.return?.();
 			}
 		})(),
-		headers,
-		formatter,
+		options,
 		cancelRead,
 	);
 }
 
-function toAsyncIterable<T>(
+async function* sourceChunks<T>(
 	source: AsyncIterable<T> | ReadableStream<T>,
+	signal: AbortSignal,
 ): AsyncIterable<T> {
-	if (Symbol.asyncIterator in source) {
-		return source as AsyncIterable<T>;
+	if (!("getReader" in source)) {
+		yield* source;
+		return;
 	}
-	return (async function* () {
-		const reader = (source as ReadableStream<T>).getReader();
-		try {
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) return;
-				yield value;
-			}
-		} finally {
-			reader.cancel().catch(() => {});
-			reader.releaseLock();
+	// Even streams that implement AsyncIterable need an owned reader to
+	// interrupt a pending read when a remote stop arrives during a tool call.
+	const reader = source.getReader();
+	const cancel = () => {
+		void reader.cancel(signal.reason).catch(() => {});
+	};
+	signal.addEventListener("abort", cancel, { once: true });
+	try {
+		while (!signal.aborted) {
+			const { done, value } = await reader.read();
+			if (done) return;
+			yield value;
 		}
-	})();
+	} finally {
+		signal.removeEventListener("abort", cancel);
+		cancel();
+		reader.releaseLock();
+	}
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -338,16 +337,11 @@ export function createChat<T>(
 		const readAbort = new AbortController();
 		const records = closeHandleWhenDone(handle, source(readAbort.signal));
 		const respond = prime ? replayResponse : tailAsSse;
-		return respond(
-			records,
-			adapter.responseHeaders,
-			adapter.formatSseFrame,
-			async () => {
-				readAbort.abort();
-				// A generator cancelled before its first pull never enters finally.
-				await handle.close();
-			},
-		);
+		return respond(records, adapter, async () => {
+			readAbort.abort();
+			// A generator cancelled before its first pull never enters finally.
+			await handle.close();
+		});
 	};
 
 	return {
@@ -400,6 +394,13 @@ export function createChat<T>(
 						stream: handle,
 						fencingToken,
 						leaseDurationMs,
+						// The recovery batch must fit atomically, regardless of onError.
+						takeoverError: () =>
+							AppendRecord.string({
+								body: toBody(
+									adapter.makeErrorChunk(new Error("Generation lease expired")),
+								),
+							}),
 					});
 					if (!claim) {
 						return inUse();
@@ -477,12 +478,14 @@ export function createChat<T>(
 				}
 			};
 			const watchPromise =
-				typeof source === "function" ? watchForStop() : Promise.resolve();
+				typeof source === "function" || "getReader" in source
+					? watchForStop()
+					: Promise.resolve();
 
 			async function* sourceRecords(): AsyncIterable<AppendRecord> {
 				const chunks =
 					typeof source === "function" ? await source(abort.signal) : source;
-				for await (const chunk of toAsyncIterable(chunks)) {
+				for await (const chunk of sourceChunks(chunks, abort.signal)) {
 					lastWrite = Date.now();
 					yield* dataRecords(toBody(chunk));
 				}

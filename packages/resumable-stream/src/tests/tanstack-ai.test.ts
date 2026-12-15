@@ -457,6 +457,57 @@ describe("createResumableChat (tanstack-ai)", () => {
 		5000,
 	);
 
+	it("PR #473: stale session takeover ends the pending send before the next run", async () => {
+		const { createResumableChat } = await import("../tanstack-ai/index.js");
+		activeStreamRef.current = new FakeStream({
+			readRecords: [
+				appendRecordToReadRecord(0, AppendRecord.fence("stale")),
+				chunkReadRecord(1, {
+					type: "RUN_STARTED",
+					runId: "abandoned",
+					threadId: "thread",
+				}),
+			],
+		});
+		const chat = createResumableChat({
+			accessToken: "t",
+			basin: "b",
+			mode: "session",
+		});
+		const received: string[] = [];
+		const client = new ChatClient({
+			id: "takeover-test",
+			connection: createConnection({
+				sendUrl: "/chat",
+				subscribeUrl: "/chat/stream",
+				fetch: async (_input, init) =>
+					init?.method === "POST"
+						? new Response(null, { status: 202 })
+						: chat.replay("s"),
+			}),
+			onChunk: (chunk) => received.push(chunk.type),
+		});
+		try {
+			const pendingSend = client.sendMessage("hello");
+			await expect
+				.poll(() => client.getSessionGenerating(), {
+					interval: 1,
+					timeout: 1000,
+				})
+				.toBe(true);
+			await chat.makeResumable("s", okSource(), { delivery: "replay" });
+			await expect
+				.poll(() => client.getIsSubscribed(), { interval: 1, timeout: 1000 })
+				.toBe(false);
+			expect(received).toEqual(["RUN_STARTED", "RUN_ERROR"]);
+			await pendingSend;
+			expect(client.getStatus()).toBe("error");
+			expect(client.getSessionGenerating()).toBe(false);
+		} finally {
+			client.unsubscribe();
+		}
+	}, 3000);
+
 	it("persists chunks verbatim and replays them as SSE", async () => {
 		const { createResumableChat } = await import("../tanstack-ai/index.js");
 		const stream = new FakeStream();

@@ -6,6 +6,8 @@ import type * as Types from "../../../types.js";
 import type { AppendRecord, ReadBatch, ReadRecord } from "../types.js";
 
 const textEncoder = new TextEncoder();
+// S2 records can be fragments of larger strings. A leading U+FEFF is data.
+const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -93,7 +95,6 @@ export function convertProtoRecord<
 		body?: Uint8Array;
 	},
 	format: Format,
-	textDecoder: TextDecoder = new TextDecoder(),
 ): ReadRecord<Format> {
 	if (record.seqNum === undefined || record.timestamp === undefined) {
 		throw new ProtocolError("SequencedRecord missing seqNum or timestamp");

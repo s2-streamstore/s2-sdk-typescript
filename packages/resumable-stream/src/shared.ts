@@ -29,6 +29,13 @@ export interface SseFrame {
 	data: string;
 }
 
+export interface SseOptions {
+	responseHeaders: Readonly<Record<string, string>>;
+	formatSseFrame?: (storedBody: string) => SseFrame;
+	/** Protocol marker sent only on clean EOF, never stored as a chunk. */
+	sseTerminator?: string;
+}
+
 type FencePolicy = "skip" | "stop" | "stop-terminal";
 
 function sseLines(
@@ -48,8 +55,7 @@ function sseLines(
 
 export function tailAsSse(
 	source: AsyncIterable<TailedStringRecord>,
-	headers: Readonly<Record<string, string>>,
-	formatter?: (body: string) => SseFrame,
+	{ responseHeaders, formatSseFrame, sseTerminator }: SseOptions,
 	cancelRead?: () => void | Promise<void>,
 ): Response {
 	const iterator = source[Symbol.asyncIterator]();
@@ -59,11 +65,12 @@ export function tailAsSse(
 			try {
 				const next = await iterator.next();
 				if (next.done) {
+					if (sseTerminator) controller.enqueue(encoder.encode(sseTerminator));
 					controller.close();
 					return;
 				}
 				controller.enqueue(
-					encoder.encode(`${sseLines(next.value, formatter)}\n\n`),
+					encoder.encode(`${sseLines(next.value, formatSseFrame)}\n\n`),
 				);
 			} catch (err) {
 				controller.error(err);
@@ -76,7 +83,7 @@ export function tailAsSse(
 			await Promise.all([cancelled, iterator.return?.()]);
 		},
 	});
-	return new Response(body, { headers });
+	return new Response(body, { headers: responseHeaders });
 }
 
 async function* readStringRecords(
@@ -271,7 +278,15 @@ export async function claimSharedGeneration({
 		trimBeforeSeqNum = fence.seqNum;
 	}
 
-	const fenceAck = await appendFenceCommand(stream, currentToken, fencingToken);
+	// The writer may have resumed or changed during a large fence lookup.
+	const fenceAck = await appendFenceCommand(
+		stream,
+		currentToken,
+		fencingToken,
+		{
+			matchSeqNum: lastRecord.seqNum + 1,
+		},
+	);
 	let matchSeqNumStart = fenceAck.end.seqNum;
 
 	if (trim && trimBeforeSeqNum && trimBeforeSeqNum > 0) {
@@ -293,9 +308,12 @@ export async function claimSessionGeneration({
 	stream,
 	fencingToken,
 	leaseDurationMs,
+	takeoverError,
 }: {
 	stream: S2Stream;
 	fencingToken: string;
+	/** A client-visible failure for the abandoned generation. */
+	takeoverError: () => AppendRecord;
 	/** Take over an active generation that hasn't written for this long. */
 	leaseDurationMs?: number;
 }): Promise<{
@@ -329,6 +347,7 @@ export async function claimSessionGeneration({
 		const ack = await stream.append(
 			AppendInput.create(
 				[
+					takeoverError(),
 					AppendRecord.fence(terminalFenceToken("error", fence.seqNum)),
 					AppendRecord.fence(fencingToken),
 				],
@@ -340,7 +359,7 @@ export async function claimSessionGeneration({
 			),
 		);
 		return {
-			fromSeqNum: ack.start.seqNum + 1,
+			fromSeqNum: ack.end.seqNum - 1,
 			matchSeqNumStart: ack.end.seqNum,
 		};
 	}
@@ -448,10 +467,10 @@ export async function* replayActiveGenerationStringRecords(
 	const { fence, nextSeqNum } = await readLastFence(stream);
 	if (!fence?.active) return;
 
-	yield* tailDataRecords(
+	// Like the POST, stop at a takeover even if the old writer never finished.
+	yield* tailGenerationStringRecords(
 		stream,
-		Math.max(fence.seqNum, cursorWithin(fromSeqNum, nextSeqNum)),
-		"stop-terminal",
+		Math.max(fence.seqNum + 1, cursorWithin(fromSeqNum, nextSeqNum)),
 		signal,
 	);
 }

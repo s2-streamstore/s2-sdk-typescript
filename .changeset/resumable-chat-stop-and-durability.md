@@ -13,7 +13,8 @@ Vercel `resumable-stream` parity, automatic > 1 MiB payload chunking, chat stop,
 - `readStoredChunks` exported from `./aisdk` and `./tanstack-ai` to read stored chunks with multipart reassembly and safe replay cursors.
 - `session` mode honors `leaseDurationMs`, so a crashed writer no longer locks the stream.
 - Tail-first fence lookups and generation-start encoding in terminal fences keep idle replays, stops, and shared-mode claims O(1) without scanning large previous payloads.
-- Fix: session takeovers respect intervening writes, and request retries preserve delivery mode and generation boundaries.
+- Fix shared and session takeovers so they respect intervening writes. Reconnected readers stay within the original generation, and interrupted session clients receive an error before the next turn.
+- Finish AI SDK responses and replays with the `[DONE]` event. A server-side stop cancels an idle `ReadableStream` source even while a read is pending.
 - Fix: TanStack stop finishes the persisted active runs, including when called from another server instance.
 - Fix: disconnecting an idle SSE reader releases its S2 subscription without stopping generation.
 - Fix: concurrent Anthropic example requests cannot append duplicate user turns before claiming a generation.

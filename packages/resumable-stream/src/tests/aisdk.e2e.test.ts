@@ -5,7 +5,12 @@ import {
 	S2Environment,
 	S2Stream,
 } from "@s2-dev/streamstore";
-import { DefaultChatTransport, type UIMessageChunk } from "ai";
+import {
+	DefaultChatTransport,
+	readUIMessageStream,
+	type UIMessage,
+	type UIMessageChunk,
+} from "ai";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createResumableChat, readStoredChunks } from "../aisdk/index.js";
 
@@ -98,6 +103,7 @@ async function* heldOpenAsyncIterable<T>(
 
 async function readSseResponse(res: Response): Promise<unknown[]> {
 	const text = await res.text();
+	expect(text.endsWith("data: [DONE]\n\n")).toBe(true);
 	const results: unknown[] = [];
 	for (const block of text.split("\n\n")) {
 		const dataLine = block
@@ -376,6 +382,44 @@ describeIf("resumable-stream/aisdk", () => {
 
 	describe("stop", () => {
 		it(
+			"PR #473: a remote stop cancels an idle ReadableStream and releases waitUntil",
+			async () => {
+				const config = { s2, basin: basinName };
+				const name = makeStreamName("idle-stop");
+				const cancel = vi.fn();
+				let controller!: ReadableStreamDefaultController<UIMessageChunk>;
+				const source = new ReadableStream<UIMessageChunk>({
+					start(stream) {
+						controller = stream;
+						stream.enqueue({ type: "start" });
+					},
+					cancel,
+				});
+				let background!: Promise<unknown>;
+				const response = await createResumableChat(config).makeResumable(
+					name,
+					source,
+					{
+						waitUntil: (promise) => (background = promise),
+					},
+				);
+				const reader = response.body!.getReader();
+				try {
+					expect((await within(reader.read())).done).toBe(false);
+					expect(await createResumableChat(config).stop(name)).toBe(true);
+					await within(background, 5000);
+					expect(cancel).toHaveBeenCalledOnce();
+					expect(source.locked).toBe(false);
+				} finally {
+					if (!cancel.mock.calls.length) controller.close();
+					await reader.cancel();
+					await within(background);
+				}
+			},
+			TEST_TIMEOUT_MS,
+		);
+
+		it(
 			"ends the active generation for readers and the writer",
 			async () => {
 				const chat = createResumableChat({
@@ -480,6 +524,8 @@ describeIf("resumable-stream/aisdk", () => {
 						).status,
 					).toBe(409);
 					expect(calls).toBe(1);
+					const reconnected = await within(chat.replay(streamName));
+					responses.push(reconnected);
 					continueSource.resolve();
 					await expect
 						.poll(async () => (await handle.checkTail()).tail.seqNum, {
@@ -493,12 +539,11 @@ describeIf("resumable-stream/aisdk", () => {
 						leaseDurationMs: 0,
 					}).makeResumable(streamName, arrayToAsyncIterable(nextChunks));
 					expect(await within(readSseResponse(takeover))).toEqual(nextChunks);
-					expect(await within(readSseResponse(first))).toEqual(
-						chunks.slice(0, -1),
-					);
-					expect(await within(readSseResponse(retry))).toEqual(
-						chunks.slice(0, -1),
-					);
+					for (const response of [first, retry, reconnected]) {
+						expect(await within(readSseResponse(response))).toEqual(
+							chunks.slice(0, -1),
+						);
+					}
 				} finally {
 					continueSource.resolve();
 					release.resolve();
@@ -733,7 +778,7 @@ describeIf("resumable-stream/aisdk", () => {
 		);
 
 		it(
-			"streams, replays, and stores 10 MiB and multi-byte UTF-8 payloads end-to-end through DefaultChatTransport",
+			"rebuilds a 10 MiB tool result after disconnect and tails UTF-8 text through DefaultChatTransport",
 			async () => {
 				const chat = createResumableChat({
 					s2,
@@ -741,116 +786,103 @@ describeIf("resumable-stream/aisdk", () => {
 					mode: "shared",
 				});
 				const streamName = makeStreamName("shared-10mib");
-				const tenMiBPayload = "A".repeat(10 * 1024 * 1024);
-				const emojiPayload = "🚀".repeat(300_000);
-				const chunks: UIMessageChunk[] = [
-					{ type: "start" },
+				const output = { blob: "A".repeat(10 * 1024 * 1024) };
+				const delta = "🚀".repeat(300_000);
+				const toolCallId = "call-10mib";
+				const beforeDisconnect: UIMessageChunk[] = [
+					{ type: "start", messageId: "assistant-1" },
 					{
-						type: "tool-output-available",
-						toolCallId: "call-10mib",
-						output: { blob: tenMiBPayload },
+						type: "tool-input-available",
+						toolCallId,
+						toolName: "readFile",
+						input: {},
 					},
-					{
-						type: "text-start",
-						id: "text-1",
-					},
-					{
-						type: "text-delta",
-						id: "text-1",
-						delta: emojiPayload,
-					},
-					{
-						type: "text-end",
-						id: "text-1",
-					},
+					{ type: "tool-output-available", toolCallId, output },
+				];
+				const afterReconnect: UIMessageChunk[] = [
+					{ type: "text-start", id: "text-1" },
+					{ type: "text-delta", id: "text-1", delta },
+					{ type: "text-end", id: "text-1" },
 					{ type: "finish", finishReason: "stop" },
 				];
 				const release = deferred();
-				let bg: Promise<unknown> | undefined;
+				async function* source() {
+					yield* beforeDisconnect;
+					await release.promise;
+					yield* afterReconnect;
+				}
 
+				const chatId = "chat-10mib";
+				let bg: Promise<unknown> | undefined;
 				const transport = new DefaultChatTransport({
 					api: "/api/chat",
 					fetch: async (input, init) => {
-						const url = String(input);
 						if (init?.method === "POST") {
-							return chat.makeResumable(
-								streamName,
-								heldOpenAsyncIterable(chunks, release.promise, 0),
-								{
-									waitUntil: (promise) => {
-										bg = promise;
-									},
-								},
-							);
+							return chat.makeResumable(streamName, source, {
+								waitUntil: (promise) => (bg = promise),
+							});
 						}
-						if (url.endsWith("/stream")) {
-							return chat.replay(streamName);
-						}
-						throw new Error(`Unexpected URL: ${url}`);
+						expect(String(input)).toBe(`/api/chat/${chatId}/stream`);
+						return chat.replay(streamName);
 					},
 				});
 
-				const drainChunks = async (
-					stream: ReadableStream<UIMessageChunk> | null,
-				): Promise<UIMessageChunk[]> => {
-					expect(stream).not.toBeNull();
-					const out: UIMessageChunk[] = [];
-					const reader = stream!.getReader();
-					try {
-						while (true) {
-							const { done, value } = await reader.read();
-							if (done) break;
-							out.push(value);
-						}
-					} finally {
-						reader.releaseLock();
-					}
-					return out;
-				};
-
-				const liveStream = await transport.sendMessages({
-					chatId: "chat-10mib",
+				const live = await transport.sendMessages({
+					chatId,
 					messages: [],
 					trigger: "submit-message",
 					messageId: undefined,
 					abortSignal: undefined,
 				});
-				const livePromise = drainChunks(liveStream);
-
+				const reader = live.getReader();
 				const handle = s2.basin(basinName).stream(streamName);
-				await expect
-					.poll(async () => (await handle.checkTail()).tail.seqNum, {
-						timeout: 30_000,
-					})
-					.toBeGreaterThanOrEqual(2);
+				try {
+					// Disconnect only once the entire tool output has reached the client.
+					for (const chunk of beforeDisconnect) {
+						expect((await within(reader.read(), 30_000)).value).toEqual(chunk);
+					}
+					await within(reader.cancel());
+					const replay = await within(
+						transport.reconnectToStream({ chatId }),
+						30_000,
+					);
+					expect(replay).not.toBeNull();
+					release.resolve();
 
-				const reconnectedStream = await transport.reconnectToStream({
-					chatId: "chat-10mib",
-				});
-				const reconnectPromise = drainChunks(reconnectedStream);
-				release.resolve();
+					// The UI processor, unlike the transport parser, checks tool call ordering.
+					const readMessage = async () => {
+						let message: UIMessage | undefined;
+						for await (const update of readUIMessageStream({
+							stream: replay!,
+							terminateOnError: true,
+						})) {
+							message = update;
+						}
+						return message;
+					};
+					const message = await within(readMessage(), 60_000);
+					expect(message?.parts).toMatchObject([
+						{
+							type: "tool-readFile",
+							toolCallId,
+							state: "output-available",
+							output,
+						},
+						{ type: "text", text: delta },
+					]);
+					await within(bg!);
+					expect(await transport.reconnectToStream({ chatId })).toBeNull();
 
-				const [liveChunks, reconnectedChunks] = await within(
-					Promise.all([livePromise, reconnectPromise]),
-					60_000,
-				);
-				await within(bg!, 60_000);
-
-				expect(liveChunks).toEqual(chunks);
-				expect(reconnectedChunks).toEqual(chunks);
-
-				// After completion, reconnectToStream gets 204 -> null without scanning the 10 MiB payload.
-				expect(
-					await transport.reconnectToStream({ chatId: "chat-10mib" }),
-				).toBeNull();
-
-				// readStoredChunks reassembles the stored 10 MiB and UTF-8 chunks cleanly.
-				const stored: UIMessageChunk[] = [];
-				for await (const { chunk } of readStoredChunks(handle)) {
-					stored.push(chunk);
+					const stored: UIMessageChunk[] = [];
+					for await (const { chunk } of readStoredChunks(handle)) {
+						stored.push(chunk);
+					}
+					expect(stored).toEqual([...beforeDisconnect, ...afterReconnect]);
+				} finally {
+					release.resolve();
+					await reader.cancel().catch(() => {});
+					await handle.close();
 				}
-				expect(stored).toEqual(chunks);
-				await handle.close();
 
 				// A second turn on the same shared stream claims cleanly from the tail.
 				const nextChunks = sampleChunks("Turn two");
