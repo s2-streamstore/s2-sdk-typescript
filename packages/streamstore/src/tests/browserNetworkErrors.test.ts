@@ -5,6 +5,7 @@ import {
 	ProtocolError,
 	s2Error,
 	TimeoutError,
+	transportError,
 } from "../error.js";
 import { withRetries } from "../lib/retry.js";
 
@@ -25,7 +26,7 @@ describe("browser network error classification (#117)", () => {
 	])(
 		"classifies %s '%s' as retryable indefinite ConnectionLostError",
 		(_label, msg) => {
-			const err = s2Error(new TypeError(msg));
+			const err = transportError(new TypeError(msg));
 
 			expect(err).toBeInstanceOf(ConnectionLostError);
 			expect(err.isRetryable()).toBe(true);

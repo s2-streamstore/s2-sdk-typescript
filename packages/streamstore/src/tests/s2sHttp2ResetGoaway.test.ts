@@ -139,8 +139,9 @@ describe("HTTP/2 error classification", () => {
 		);
 		expect(refused).toBeInstanceOf(ConnectionLostError);
 		expect(isRetryable(refused)).toBe(true);
-		expect(refused.hasNoSideEffects()).toBe(true);
-		expect(isUnprocessedHttp2StreamError(refused)).toBe(true);
+		// Only the stream reset code confirms refusal.
+		expect(refused.hasNoSideEffects()).toBe(false);
+		expect(isUnprocessedHttp2StreamError(refused)).toBe(false);
 
 		const sessionErr = s2Error(
 			makeH2Err("ERR_HTTP2_SESSION_ERROR", "Session closed with error code 2"),

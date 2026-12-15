@@ -1030,7 +1030,6 @@ const CONNECTION_LOST_CODES = new Set([
 	"UND_ERR_SOCKET",
 	"ERR_HTTP2_STREAM_ERROR",
 	"ERR_HTTP2_SESSION_ERROR",
-	"ERR_HTTP2_GOAWAY_SESSION",
 ]);
 
 function getErrorCode(error: unknown): string | undefined {
@@ -1067,88 +1066,31 @@ function getErrorCode(error: unknown): string | undefined {
 	return undefined;
 }
 
-const KNOWN_CONNECTION_MESSAGES = new Set([
-	"fetch failed",
-	"failed to fetch",
-	"networkerror when attempting to fetch resource",
-	"network error",
-	"load failed",
-	// undici SocketError: peer closed the connection
-	"other side closed",
-]);
-
-/** @internal Whether an unknown thrown value is a network/transport failure. */
-export function isConnectionError(error: unknown): boolean {
-	if (!(error instanceof Error)) {
-		return false;
-	}
-
-	// A decoder failure can also surface as TypeError("terminated") or
-	// TypeError("fetch failed") in Node; never classify zlib/zstd errors as network loss.
-	const code = getErrorCode(error);
-	if (code?.startsWith("Z_") || code?.startsWith("ZSTD_")) return false;
-
-	const msg = error.message.toLowerCase().replace(/[\s.!]+$/, "");
-	if (KNOWN_CONNECTION_MESSAGES.has(msg)) {
-		return true;
-	}
-
-	// undici reports a response body destroyed mid-stream as
-	// TypeError("terminated"). Restrict this generic message to TypeError so an
-	// unrelated application Error("terminated") is not treated as a network error.
-	if (error instanceof TypeError && msg === "terminated") {
-		return true;
-	}
-
-	return (
-		typeof code === "string" &&
-		(PRE_CONNECT_CODES.has(code) ||
-			TIMEOUT_CODES.has(code) ||
-			CONNECTION_LOST_CODES.has(code))
-	);
-}
-
-function isRefusedStreamError(error: unknown): boolean {
-	if (!(error instanceof Error)) return false;
-	if (error.message.includes("NGHTTP2_REFUSED_STREAM")) return true;
-	const cause = (error as ErrorWithCode).cause;
-	return (
-		cause instanceof Error && cause.message.includes("NGHTTP2_REFUSED_STREAM")
-	);
+/** @internal Normalize failures at the transport boundary, including opaque fetch errors. */
+export function transportError(error: unknown): S2Error {
+	return s2Error(error, "transport");
 }
 
 /** @internal Normalize an unknown thrown error into a typed {@link S2Error}. */
-export function s2Error(error: unknown): S2Error {
+export function s2Error(error: unknown, source?: "transport"): S2Error {
 	if (error instanceof S2Error) {
 		return error;
 	}
 
-	if (isConnectionError(error)) {
-		const code = getErrorCode(error);
-
-		if (code && PRE_CONNECT_CODES.has(code)) {
-			return new ConnectError(`Connection failed: ${code}`, { cause: error });
-		}
-
-		if (code && TIMEOUT_CODES.has(code)) {
-			return new TimeoutError(`Request timed out: ${code}`, { cause: error });
-		}
-
-		if (
-			code === "ERR_HTTP2_GOAWAY_SESSION" ||
-			(code === "ERR_HTTP2_STREAM_ERROR" && isRefusedStreamError(error))
-		) {
-			const label =
-				code === "ERR_HTTP2_GOAWAY_SESSION"
-					? "ERR_HTTP2_GOAWAY_SESSION"
-					: "NGHTTP2_REFUSED_STREAM";
-			return unprocessedHttp2StreamError(`Connection failed: ${label}`, error);
-		}
-
-		return new ConnectionLostError(
-			`Connection lost: ${code ?? (error instanceof Error ? error.message : "network error")}`,
-			{ cause: error },
-		);
+	const code = getErrorCode(error);
+	if (code && PRE_CONNECT_CODES.has(code)) {
+		return new ConnectError(`Connection failed: ${code}`, { cause: error });
+	}
+	if (code && TIMEOUT_CODES.has(code)) {
+		return new TimeoutError(`Request timed out: ${code}`, { cause: error });
+	}
+	if (code === "ERR_HTTP2_GOAWAY_SESSION") {
+		return unprocessedHttp2StreamError(`Connection failed: ${code}`, error);
+	}
+	if (code && CONNECTION_LOST_CODES.has(code)) {
+		return new ConnectionLostError(`Connection lost: ${code}`, {
+			cause: error,
+		});
 	}
 
 	// Cancelled through a signal.
@@ -1160,6 +1102,14 @@ export function s2Error(error: unknown): S2Error {
 		return new ProtocolError(`Invalid JSON response: ${error.message}`, {
 			cause: error,
 		});
+	}
+
+	if (
+		source === "transport" &&
+		!code?.startsWith("Z_") &&
+		!code?.startsWith("ZSTD_")
+	) {
+		return new ConnectionLostError("Connection lost", { cause: error });
 	}
 
 	return new ProtocolError(

@@ -1,5 +1,10 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { ValidationError, withOpScope, withS2Data } from "./error.js";
+import {
+	ProtocolError,
+	ValidationError,
+	withOpScope,
+	withS2Data,
+} from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createBasin,
@@ -117,6 +122,11 @@ export class S2Basins {
 						signal,
 					}),
 				);
+				if (!Array.isArray(response?.basins)) {
+					throw new ProtocolError(
+						"Expected an array of basins in the list response",
+					);
+				}
 				const camelCased = toCamelCase<any>(response);
 				return {
 					...camelCased,

@@ -2,11 +2,12 @@ import type { S2Compression } from "../common.js";
 import {
 	abortedError,
 	decodeServerError,
-	isConnectionError,
 	ProtocolError,
 	S2Error,
+	s2Error,
 	setStalledHttpError,
 	TimeoutError,
+	transportError,
 } from "../error.js";
 import {
 	type Client,
@@ -87,10 +88,9 @@ async function readNonOkError(
 	signal: AbortSignal | undefined,
 ): Promise<S2Error> {
 	const { status, body, headers } = response;
-	if (response.type === "opaqueredirect" || (status >= 300 && status < 400)) {
+	if (response.type === "opaqueredirect") {
 		void body?.cancel().catch(() => {});
-		if (!status) return new ProtocolError("Unexpected opaque HTTP redirect");
-		return decodeServerError(status, undefined, headers);
+		return new ProtocolError("Unexpected opaque HTTP redirect");
 	}
 
 	const fallback = decodeServerError(status, undefined, headers);
@@ -147,50 +147,54 @@ async function checkResponse(
 	compression: S2Compression,
 	signal: AbortSignal | undefined,
 ): Promise<Response> {
-	if (
-		response.type === "opaqueredirect" ||
-		!response.ok ||
-		(response.status >= 300 && response.status < 400)
-	) {
+	if (!response.ok) {
 		throw await readNonOkError(response, compression, signal);
 	}
 	const { status, body } = response;
 	const encoding = response.headers.get("content-encoding");
-	if (encoding === null || detectRuntime() === "browser") return response;
-	const steps = decodingSteps(encoding, compression);
-	if (steps === 0) return response;
+	const steps =
+		encoding === null || detectRuntime() === "browser"
+			? 0
+			: decodingSteps(encoding, compression);
 	if (steps === undefined) {
 		void body?.cancel().catch(() => {});
 		throw new ProtocolError("Unexpected response encoding");
 	}
 	if (!body) return response;
 	let decoded: ReadableStream<Uint8Array> = body;
-	if (needsDecoder(encoding, compression)) {
+	const decode =
+		steps > 0 && encoding !== null && needsDecoder(encoding, compression);
+	if (decode) {
 		for (let i = 0; i < steps; i++) decoded = decodeBody(decoded, compression);
 	}
+	// Keep body read failures separate from JSON and protobuf decoding.
 	const reader = decoded.getReader();
 	return new Response(
-		new ReadableStream<Uint8Array>({
-			async pull(controller) {
-				try {
-					const { done, value } = await reader.read();
-					if (done) controller.close();
-					else controller.enqueue(value);
-				} catch (error) {
-					if (
-						error instanceof S2Error ||
-						(error instanceof Error && error.name === "AbortError")
-					)
-						throw error;
-					if (isConnectionError(error)) throw error;
-					throw new ProtocolError(
-						`Invalid compressed response (HTTP ${status})`,
-						error instanceof Error ? { cause: error } : undefined,
-					);
-				}
+		new ReadableStream<Uint8Array>(
+			{
+				async pull(controller) {
+					try {
+						const { done, value } = await reader.read();
+						if (done) controller.close();
+						else controller.enqueue(value);
+					} catch (error) {
+						const failure = decode ? s2Error(error) : transportError(error);
+						if (
+							!steps ||
+							!(failure instanceof ProtocolError) ||
+							error instanceof S2Error
+						)
+							throw failure;
+						throw new ProtocolError(
+							`Invalid compressed response (HTTP ${status})`,
+							{ cause: error },
+						);
+					}
+				},
+				cancel: (reason) => reader.cancel(reason),
 			},
-			cancel: (reason) => reader.cancel(reason),
-		}),
+			{ highWaterMark: 0 },
+		),
 		response,
 	);
 }
@@ -203,10 +207,10 @@ async function fetchReportingAborts(
 	request: Request,
 	compression: S2Compression,
 ): Promise<Response> {
+	if (compression !== "none" && request.body)
+		request = await compressRequest(request, compression);
 	let response: Response;
 	try {
-		if (compression !== "none" && request.body)
-			request = await compressRequest(request, compression);
 		request.signal?.throwIfAborted();
 		// Following a redirect could forward the encryption key to another host.
 		if (detectRuntime() === "bun") {
@@ -233,7 +237,7 @@ async function fetchReportingAborts(
 		if (signal?.aborted) {
 			throw abortErrorFromSignal(signal);
 		}
-		throw error;
+		throw transportError(error);
 	}
 	return await checkResponse(response, compression, request.signal);
 }

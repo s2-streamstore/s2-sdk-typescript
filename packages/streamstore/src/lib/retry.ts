@@ -21,6 +21,7 @@ import {
 	s2Error,
 	TimeoutError,
 	takeStalledHttpError,
+	transportError,
 	ValidationError,
 	withPriorUncertainty,
 } from "../error.js";
@@ -372,16 +373,10 @@ async function runAttempts<T>(
 			return outcome.value;
 		}
 
-		let error: unknown = outcome.error;
-		if (outcome.timedOut && !(error instanceof ServerError)) {
-			error = takeStalledHttpError(attempt.error) ?? attempt.error;
-		}
-
-		// withRetry only handles S2Errors (withS2Error should be called first)
-		if (!(error instanceof S2Error)) {
-			debugWith("non-S2Error thrown, rethrowing immediately: %s", error);
-			throw error;
-		}
+		const error =
+			outcome.timedOut && !(outcome.error instanceof ServerError)
+				? (takeStalledHttpError(attempt.error) ?? attempt.error)
+				: s2Error(outcome.error);
 
 		lastError = error;
 		lastAttemptNo = attemptNo;
@@ -638,6 +633,7 @@ async function openInitialTransportSession<
 		abort: AbortController,
 		release: () => void,
 		op: OpScope,
+		initialAttempt: number,
 	) => Session,
 ): Promise<Session> {
 	const retryConfig = {
@@ -677,29 +673,24 @@ async function openInitialTransportSession<
 					throw getAbortError();
 				}
 				const error = s2Error(err);
-				const draining = isServerDraining(error);
 
 				const effectiveMax = Math.max(1, retryConfig.maxAttempts);
-				if (isRetryable(error) && (draining || attempt < effectiveMax - 1)) {
-					const delay = draining
-						? 0
-						: Math.max(
-								calculateDelay(
-									attempt,
-									retryConfig.minBaseDelayMillis,
-									retryConfig.maxBaseDelayMillis,
-								),
-								retryAfterMillis(error) ?? 0,
-							);
+				if (isRetryable(error) && attempt < effectiveMax - 1) {
+					const delay = Math.max(
+						calculateDelay(
+							attempt,
+							retryConfig.minBaseDelayMillis,
+							retryConfig.maxBaseDelayMillis,
+						),
+						retryAfterMillis(error) ?? 0,
+					);
 					debugRead(
 						"connection error in create, will retry after %dms, error=%s",
 						delay,
 						error.name,
 					);
 					await sleep(delay, abort.signal);
-					if (!draining) {
-						attempt++;
-					}
+					attempt++;
 					continue;
 				}
 
@@ -714,7 +705,7 @@ async function openInitialTransportSession<
 				await session.cancel("aborted").catch(() => {});
 				throw getAbortError();
 			}
-			return construct(session, abort, release, op);
+			return construct(session, abort, release, op, attempt);
 		}
 	} catch (err) {
 		release();
@@ -745,13 +736,10 @@ abstract class BaseRetryReadSession<
 		abort: AbortController,
 		release: () => void,
 		delivery: BatchDeliveryAdapter<Item, Format>,
-		op?: OpScope,
+		readOp: OpScope,
+		initialAttempt: number,
 	) {
 		const abortSignal = abort.signal;
-		const readOp: OpScope = op ?? {
-			operation: "readSession",
-			readOnly: true,
-		};
 		const getAbortError = (): S2Error => {
 			const reason = abortSignal.reason;
 			const err = reason instanceof AbortedError ? reason : abortedError();
@@ -781,7 +769,8 @@ abstract class BaseRetryReadSession<
 			baselineBytes !== undefined ||
 			args?.until !== undefined ||
 			baselineWait !== undefined;
-		let attempt = 0;
+		let attempt = initialAttempt;
+		let madeProgress = false;
 
 		const stopped = () => cancelled || abortSignal.aborted;
 
@@ -952,6 +941,7 @@ abstract class BaseRetryReadSession<
 									return;
 								}
 								session = opened;
+								madeProgress = false;
 							} catch (err) {
 								if (stopped() || terminal) {
 									if (abortSignal.aborted) {
@@ -960,31 +950,23 @@ abstract class BaseRetryReadSession<
 									return;
 								}
 								const error = s2Error(err);
-								const draining = isServerDraining(error);
 								const effectiveMax = Math.max(1, retryConfig.maxAttempts);
-								if (
-									isRetryable(error) &&
-									(draining || attempt < effectiveMax - 1)
-								) {
-									const delay = draining
-										? 0
-										: Math.max(
-												calculateDelay(
-													attempt,
-													retryConfig.minBaseDelayMillis,
-													retryConfig.maxBaseDelayMillis,
-												),
-												retryAfterMillis(error) ?? 0,
-											);
+								if (isRetryable(error) && attempt < effectiveMax - 1) {
+									const delay = Math.max(
+										calculateDelay(
+											attempt,
+											retryConfig.minBaseDelayMillis,
+											retryConfig.maxBaseDelayMillis,
+										),
+										retryAfterMillis(error) ?? 0,
+									);
 									debugRead(
 										"connection error, will retry after %dms, error=%s",
 										delay,
 										error.name,
 									);
 									await sleep(delay, stopController.signal);
-									if (!draining) {
-										attempt++;
-									}
+									attempt++;
 									continue;
 								}
 
@@ -1007,7 +989,7 @@ abstract class BaseRetryReadSession<
 						try {
 							read = await reader.read();
 						} catch (err) {
-							const error = s2Error(err);
+							const error = transportError(err);
 							debugRead(
 								"transport stream threw, normalized name=%s message=%s",
 								error.name,
@@ -1058,9 +1040,9 @@ abstract class BaseRetryReadSession<
 								return;
 							}
 
-							// Planned drain handoffs do not consume retry attempts.
 							const draining =
-								isReconnectAdvised(error) || isServerDraining(error);
+								madeProgress &&
+								(isReconnectAdvised(error) || isServerDraining(error));
 							const effectiveMax = Math.max(1, retryConfig.maxAttempts);
 							if (
 								isRetryable(error) &&
@@ -1193,6 +1175,7 @@ abstract class BaseRetryReadSession<
 						// Any valid batch — records or an empty heartbeat tail — proves
 						// the session is healthy and restores the retry budget.
 						attempt = 0;
+						madeProgress = true;
 						const lastRecord = records.at(-1);
 						const boundary = caughtUpTracker.observeBatch({
 							recordCount: records.length,
@@ -1342,7 +1325,7 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 			config,
 			options,
 			"readSession",
-			(session, abort, release, op) =>
+			(session, abort, release, op, initialAttempt) =>
 				new RetryReadSession<Format>(
 					args,
 					generator,
@@ -1351,6 +1334,7 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 					abort,
 					release,
 					op,
+					initialAttempt,
 				),
 		);
 	}
@@ -1362,7 +1346,8 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 		initialSession: TransportReadSession<Format>,
 		abort: AbortController,
 		release: () => void,
-		op?: OpScope,
+		op: OpScope,
+		initialAttempt: number,
 	) {
 		super(
 			args,
@@ -1373,6 +1358,7 @@ export class RetryReadSession<Format extends "string" | "bytes" = "string">
 			release,
 			createRecordDeliveryAdapter<Format>(),
 			op,
+			initialAttempt,
 		);
 	}
 }
@@ -1403,7 +1389,7 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 			config,
 			options,
 			"readBatchSession",
-			(session, abort, release, op) =>
+			(session, abort, release, op, initialAttempt) =>
 				new RetryReadBatchSession<Format>(
 					args,
 					generator,
@@ -1412,6 +1398,7 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 					abort,
 					release,
 					op,
+					initialAttempt,
 				),
 		);
 	}
@@ -1423,7 +1410,8 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 		initialSession: TransportReadSession<Format>,
 		abort: AbortController,
 		release: () => void,
-		op?: OpScope,
+		op: OpScope,
+		initialAttempt: number,
 	) {
 		super(
 			args,
@@ -1434,6 +1422,7 @@ export class RetryReadBatchSession<Format extends "string" | "bytes" = "string">
 			release,
 			createBatchDeliveryAdapter<Format>(),
 			op,
+			initialAttempt,
 		);
 	}
 }
@@ -1844,6 +1833,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	 */
 	private async runPump(): Promise<void> {
 		debugSession("[%s] pump started", this.streamName);
+		let madeProgress = false;
 
 		while (true) {
 			debugSession(
@@ -1918,10 +1908,9 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					new ConnectError("Failed to establish append session");
 				const effectiveMax = Math.max(1, this.retryConfig.maxAttempts);
 				const allowedRetries = effectiveMax - 1;
-				const draining = isServerDraining(sessionError);
 				if (
 					!isRetryable(sessionError) ||
-					(!draining && this.currentAttempt >= allowedRetries)
+					this.currentAttempt >= allowedRetries
 				) {
 					debugSession(
 						"[%s] [PUMP] session creation failed (attempt %d/%d), aborting: %s",
@@ -1934,20 +1923,16 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					return;
 				}
 
-				if (!draining) {
-					this.consecutiveFailures++;
-					this.currentAttempt++;
-				}
-				const delay = draining
-					? 0
-					: Math.max(
-							calculateDelay(
-								this.consecutiveFailures - 1,
-								this.retryConfig.minBaseDelayMillis,
-								this.retryConfig.maxBaseDelayMillis,
-							),
-							retryAfterMillis(sessionError) ?? 0,
-						);
+				this.consecutiveFailures++;
+				this.currentAttempt++;
+				const delay = Math.max(
+					calculateDelay(
+						this.consecutiveFailures - 1,
+						this.retryConfig.minBaseDelayMillis,
+						this.retryConfig.maxBaseDelayMillis,
+					),
+					retryAfterMillis(sessionError) ?? 0,
+				);
 				debugSession(
 					"[%s] [PUMP] session creation failed, backing off for %dms (retry %d/%d)",
 					this.streamName,
@@ -2050,7 +2035,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				if (!this.idleProtocolError)
 					this.releaseCapacity(head.input.meteredBytes);
 
-				// Reset consecutive failures on success
+				// Fetch sends each batch on a separate request.
+				madeProgress = !this.session.singleFlight;
 				this.consecutiveFailures = 0;
 				this.currentAttempt = 0;
 			} else {
@@ -2070,14 +2056,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					return;
 				}
 
-				// Planned drain handoffs. Both errors guarantee no side effects: an
-				// advised session refuses new input without writing it, and a
-				// draining server acknowledges everything it accepted before ending
-				// the session, so anything still unacknowledged was never
-				// registered. If the server's drain window lapses instead, the
-				// connection drops without `server_draining` and the ordinary
-				// ambiguous-disconnect handling below applies.
-				const draining = isReconnectAdvised(error) || isServerDraining(error);
+				const handover = isReconnectAdvised(error) || isServerDraining(error);
+				const draining = madeProgress && handover;
 
 				// Check policy compliance: under noSideEffects, only retry when
 				// we can determine no mutation occurred. This is true if either:
@@ -2103,7 +2083,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				// (REFUSED_STREAM or stream.id > GOAWAY lastStreamID) are
 				// exempt: no unacknowledged batch on the stream was processed.
 				if (
-					!draining &&
+					!handover &&
 					!isUnprocessedHttp2StreamError(error) &&
 					this.retryConfig.appendRetryPolicy === "noSideEffects"
 				) {
@@ -2121,12 +2101,6 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					}
 				}
 
-				// Planned drain handoffs do not consume retry attempts. Repeated
-				// handoffs stay bounded because the draining connection has been
-				// dropped from the pool and the server refuses new connections once
-				// it drains, so a fresh dial either lands elsewhere or fails with an
-				// ordinary, budgeted error.
-				// Check max attempts (total attempts include initial; retries = max - 1)
 				const effectiveMax = Math.max(1, this.retryConfig.maxAttempts);
 				const allowedRetries = effectiveMax - 1;
 				if (!draining && this.currentAttempt >= allowedRetries) {
@@ -2157,8 +2131,9 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					);
 				}
 
+				madeProgress = false;
 				await this.recover(
-					!draining && !error.hasNoSideEffects(),
+					!error.hasNoSideEffects(),
 					draining ? 0 : undefined,
 					draining ? undefined : retryAfterMillis(error),
 				);
@@ -2385,24 +2360,22 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			this.streamName,
 			this.inflight.length,
 		);
-		// Only appends that may have reached the server get the session's error.
-		const unsent = attachErrorContext(
+		const closed = attachErrorContext(
 			appendSessionClosedError(sessionError),
 			this.op,
 			1,
 		);
+		const oldest = this.inflight.peek();
+		const definite = error.hasNoSideEffects();
 		for (const entry of this.inflight) {
-			entry.settle(
-				err(
-					entry.sent || entry.priorUncertainty
-						? attachErrorContext(
-								withPriorUncertainty(error, entry.priorUncertainty),
-								this.op,
-								effectiveAttempts,
-							)
-						: unsent,
-				),
-			);
+			// A definite rejection applies only to the oldest pending batch.
+			if (entry.priorUncertainty || (entry.sent && !definite)) {
+				entry.settle(err(sessionError));
+			} else if (entry === oldest && definite) {
+				entry.settle(err(error));
+			} else {
+				entry.settle(err(closed));
+			}
 		}
 		this.inflight.clear();
 		this.toSubmit.clear();

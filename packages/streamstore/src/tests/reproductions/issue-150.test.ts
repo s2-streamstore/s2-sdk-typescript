@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ConnectError, SessionClosedError } from "../../error.js";
+import { ConnectError } from "../../error.js";
 import { AppendInput, AppendRecord } from "../../index.js";
 import { RetryAppendSession as AppendSessionImpl } from "../../lib/retry.js";
 
@@ -36,8 +36,8 @@ describe("Issue #150: RetryAppendSession ignores maxAttempts on connection failu
 			await Promise.resolve();
 		}
 
-		// Never sent, so closed; failureCause() preserves the real ConnectError with attempt count.
-		await expect(ticket.ack()).rejects.toBeInstanceOf(SessionClosedError);
+		// The oldest pending ticket receives the definite connection failure.
+		await expect(ticket.ack()).rejects.toBeInstanceOf(ConnectError);
 		expect(session.failureCause()).toBeInstanceOf(ConnectError);
 		expect(session.failureCause()?.message).toContain("after 3 attempts");
 		expect(session.failureCause()?.message).toContain("connection refused");
@@ -71,7 +71,7 @@ describe("Issue #150: RetryAppendSession ignores maxAttempts on connection failu
 			await Promise.resolve();
 		}
 
-		await expect(ticket.ack()).rejects.toBeInstanceOf(SessionClosedError);
+		await expect(ticket.ack()).rejects.toBeInstanceOf(ConnectError);
 		expect(session.failureCause()).toBeInstanceOf(ConnectError);
 		expect(session.failureCause()?.message).toContain("connection refused");
 

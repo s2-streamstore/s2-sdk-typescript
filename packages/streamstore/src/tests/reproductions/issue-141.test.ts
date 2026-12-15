@@ -1,22 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { ConnectionLostError, ProtocolError, s2Error } from "../../error.js";
+import {
+	ConnectionLostError,
+	ProtocolError,
+	s2Error,
+	transportError,
+} from "../../error.js";
 
 describe("Issue #141 reproduction", () => {
 	describe("genuine connection errors are correctly identified", () => {
 		it("Node.js: 'fetch failed'", () => {
-			const result = s2Error(new Error("fetch failed"));
+			const result = transportError(new Error("fetch failed"));
 			expect(result).toBeInstanceOf(ConnectionLostError);
 			expect(result.isRetryable()).toBe(true);
 		});
 
 		it("Chrome: 'Failed to fetch'", () => {
-			const result = s2Error(new Error("Failed to fetch"));
+			const result = transportError(new Error("Failed to fetch"));
 			expect(result).toBeInstanceOf(ConnectionLostError);
 			expect(result.isRetryable()).toBe(true);
 		});
 
 		it("Firefox: 'NetworkError when attempting to fetch resource'", () => {
-			const result = s2Error(
+			const result = transportError(
 				new Error("NetworkError when attempting to fetch resource"),
 			);
 			expect(result).toBeInstanceOf(ConnectionLostError);
@@ -24,7 +29,7 @@ describe("Issue #141 reproduction", () => {
 		});
 
 		it("Safari: 'Load failed'", () => {
-			const result = s2Error(new Error("Load failed"));
+			const result = transportError(new Error("Load failed"));
 			expect(result).toBeInstanceOf(ConnectionLostError);
 			expect(result.isRetryable()).toBe(true);
 		});
@@ -32,14 +37,14 @@ describe("Issue #141 reproduction", () => {
 
 	describe("messages with trailing punctuation are still matched", () => {
 		it("Firefox with trailing period: 'NetworkError when attempting to fetch resource.'", () => {
-			const result = s2Error(
+			const result = transportError(
 				new Error("NetworkError when attempting to fetch resource."),
 			);
 			expect(result).toBeInstanceOf(ConnectionLostError);
 		});
 
 		it("trailing whitespace: 'fetch failed '", () => {
-			const result = s2Error(new Error("fetch failed "));
+			const result = transportError(new Error("fetch failed "));
 			expect(result).toBeInstanceOf(ConnectionLostError);
 		});
 	});

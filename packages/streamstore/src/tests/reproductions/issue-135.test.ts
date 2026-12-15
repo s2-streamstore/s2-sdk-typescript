@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ServerError } from "../../error.js";
+import { ServerError, SessionClosedError } from "../../error.js";
 import { type AppendResult, err, okClose } from "../../lib/result.js";
 import { RetryAppendSession } from "../../lib/retry.js";
 import { AppendInput, AppendRecord } from "../../types.js";
@@ -70,7 +70,7 @@ describe("Issue #135: noSideEffects policy and pipelined non-idempotent requests
 		);
 		await waitFor(() => answers.length === 2);
 
-		// The head was not appended, but the pipelined batch may have been.
+		// The server rejected the head before processing the next batch.
 		answers[0]!(
 			err(
 				new ServerError({
@@ -83,9 +83,7 @@ describe("Issue #135: noSideEffects policy and pipelined non-idempotent requests
 		await expect(withinDeadline(head.ack())).rejects.toMatchObject({
 			code: "rate_limited",
 		});
-		await expect(pipelined.ack()).rejects.toMatchObject({
-			code: "rate_limited",
-		});
+		await expect(pipelined.ack()).rejects.toBeInstanceOf(SessionClosedError);
 		expect(sessions).toBe(1);
 	});
 });

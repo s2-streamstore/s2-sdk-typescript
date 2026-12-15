@@ -3,7 +3,7 @@
  */
 
 import createDebug from "debug";
-import { ConnectionLostError } from "../error.js";
+import { ConnectionLostError, transportError } from "../error.js";
 
 const debug = createDebug("s2:event-stream");
 
@@ -54,7 +54,9 @@ export class EventStream<T>
 						debug("pull loop, eventstream=%s", eventStreamId);
 						const match = findBoundary(buffer);
 						if (!match) {
-							const chunk = await upstream.read();
+							const chunk = await upstream.read().catch((error) => {
+								throw transportError(error);
+							});
 							if (chunk.done) {
 								if (buffer.length > 0) {
 									throw new ConnectionLostError(

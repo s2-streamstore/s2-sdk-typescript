@@ -28,7 +28,6 @@ import {
 	reconnectAdvisedError,
 	requestTimeoutError,
 	S2Error,
-	ServerError,
 	s2Error,
 	TimeoutError,
 	unprocessedHttp2StreamError,
@@ -278,16 +277,6 @@ function http2StreamError(
 		`HTTP/2 stream closed with error code ${stream.rstCode}`,
 		cause instanceof Error ? { cause } : undefined,
 	);
-}
-
-/** S2 never redirects, so a 3xx response fails the attempt. */
-function redirectError(status: number): S2Error | undefined {
-	if (status >= 300 && status < 400) {
-		return new ServerError({
-			message: String(status),
-			status,
-		});
-	}
 }
 
 function recordsPath(baseUrl: URL, streamName: string): string {
@@ -617,7 +606,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						if (controllerClosed) {
 							return;
 						}
-						if (responseCode !== undefined && responseCode >= 400) {
+						if (responseCode !== undefined && responseCode >= 300) {
 							poisonConnection?.();
 							finalizeHttpError(responseCode, true, NGHTTP2_CANCEL);
 							return;
@@ -707,12 +696,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 							resetTimeoutTimer();
 							return;
 						}
-						const redirect = redirectError(responseCode);
-						if (redirect) {
-							safeError(redirect, NGHTTP2_CANCEL);
-							return;
-						}
-						if (responseCode < 400 || responseCode >= 600) {
+						if (responseCode < 300 || responseCode >= 600) {
 							safeError(
 								new ProtocolError(
 									`Expected 200 OK for s2s read session, got ${responseCode}`,
@@ -726,7 +710,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						if (controllerClosed) {
 							return;
 						}
-						if (responseCode !== undefined && responseCode >= 400) {
+						if (responseCode !== undefined && responseCode >= 300) {
 							finalizeHttpError(responseCode, true);
 							return;
 						}
@@ -736,7 +720,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 					const processChunk = (chunk: Buffer) => {
 						if (controllerClosed) return;
 						try {
-							if (responseCode !== undefined && responseCode >= 400) {
+							if (responseCode !== undefined && responseCode >= 300) {
 								if (!errorBody.push(chunk)) {
 									finalizeHttpError(responseCode, true, NGHTTP2_CANCEL);
 								}
@@ -814,7 +798,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						if (controllerClosed) {
 							return;
 						}
-						if (responseCode !== undefined && responseCode >= 400) {
+						if (responseCode !== undefined && responseCode >= 300) {
 							const bodyTruncated =
 								isUnprocessedByGoaway() ||
 								stream.rstCode !== NGHTTP2_NO_ERROR ||
@@ -835,7 +819,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 						if (controllerClosed) {
 							return;
 						}
-						if (responseCode !== undefined && responseCode >= 400) {
+						if (responseCode !== undefined && responseCode >= 300) {
 							const bodyTruncated =
 								isUnprocessedByGoaway() ||
 								stream.rstCode !== NGHTTP2_NO_ERROR ||
@@ -1100,7 +1084,7 @@ class S2SAppendSession implements TransportAppendSession {
 				this.closed ||
 				this.terminalError ||
 				responseCode === undefined ||
-				responseCode < 400
+				responseCode < 300
 			) {
 				return undefined;
 			}
@@ -1130,13 +1114,7 @@ class S2SAppendSession implements TransportAppendSession {
 				return;
 			}
 			this.rejecting = true;
-			const redirect = redirectError(responseCode);
-			if (redirect) {
-				safeError(redirect);
-				stream.close(NGHTTP2_CANCEL);
-				return;
-			}
-			if (responseCode < 400 || responseCode >= 600) {
+			if (responseCode < 300 || responseCode >= 600) {
 				safeError(
 					new ProtocolError(
 						`Expected 200 OK for s2s append session, got ${responseCode}`,
@@ -1153,7 +1131,7 @@ class S2SAppendSession implements TransportAppendSession {
 			}
 			try {
 				// Check for HTTP-level errors first (before s2s frame parsing)
-				if (responseCode !== undefined && responseCode >= 400) {
+				if (responseCode !== undefined && responseCode >= 300) {
 					if (!errorBody.push(chunk)) {
 						finalizeHttpError(responseCode, true);
 					}
@@ -1223,7 +1201,7 @@ class S2SAppendSession implements TransportAppendSession {
 			if (this.closed || this.terminalError) {
 				return;
 			}
-			if (responseCode !== undefined && responseCode >= 400) {
+			if (responseCode !== undefined && responseCode >= 300) {
 				const bodyTruncated =
 					isUnprocessedByGoaway() ||
 					stream.rstCode !== NGHTTP2_NO_ERROR ||
@@ -1236,7 +1214,7 @@ class S2SAppendSession implements TransportAppendSession {
 			if (this.closed || this.terminalError) {
 				return;
 			}
-			if (responseCode !== undefined && responseCode >= 400) {
+			if (responseCode !== undefined && responseCode >= 300) {
 				finalizeHttpError(responseCode, true);
 				return;
 			}
@@ -1248,7 +1226,7 @@ class S2SAppendSession implements TransportAppendSession {
 			if (this.closed || this.terminalError) {
 				return;
 			}
-			if (responseCode !== undefined && responseCode >= 400) {
+			if (responseCode !== undefined && responseCode >= 300) {
 				const bodyTruncated =
 					isUnprocessedByGoaway() ||
 					stream.rstCode !== NGHTTP2_NO_ERROR ||

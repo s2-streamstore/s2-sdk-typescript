@@ -534,7 +534,7 @@ describe("AppendSessionImpl (unit)", () => {
 		expect(session.failureCause()).toMatchObject({ status: 502 });
 	});
 
-	it("reconnects on server_draining without spending the retry budget under noSideEffects", async () => {
+	it("retries immediate server_draining responses under noSideEffects", async () => {
 		const sessions: FakeTransportAppendSession[] = [];
 		const session = await AppendSessionImpl.create(
 			async () => {
@@ -556,7 +556,7 @@ describe("AppendSessionImpl (unit)", () => {
 			{
 				minBaseDelayMillis: 1,
 				maxBaseDelayMillis: 1,
-				maxAttempts: 1,
+				maxAttempts: 3,
 				appendRetryPolicy: "noSideEffects",
 			},
 		);

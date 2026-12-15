@@ -571,7 +571,8 @@ describe("ReadSession drain handoff (unit)", () => {
 		expect(session.isCaughtUp()).toBe(false);
 		expect(capturedArgs[1]?.seq_num).toBe(1);
 
-		// A second handoff is still budget-free.
+		// A heartbeat on the new request restores the budget.
+		transports[1]!.push(readBatch([], tailAt(1)));
 		transports[1]!.push(readError(reconnectAdvisedError()));
 		await vi.waitFor(() => {
 			expect(transports.length).toBe(3);

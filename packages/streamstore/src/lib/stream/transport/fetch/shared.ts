@@ -20,8 +20,6 @@ const loadProtoCodec = async () => {
 	try {
 		return await import("../proto.js");
 	} catch (cause) {
-		// Not s2Error: a browser may word a failed import like a failed fetch,
-		// which s2Error would treat as a retryable network error.
 		throw new ProtocolError(
 			`Failed to load the protobuf codec: ${cause instanceof Error ? cause.message : String(cause)}`,
 			{ cause },
@@ -111,13 +109,17 @@ export async function streamRead<Format extends "string" | "bytes" = "string">(
 		return batch as ReadBatch<Format>;
 	}
 
+	if (!Array.isArray(response.data?.records)) {
+		throw new ProtocolError(
+			"Expected an array of records in the read response",
+		);
+	}
 	const res: ReadBatch<"string"> = {
 		...response.data,
-		records:
-			response.data.records?.map((record: API.SequencedRecord) => ({
-				...record,
-				headers: record.headers || undefined,
-			})) ?? [],
+		records: response.data.records.map((record: API.SequencedRecord) => ({
+			...record,
+			headers: record.headers || undefined,
+		})),
 	};
 	return res as ReadBatch<Format>;
 }
