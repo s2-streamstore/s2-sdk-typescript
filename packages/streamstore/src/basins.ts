@@ -58,12 +58,15 @@ function toSDKStreamConfig(config: any): Types.StreamConfig | null | undefined {
 }
 
 /** Convert SDK BasinConfig to API format. */
-function toAPIBasinConfig(config: Types.BasinConfig | null | undefined): any {
+function toAPIBasinConfig(
+	config: Types.BasinConfig | Types.ReconfigureBasinInput | null | undefined,
+): any {
 	if (config === null || config === undefined) return config;
-	const { defaultStreamConfig, ...rest } = config;
 	return {
-		...rest,
-		defaultStreamConfig: toAPIStreamConfig(defaultStreamConfig),
+		createStreamOnAppend: config.createStreamOnAppend,
+		createStreamOnRead: config.createStreamOnRead,
+		defaultStreamConfig: toAPIStreamConfig(config.defaultStreamConfig),
+		streamCipher: config.streamCipher,
 	};
 }
 
@@ -282,11 +285,11 @@ export class S2Basins {
 		args: Types.EnsureBasinInput,
 		options?: S2RequestOptions,
 	): Promise<Types.EnsureBasinResponse> {
-		const { basin, ...ensureArgs } = args ?? ({} as Types.EnsureBasinInput);
+		const basin = args?.basin;
 		validateBasinName(basin);
 		const apiArgs = {
-			...ensureArgs,
-			config: toAPIBasinConfig(ensureArgs.config),
+			location: args.location,
+			config: toAPIBasinConfig(args.config),
 		};
 		const hasBody =
 			apiArgs.config !== undefined || apiArgs.location !== undefined;
@@ -320,14 +323,9 @@ export class S2Basins {
 		args: Types.ReconfigureBasinInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ReconfigureBasinResponse> {
-		// Convert SDK config to API format (ageSecs → age)
-		const { basin, ...reconfigArgs } =
-			args ?? ({} as Types.ReconfigureBasinInput);
+		const basin = args?.basin;
 		validateBasinName(basin);
-		const apiArgs = {
-			...reconfigArgs,
-			defaultStreamConfig: toAPIStreamConfig(reconfigArgs.defaultStreamConfig),
-		};
+		const apiArgs = toAPIBasinConfig(args);
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
 			this.retryConfig,

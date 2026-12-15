@@ -11,12 +11,7 @@ import {
 } from "./generated/index.js";
 import type * as API from "./generated/types.gen.js";
 import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
-import {
-	toAPIDeleteOnEmpty,
-	toAPIRetentionPolicy,
-	toAPIStreamConfig,
-	toSDKStreamConfig,
-} from "./internal/mappers.js";
+import { toAPIStreamConfig, toSDKStreamConfig } from "./internal/mappers.js";
 import {
 	provisionResultFromResponse,
 	withS2DataAndResponse,
@@ -270,13 +265,8 @@ export class S2Streams {
 		args: Types.ReconfigureStreamInput,
 		options?: S2RequestOptions,
 	): Promise<Types.ReconfigureStreamResponse> {
-		// Convert SDK config to API format (ageSecs → age)
-		const { stream, ...reconfigArgs } = args;
-		const apiArgs = {
-			...reconfigArgs,
-			deleteOnEmpty: toAPIDeleteOnEmpty(reconfigArgs.deleteOnEmpty),
-			retentionPolicy: toAPIRetentionPolicy(reconfigArgs.retentionPolicy),
-		};
+		const stream = args.stream;
+		const apiArgs = toAPIStreamConfig(args);
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		const response = await withRetries(
 			this.retryConfig,

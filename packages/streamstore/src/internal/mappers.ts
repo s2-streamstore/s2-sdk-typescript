@@ -271,7 +271,7 @@ export function toAPIRetentionPolicy(
 	if ("ageSecs" in policy) {
 		return { age: Math.floor(policy.ageSecs) };
 	}
-	return policy; // { infinite: ... } passes through
+	return "infinite" in policy ? { infinite: policy.infinite } : policy;
 }
 
 /** Convert API RetentionPolicy (age) to SDK RetentionPolicy (ageSecs). */
@@ -306,11 +306,18 @@ export function toAPIStreamConfig(
 	config: Types.StreamConfig | null | undefined,
 ): any {
 	if (config === null || config === undefined) return config;
-	const snapshot = { ...config };
+	const { retentionPolicy, deleteOnEmpty, storageClass, timestamping } = config;
 	return {
-		...snapshot,
-		deleteOnEmpty: toAPIDeleteOnEmpty(snapshot.deleteOnEmpty),
-		retentionPolicy: toAPIRetentionPolicy(snapshot.retentionPolicy),
+		retentionPolicy: toAPIRetentionPolicy(retentionPolicy),
+		deleteOnEmpty: toAPIDeleteOnEmpty(deleteOnEmpty),
+		storageClass,
+		timestamping:
+			timestamping == null
+				? timestamping
+				: {
+						mode: timestamping.mode,
+						uncapped: timestamping.uncapped,
+					},
 	};
 }
 

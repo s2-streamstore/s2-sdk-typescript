@@ -56,7 +56,16 @@ it("keeps nested management settings and a lazy list's original filters", async 
 	const filters = { prefix: "before" };
 	const list = sdk.accessTokens.listAll(filters);
 	filters.prefix = "after";
-	const config = { timestamping: { uncapped: true } };
+	class Config {
+		timestamping = { uncapped: true };
+		get retentionPolicy() {
+			return { infinite: {} };
+		}
+		get deleteOnEmpty() {
+			return { minAgeSecs: 30 };
+		}
+	}
+	const config = new Config();
 	const bodies: string[] = [];
 	const requests: Request[] = [];
 	vi.stubGlobal("fetch", async (request: Request) => {
@@ -83,7 +92,11 @@ it("keeps nested management settings and a lazy list's original filters", async 
 	expect(bodies).toHaveLength(2);
 	expect(JSON.parse(bodies[0]!)).toMatchObject({
 		stream: "events",
-		config: { timestamping: { uncapped: true } },
+		config: {
+			retention_policy: { infinite: {} },
+			delete_on_empty: { min_age_secs: 30 },
+			timestamping: { uncapped: true },
+		},
 	});
 	expect(bodies[1]).toEqual(bodies[0]);
 	await list[Symbol.asyncIterator]().next();
