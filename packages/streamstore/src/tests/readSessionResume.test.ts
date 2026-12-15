@@ -112,7 +112,7 @@ async function startReadServer(
 					),
 				);
 			} else {
-				stream.end(s2sTerminalFrame(200, ""));
+				stream.end();
 			}
 		});
 		cleanup(server.close);

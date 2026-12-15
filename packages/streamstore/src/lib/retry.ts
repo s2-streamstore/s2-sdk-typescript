@@ -735,6 +735,11 @@ abstract class BaseRetryReadSession<
 		const baselineCount = args?.count;
 		const baselineBytes = args?.bytes;
 		const baselineWait = args?.wait;
+		const hasStopOption =
+			baselineCount !== undefined ||
+			baselineBytes !== undefined ||
+			args?.until !== undefined ||
+			baselineWait !== undefined;
 		let attempt = 0;
 
 		const stopped = () => cancelled || abortSignal.aborted;
@@ -976,13 +981,27 @@ abstract class BaseRetryReadSession<
 							return;
 						}
 
-						const { done, value: result } = read;
-						if (done) {
-							reader.releaseLock();
-							currentReader = undefined;
-							session = undefined;
-							finishClean(controller);
-							return;
+						let result: TransportReadEvent<Format>;
+						if (read.done) {
+							if (hasStopOption) {
+								reader.releaseLock();
+								currentReader = undefined;
+								session = undefined;
+								finishClean(controller);
+								return;
+							}
+							result = {
+								ok: false,
+								error: new S2Error({
+									message:
+										"Read stream closed unexpectedly without a stop condition",
+									status: 502,
+									code: "STREAM_CLOSED_PREMATURELY",
+									origin: "sdk",
+								}),
+							};
+						} else {
+							result = read.value;
 						}
 
 						if (!result.ok) {
@@ -1834,28 +1853,39 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				result.kind,
 			);
 
-			// Convert result to AppendResult (timeout becomes retryable error)
+			// Convert result to AppendResult (timeout becomes retryable error,
+			// unless a non-2xx HTTP response header already arrived whose body stalled)
 			let appendResult: AppendResult;
 			if (result.kind === "timeout") {
-				// Ack timeout - convert to retryable error that flows through retry logic
-				const attemptElapsed =
-					head.attemptStartedMonotonicMs != null
-						? Math.round(performance.now() - head.attemptStartedMonotonicMs)
-						: undefined;
-				const error = new S2Error({
-					message: `Request timeout after ${attemptElapsed ?? "unknown"}ms (${
-						head.expectedCount
-					} records, ${head.input.meteredBytes} bytes)`,
-					status: 408,
-					code: "REQUEST_TIMEOUT",
-					origin: "sdk",
-				});
-				debugSession(
-					"[%s] ack timeout for head entry: %s",
-					this.streamName,
-					error.message,
-				);
-				appendResult = err(error);
+				const stalledHttpError = this.session?.takeStalledHttpError?.();
+				if (stalledHttpError) {
+					debugSession(
+						"[%s] non-2xx response body timed out for head entry: status=%d",
+						this.streamName,
+						stalledHttpError.status,
+					);
+					appendResult = err(stalledHttpError);
+				} else {
+					// Ack timeout - convert to retryable error that flows through retry logic
+					const attemptElapsed =
+						head.attemptStartedMonotonicMs != null
+							? Math.round(performance.now() - head.attemptStartedMonotonicMs)
+							: undefined;
+					const error = new S2Error({
+						message: `Request timeout after ${attemptElapsed ?? "unknown"}ms (${
+							head.expectedCount
+						} records, ${head.input.meteredBytes} bytes)`,
+						status: 408,
+						code: "REQUEST_TIMEOUT",
+						origin: "sdk",
+					});
+					debugSession(
+						"[%s] ack timeout for head entry: %s",
+						this.streamName,
+						error.message,
+					);
+					appendResult = err(error);
+				}
 			} else {
 				// Promise settled
 				appendResult = result.value;
@@ -2045,6 +2075,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				await this.recover(
 					!draining && !error.hasNoSideEffects(),
 					draining ? 0 : undefined,
+					draining ? undefined : retryAfterMillis(error),
 				);
 			}
 		}
@@ -2100,6 +2131,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	private async recover(
 		uncertain: boolean,
 		backoffMillis?: number,
+		minDelayMillis?: number,
 	): Promise<void> {
 		debugSession("[%s] starting recovery", this.streamName);
 
@@ -2133,14 +2165,17 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			this.toSubmit.push(entry);
 		}
 
-		// Calculate backoff unless the caller supplied a delay.
-		const delay =
+		// Calculate backoff unless the caller supplied a delay; respect server
+		// `retry-after-ms` hints as a lower bound.
+		const delay = Math.max(
 			backoffMillis ??
-			calculateDelay(
-				this.consecutiveFailures - 1,
-				this.retryConfig.minBaseDelayMillis,
-				this.retryConfig.maxBaseDelayMillis,
-			);
+				calculateDelay(
+					this.consecutiveFailures - 1,
+					this.retryConfig.minBaseDelayMillis,
+					this.retryConfig.maxBaseDelayMillis,
+				),
+			minDelayMillis ?? 0,
+		);
 		debugSession("[%s] backing off for %dms", this.streamName, delay);
 		await sleep(delay, this.stopped.signal);
 	}

@@ -416,16 +416,7 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 			let postAttempts = 0;
 			const server = await serveHttp2((stream, headers) => {
 				if (headers[":method"] === "GET") {
-					stream.respond({ ":status": 200 });
-					stream.end(
-						Buffer.from(
-							frameMessage({
-								terminal: true,
-								statusCode: 200,
-								body: new Uint8Array(0),
-							}),
-						),
-					);
+					stream.respond({ ":status": 200 }, { endStream: true });
 					return;
 				}
 				postAttempts++;
@@ -473,7 +464,7 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 			cleanup(() => withinDeadline(transport.close()));
 
 			if (fault === "goaway_unprocessed") {
-				const r = await transport.makeReadSession("warmup");
+				const r = await transport.makeReadSession("warmup", { wait: 0 });
 				for await (const _ of r) {
 					// empty terminal frame establishes stream id 1
 				}
@@ -572,16 +563,7 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 				if (headers[":method"] === "GET") {
 					// Warmup stream (stream id = 1) establishes the pooled connection so
 					// the next stream on the same connection has stream id = 3.
-					stream.respond({ ":status": 200 });
-					stream.end(
-						Buffer.from(
-							frameMessage({
-								terminal: true,
-								statusCode: 200,
-								body: new Uint8Array(0),
-							}),
-						),
-					);
+					stream.respond({ ":status": 200 }, { endStream: true });
 					return;
 				}
 				postAttempts++;
@@ -603,7 +585,7 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 			cleanup(server.close);
 
 			const warmup = async (transport: S2STransport) => {
-				const r = await transport.makeReadSession("warmup");
+				const r = await transport.makeReadSession("warmup", { wait: 0 });
 				for await (const _ of r) {
 					// empty terminal frame
 				}

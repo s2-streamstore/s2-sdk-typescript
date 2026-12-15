@@ -143,7 +143,7 @@ async function startH2Server(
 			}),
 		}),
 	);
-	const boundedFrames = Buffer.concat([
+	const boundedFrames = Buffer.from(
 		frameMessage({
 			terminal: false,
 			body: Proto.ReadBatch.toBinary({
@@ -156,8 +156,7 @@ async function startH2Server(
 				tail: { seqNum: 100n, timestamp: 1n },
 			}),
 		}),
-		frameMessage({ terminal: true, statusCode: 200, body: new Uint8Array(0) }),
-	]);
+	);
 	const ackFrame = s2sAckFrame(1, 2);
 
 	let failures = 0;

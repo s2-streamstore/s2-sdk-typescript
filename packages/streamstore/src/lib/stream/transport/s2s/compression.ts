@@ -120,15 +120,18 @@ function assertAndReturnCompressed(body: Uint8Array): Uint8Array {
 export function decompressFrameBody(
 	body: Uint8Array,
 	type: CompressionType,
+	maxOutputLength: number = MAX_DECOMPRESSED_PAYLOAD_BYTES,
 ): Uint8Array {
 	switch (type) {
 		case "none": {
-			assertDecompressedPayloadSize(body);
+			if (body.byteLength > maxOutputLength) {
+				throw new Error("payload exceeds decompressed limit");
+			}
 			return body;
 		}
 		case "gzip":
 			return getLoadedZlib(type).gunzipSync(body, {
-				maxOutputLength: MAX_DECOMPRESSED_PAYLOAD_BYTES,
+				maxOutputLength,
 			});
 		case "zstd": {
 			const z = getLoadedZlib(type);
@@ -136,7 +139,7 @@ export function decompressFrameBody(
 				throw new Error("zstd decompression requires Node.js v22.15+");
 			}
 			return z.zstdDecompressSync(body, {
-				maxOutputLength: MAX_DECOMPRESSED_PAYLOAD_BYTES,
+				maxOutputLength,
 			});
 		}
 	}
