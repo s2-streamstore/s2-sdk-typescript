@@ -4,6 +4,7 @@ import {
 	ReadUnwrittenError,
 } from "@s2-dev/streamstore";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { openTestProducer } from "../../../test-helpers.js";
 
 /**
  * Issue #237: `createResumableStream` called `makeStream().tee()` before
@@ -188,6 +189,7 @@ describe("Issue #237: no stream is created when validation fails", () => {
 				),
 			append: (input: { records: Parameters<typeof pushRecords>[0] }) =>
 				Promise.resolve(pushRecords(input.records)),
+			producer: openTestProducer,
 			appendSession: () =>
 				Promise.resolve({
 					readable: new ReadableStream(),

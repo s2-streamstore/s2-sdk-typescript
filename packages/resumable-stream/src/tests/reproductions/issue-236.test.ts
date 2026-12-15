@@ -5,6 +5,7 @@ import {
 	S2Error,
 } from "@s2-dev/streamstore";
 import { describe, expect, it } from "vitest";
+import { openTestProducer } from "../../../test-helpers.js";
 import { persistToS2 } from "../../protocol.js";
 
 /**
@@ -28,6 +29,7 @@ function makeFencedS2(error: FencingTokenMismatchError): S2 {
 		[Symbol.asyncDispose]: () => Promise.resolve(),
 	};
 	const handle = {
+		producer: openTestProducer,
 		appendSession: () => Promise.resolve(session),
 		append: () => Promise.reject(error),
 		close: () => Promise.resolve(),

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BatchTransform } from "../batch-transform.js";
+import { Batcher } from "../batching.js";
 import { AppendInput, AppendRecord } from "../index.js";
 import * as Redacted from "../lib/redacted.js";
 import * as SharedTransport from "../lib/stream/transport/fetch/shared.js";
@@ -20,7 +20,7 @@ const makeAck = (n: number): any => ({
 	tail: { seqNum: n, timestamp: 0 },
 });
 
-describe("BatchTransform + AppendSession integration", () => {
+describe("Batcher + AppendSession integration", () => {
 	let streamAppendSpy: any;
 
 	beforeEach(() => {
@@ -50,7 +50,7 @@ describe("BatchTransform + AppendSession integration", () => {
 			});
 		});
 
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 10,
 			maxBatchRecords: 100,
 		});
@@ -87,7 +87,7 @@ describe("BatchTransform + AppendSession integration", () => {
 			});
 		});
 
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 0,
 			maxBatchRecords: 2,
 			matchSeqNum: 5,
@@ -131,7 +131,7 @@ describe("BatchTransform + AppendSession integration", () => {
 			});
 		});
 
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 0,
 			maxBatchRecords: 10,
 		});

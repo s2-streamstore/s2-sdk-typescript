@@ -1,6 +1,6 @@
 import { getEventListeners } from "node:events";
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../batch-transform.js";
+import { Batcher } from "../batching.js";
 import type { RetryConfig } from "../common.js";
 import {
 	AbortedError,
@@ -323,7 +323,7 @@ it("client close rejects producer records still waiting for the linger timer", a
 		.basin("test-basin")
 		.stream("events", { forceTransport: "fetch" });
 	const producer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 60_000 }),
+		new Batcher({ lingerDurationMillis: 60_000 }),
 		await stream.appendSession(),
 	);
 	const ticket = await producer.submit(
@@ -566,7 +566,7 @@ it.each(TRANSPORTS)(
 		const server = await startSessionServer(transport);
 		const stream = streamOn(server, transport);
 		const producer = new Producer(
-			new BatchTransform({ lingerDurationMillis: 60_000 }),
+			new Batcher({ lingerDurationMillis: 60_000 }),
 			await stream.appendSession(),
 		);
 		const ticket = await producer.submit(AppendRecord.string({ body: "last" }));
@@ -582,7 +582,7 @@ it.each(TRANSPORTS)(
 it("closes an idle producer when the signal aborts before a queued write is accepted", async () => {
 	const server = await startSessionServer("fetch");
 	const { controller, session } = await abortableSession(server, "fetch");
-	const producer = new Producer(new BatchTransform(), session);
+	const producer = new Producer(new Batcher(), session);
 	const writer = producer.writable.getWriter();
 	await writer.ready;
 	const write = writer.write(AppendRecord.string({ body: "a" }));
@@ -715,7 +715,7 @@ describe.each(TRANSPORTS)(
 				// The second batch waits for capacity, so the session never
 				// accepts it.
 				const producer = new Producer(
-					new BatchTransform({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+					new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
 					session,
 				);
 				const sent = await producer.submit(AppendRecord.string({ body: "a" }));

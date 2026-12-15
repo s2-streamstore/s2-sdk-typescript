@@ -11,6 +11,7 @@ import {
 	ReadUnwrittenError,
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
+import { openTestProducer } from "../../test-helpers.js";
 import { createResumableStreamContext } from "../index.js";
 import { createPartAssembler, dataRecords, persistToS2 } from "../protocol.js";
 
@@ -85,6 +86,8 @@ class RecordingStreamHandle {
 	constructor(failOnSubmit?: number) {
 		this.session = new RecordingAppendSession(failOnSubmit);
 	}
+
+	producer = openTestProducer;
 
 	async appendSession() {
 		return this.session as unknown as {
@@ -354,6 +357,7 @@ describe("Vercel resumable-stream drop-in context", () => {
 				}
 				return makeAck(start, stored.length);
 			},
+			producer: openTestProducer,
 			async appendSession() {
 				return {
 					readable: new ReadableStream<AppendAck>(),
@@ -555,7 +559,7 @@ describe("Vercel resumable-stream drop-in context", () => {
 				}
 				return makeAck(start, stored.length);
 			},
-			async appendSession() {
+			async producer() {
 				throw new Error("append session unavailable");
 			},
 			async close() {},
@@ -625,6 +629,7 @@ describe("Vercel resumable-stream drop-in context", () => {
 				async append(input: AppendInput) {
 					return push(input.records);
 				},
+				producer: openTestProducer,
 				async appendSession() {
 					return {
 						readable: new ReadableStream<AppendAck>(),

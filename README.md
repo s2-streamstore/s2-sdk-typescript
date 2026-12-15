@@ -268,6 +268,23 @@ await stream.close();
 ```
 <!-- snippet:end producer-core -->
 
+### Standalone batching
+
+Use `batchRecords` to split an iterable into `AppendInput` batches as you consume it. Each batch respects both the record count and the metered byte limit.
+
+```ts
+import { AppendRecord, batchRecords } from "@s2-dev/streamstore";
+
+const records = ["first", "second"].map((body) => AppendRecord.string({ body }));
+for (const batch of batchRecords(records, { maxBatchRecords: 100 })) {
+	await stream.append(batch);
+}
+```
+
+For manual control, call `batch.tryPush(record)` on a `new BatchAccumulator(options)`. If it returns `false`, take the current batch with `batch.take()` and retry the same record. Call `take()` once more at the end for any remaining records. Invalid records throw and leave the batch intact.
+
+For a Web Stream of records, use `records.pipeThrough(new Batcher(options))`. The first record starts a timer so partial batches can be emitted while the stream stays open. The default wait is 5 ms.
+
 ### Read sessions
 
 Read operations, similarly, can be done via individual `read` calls, via `readSession` (yielding individual records), or via `readBatchSession` (yielding whole non-empty `ReadBatch`es as delivered by the server).

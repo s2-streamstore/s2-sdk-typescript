@@ -62,7 +62,7 @@
       },
       "peerDependencies": {
         "@anthropic-ai/sdk": "*",
-        "@s2-dev/streamstore": ">=0.34.0",
+        "@s2-dev/streamstore": ">=0.35.0",
         "@tanstack/ai": "*",
         "@tanstack/ai-client": "*",
         "ai": ">=5.0.0",

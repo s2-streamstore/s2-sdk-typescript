@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../batch-transform.js";
+import { Batcher } from "../batching.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../lib/encryption.js";
 import * as Redacted from "../lib/redacted.js";
 import { FetchTransport } from "../lib/stream/transport/fetch/index.js";
@@ -151,7 +151,7 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 
 	// Producer uses the stream's append session, so it also sends the handle's streamConfig.
 	const producer = new Producer(
-		new BatchTransform({ lingerDurationMillis: 1 }),
+		new Batcher({ lingerDurationMillis: 1 }),
 		await transport.makeAppendSession("events"),
 	);
 	const recordTicket = await producer.submit(

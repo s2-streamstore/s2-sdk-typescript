@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../../batch-transform.js";
+import { Batcher } from "../../batching.js";
 
 import { AppendRecord } from "../../index.js";
 import {
@@ -54,7 +54,7 @@ class MockAppendSession implements AppendSession {
 describe("issue-187: Oversized record with pending linger timer crashes process", () => {
 	it("keeps accepted records when a producer rejects an oversized record", async () => {
 		const producer = new Producer(
-			new BatchTransform({
+			new Batcher({
 				lingerDurationMillis: 25,
 				maxBatchBytes: 100,
 			}),
@@ -72,7 +72,7 @@ describe("issue-187: Oversized record with pending linger timer crashes process"
 	});
 
 	it("linger timer fires after stream error: no uncaught exception", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 50,
 			maxBatchBytes: 100,
 		});
@@ -110,7 +110,7 @@ describe("issue-187: Oversized record with pending linger timer crashes process"
 
 	it("rejects producer overflow without discarding the last valid batch", async () => {
 		const producer = new Producer(
-			new BatchTransform({
+			new Batcher({
 				lingerDurationMillis: 60_000,
 				matchSeqNum: Number.MAX_SAFE_INTEGER - 1,
 			}),
@@ -126,7 +126,7 @@ describe("issue-187: Oversized record with pending linger timer crashes process"
 	});
 
 	it("propagates sequence overflow after a linger flush to both sides (#181)", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 1,
 			matchSeqNum: Number.MAX_SAFE_INTEGER - 1,
 		});

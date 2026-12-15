@@ -1,0 +1,280 @@
+import { ValidationError } from "./error.js";
+import { integer } from "./internal/numbers.js";
+import { scheduleTimeout } from "./internal/timer.js";
+import { WriteSnapshots } from "./lib/write-snapshots.js";
+import {
+	MAX_APPEND_BYTES,
+	MAX_APPEND_RECORDS,
+	MIN_RECORD_BYTES,
+} from "./limits.js";
+import {
+	type AppendInput,
+	type AppendRecord,
+	batchFromOwnedRecords,
+	snapshotAppendRecord,
+	validateFencingToken,
+} from "./types.js";
+
+export interface BatchOptions {
+	/** Maximum records per batch, from 1 to 1000. Defaults to 1000. */
+	readonly maxBatchRecords?: number;
+	/** Maximum metered bytes per batch, from 8 to 1 MiB. Defaults to 1 MiB. */
+	readonly maxBatchBytes?: number;
+	/** Fencing token sent with every batch. */
+	readonly fencingToken?: string;
+	/** Starting sequence number. Advances by the number of records in each batch. */
+	readonly matchSeqNum?: number;
+}
+
+export interface BatcherOptions extends BatchOptions {
+	/** How long to wait for more records after the first arrives. Defaults to 5 ms. */
+	readonly lingerDurationMillis?: number;
+}
+
+/** @internal */
+export function validateRecordSize(
+	record: AppendRecord,
+	maxBatchBytes: number,
+): void {
+	if (record.meteredBytes > maxBatchBytes) {
+		throw new ValidationError(
+			`Record size ${record.meteredBytes} bytes exceeds maximum batch size of ${maxBatchBytes} bytes`,
+		);
+	}
+}
+
+// Records enter this buffer only after the caller's data has been copied.
+class BatchBuffer {
+	private records: AppendRecord[] = [];
+	meteredBytes = 0;
+	readonly maxBatchBytes: number;
+	private readonly maxBatchRecords: number;
+	private readonly fencingToken?: string;
+	private matchSeqNum?: number;
+
+	constructor({
+		maxBatchRecords = MAX_APPEND_RECORDS,
+		maxBatchBytes = MAX_APPEND_BYTES,
+		fencingToken,
+		matchSeqNum,
+	}: BatchOptions = {}) {
+		this.maxBatchRecords = integer(
+			"maxBatchRecords",
+			maxBatchRecords,
+			1,
+			MAX_APPEND_RECORDS,
+		);
+		this.maxBatchBytes = integer(
+			"maxBatchBytes",
+			maxBatchBytes,
+			MIN_RECORD_BYTES,
+			MAX_APPEND_BYTES,
+		);
+		if (fencingToken !== undefined) validateFencingToken(fencingToken);
+		if (matchSeqNum !== undefined) integer("matchSeqNum", matchSeqNum);
+		this.fencingToken = fencingToken;
+		this.matchSeqNum = matchSeqNum;
+	}
+
+	get length(): number {
+		return this.records.length;
+	}
+
+	get isFull(): boolean {
+		return (
+			this.length === this.maxBatchRecords ||
+			this.maxBatchBytes - this.meteredBytes < MIN_RECORD_BYTES
+		);
+	}
+
+	validateSequence(): void {
+		if (
+			this.matchSeqNum !== undefined &&
+			this.matchSeqNum >= Number.MAX_SAFE_INTEGER - this.length
+		) {
+			throw new ValidationError("Batch end exceeds the safe integer range");
+		}
+	}
+
+	tryPush(record: AppendRecord): boolean {
+		validateRecordSize(record, this.maxBatchBytes);
+		if (
+			this.length === this.maxBatchRecords ||
+			this.meteredBytes + record.meteredBytes > this.maxBatchBytes
+		)
+			return false;
+		this.validateSequence();
+		this.records.push(record);
+		this.meteredBytes += record.meteredBytes;
+		return true;
+	}
+
+	take(): AppendInput | undefined {
+		if (!this.length) return;
+		const batch = batchFromOwnedRecords(
+			this.records,
+			this.meteredBytes,
+			this.matchSeqNum,
+			this.fencingToken,
+		);
+		if (this.matchSeqNum !== undefined) this.matchSeqNum += this.length;
+		this.clear();
+		return batch;
+	}
+
+	clear(): void {
+		this.records = [];
+		this.meteredBytes = 0;
+	}
+}
+
+/** Build batches by hand without a timer. */
+export class BatchAccumulator {
+	private readonly batch: BatchBuffer;
+
+	constructor(options?: BatchOptions) {
+		this.batch = new BatchBuffer(options);
+	}
+
+	/** Number of buffered records. */
+	get length(): number {
+		return this.batch.length;
+	}
+
+	get meteredBytes(): number {
+		return this.batch.meteredBytes;
+	}
+
+	/** True when even an empty record would not fit. */
+	get isFull(): boolean {
+		return this.batch.isFull;
+	}
+
+	/** Returns false if the batch must be taken before retrying this record.
+	 * Invalid records throw without changing the batch. */
+	tryPush(record: AppendRecord): boolean {
+		return this.batch.tryPush(snapshotAppendRecord(record));
+	}
+
+	/** Return the batch and advance matchSeqNum, or undefined if empty. */
+	take(): AppendInput | undefined {
+		return this.batch.take();
+	}
+
+	/** Drop the buffered records without advancing matchSeqNum. */
+	clear(): void {
+		this.batch.clear();
+	}
+}
+
+/** Split an iterable into batches on demand. Options are checked immediately. */
+export function batchRecords(
+	records: Iterable<AppendRecord>,
+	options?: BatchOptions,
+): Generator<AppendInput, void> {
+	return split(records, new BatchBuffer(options));
+}
+
+function* split(
+	records: Iterable<AppendRecord>,
+	batch: BatchBuffer,
+): Generator<AppendInput, void> {
+	for (const input of records) {
+		const record = snapshotAppendRecord(input);
+		if (!batch.tryPush(record)) {
+			yield batch.take()!;
+			batch.tryPush(record);
+		}
+		if (batch.isFull) yield batch.take()!;
+	}
+	const last = batch.take();
+	if (last) yield last;
+}
+
+/**
+ * Group records by size, count and time. Cancel the readable side to stop.
+ *
+ * @example
+ * ```ts
+ * await records.pipeThrough(new Batcher({ maxBatchRecords: 100 })).pipeTo(session.writable);
+ * ```
+ */
+export class Batcher extends TransformStream<AppendRecord, AppendInput> {
+	private readonly batch: BatchBuffer;
+	/** Emit any partial batch. Use Producer.flush() to wait for acknowledgment. */
+	readonly flush: () => void;
+
+	constructor(options?: BatcherOptions) {
+		const batch = new BatchBuffer(options);
+		const { lingerDurationMillis = 5 } = options ?? {};
+		if (!Number.isFinite(lingerDurationMillis) || lingerDurationMillis < 0) {
+			throw new ValidationError(
+				"lingerDurationMillis must be finite and non-negative",
+			);
+		}
+
+		const writes = new WriteSnapshots(
+			snapshotAppendRecord,
+			() => this.writable.locked,
+		);
+		let controller!: TransformStreamDefaultController<AppendInput>;
+		let cancelTimer: (() => void) | undefined;
+		const discard = () => {
+			writes.clear();
+			cancelTimer?.();
+			batch.clear();
+		};
+		const flush = () => {
+			cancelTimer?.();
+			cancelTimer = undefined;
+			const input = batch.take();
+			if (input) controller.enqueue(input);
+		};
+		const onLinger = () => {
+			try {
+				flush();
+			} catch (error) {
+				discard();
+				controller.error(error);
+			}
+		};
+		const transformer: Transformer<AppendRecord, AppendInput> & {
+			cancel(): void;
+		} = {
+			start(c) {
+				controller = c;
+			},
+			transform(chunk) {
+				try {
+					const record = writes.take(chunk);
+					if (!batch.tryPush(record)) {
+						flush();
+						batch.tryPush(record);
+					}
+					if (batch.isFull) flush();
+					else if (batch.length === 1) {
+						cancelTimer = scheduleTimeout(onLinger, lingerDurationMillis);
+					}
+				} catch (error) {
+					discard();
+					throw error;
+				}
+			},
+			flush,
+			cancel: discard,
+		};
+		super(transformer, { size: writes.size });
+		this.flush = flush;
+		this.batch = batch;
+	}
+
+	get maxBatchBytes(): number {
+		return this.batch.maxBatchBytes;
+	}
+
+	/** @internal Check before a producer accepts the record, even if it starts a new batch. */
+	validateNext(record: AppendRecord): void {
+		validateRecordSize(record, this.maxBatchBytes);
+		this.batch.validateSequence();
+	}
+}

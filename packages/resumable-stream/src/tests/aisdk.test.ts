@@ -26,6 +26,7 @@ import {
 } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { describe, expect, it, vi } from "vitest";
+import { openTestProducer } from "../../test-helpers.js";
 import { createResumableChat, readStoredChunks } from "../aisdk/index.js";
 
 const ZERO_USAGE = {
@@ -144,6 +145,8 @@ class InMemoryS2Stream {
 			tail: { seqNum: end, timestamp: now },
 		};
 	}
+
+	producer = openTestProducer;
 
 	async appendSession() {
 		const self = this;
