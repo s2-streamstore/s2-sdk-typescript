@@ -631,6 +631,9 @@ describe("Error messages (E7) and AbortedError cause semantics", () => {
 		expect(streamErr.message).toContain("stream=orders");
 		expect(streamErr.message).toContain("after 3 attempts");
 		expect(streamErr.message).not.toContain("Max attempts");
+		expect(streamErr.stack).toContain(
+			"ServerError: append (basin=alpha-basin, stream=orders) after 3 attempts:",
+		);
 
 		const basinErr = (await client
 			.basin("alpha-basin")
@@ -687,47 +690,102 @@ describe("Error messages (E7) and AbortedError cause semantics", () => {
 		expect((signalErr as AbortedError).message).toContain("listBasins");
 	});
 
-	it("surfaces a plain ServerError without retrying when requestTimeoutMillis expires mid-error-body on 412", async () => {
-		let requests = 0;
-		const server = await serveHttp1((req, res) => {
-			requests++;
-			req.resume();
-			req.on("end", () => {
-				res.writeHead(412, { "content-type": "application/json" });
-				res.write('{"seq_num_mismatch":');
-				// Stall before completing the body so requestTimeoutMillis fires mid-body.
+	it.each(["unary", "fetchSession"] as const)(
+		"surfaces a plain ServerError without retrying when requestTimeoutMillis expires mid-error-body on 412 (%s)",
+		async (mode) => {
+			let requests = 0;
+			const server = await serveHttp1((req, res) => {
+				requests++;
+				req.resume();
+				req.on("end", () => {
+					res.writeHead(412, { "content-type": "application/json" });
+					res.write('{"seq_num_mismatch":');
+					// Stall before completing the body so requestTimeoutMillis fires mid-body.
+				});
 			});
+			cleanup(server.close);
+
+			const client = new S2({
+				accessToken: "token",
+				endpoints: { account: server.origin, basin: server.origin },
+				retry: {
+					maxAttempts: 3,
+					requestTimeoutMillis: 80,
+					minBaseDelayMillis: 1,
+					maxBaseDelayMillis: 1,
+				},
+			});
+			cleanup(async () => client.close());
+
+			const stream = client
+				.basin("my-basin")
+				.stream("s", { forceTransport: "fetch" });
+			const input = AppendInput.create([AppendRecord.string({ body: "x" })]);
+			const err = await withinDeadline(
+				mode === "unary"
+					? stream.append(input)
+					: (async () => {
+							const session = await stream.appendSession();
+							const ticket = await session.submit(input);
+							return await ticket.ack();
+						})(),
+				2_000,
+			).catch((e: unknown) => e);
+
+			expect(requests).toBe(1);
+			expect(err).toBeInstanceOf(ServerError);
+			expect(err).not.toBeInstanceOf(SeqNumMismatchError);
+			const serverErr = err as ServerError;
+			expect(serverErr.status).toBe(412);
+			expect(serverErr.code).toBeUndefined();
+			expect(serverErr.serverMessage).toBe("412");
+			expect(serverErr.hasNoSideEffects()).toBe(true);
+			expect(serverErr.isRetryable()).toBe(false);
+		},
+	);
+
+	it("keeps sent appends indefinite when aborted with a read-side AbortedError", async () => {
+		const server = await serveHttp1((req) => {
+			req.resume();
 		});
 		cleanup(server.close);
 
 		const client = new S2({
 			accessToken: "token",
 			endpoints: { account: server.origin, basin: server.origin },
-			retry: {
-				maxAttempts: 3,
-				requestTimeoutMillis: 80,
-				minBaseDelayMillis: 1,
-				maxBaseDelayMillis: 1,
-			},
+			retry: { maxAttempts: 1, requestTimeoutMillis: 10_000 },
 		});
 		cleanup(async () => client.close());
 
-		const err = await withinDeadline(
-			client
-				.basin("my-basin")
-				.stream("s")
-				.append(AppendInput.create([AppendRecord.string({ body: "x" })])),
-			2_000,
-		).catch((e: unknown) => e);
+		const readAbort = new AbortController();
+		const readPending = client
+			.basin("my-basin")
+			.stream("src")
+			.read(undefined, { signal: readAbort.signal });
+		readAbort.abort("stop read");
+		const readAbortedErr = await withinDeadline(readPending, 2_000).catch(
+			(e: unknown) => e,
+		);
+		expect(readAbortedErr).toBeInstanceOf(AbortedError);
+		expect((readAbortedErr as AbortedError).hasNoSideEffects()).toBe(true);
 
-		expect(requests).toBe(1);
-		expect(err).toBeInstanceOf(ServerError);
-		expect(err).not.toBeInstanceOf(SeqNumMismatchError);
-		const serverErr = err as ServerError;
-		expect(serverErr.status).toBe(412);
-		expect(serverErr.code).toBeUndefined();
-		expect(serverErr.serverMessage).toBe("412");
-		expect(serverErr.hasNoSideEffects()).toBe(true);
-		expect(serverErr.isRetryable()).toBe(false);
+		const session = await client
+			.basin("my-basin")
+			.stream("dst", { forceTransport: "fetch" })
+			.appendSession();
+		const ticket = await session.submit(
+			AppendInput.create([AppendRecord.string({ body: "x" })]),
+		);
+		await new Promise((r) => setTimeout(r, 20));
+		await session.writable.abort(readAbortedErr);
+
+		const appendErr = await withinDeadline(ticket.ack(), 2_000).catch(
+			(e: unknown) => e,
+		);
+		expect(appendErr).toBeInstanceOf(AbortedError);
+		expect((appendErr as AbortedError).hasNoSideEffects()).toBe(false);
+		expect((appendErr as AbortedError).cause).toBe(readAbortedErr);
+		expect((appendErr as AbortedError).message).toContain("appendSession");
+		expect((appendErr as AbortedError).message).toContain("stream=dst");
 	});
 });

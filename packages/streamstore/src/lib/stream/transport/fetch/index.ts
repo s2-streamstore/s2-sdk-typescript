@@ -14,6 +14,7 @@ import {
 	S2Error,
 	s2Error,
 	TimeoutError,
+	takeStalledHttpError,
 	ValidationError,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
@@ -451,6 +452,7 @@ export class FetchAppendSession implements TransportAppendSession {
 	private readonly client: Client;
 	// Cancels in-flight appends on close().
 	private readonly abortController = new AbortController();
+	private currentRequestAbort?: AbortController;
 
 	static async create(
 		stream: string,
@@ -493,6 +495,7 @@ export class FetchAppendSession implements TransportAppendSession {
 			this.endedWith ??= appendSessionClosedError();
 			// Fails the append in flight; the loop then fails the queued ones.
 			this.abortController.abort();
+			this.currentRequestAbort?.abort();
 			await this.processingPromise;
 			debug("[%s] FetchAppendSession close complete", this.stream);
 			return okClose();
@@ -505,6 +508,13 @@ export class FetchAppendSession implements TransportAppendSession {
 			);
 			return errClose(s2Err);
 		}
+	}
+
+	takeStalledHttpError(): S2Error | undefined {
+		if (!this.currentRequestAbort) return undefined;
+		const probe = new TimeoutError("Request timed out");
+		this.currentRequestAbort.abort(probe);
+		return takeStalledHttpError(probe);
 	}
 
 	/**
@@ -602,12 +612,24 @@ export class FetchAppendSession implements TransportAppendSession {
 
 			onSend();
 
+			const requestAbort = new AbortController();
+			const onSessionAbort = () =>
+				requestAbort.abort(this.abortController.signal.reason);
+			if (this.abortController.signal.aborted) {
+				onSessionAbort();
+			} else {
+				this.abortController.signal.addEventListener("abort", onSessionAbort, {
+					once: true,
+				});
+			}
+			this.currentRequestAbort = requestAbort;
+
 			try {
 				const preferProtobuf = input.records.some(
 					(record) => computeAppendRecordFormat(record) === "bytes",
 				);
 				const appendOptions = {
-					signal: this.abortController.signal,
+					signal: requestAbort.signal,
 					preferProtobuf,
 				};
 
@@ -641,6 +663,14 @@ export class FetchAppendSession implements TransportAppendSession {
 				// The loop then fails the queued requests with the same error.
 				resolve(err(s2Err));
 				this.endedWith ??= s2Err;
+			} finally {
+				this.abortController.signal.removeEventListener(
+					"abort",
+					onSessionAbort,
+				);
+				if (this.currentRequestAbort === requestAbort) {
+					this.currentRequestAbort = undefined;
+				}
 			}
 		}
 

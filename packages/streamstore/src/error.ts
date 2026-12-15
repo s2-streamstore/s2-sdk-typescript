@@ -180,7 +180,19 @@ function messageWithin(
 
 function preserveStack<T extends S2Error>(from: S2Error, to: T): T {
 	if (from.stack !== undefined) {
-		to.stack = from.stack;
+		const fromHeader = from.message
+			? `${from.name}: ${from.message}`
+			: from.name;
+		const toHeader = to.message ? `${to.name}: ${to.message}` : to.name;
+		if (from.stack.startsWith(fromHeader)) {
+			to.stack = toHeader + from.stack.slice(fromHeader.length);
+		} else {
+			const frameIndex = from.stack.indexOf("\n    at ");
+			to.stack =
+				frameIndex !== -1
+					? toHeader + from.stack.slice(frameIndex)
+					: `${toHeader}\n${from.stack}`;
+		}
 	}
 	copyRetryAfterHint(from, to);
 	return to;
@@ -921,9 +933,6 @@ export function abortedFromReason(
 	prefix: string,
 	reason: unknown,
 ): AbortedError {
-	if (reason instanceof AbortedError) {
-		return reason;
-	}
 	let detail: string | undefined;
 	if (reason !== undefined) {
 		try {

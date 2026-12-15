@@ -570,15 +570,15 @@ export class Producer implements AsyncDisposable {
 		}
 		const abortError = abortedFromReason("Producer aborted", reason);
 		this.aborted = true;
-		this.fail(abortError, abortError);
+		this.fail(abortError, { reason });
 	}
 
-	private abortSession(error: S2Error): void {
+	private abortSession(reason: unknown): void {
 		if (!this.sessionAbortPromise) {
 			try {
 				if (!this.appendSession.writable.locked) {
 					this.sessionAbortPromise = this.appendSession.writable
-						.abort(error)
+						.abort(reason)
 						.catch(() => {});
 				}
 			} catch {
@@ -606,9 +606,9 @@ export class Producer implements AsyncDisposable {
 		return this.sessionClosePromise;
 	}
 
-	private fail(cause: unknown, abortError?: S2Error): S2Error {
+	private fail(cause: unknown, abort?: { reason: unknown }): S2Error {
 		if (!this.terminalError) {
-			// The session's own error, not the SESSION_CLOSED a later batch gets.
+			// The session's own error, not the SessionClosedError a later batch gets.
 			this.terminalError = toS2Error(
 				this.appendSession.failureCause() ?? cause,
 			);
@@ -632,11 +632,11 @@ export class Producer implements AsyncDisposable {
 		this.readableController = null;
 
 		// Unblock any pump parked in appendSession.submit(). On abort, cancel
-		// in-flight appends and retries immediately with the caller's abortError
+		// in-flight appends and retries immediately with the caller's abort reason
 		// (not a prior local terminalError); on a local failure, close the session
 		// so parked capacity waiters reject while accepted batches still settle.
-		if (abortError) {
-			this.abortSession(abortError);
+		if (abort) {
+			this.abortSession(abort.reason);
 		} else if (!this.appendSession.failureCause()) {
 			this.closeSession();
 		}
