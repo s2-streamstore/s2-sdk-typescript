@@ -338,7 +338,8 @@ Canceling the acknowledgment reader closes the session or producer and waits for
 Call `s2.close()` to abort active requests and sessions, including append sessions
 that are still draining. It returns immediately. Later requests on the client
 or any of its handles fail with `ClientClosedError`. To finish pending writes,
-await `appendSession.close()` or `producer.close()` first.
+await `appendSession.close()` or `producer.close()` first (use `writer.close()`
+to drain a producer's queued writable writes).
 
 The SDK copies inputs when you call a method or write to a stream. You can reuse
 buffers immediately, even when an append is waiting for capacity or retrying.
