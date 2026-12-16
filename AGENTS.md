@@ -1,7 +1,7 @@
 # Agent Instructions
 
 - Use `bun`. Don't change dependencies or `bun.lock` unless asked.
-- Run `bun run check` and `bun run test` before committing. E2E tests (`*.e2e.test.ts`) need `S2_ACCESS_TOKEN`.
+- Run `bun run check` and `bun run test` before committing. Both need the `s2-specs` submodule (`git submodule update --init`); E2E tests (`*.e2e.test.ts`) also need `S2_ACCESS_TOKEN`.
 - Don't edit `packages/streamstore/src/generated/` by hand. Regenerate with `bun run gen:openapi` or `bun run gen:proto`.
 - Add a changeset for user-facing changes: `patch`, or `minor` with a **Breaking:** note for breaking changes.
 - Use conventional commit PR titles. The PR title and description become the squash commit.
