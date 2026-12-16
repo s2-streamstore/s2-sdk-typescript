@@ -45,10 +45,15 @@ import {
 	copyAck,
 } from "./stream/append-state.js";
 import {
+	onAbort,
+	scopeTicket,
+	submitAborted,
+	waitForAppend,
+} from "./stream/append-wait.js";
+import {
 	type CaughtUpBoundary,
 	CaughtUpTracker,
 } from "./stream/caught-up-tracker.js";
-import { waitForFlush } from "./stream/flush.js";
 import type { OpenSessions } from "./stream/open-sessions.js";
 import type {
 	AcksStream,
@@ -1119,6 +1124,8 @@ type HeadResult =
 	| { kind: "stopped" };
 
 type CapacityWaiter = {
+	signal?: AbortSignal;
+	detach?: () => void;
 	input: Types.AppendInput;
 	onAck?: (ack: Types.AppendAck) => void;
 	resolve: (ticket: BatchSubmitTicket) => void;
@@ -1328,7 +1335,10 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	 * The ticket's ack() can be awaited to get the AppendAck once the batch is durable.
 	 * This method applies backpressure and will block if capacity limits are reached.
 	 */
-	async submit(input: Types.AppendInput): Promise<BatchSubmitTicket> {
+	async submit(
+		input: Types.AppendInput,
+		options?: S2RequestOptions,
+	): Promise<BatchSubmitTicket> {
 		if (this.fatalError || this.closing) {
 			throw attachErrorContext(
 				appendSessionClosedError(this.fatalError),
@@ -1337,7 +1347,11 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			);
 		}
 		try {
-			return await this.submitOwned(Types.snapshotAppendInput(input));
+			return await this.submitOwned(
+				Types.snapshotAppendInput(input),
+				undefined,
+				options?.signal,
+			);
 		} catch (error) {
 			if (error instanceof S2Error) {
 				throw attachErrorContext(error, this.op, 1);
@@ -1350,6 +1364,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	async submitOwned(
 		input: Types.AppendInput,
 		onAck?: (ack: Types.AppendAck) => void,
+		signal?: AbortSignal,
 	): Promise<BatchSubmitTicket> {
 		if (this.fatalError || this.closing)
 			throw attachErrorContext(
@@ -1357,7 +1372,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				this.op,
 				1,
 			);
-		// This needs to happen in the sync path.
+		if (signal?.aborted) throw submitAborted(signal, this.op);
 		this.ensurePump();
 
 		// Behind any earlier submit still waiting, so batches keep their order.
@@ -1369,7 +1384,16 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			this.streamName,
 		);
 		return new Promise((resolve, reject) => {
-			this.capacityWaiters.push({ input, onAck, resolve, reject });
+			const waiter: CapacityWaiter = { input, onAck, resolve, reject, signal };
+			this.capacityWaiters.push(waiter);
+			if (signal) {
+				waiter.detach = onAbort(signal, () => {
+					if (!this.capacityWaiters.removeFirst((item) => item === waiter))
+						return;
+					reject(submitAborted(signal, this.op));
+					this.admitWaiters();
+				});
+			}
 		});
 	}
 
@@ -1424,7 +1448,10 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		ack.catch(() => {});
 
 		this.pumpWakeup?.();
-		return new BatchSubmitTicket(ack, bytes, input.records.length);
+		return scopeTicket(
+			new BatchSubmitTicket(ack, bytes, input.records.length),
+			this.op,
+		);
 	}
 
 	/** Release an acked batch's capacity, enqueueing waiting submits in order. */
@@ -1438,14 +1465,19 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			this.capacityWaiters.length,
 		);
 		this.queuedBytes -= bytes;
-		if (this.idleProtocolError) return;
+		this.admitWaiters();
+	}
+
+	private admitWaiters(): void {
+		if (this.idleProtocolError || this.closing) return;
 
 		for (
 			let next = this.capacityWaiters.peek();
-			next !== undefined && this.hasCapacity(next.input);
+			next && !next.signal?.aborted && this.hasCapacity(next.input);
 			next = this.capacityWaiters.peek()
 		) {
 			this.capacityWaiters.shift();
+			next.detach?.();
 			next.resolve(this.enqueue(next.input, next.onAck));
 		}
 	}
@@ -1461,6 +1493,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			1,
 		);
 		for (const waiter of this.capacityWaiters) {
+			waiter.detach?.();
 			waiter.reject(error);
 		}
 		this.capacityWaiters.clear();
@@ -2037,12 +2070,16 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		const ack = this.lastAcceptedAck;
 		if (!ack) return Promise.resolve();
 		if (this.fatalError) return Promise.reject(this.fatalError);
-		return waitForFlush(
-			ack.catch((error) => {
-				// An unsent ticket can reject with SessionClosedError.
-				throw this.fatalError ?? error;
-			}),
+		return waitForAppend(
+			ack.then(
+				() => {},
+				(error) => {
+					// An unsent ticket can reject with SessionClosedError.
+					throw this.fatalError ?? error;
+				},
+			),
 			options?.signal,
+			"Flush",
 			this.op,
 		);
 	}

@@ -272,6 +272,15 @@ Calling `await ticket.ack()` on a producer ticket returns a `RecordAck` with the
 
 Use `producer.state()` to see the status, pending bytes, pending and acknowledged record counts, and the last acknowledged batch. `session.state()` counts batches. If `status` is `"failed"`, `failure` holds the error from `close()`.
 
+Both append sessions and producers accept an optional `AbortSignal` for each submission and acknowledgment wait.
+
+```ts
+const ticket = await producer.submit(record, { signal });
+const ack = await ticket.ack({ signal: AbortSignal.timeout(5_000) });
+```
+
+If you cancel `submit()` before acceptance, the SDK rejects it with `AbortedError` and skips the record or batch. After acceptance, that signal has no effect. Canceling `ticket.ack()` stops only that wait. Call `ticket.ack()` again to get the outcome.
+
 Use `await producer.flush()` to send a partial batch and wait for all accepted records to become durable. `await session.flush()` waits for accepted batches on an append session. Both keep the session open. Pass `{ signal }` to cancel just the wait.
 
 Await `submit()` or `writer.write()` to ensure a record is accepted before you flush or close. Direct `flush()` and `close()` exclude writes still queued in the writable. Use `writer.close()` to drain the queue and close.
