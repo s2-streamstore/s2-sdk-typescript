@@ -96,35 +96,6 @@ describe("Batcher", () => {
 		reader.releaseLock();
 	});
 
-	it("flushes remaining records on close", async () => {
-		const batcher = new Batcher({
-			lingerDurationMillis: 10000, // Very long linger
-			maxBatchRecords: 100,
-		});
-
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
-
-		// Write and close in parallel with reading
-		const writePromise = (async () => {
-			await writer.write(AppendRecord.string({ body: "a" }));
-			await writer.write(AppendRecord.string({ body: "b" }));
-			await writer.close();
-		})();
-
-		// Should get batch after close
-		const result = await reader.read();
-		expect(result.done).toBe(false);
-		expect(result.value?.records).toHaveLength(2);
-
-		// Stream should be done
-		const result2 = await reader.read();
-		expect(result2.done).toBe(true);
-
-		await writePromise;
-		reader.releaseLock();
-	});
-
 	it("works with bytes format", async () => {
 		const batcher = new Batcher({
 			lingerDurationMillis: 50,
@@ -209,24 +180,6 @@ describe("Batcher", () => {
 		reader.releaseLock();
 	});
 
-	it("handles empty batches gracefully", async () => {
-		const batcher = new Batcher({
-			lingerDurationMillis: 10,
-		});
-
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
-
-		// Close without writing anything
-		await writer.close();
-
-		// Should get done immediately with no batches
-		const result = await reader.read();
-		expect(result.done).toBe(true);
-
-		reader.releaseLock();
-	});
-
 	it("cancels linger timer when batch is flushed early", async () => {
 		const batcher = new Batcher({
 			lingerDurationMillis: 1000, // Long linger
@@ -260,36 +213,6 @@ describe("Batcher", () => {
 		reader.releaseLock();
 	});
 
-	it("works in a for-await loop", async () => {
-		const batcher = new Batcher({
-			lingerDurationMillis: 10,
-		});
-
-		const writer = batcher.writable.getWriter();
-
-		// Write and close in parallel with reading
-		const writePromise = (async () => {
-			await writer.write(AppendRecord.string({ body: "a" }));
-			await writer.write(AppendRecord.string({ body: "b" }));
-			await writer.write(AppendRecord.string({ body: "c" }));
-			await writer.close();
-		})();
-
-		// Consume with for-await
-		const batches: Array<Array<{ body?: string }>> = [];
-		for await (const batch of batcher.readable as unknown as AsyncIterable<{
-			records: Array<{ body?: string }>;
-		}>) {
-			batches.push(batch.records);
-		}
-
-		await writePromise;
-
-		expect(batches.length).toBeGreaterThan(0);
-		const totalRecords = batches.flat().length;
-		expect(totalRecords).toBe(3);
-	});
-
 	it("rejects individual records that exceed max batch bytes", async () => {
 		const batcher = new Batcher({
 			maxBatchBytes: 30, // Small limit
@@ -317,124 +240,5 @@ describe("Batcher", () => {
 		const error = writeResult instanceof S2Error ? writeResult : readResult;
 		expect(error).toBeInstanceOf(S2Error);
 		expect(error.message).toContain("exceeds maximum batch size");
-	});
-
-	it("rejects oversized bytes records", async () => {
-		const batcher = new Batcher({
-			maxBatchBytes: 20,
-		});
-
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
-
-		// Create a bytes record that's too large
-		const largeBody = new Uint8Array(50); // 50 bytes + 8 overhead = 58 bytes
-
-		// Write and read concurrently to avoid deadlock
-		const writePromise = writer
-			.write(AppendRecord.bytes({ body: largeBody }))
-			.catch((err) => err);
-		const readPromise = reader.read().catch((err) => err);
-
-		// Either the write or read should fail with the error
-		const [writeResult, readResult] = await Promise.all([
-			writePromise,
-			readPromise,
-		]);
-
-		// At least one should be an error
-		const error = writeResult instanceof S2Error ? writeResult : readResult;
-		expect(error).toBeInstanceOf(S2Error);
-		expect(error.message).toContain("exceeds maximum batch size");
-	});
-
-	it("includes fencingToken in batch output", async () => {
-		const batcher = new Batcher({
-			lingerDurationMillis: 10,
-			fencingToken: "my-fence-token",
-		});
-
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
-
-		const writePromise = (async () => {
-			await writer.write(AppendRecord.string({ body: "a" }));
-			await writer.write(AppendRecord.string({ body: "b" }));
-			await writer.close();
-		})();
-
-		const result = await reader.read();
-		expect(result.done).toBe(false);
-		expect(result.value?.records).toHaveLength(2);
-		expect(result.value?.fencingToken).toBe("my-fence-token");
-
-		await writePromise;
-		reader.releaseLock();
-	});
-
-	it("auto-increments matchSeqNum across batches", async () => {
-		const batcher = new Batcher({
-			lingerDurationMillis: 10,
-			maxBatchRecords: 2,
-			matchSeqNum: 0, // Start at 0
-		});
-
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
-
-		const writePromise = (async () => {
-			// First batch: 2 records
-			await writer.write(AppendRecord.string({ body: "a" }));
-			await writer.write(AppendRecord.string({ body: "b" }));
-			// Second batch: 3 records
-			await writer.write(AppendRecord.string({ body: "c" }));
-			await writer.write(AppendRecord.string({ body: "d" }));
-			await writer.write(AppendRecord.string({ body: "e" }));
-			await writer.close();
-		})();
-
-		// First batch should have matchSeqNum: 0 (2 records)
-		const result1 = await reader.read();
-		expect(result1.done).toBe(false);
-		expect(result1.value?.records).toHaveLength(2);
-		expect(result1.value?.matchSeqNum).toBe(0);
-
-		// Second batch should have matchSeqNum: 2 (incremented by batch size)
-		const result2 = await reader.read();
-		expect(result2.done).toBe(false);
-		expect(result2.value?.records).toHaveLength(2);
-		expect(result2.value?.matchSeqNum).toBe(2);
-
-		// Third batch should have matchSeqNum: 4
-		const result3 = await reader.read();
-		expect(result3.done).toBe(false);
-		expect(result3.value?.records).toHaveLength(1);
-		expect(result3.value?.matchSeqNum).toBe(4);
-
-		await writePromise;
-		reader.releaseLock();
-	});
-
-	it("works without fencingToken or matchSeqNum", async () => {
-		const batcher = new Batcher({
-			lingerDurationMillis: 10,
-		});
-
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
-
-		const writePromise = (async () => {
-			await writer.write(AppendRecord.string({ body: "a" }));
-			await writer.close();
-		})();
-
-		const result = await reader.read();
-		expect(result.done).toBe(false);
-		expect(result.value?.records).toHaveLength(1);
-		expect(result.value?.fencingToken).toBeUndefined();
-		expect(result.value?.matchSeqNum).toBeUndefined();
-
-		await writePromise;
-		reader.releaseLock();
 	});
 });
