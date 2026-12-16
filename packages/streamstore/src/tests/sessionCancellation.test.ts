@@ -1,5 +1,6 @@
 import { getEventListeners } from "node:events";
 import { describe, expect, it } from "vitest";
+import { Batcher } from "../batching.js";
 import type { RetryConfig } from "../common.js";
 import {
 	AbortedError,
@@ -11,6 +12,7 @@ import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import type { SessionTransports } from "../lib/stream/types.js";
+import { Producer } from "../producer.js";
 import type { S2Stream } from "../stream.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
@@ -576,6 +578,22 @@ it("aborting an idle producer closes its writer before it can accept a record", 
 	const writer = producer.writable.getWriter();
 	controller.abort();
 	const write = writer.write(AppendRecord.string({ body: "a" }));
+	await expect(withinDeadline(write)).rejects.toBeInstanceOf(
+		SessionClosedError,
+	);
+	await withinDeadline(producer.close());
+	expect(server.requests()).toBe(0);
+});
+
+// spec: r1 A8c
+it("closes an idle producer when the signal aborts before a queued write is accepted", async () => {
+	const server = await startSessionServer("fetch");
+	const { controller, session } = await abortableSession(server, "fetch");
+	// Construct synchronously so the first write is queued before the sink starts.
+	const producer = new Producer(new Batcher(), session);
+	const writer = producer.writable.getWriter();
+	const write = writer.write(AppendRecord.string({ body: "a" }));
+	controller.abort();
 	await expect(withinDeadline(write)).rejects.toBeInstanceOf(
 		SessionClosedError,
 	);
