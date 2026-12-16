@@ -100,7 +100,6 @@ const BASE_MESSAGE = Symbol("s2.baseMessage");
 const FORMAT_DETAIL = Symbol("s2.formatDetail");
 const WITH_CONTEXT = Symbol("s2.withContext");
 const NO_SIDE_EFFECTS = Symbol("s2.noSideEffects");
-const UNPROCESSED_H2 = Symbol("s2.unprocessedHttp2Stream");
 const RECONNECT_ADVISED = Symbol("s2.reconnectAdvised");
 
 // Kept off S2Error so the hint stays out of the public type and printed errors.
@@ -646,8 +645,6 @@ export class ConnectionLostError extends S2Error {
 	/** @internal */
 	[NO_SIDE_EFFECTS]: boolean;
 	/** @internal */
-	[UNPROCESSED_H2]?: boolean;
-	/** @internal */
 	[RECONNECT_ADVISED]?: boolean;
 
 	constructor(
@@ -677,7 +674,6 @@ export class ConnectionLostError extends S2Error {
 		});
 		copy[ERROR_CONTEXT] = ctx;
 		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
-		if (this[UNPROCESSED_H2]) copy[UNPROCESSED_H2] = true;
 		if (this[RECONNECT_ADVISED]) copy[RECONNECT_ADVISED] = true;
 		return preserveStack(this, copy);
 	}
@@ -964,17 +960,7 @@ export function unprocessedHttp2StreamError(
 	message: string,
 	cause?: unknown,
 ): ConnectionLostError {
-	const error = new ConnectionLostError(message, {
-		cause,
-		noSideEffects: true,
-	});
-	error[UNPROCESSED_H2] = true;
-	return error;
-}
-
-/** @internal Whether the server confirmed the HTTP/2 stream was not processed. */
-export function isUnprocessedHttp2StreamError(error: S2Error): boolean {
-	return error instanceof ConnectionLostError && Boolean(error[UNPROCESSED_H2]);
+	return new ConnectionLostError(message, { cause, noSideEffects: true });
 }
 
 /** @internal Construct a reconnect-advised handover error. */
