@@ -6,6 +6,7 @@ import type { ClientLifecycle } from "../lifecycle.js";
 import type * as Redacted from "../redacted.js";
 import type * as Result from "../result.js";
 import type { AppendSessionState } from "./append-state.js";
+import { waitForAck } from "./append-wait.js";
 import type { CompressionType } from "./transport/s2s/framing.js";
 
 export type ReadHeaders<Format extends "string" | "bytes" = "string"> =
@@ -106,10 +107,11 @@ export class BatchSubmitTicket {
 	) {}
 
 	/**
-	 * Returns a promise that resolves with the AppendAck once the batch is durable.
+	 * Wait for the batch to become durable. Canceling this wait leaves the
+	 * ticket usable and the append running.
 	 */
-	ack(): Promise<Types.AppendAck> {
-		return this.promise;
+	ack(options?: S2RequestOptions): Promise<Types.AppendAck> {
+		return waitForAck(this, this.promise, options?.signal);
 	}
 }
 
@@ -146,12 +148,15 @@ export interface AppendSession extends AsyncDisposable {
 	 * Submit an append request.
 	 * Returns a promise that resolves to a submit ticket once the batch is enqueued (has capacity).
 	 * Call ticket.ack() to get a promise for the AppendAck once the batch is durable.
-	 * This method applies backpressure and will block if capacity limits are reached.
+	 * Canceling before acceptance withdraws the batch. Once accepted, the signal has no effect.
 	 * Rejects with {@link SessionClosedError} once the session has closed or failed.
 	 * If the session fails, the ticket's ack() rejects with its error if the
 	 * batch may have reached the server, and otherwise with {@link SessionClosedError}.
 	 */
-	submit(input: Types.AppendInput): Promise<BatchSubmitTicket>;
+	submit(
+		input: Types.AppendInput,
+		options?: S2RequestOptions,
+	): Promise<BatchSubmitTicket>;
 	/**
 	 * Wait for all accepted batches to be acknowledged. Await writer.write()
 	 * first to include queued writes. The signal cancels only this wait.

@@ -775,9 +775,97 @@ describe("Producer", () => {
 			await expect(producer.close()).rejects.toBe(failure);
 		});
 
+		// spec: r1 A4a, A4c, T8
+		it.each(["session", "producer"])(
+			"canceling a blocked %s submit admits the next record in order",
+			async (kind) => {
+				const { transport, sent, ackNext } = createControllableTransport();
+				const limit = 1024 * 1024;
+				const session = await RetryAppendSession.create(async () => transport, {
+					maxUnackedBytes: limit,
+				});
+				const producer =
+					kind === "producer"
+						? new Producer(
+								new Batcher({ maxBatchBytes: limit / 2, maxBatchRecords: 1 }),
+								session,
+							)
+						: undefined;
+				const submit = async (body: string, signal?: AbortSignal) => {
+					const record = AppendRecord.string({ body });
+					return producer
+						? producer.submit(record, { signal })
+						: session.submit(AppendInput.create([record]), { signal });
+				};
+				const full = "a".repeat(limit / 2 - 8);
+				await expect(
+					submit("skip", AbortSignal.abort()),
+				).rejects.toBeInstanceOf(AbortedError);
+				await submit(full);
+				await submit("b");
+				const controller = new AbortController();
+				const blocked = submit(full, controller.signal);
+				const linked = submit("skip", controller.signal);
+				const next = submit("c");
+				await expectPending(next);
+				const reason = new Error("skip");
+				controller.abort(reason);
+				const [error, linkedError] = await withinDeadline(
+					Promise.all([blocked.catch((e) => e), linked.catch((e) => e)]),
+				);
+				expect(linkedError).toBeInstanceOf(AbortedError);
+				expect(error).toMatchObject({ name: "AbortedError", cause: reason });
+				expect(error.hasNoSideEffects()).toBe(true);
+				await withinDeadline(next);
+				await waitFor(() => sent.length === 3);
+				expect(sent.map(({ bodies }) => bodies[0]?.[0])).toEqual([
+					"a",
+					"b",
+					"c",
+				]);
+				expect((producer ?? session).state().unackedBytes).toBe(limit / 2 + 18);
+				ackNext(0);
+				ackNext(1);
+				ackNext(2);
+				await withinDeadline((producer ?? session).close());
+			},
+		);
+
+		it("withdraws a producer reservation while an earlier write is blocked", async () => {
+			const { transport, sent, ackNext } = createControllableTransport();
+			const session = await RetryAppendSession.create(async () => transport, {
+				maxInflightBatches: 1,
+			});
+			const producer = new Producer(
+				new Batcher({ maxBatchRecords: 1 }),
+				session,
+			);
+			const submit = (body: string, signal?: AbortSignal) =>
+				producer.submit(AppendRecord.string({ body }), { signal });
+			await submit("a");
+			await submit("b");
+			const third = submit("c");
+			await waitFor(() => producer.state().unackedRecords === 3);
+			await expectPending(third);
+			const controller = new AbortController();
+			const canceled = submit("skip", controller.signal);
+			controller.abort();
+			await expect(withinDeadline(canceled)).rejects.toBeInstanceOf(
+				AbortedError,
+			);
+			for (let i = 0; i < 3; i++) {
+				await waitFor(() => sent.length > i);
+				ackNext(i);
+			}
+			await withinDeadline(third);
+			await withinDeadline(producer.flush());
+			await withinDeadline(producer.close());
+			expect(sent.map((entry) => entry.bodies)).toEqual([["a"], ["b"], ["c"]]);
+		});
+
 		// spec: r1 A7, T8
 		it.each(["session", "producer"])(
-			"canceling a %s flush leaves its batch and other waits intact",
+			"canceling %s ack and flush waits preserves the batch and other waits",
 			async (kind) => {
 				const { transport, sent, ackNext } = createControllableTransport();
 				const session = await RetryAppendSession.create(async () => transport);
@@ -790,23 +878,30 @@ describe("Producer", () => {
 						: undefined;
 				const target = producer ?? session;
 				const record = AppendRecord.string({ body: "ok" });
-				const ticket = producer
-					? await producer.submit(record)
-					: await session.submit(AppendInput.create([record]));
 				const controller = new AbortController();
-				const canceled = target.flush({ signal: controller.signal });
+				const options = { signal: controller.signal };
+				const ticket = producer
+					? await producer.submit(record, options)
+					: await session.submit(AppendInput.create([record]), options);
+				const other = ticket.ack();
+				const waits = [ticket.ack(options), target.flush(options)];
 				const reason = new Error("stop waiting");
 				controller.abort(reason);
-				await expect(withinDeadline(canceled)).rejects.toMatchObject({
-					name: "AbortedError",
-					cause: reason,
-				});
+				await Promise.all(
+					waits.map((wait) =>
+						expect(withinDeadline<unknown>(wait)).rejects.toMatchObject({
+							name: "AbortedError",
+							cause: reason,
+						}),
+					),
+				);
+				await expectPending(other);
 				await waitFor(() => sent.length === 1);
 				const flush = target.flush();
 				await expectPending(flush);
 				ackNext(0);
 				await withinDeadline(flush);
-				await ticket.ack();
+				expect(await ticket.ack(options)).toBe(await other);
 				await target.close();
 				await target.flush();
 				expect(sent).toHaveLength(1);

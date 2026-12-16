@@ -22,7 +22,13 @@ import {
 	copyAck,
 	type ProducerState,
 } from "./lib/stream/append-state.js";
-import { waitForFlush } from "./lib/stream/flush.js";
+import {
+	onAbort,
+	scopeTicket,
+	submitAborted,
+	waitForAck,
+	waitForAppend,
+} from "./lib/stream/append-wait.js";
 import type { AppendSession } from "./lib/stream/types.js";
 import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
@@ -65,10 +71,11 @@ export class RecordSubmitTicket {
 	}
 
 	/**
-	 * Returns a promise that resolves with the RecordAck once the record is durable.
+	 * Wait for the record to become durable. Canceling this wait leaves the
+	 * ticket usable and the append running.
 	 */
-	ack(): Promise<RecordAck> {
-		return this.ackPromise;
+	ack(options?: S2RequestOptions): Promise<RecordAck> {
+		return waitForAck(this, this.ackPromise, options?.signal);
 	}
 }
 
@@ -79,9 +86,12 @@ export interface ProducerOptions extends BatcherOptions {
 }
 
 type CapacityWaiter = {
+	id: number;
 	record: AppendRecord;
-	resolve: (ticket: Promise<RecordSubmitTicket>) => void;
-	reject: (error: SessionClosedError) => void;
+	signal?: AbortSignal;
+	detach?: () => void;
+	resolve: (ticket: RecordSubmitTicket) => void;
+	reject: (error: unknown) => void;
 };
 
 /** Record state shared by FIFO batch association and acknowledgement tracking. */
@@ -135,6 +145,7 @@ export class Producer implements AsyncDisposable {
 	private readonly maxUnackedBytes: number;
 	// Only count a reservation in state() after the record passes validation.
 	private reservedBytes = 0;
+	private readonly reservations = new Map<number, CapacityWaiter>();
 	private unackedBytes = 0;
 	private ackedRecords = 0;
 	private lastAck?: AppendAck;
@@ -363,27 +374,54 @@ export class Producer implements AsyncDisposable {
 	 * Submit a single record for appending.
 	 *
 	 * Waits for capacity, accepts the record and returns its ticket.
-	 * Waiting records are admitted in order.
+	 * Waiting records are admitted in order. Canceling before acceptance
+	 * withdraws the record. Once accepted, the signal has no effect.
 	 *
 	 * @throws S2Error if the Producer has failed, close() was called before this, or `record` has an invalid `timestamp` (only this record is rejected)
 	 */
-	async submit(record: AppendRecord): Promise<RecordSubmitTicket> {
+	async submit(
+		record: AppendRecord,
+		options?: S2RequestOptions,
+	): Promise<RecordSubmitTicket> {
 		if (this.terminalError) throw this.submissionError(this.terminalError);
 		if (this.closePromise || this.aborted) throw producerClosedError();
 		const copy = snapshotAppendRecord(record);
-		return this.submitRecord(copy);
+		return this.submitRecord(copy, options?.signal);
 	}
 
-	private submitRecord(record: AppendRecord): Promise<RecordSubmitTicket> {
+	private get op() {
+		return this.appendSession instanceof RetryAppendSession
+			? this.appendSession.op
+			: undefined;
+	}
+
+	private submitRecord(
+		record: AppendRecord,
+		signal?: AbortSignal,
+	): Promise<RecordSubmitTicket> {
 		if (this.terminalError || this.aborted || this.closePromise) {
 			throw appendSessionClosedError(this.terminalError ?? undefined);
 		}
 		validateRecordSize(record, this.batcher.maxBatchBytes);
-		if (this.capacityWaiters.length === 0 && this.hasCapacity(record)) {
-			return this.reserve(record);
-		}
+		if (signal?.aborted) throw submitAborted(signal, this.op);
 		return new Promise((resolve, reject) => {
-			this.capacityWaiters.push({ record, resolve, reject });
+			const id = ++this.submitCounter;
+			const waiter: CapacityWaiter = { id, record, signal, resolve, reject };
+			this.capacityWaiters.push(waiter);
+			if (signal) {
+				waiter.detach = onAbort(signal, () => {
+					if (this.reservations.delete(id)) {
+						this.reservedBytes -= record.meteredBytes;
+					} else if (
+						!this.capacityWaiters.removeFirst((item) => item === waiter)
+					) {
+						return;
+					}
+					reject(submitAborted(signal, this.op));
+					this.admitWaiters();
+				});
+			}
+			this.admitWaiters();
 		});
 	}
 
@@ -394,27 +432,45 @@ export class Producer implements AsyncDisposable {
 		);
 	}
 
-	private reserve(record: AppendRecord): Promise<RecordSubmitTicket> {
-		this.reservedBytes += record.meteredBytes;
-		return this.enqueueOperation(() => this.submitInternal(record));
-	}
-
 	private admitWaiters(): void {
+		if (this.terminalError || this.closePromise || this.aborted) return;
 		for (
 			let next = this.capacityWaiters.peek();
-			next && this.hasCapacity(next.record);
+			next && !next.signal?.aborted && this.hasCapacity(next.record);
 			next = this.capacityWaiters.peek()
 		) {
 			this.capacityWaiters.shift();
-			next.resolve(this.reserve(next.record));
+			const id = next.id;
+			this.reservations.set(id, next);
+			this.reservedBytes += next.record.meteredBytes;
+			// Queue only the id so canceling a reservation also releases its record.
+			void this.enqueueOperation(() => this.accept(id));
+		}
+	}
+
+	private async accept(id: number): Promise<void> {
+		const waiter = this.reservations.get(id);
+		if (!waiter) return;
+		this.reservations.delete(id);
+		this.reservedBytes -= waiter.record.meteredBytes;
+		waiter.detach?.();
+		try {
+			waiter.resolve(await this.submitInternal(waiter.record, id));
+		} catch (error) {
+			waiter.reject(error);
 		}
 	}
 
 	private rejectCapacityWaiters(): void {
-		for (const waiter of this.capacityWaiters) {
+		const reject = (waiter: CapacityWaiter) => {
+			waiter.detach?.();
 			waiter.reject(appendSessionClosedError(this.terminalError ?? undefined));
-		}
+		};
+		for (const waiter of this.capacityWaiters) reject(waiter);
+		for (const waiter of this.reservations.values()) reject(waiter);
 		this.capacityWaiters.clear();
+		this.reservations.clear();
+		this.reservedBytes = 0;
 	}
 
 	/** The writable has closed, aborted or errored, and will hand over no more records. */
@@ -429,9 +485,8 @@ export class Producer implements AsyncDisposable {
 
 	private async submitInternal(
 		record: AppendRecord,
+		submitId: number,
 	): Promise<RecordSubmitTicket> {
-		const submitId = ++this.submitCounter;
-
 		debugProducer(
 			"[%s] submit #%d: inflightRecords=%d",
 			this.debugName,
@@ -440,7 +495,6 @@ export class Producer implements AsyncDisposable {
 		);
 
 		const bytes = record.meteredBytes;
-		this.reservedBytes -= bytes;
 		try {
 			if (this.terminalError) throw this.submissionError(this.terminalError);
 			if (this.aborted || this.closePromise) throw producerClosedError();
@@ -507,7 +561,7 @@ export class Producer implements AsyncDisposable {
 		}
 
 		// Write succeeded - return ticket immediately
-		return new RecordSubmitTicket(ackPromise);
+		return scopeTicket(new RecordSubmitTicket(ackPromise), this.op);
 	}
 
 	/**
@@ -521,11 +575,11 @@ export class Producer implements AsyncDisposable {
 				? Promise.reject(this.terminalError)
 				: Promise.resolve();
 		}
-		const session = this.appendSession;
-		return waitForFlush(
+		return waitForAppend(
 			this.flushInternal(),
 			options?.signal,
-			session instanceof RetryAppendSession ? session.op : undefined,
+			"Flush",
+			this.op,
 		);
 	}
 
