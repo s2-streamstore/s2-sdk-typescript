@@ -1,6 +1,7 @@
 import type { S2Compression } from "../common.js";
 import {
 	abortedError,
+	ConnectError,
 	decodeServerError,
 	ProtocolError,
 	S2Error,
@@ -14,7 +15,9 @@ import {
 	createClient,
 	createConfig,
 } from "../generated/client/index.js";
+import { scheduleTimeout } from "../internal/timer.js";
 import { CLIENT_CLOSE_ABORT, type ClientLifecycle } from "./lifecycle.js";
+import { DEFAULT_RETRY_CONFIG } from "./retry.js";
 import {
 	canSetUserAgentHeader,
 	DEFAULT_USER_AGENT,
@@ -27,6 +30,7 @@ import {
 	decodingSteps,
 	decompressFrameBody,
 } from "./stream/transport/s2s/compression.js";
+import type { TransportConfig } from "./stream/types.js";
 
 async function compressRequest(
 	request: Request,
@@ -45,7 +49,11 @@ const MAX_ERROR_BYTES = 1024 * 1024;
 
 // Node fetch can silently accept incomplete compressed bodies. Use the raw
 // HTTP response for compressed unary calls so we can check the entire frame.
-async function requestEncoded(request: Request): Promise<Response> {
+async function requestEncoded(
+	request: Request,
+	connectionTimeoutMillis: number,
+	onSend?: () => void,
+): Promise<Response> {
 	const protocol = request.url.startsWith("https:")
 		? "node:https"
 		: "node:http";
@@ -93,8 +101,39 @@ async function requestEncoded(request: Request): Promise<Response> {
 				}
 			},
 		);
-		req.on("error", reject);
-		req.end(data);
+		let sent = false;
+		const cancelTimer = scheduleTimeout(() => {
+			reject(
+				new ConnectError(
+					`Connection timed out after ${connectionTimeoutMillis}ms`,
+				),
+			);
+			req.destroy();
+		}, connectionTimeoutMillis);
+		const send = () => {
+			cancelTimer();
+			if (req.destroyed) return;
+			sent = true;
+			onSend?.();
+			req.end(data);
+		};
+		req.once("socket", (socket) => {
+			if (!socket.connecting) return send();
+			// Wait for TLS before starting the request timeout or sending any data.
+			socket.once(
+				protocol === "node:https" ? "secureConnect" : "connect",
+				send,
+			);
+		});
+		req.once("close", cancelTimer);
+		req.on("error", (error) => {
+			cancelTimer();
+			if (!sent && !request.signal.aborted) {
+				reject(new ConnectError("Connection failed", { cause: error }));
+			} else {
+				reject(error);
+			}
+		});
 	});
 }
 
@@ -327,6 +366,8 @@ async function checkResponse(
 async function fetchReportingAborts(
 	request: Request,
 	compression: S2Compression,
+	connectionTimeoutMillis: number,
+	onSend?: () => void,
 ): Promise<Response> {
 	if (compression !== "none" && request.body)
 		request = await compressRequest(request, compression);
@@ -338,7 +379,7 @@ async function fetchReportingAborts(
 		request.signal?.throwIfAborted();
 		// Following a redirect could forward the encryption key to another host.
 		if (encoded) {
-			response = await requestEncoded(request);
+			response = await requestEncoded(request, connectionTimeoutMillis, onSend);
 		} else if (runtime === "bun") {
 			const init = { redirect: "manual" as const, decompress: false };
 			response = await fetch(request, init);
@@ -371,16 +412,30 @@ async function fetchReportingAborts(
 	}
 }
 
-export type ApiClient = Client & { readonly lifecycle?: ClientLifecycle };
+export type ApiClient = Client & {
+	readonly lifecycle?: ClientLifecycle;
+	/** Start each request timer when the Node socket is ready to send. */
+	readonly onSend?: WeakMap<AbortSignal, () => void>;
+};
 
 /** A client for the generated API with normalized errors and abort handling. */
 export function createApiClient(
 	baseUrl: string,
 	auth: () => string,
 	headers: Record<string, string>,
-	compression: S2Compression = "none",
-	lifecycle?: ClientLifecycle,
+	{
+		compression = "none",
+		connectionTimeoutMillis = DEFAULT_RETRY_CONFIG.connectionTimeoutMillis,
+		lifecycle,
+	}: Pick<
+		TransportConfig,
+		"compression" | "connectionTimeoutMillis" | "lifecycle"
+	>,
 ): ApiClient {
+	const onSend =
+		compression !== "none" && detectRuntime() === "node"
+			? new WeakMap<AbortSignal, () => void>()
+			: undefined;
 	const client = createClient(
 		createConfig({
 			baseUrl,
@@ -395,8 +450,21 @@ export function createApiClient(
 					},
 			// Cast: some runtimes' `typeof fetch` carries extra members, such as Bun's `preconnect`.
 			fetch: ((request: Request) =>
-				fetchReportingAborts(request, compression)) as typeof fetch,
+				fetchReportingAborts(
+					request,
+					compression,
+					connectionTimeoutMillis,
+					onSend?.get(request.signal),
+				)) as typeof fetch,
 		}),
 	);
-	return Object.assign(client, { lifecycle });
+	if (onSend) {
+		// Request creates a new signal that follows the original attempt signal.
+		client.interceptors.request.use((request, options) => {
+			const start = options.signal && onSend.get(options.signal);
+			if (start) onSend.set(request.signal, start);
+			return request;
+		});
+	}
+	return Object.assign(client, { lifecycle, onSend });
 }

@@ -134,6 +134,7 @@ describe("s2-stream-config header", () => {
 			"events",
 			{ maxUnackedBytes: 2 * 1024 * 1024 },
 			undefined,
+			"appendSession",
 		);
 		expect(makeReadSession.mock.calls[0]?.[1]).toMatchObject({ seq_num: 7 });
 

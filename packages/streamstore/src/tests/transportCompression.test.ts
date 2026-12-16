@@ -1,3 +1,4 @@
+import { type AddressInfo, createServer } from "node:net";
 import {
 	gunzipSync,
 	gzipSync,
@@ -277,3 +278,52 @@ it("distinguishes an empty protobuf batch from a missing or oversized response",
 	body = gzipSync('{"records":[]}' + " ".repeat(8 * 1024 * 1024));
 	await expect(stream.read()).rejects.toMatchObject({ name: "ProtocolError" });
 });
+
+// spec: r1 T7a, T2c
+it.skipIf(typeof Bun !== "undefined")(
+	"retries a compressed append when TLS stalls before sending",
+	async () => {
+		let connections = 0;
+		const server = createServer((socket) => {
+			connections++;
+			socket.on("error", () => {});
+			socket.resume();
+		});
+		await new Promise<void>((resolve) =>
+			server.listen(0, "127.0.0.1", resolve),
+		);
+		const origin = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		const sdk = new S2({
+			accessToken: "test",
+			endpoints: { account: origin, basin: origin },
+			compression: "gzip",
+			connectionTimeoutMillis: 100,
+			requestTimeoutMillis: 50,
+			retry: {
+				appendRetryPolicy: "noSideEffects",
+				maxAttempts: 2,
+				minBaseDelayMillis: 0,
+				maxBaseDelayMillis: 0,
+			},
+		});
+		try {
+			const stream = sdk
+				.basin("test-basin")
+				.stream("events", { forceTransport: "fetch" });
+			const input = batch("x".repeat(2048));
+			await expect(withinDeadline(stream.append(input))).rejects.toMatchObject({
+				name: "ConnectError",
+			});
+			expect(connections).toBe(2);
+			const session = await stream.appendSession();
+			const ticket = await session.submit(input);
+			await expect(withinDeadline(ticket.ack())).rejects.toMatchObject({
+				name: "ConnectError",
+			});
+			expect(connections).toBe(4);
+		} finally {
+			sdk.close();
+			server.close();
+		}
+	},
+);

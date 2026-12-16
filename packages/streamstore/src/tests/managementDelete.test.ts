@@ -52,3 +52,28 @@ it.each([
 		}
 	},
 );
+
+it("keeps network policy references under the network-policies path", async () => {
+	const client = new S2({ accessToken: "test" });
+	const fetch = vi.fn(
+		async (_req: Request) => new Response(null, { status: 204 }),
+	);
+	vi.stubGlobal("fetch", fetch);
+	try {
+		for (const id of ["", ".", ".."]) {
+			await expect(client.networkPolicies.get({ id })).rejects.toMatchObject({
+				name: "ValidationError",
+			});
+			await expect(client.networkPolicies.delete({ id })).rejects.toMatchObject(
+				{ name: "ValidationError" },
+			);
+		}
+		await client.networkPolicies.delete({ id: "policy.nonce" });
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(new URL(fetch.mock.calls[0]![0].url).pathname).toBe(
+			"/v1/network-policies/policy.nonce",
+		);
+	} finally {
+		client.close();
+	}
+});

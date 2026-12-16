@@ -24,7 +24,7 @@ import { MAX_APPEND_BYTES, MAX_APPEND_RECORDS } from "../../../../limits.js";
 import type * as Types from "../../../../types.js";
 import { computeAppendRecordFormat } from "../../../../utils.js";
 import { decodeFromBase64 } from "../../../base64.js";
-import { createApiClient } from "../../../client.js";
+import { type ApiClient, createApiClient } from "../../../client.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
 import { EventStream } from "../../../event-stream.js";
 import { FifoQueue } from "../../../queue.js";
@@ -352,7 +352,9 @@ export class FetchAppendSession implements TransportAppendSession {
 	// Why the session sends nothing more: it closed, or an append failed.
 	private endedWith?: S2Error;
 	private processingPromise: Promise<void> | null = null;
-	private readonly client: Client;
+	private readonly client: ApiClient;
+	connecting = false;
+	onTimeoutReset?: () => void;
 	// Cancels in-flight appends on close().
 	private readonly abortController = new AbortController();
 	private currentRequestAbort?: AbortController;
@@ -381,7 +383,7 @@ export class FetchAppendSession implements TransportAppendSession {
 			transportConfig.baseUrl,
 			() => Redacted.value(transportConfig.accessToken),
 			headers,
-			transportConfig.compression,
+			transportConfig,
 		);
 	}
 
@@ -478,6 +480,7 @@ export class FetchAppendSession implements TransportAppendSession {
 		}
 
 		return new Promise((resolve) => {
+			this.connecting = !!this.client.onSend;
 			this.pending.push({ input, resolve, onSend, attempt });
 			debug(
 				"[%s] FetchAppendSession.submit: queued, queueLen=%d",
@@ -513,9 +516,16 @@ export class FetchAppendSession implements TransportAppendSession {
 				input.matchSeqNum ?? "none",
 			);
 
-			onSend();
-
 			const requestAbort = new AbortController();
+			if (this.client.onSend) {
+				this.client.onSend.set(requestAbort.signal, () => {
+					this.connecting = false;
+					onSend();
+					this.onTimeoutReset?.();
+				});
+			} else {
+				onSend();
+			}
 			const onSessionAbort = () =>
 				requestAbort.abort(this.abortController.signal.reason);
 			if (this.abortController.signal.aborted) {
@@ -618,7 +628,7 @@ export class FetchTransport implements SessionTransport {
 			config.baseUrl,
 			() => Redacted.value(config.accessToken),
 			headers,
-			config.compression,
+			config,
 		);
 		this.transportConfig =
 			streamConfig !== undefined ? { ...restConfig, streamConfig } : restConfig;
@@ -628,6 +638,7 @@ export class FetchTransport implements SessionTransport {
 		stream: string,
 		sessionOptions?: AppendSessionOptions,
 		requestOptions?: S2RequestOptions,
+		operation = "appendSession",
 	): Promise<AppendSession> {
 		const snapshotOptions = sessionOptions ? { ...sessionOptions } : undefined;
 		return AppendSessionImpl.create(
@@ -641,7 +652,7 @@ export class FetchTransport implements SessionTransport {
 				signal: requestOptions?.signal,
 				sessions: this.sessions,
 				op: {
-					operation: "appendSession",
+					operation,
 					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
 					stream,
 					readOnly: false,

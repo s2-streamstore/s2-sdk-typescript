@@ -208,6 +208,7 @@ function isOutOfBandError(error: S2Error): boolean {
 export function createAttemptTimeout(
 	timeoutMillis: number,
 	callerSignal?: AbortSignal,
+	onSend?: ApiClient["onSend"],
 ): AttemptTimeout {
 	const controller = new AbortController();
 	const error = requestTimeoutError(timeoutMillis);
@@ -238,7 +239,9 @@ export function createAttemptTimeout(
 		}
 	}
 
-	if (Number.isFinite(timeoutMillis) && !controller.signal.aborted) {
+	const startTimer = () => {
+		if (settled || controller.signal.aborted || !Number.isFinite(timeoutMillis))
+			return;
 		cancelTimer = scheduleTimeout(
 			() => {
 				if (settled || callerSignal?.aborted) return;
@@ -248,7 +251,9 @@ export function createAttemptTimeout(
 			},
 			Math.max(0, timeoutMillis),
 		);
-	}
+	};
+	if (onSend) onSend.set(controller.signal, startTimer);
+	else startTimer();
 
 	return {
 		signal: controller.signal,
@@ -299,6 +304,7 @@ export async function withRetries<T>(
 			isPolicyCompliant,
 			trackAppendUncertainty,
 			extraTimeoutMillis,
+			client?.onSend,
 		);
 	try {
 		return client?.lifecycle
@@ -320,6 +326,7 @@ async function runAttempts<T>(
 	isPolicyCompliant: (config: RetryConfig, error: S2Error) => boolean,
 	trackAppendUncertainty: boolean,
 	extraTimeoutMillis: number,
+	onSend?: ApiClient["onSend"],
 ): Promise<T> {
 	const config = {
 		...DEFAULT_RETRY_CONFIG,
@@ -358,7 +365,7 @@ async function runAttempts<T>(
 			fail(abortFromSignal(signal), 1);
 		}
 
-		const attempt = createAttemptTimeout(timeoutMillis, signal);
+		const attempt = createAttemptTimeout(timeoutMillis, signal, onSend);
 		let outcome:
 			| { ok: true; value: T }
 			| { ok: false; error: unknown; timedOut: boolean };

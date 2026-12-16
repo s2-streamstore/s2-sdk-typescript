@@ -160,8 +160,11 @@ export class S2 {
 			this.endpoints.accountBaseUrl(),
 			() => Redacted.value(this.accessToken),
 			{},
-			this.compression,
-			this.lifecycle,
+			{
+				compression: this.compression,
+				lifecycle: this.lifecycle,
+				connectionTimeoutMillis: this.retryConfig.connectionTimeoutMillis,
+			},
 		);
 
 		this.basins = new S2Basins(this.client, this.retryConfig);
