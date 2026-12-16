@@ -7,7 +7,7 @@ import { S2SFrameParser } from "../lib/stream/transport/s2s/framing.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import type { SessionTransport } from "../lib/stream/types.js";
 import { S2_STREAM_CONFIG_HEADER } from "../lib/stream-config.js";
-import { Producer } from "../producer.js";
+import { ProducerImpl as Producer } from "../producer.js";
 import { S2 } from "../s2.js";
 import { AppendInput, AppendRecord, type StreamConfig } from "../types.js";
 import { s2sAckFrame, serveHttp1, serveHttp2, waitFor } from "./helpers.js";
@@ -151,7 +151,7 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 
 	// Producer uses the stream's append session, so it also sends the handle's streamConfig.
 	const producer = new Producer(
-		new Batcher({ lingerDurationMillis: 1 }),
+		new Batcher({ lingerMillis: 1 }),
 		await transport.makeAppendSession("events"),
 	);
 	const recordTicket = await producer.submit(

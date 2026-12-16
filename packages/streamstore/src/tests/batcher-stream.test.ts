@@ -6,7 +6,7 @@ import { AppendInput, AppendRecord } from "../index.js";
 describe("Batcher", () => {
 	it("batches records based on linger duration", async () => {
 		const batcher = new Batcher({
-			lingerDurationMillis: 50,
+			lingerMillis: 50,
 			maxBatchRecords: 100,
 		});
 
@@ -35,7 +35,7 @@ describe("Batcher", () => {
 
 	it("flushes immediately when max records reached", async () => {
 		const batcher = new Batcher({
-			lingerDurationMillis: 1000, // Long linger, should flush before this
+			lingerMillis: 1000, // Long linger, should flush before this
 			maxBatchRecords: 2,
 		});
 
@@ -65,7 +65,7 @@ describe("Batcher", () => {
 
 	it("flushes when max bytes reached", async () => {
 		const batcher = new Batcher({
-			lingerDurationMillis: 1000,
+			lingerMillis: 1000,
 			maxBatchBytes: 30, // Small batch size
 		});
 
@@ -100,7 +100,7 @@ describe("Batcher", () => {
 		vi.useFakeTimers();
 		const batcher = new Batcher({
 			maxBatchBytes: 24,
-			lingerDurationMillis: 100,
+			lingerMillis: 100,
 		});
 		const writer = batcher.writable.getWriter();
 		let reader = batcher.readable.getReader();
@@ -131,7 +131,7 @@ describe("Batcher", () => {
 	// spec: r1 A5b
 	it("works with bytes format", async () => {
 		const batcher = new Batcher({
-			lingerDurationMillis: 50,
+			lingerMillis: 50,
 		});
 
 		const writer = batcher.writable.getWriter();
@@ -152,7 +152,7 @@ describe("Batcher", () => {
 
 	it("can be used with pipeTo", async () => {
 		const batcher = new Batcher({
-			lingerDurationMillis: 10,
+			lingerMillis: 10,
 		});
 
 		// Create a readable stream of records
@@ -190,7 +190,7 @@ describe("Batcher", () => {
 
 	it("handles rapid writes with linger", async () => {
 		const batcher = new Batcher({
-			lingerDurationMillis: 20,
+			lingerMillis: 20,
 			maxBatchRecords: 10,
 		});
 
@@ -215,7 +215,7 @@ describe("Batcher", () => {
 
 	it("cancels linger timer when batch is flushed early", async () => {
 		const batcher = new Batcher({
-			lingerDurationMillis: 1000, // Long linger
+			lingerMillis: 1000, // Long linger
 			maxBatchRecords: 2,
 		});
 

@@ -16,7 +16,7 @@
 npm install @s2-dev/resumable-stream @s2-dev/streamstore
 ```
 
-Requires `@s2-dev/streamstore >= 0.35.0`. Framework adapters use optional peer dependencies (`ai >= 5.0.0`, `@anthropic-ai/sdk`, `@tanstack/ai`, `@tanstack/ai-client`).
+Requires `@s2-dev/streamstore ^0.36.0`. Framework adapters use optional peer dependencies (`ai >= 5.0.0`, `@anthropic-ai/sdk`, `@tanstack/ai`, `@tanstack/ai-client`).
 
 ## Usage
 

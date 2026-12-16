@@ -33,7 +33,7 @@ export {
 } from "./batching.js";
 /** High-level producer with automatic batching. */
 export {
-	Producer,
+	type Producer,
 	type ProducerOptions,
 	type RecordAck,
 	RecordSubmitTicket,

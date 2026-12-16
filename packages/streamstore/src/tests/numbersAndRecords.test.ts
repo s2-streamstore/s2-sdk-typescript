@@ -54,7 +54,7 @@ async function checkOpen(valid: boolean, opening: Promise<AsyncDisposable>) {
 async function checkBatching(valid: boolean, options: BatcherOptions) {
 	check(valid, () => new Batcher(options));
 	await checkOpen(valid, stream.producer(options));
-	if (options.lingerDurationMillis === undefined) {
+	if (options.lingerMillis === undefined) {
 		check(valid, () => new BatchAccumulator(options));
 		check(valid, () => batchRecords([], options));
 	}
@@ -204,8 +204,7 @@ for (const c of numbers.cases) {
 				checkOpen(valid, stream.appendSession({ maxUnackedBytes: n })),
 			"producer.max_unacked_bytes": () =>
 				checkOpen(valid, stream.producer({ maxUnackedBytes: n })),
-			"batching.linger": () =>
-				checkBatching(valid, { lingerDurationMillis: n }),
+			"batching.linger": () => checkBatching(valid, { lingerMillis: n }),
 			"batching.max_batch_records": () =>
 				checkBatching(valid, { maxBatchRecords: n }),
 			"batching.max_batch_bytes": () =>

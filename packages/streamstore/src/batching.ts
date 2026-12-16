@@ -28,7 +28,7 @@ export interface BatchOptions {
 
 export interface BatcherOptions extends BatchOptions {
 	/** How long to wait for more records after the first arrives. Defaults to 5 ms. */
-	readonly lingerDurationMillis?: number;
+	readonly lingerMillis?: number;
 }
 
 /** @internal */
@@ -235,11 +235,9 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 
 	constructor(options?: BatcherOptions) {
 		const batch = new BatchBuffer(options);
-		const { lingerDurationMillis = 5 } = options ?? {};
-		if (!Number.isFinite(lingerDurationMillis) || lingerDurationMillis < 0) {
-			throw new ValidationError(
-				"lingerDurationMillis must be finite and non-negative",
-			);
+		const { lingerMillis = 5 } = options ?? {};
+		if (!Number.isFinite(lingerMillis) || lingerMillis < 0) {
+			throw new ValidationError("lingerMillis must be finite and non-negative");
 		}
 
 		const writes = new WriteSnapshots(
@@ -273,7 +271,7 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		const emitWhenReady = () => {
 			if (batch.isFull) flush();
 			else if (batch.length === 1)
-				cancelTimer = scheduleTimeout(onLinger, lingerDurationMillis);
+				cancelTimer = scheduleTimeout(onLinger, lingerMillis);
 		};
 		const transformer: Transformer<AppendRecord, AppendInput> & {
 			cancel(): void;

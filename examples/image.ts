@@ -70,7 +70,7 @@ const stream = basin.stream(streamName);
 const startAt = await stream.checkTail();
 
 const producer = await stream.producer({
-	lingerDurationMillis: 100,
+	lingerMillis: 100,
 	matchSeqNum: startAt.tail.seqNum,
 });
 

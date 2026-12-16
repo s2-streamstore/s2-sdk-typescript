@@ -156,7 +156,7 @@ async function createGuestState(guest: Guest): Promise<GuestState> {
 	const streamName = `${prefix}/guest/${guest.name.toLowerCase().replace(/\s+/g, "-")}`;
 	const stream = basin.stream(streamName);
 
-	const producer = await stream.producer({ lingerDurationMillis: 10 });
+	const producer = await stream.producer({ lingerMillis: 10 });
 
 	// Restore from the guest's memory stream.
 	const messages: ModelMessage[] = [];
@@ -221,7 +221,7 @@ async function createGuestState(guest: Guest): Promise<GuestState> {
 const busStreamName = `${prefix}/bus`;
 const busStream = basin.stream(busStreamName);
 
-const busProducer = await busStream.producer({ lingerDurationMillis: 10 });
+const busProducer = await busStream.producer({ lingerMillis: 10 });
 
 /** Append a message to the shared bus. Returns the bus seqNum. */
 async function postToBus(msg: BusMessage): Promise<number> {

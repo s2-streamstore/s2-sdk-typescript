@@ -62,7 +62,7 @@ await basin.streams.create({ stream: streamName }).catch((error: unknown) => {
 const stream = basin.stream(streamName);
 
 const producer = await stream.producer({
-	lingerDurationMillis: 50,
+	lingerMillis: 50,
 	maxBatchRecords: 100,
 });
 

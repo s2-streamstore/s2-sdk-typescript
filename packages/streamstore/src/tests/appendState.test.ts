@@ -10,7 +10,7 @@ import {
 	AppendRecord,
 	type AppendSession,
 	BatchSubmitTicket,
-	Producer,
+	type Producer,
 	RecordSubmitTicket,
 	S2,
 	S2Error,
@@ -305,7 +305,7 @@ function submit(
 	step: Extract<Step, { op: "submit" }>,
 	signal: AbortSignal,
 ) {
-	if (target instanceof Producer) {
+	if (!("acks" in target)) {
 		assert.isDefined(step.body_len);
 		return target.submit(
 			record({ body_len: step.body_len, timestamp: step.timestamp }),
@@ -380,7 +380,7 @@ async function run(c: Case, s2s: boolean) {
 								: Number(c.match_seq_num),
 						maxBatchBytes: c.max_batch_bytes,
 						maxBatchRecords: c.max_batch_records,
-						lingerDurationMillis: 60_000,
+						lingerMillis: 60_000,
 					},
 					signal,
 				)

@@ -266,7 +266,7 @@ export async function persistToS2<T>({
 		let producer: Producer;
 		try {
 			producer = await handle.producer({
-				lingerDurationMillis: lingerDuration,
+				lingerMillis: lingerDuration,
 				maxBatchRecords: batchSize,
 				fencingToken,
 				matchSeqNum: matchSeqNumStart ?? 1,

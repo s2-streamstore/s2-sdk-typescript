@@ -128,14 +128,49 @@ type InflightRecord = {
  * await producer.close();
  * ```
  */
-export class Producer implements AsyncDisposable {
-	readonly batcher: Batcher;
-	readonly transformWriter: WritableStreamDefaultWriter<AppendRecord>;
-	readonly transformReader: ReadableStreamDefaultReader<AppendInput>;
+export interface Producer extends AsyncDisposable {
+	/** Yields acknowledgments from first access. Canceling drains accepted records. */
+	readonly readable: ReadableStream<RecordAck>;
+	/** Writable stream that accepts individual records for batching and appending. */
+	readonly writable: WritableStream<AppendRecord>;
+	/** Current status and counts, including records still waiting for a batch. */
+	state(): ProducerState;
+	/**
+	 * Submit a single record for appending.
+	 *
+	 * Waits for capacity, accepts the record and returns its ticket.
+	 * Waiting records are admitted in order. Canceling before acceptance
+	 * withdraws the record. Once accepted, the signal has no effect.
+	 *
+	 * @throws S2Error if the Producer has failed, close() was called before this, or `record` has an invalid `timestamp` (only this record is rejected)
+	 */
+	submit(
+		record: AppendRecord,
+		options?: S2RequestOptions,
+	): Promise<RecordSubmitTicket>;
+	/**
+	 * Emit the partial batch and wait for all accepted records to be acknowledged.
+	 * Await writer.write() first to include queued writes. The signal cancels
+	 * only this wait.
+	 */
+	flush(options?: S2RequestOptions): Promise<void>;
+	/**
+	 * Close the Producer gracefully.
+	 *
+	 * Rejects submissions that have yet to be accepted. Waits for
+	 * accepted records to be acknowledged and reports any failure. Use
+	 * writer.close() to drain queued writes first.
+	 */
+	close(): Promise<void>;
+}
 
-	readonly pump: Promise<void>;
-
-	readonly appendSession: AppendSession;
+/** @internal */
+export class ProducerImpl implements Producer {
+	readonly #batcher: Batcher;
+	readonly #transformWriter: WritableStreamDefaultWriter<AppendRecord>;
+	readonly #transformReader: ReadableStreamDefaultReader<AppendInput>;
+	readonly #pump: Promise<void>;
+	readonly #appendSession: AppendSession;
 
 	/** Yields acknowledgments from first access. Canceling drains accepted records. */
 	get readable(): ReadableStream<RecordAck> {
@@ -195,11 +230,11 @@ export class Producer implements AsyncDisposable {
 		}
 
 		this.debugName = debugName ?? `producer-${Date.now()}`;
-		this.batcher = batcher;
-		this.transformWriter = batcher.writable.getWriter();
-		this.transformReader = producerReader(batcher);
+		this.#batcher = batcher;
+		this.#transformWriter = batcher.writable.getWriter();
+		this.#transformReader = producerReader(batcher);
 
-		this.appendSession = appendSession;
+		this.#appendSession = appendSession;
 		debugProducer("[%s] created", this.debugName);
 
 		// Create writable stream that accepts individual records
@@ -242,7 +277,7 @@ export class Producer implements AsyncDisposable {
 			{ size: this.writes.size },
 		);
 
-		this.pump = this.runPump();
+		this.#pump = this.runPump();
 		if (session) {
 			session.onTransportClose = () => this.close();
 			session.onAbort((error) => {
@@ -285,7 +320,7 @@ export class Producer implements AsyncDisposable {
 
 		try {
 			while (true) {
-				const { value: batch, done } = await this.transformReader.read();
+				const { value: batch, done } = await this.#transformReader.read();
 
 				// After a failure, fail() has already rejected this batch's records.
 				if (done || this.terminalError) {
@@ -334,7 +369,7 @@ export class Producer implements AsyncDisposable {
 
 				let pending: Promise<unknown>;
 				try {
-					const session = this.appendSession;
+					const session = this.#appendSession;
 					if (session instanceof RetryAppendSession) {
 						const ticket = await session.submitOwned(batch, onAck);
 						pending = ticket.ack();
@@ -400,8 +435,8 @@ export class Producer implements AsyncDisposable {
 	}
 
 	private get op() {
-		return this.appendSession instanceof RetryAppendSession
-			? { ...this.appendSession.op, operation: "producer" }
+		return this.#appendSession instanceof RetryAppendSession
+			? { ...this.#appendSession.op, operation: "producer" }
 			: undefined;
 	}
 
@@ -412,7 +447,7 @@ export class Producer implements AsyncDisposable {
 		if (this.terminalError || this.aborted || this.closePromise) {
 			throw appendSessionClosedError(this.terminalError ?? undefined);
 		}
-		validateRecordSize(record, this.batcher.maxBatchBytes);
+		validateRecordSize(record, this.#batcher.maxBatchBytes);
 		if (signal?.aborted) throw submitAborted(signal, this.op);
 		return new Promise((resolve, reject) => {
 			const id = ++this.submitCounter;
@@ -508,7 +543,7 @@ export class Producer implements AsyncDisposable {
 		const bytes = record.meteredBytes;
 		if (this.terminalError) throw this.submissionError(this.terminalError);
 		if (this.aborted || this.closePromise) throw producerClosedError();
-		this.batcher.validateNext(record);
+		this.#batcher.validateNext(record);
 
 		// Create the ack promise (resolved later by pump)
 		let resolveAck!: (ack: RecordAck) => void;
@@ -551,7 +586,7 @@ export class Producer implements AsyncDisposable {
 
 		try {
 			// Write to transform - BLOCKS on backpressure
-			await this.transformWriter.write(record);
+			await this.#transformWriter.write(record);
 
 			debugProducer(
 				"[%s] submit #%d: write completed",
@@ -597,7 +632,7 @@ export class Producer implements AsyncDisposable {
 			);
 			if (!this.terminalError) {
 				try {
-					this.batcher.flush();
+					this.#batcher.flush();
 				} catch (err) {
 					this.fail(err);
 				}
@@ -674,8 +709,8 @@ export class Producer implements AsyncDisposable {
 	private abortSession(reason: unknown): void {
 		if (!this.sessionAbortPromise) {
 			try {
-				if (!this.appendSession.writable.locked) {
-					this.sessionAbortPromise = this.appendSession.writable
+				if (!this.#appendSession.writable.locked) {
+					this.sessionAbortPromise = this.#appendSession.writable
 						.abort(reason)
 						.catch(() => {});
 				}
@@ -687,7 +722,7 @@ export class Producer implements AsyncDisposable {
 		// clean idle abort, a locked writable, or a custom AppendSession without a
 		// writable abort handler), close it now so teardown finishes and a parked
 		// submit() cannot block the pump.
-		if (!this.appendSession.state().failure) {
+		if (!this.#appendSession.state().failure) {
 			this.closeSession();
 		}
 	}
@@ -695,7 +730,7 @@ export class Producer implements AsyncDisposable {
 	private closeSession(): Promise<void> {
 		if (!this.sessionClosePromise) {
 			try {
-				this.sessionClosePromise = this.appendSession.close();
+				this.sessionClosePromise = this.#appendSession.close();
 			} catch (err) {
 				this.sessionClosePromise = Promise.reject(err);
 			}
@@ -708,7 +743,7 @@ export class Producer implements AsyncDisposable {
 	private fail(cause: unknown, abort?: { reason: unknown }): S2Error {
 		if (!this.terminalError) {
 			// The session's own error, not the SessionClosedError a later batch gets.
-			const error = this.appendSession.state().failure ?? toS2Error(cause);
+			const error = this.#appendSession.state().failure ?? toS2Error(cause);
 			this.terminalError =
 				error instanceof SessionClosedError
 					? (error.failure ??
@@ -727,7 +762,7 @@ export class Producer implements AsyncDisposable {
 				record.rejectAck(unsentError);
 			}
 		}
-		this.transformReader.cancel(error).catch(() => {});
+		this.#transformReader.cancel(error).catch(() => {});
 
 		this.ackStream.finish(error);
 
@@ -737,7 +772,7 @@ export class Producer implements AsyncDisposable {
 		// so parked capacity waiters reject while accepted batches still settle.
 		if (abort) {
 			this.abortSession(abort.reason);
-		} else if (!this.appendSession.state().failure) {
+		} else if (!this.#appendSession.state().failure) {
 			this.closeSession();
 		}
 
@@ -750,13 +785,13 @@ export class Producer implements AsyncDisposable {
 		// Close the writer to signal no more records.
 		// May fail if the pump already errored and cancelled the transform.
 		try {
-			await this.transformWriter.close();
+			await this.#transformWriter.close();
 		} catch {
 			// Writer already errored from a terminal failure — that's fine.
 		}
 
 		// Wait for the pump to finish processing all batches
-		await this.pump;
+		await this.#pump;
 
 		// Close the underlying session. If the Producer already failed, keep its
 		// terminalError rather than letting a secondary session error clobber it
