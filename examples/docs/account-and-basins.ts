@@ -9,7 +9,7 @@
  * They may fail on repeated runs if resources already exist.
  */
 
-import { S2, S2Environment } from "@s2-dev/streamstore";
+import { S2, S2Environment, type StreamConfig } from "@s2-dev/streamstore";
 
 const accessToken = process.env.S2_ACCESS_TOKEN;
 if (!accessToken) {
@@ -188,3 +188,13 @@ async function paginationDeletedExample() {
 	// ANCHOR_END: pagination-deleted
 }
 void paginationDeletedExample;
+
+async function storageClassesExample() {
+	// ANCHOR: storage-classes
+	const locations = await client.locations.list();
+	const config: StreamConfig = { storageClass: "express" };
+	// ANCHOR_END: storage-classes
+	void locations;
+	void config;
+}
+void storageClassesExample;
