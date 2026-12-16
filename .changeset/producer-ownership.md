@@ -7,4 +7,4 @@
 
 Rename `lingerDurationMillis` to `lingerMillis` on producers and batchers. Append sessions now use only `maxUnackedBytes` for backpressure. Remove `maxInflightBatches` and choose a byte limit if the 5 MiB default is unsuitable.
 
-Upgrade both packages together. `@s2-dev/resumable-stream` requires `@s2-dev/streamstore` 0.36.0 or later. Its own `lingerDuration` option is unchanged.
+Upgrade both packages together. `@s2-dev/resumable-stream` requires `@s2-dev/streamstore` `^0.36.0`. Its own `lingerDuration` option is unchanged.
