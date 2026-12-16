@@ -1,10 +1,9 @@
 import createDebug from "debug";
 import {
-	type BatchOutput,
-	type BatchTransform,
-	type BatchTransformOptions,
+	type Batcher,
+	type BatcherOptions,
 	validateRecordSize,
-} from "./batch-transform.js";
+} from "./batching.js";
 import {
 	AbortedError,
 	abortedFromReason,
@@ -21,6 +20,7 @@ import type { AppendSession, BatchSubmitTicket } from "./lib/stream/types.js";
 import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
 	type AppendAck,
+	type AppendInput,
 	type AppendRecord,
 	snapshotAppendRecord,
 } from "./types.js";
@@ -74,7 +74,7 @@ export class RecordSubmitTicket {
 	}
 }
 
-export interface ProducerOptions extends BatchTransformOptions {
+export interface ProducerOptions extends BatcherOptions {
 	/** Limit on unacknowledged metered bytes, including partial batches.
 	 * Defaults to 5 MiB. Must be at least 1 MiB and twice maxBatchBytes. */
 	readonly maxUnackedBytes?: number;
@@ -119,9 +119,9 @@ type InflightRecord = {
  * ```
  */
 export class Producer implements AsyncDisposable {
-	readonly batchTransform: BatchTransform;
+	readonly batcher: Batcher;
 	readonly transformWriter: WritableStreamDefaultWriter<AppendRecord>;
-	readonly transformReader: ReadableStreamDefaultReader<BatchOutput>;
+	readonly transformReader: ReadableStreamDefaultReader<AppendInput>;
 
 	readonly pump: Promise<void>;
 
@@ -169,7 +169,7 @@ export class Producer implements AsyncDisposable {
 	);
 
 	constructor(
-		batchTransform: BatchTransform,
+		batcher: Batcher,
 		appendSession: AppendSession,
 		debugName?: string,
 	) {
@@ -182,16 +182,16 @@ export class Producer implements AsyncDisposable {
 		}
 		this.maxUnackedBytes =
 			session?.maxUnackedBytes ?? DEFAULT_MAX_UNACKED_BYTES;
-		if (this.maxUnackedBytes < 2 * batchTransform.maxBatchBytes) {
+		if (this.maxUnackedBytes < 2 * batcher.maxBatchBytes) {
 			throw new ValidationError(
 				"maxUnackedBytes must be at least twice maxBatchBytes",
 			);
 		}
 
 		this.debugName = debugName ?? `producer-${Date.now()}`;
-		this.batchTransform = batchTransform;
-		this.transformWriter = batchTransform.writable.getWriter();
-		this.transformReader = batchTransform.readable.getReader();
+		this.batcher = batcher;
+		this.transformWriter = batcher.writable.getWriter();
+		this.transformReader = batcher.readable.getReader();
 
 		this.appendSession = appendSession;
 		debugProducer("[%s] created", this.debugName);
@@ -401,7 +401,7 @@ export class Producer implements AsyncDisposable {
 	}
 
 	private submitRecord(record: AppendRecord): Promise<RecordSubmitTicket> {
-		validateRecordSize(record, this.batchTransform.maxBatchBytes);
+		validateRecordSize(record, this.batcher.maxBatchBytes);
 		if (this.capacityWaiters.length === 0 && this.hasCapacity(record)) {
 			return this.reserve(record);
 		}
@@ -495,7 +495,7 @@ export class Producer implements AsyncDisposable {
 		try {
 			if (this.terminalError) throw this.submissionError(this.terminalError);
 			if (this.aborted) throw producerClosedError();
-			this.batchTransform.validateNext(record);
+			this.batcher.validateNext(record);
 		} catch (error) {
 			this.releaseCapacity(bytes);
 			throw error;
@@ -575,7 +575,7 @@ export class Producer implements AsyncDisposable {
 					(entry) => entry.ackPromise,
 				);
 				try {
-					this.batchTransform.flush();
+					this.batcher.flush();
 				} catch (err) {
 					const error = this.fail(err);
 					await Promise.allSettled(pendingAckPromises);

@@ -1,4 +1,4 @@
-import { BatchTransform } from "./batch-transform.js";
+import { Batcher } from "./batching.js";
 import type { RetryConfig, S2RequestOptions } from "./common.js";
 import {
 	attachErrorContext,
@@ -479,7 +479,7 @@ export class S2Stream {
 	): Promise<Producer> {
 		const op = this.opScope("producer", false);
 		this.ensureOpen(op);
-		const batcher = new BatchTransform(options);
+		const batcher = new Batcher(options);
 		const session = await this.appendSession(
 			{ maxUnackedBytes: options?.maxUnackedBytes },
 			requestOptions,

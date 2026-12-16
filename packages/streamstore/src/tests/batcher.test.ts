@@ -1,11 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { BatchTransform } from "../batch-transform.js";
-import { S2Error } from "../error.js";
-import { AppendInput, AppendRecord } from "../index.js";
+import { AppendRecord, Batcher } from "../index.js";
 
-describe("BatchTransform", () => {
+describe("Batcher", () => {
 	it("close() flushes remaining records", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 1000,
 			maxBatchRecords: 10,
 		});
@@ -27,7 +25,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("propagates fencingToken and auto-increments matchSeqNum across batches", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 0,
 			maxBatchRecords: 2,
 			fencingToken: "ft",
@@ -65,7 +63,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("flushes immediately when max records reached", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 1000, // Long linger
 			maxBatchRecords: 2,
 		});
@@ -95,7 +93,7 @@ describe("BatchTransform", () => {
 	});
 
 	it("flushes when max bytes reached", async () => {
-		const batcher = new BatchTransform({
+		const batcher = new Batcher({
 			lingerDurationMillis: 1000,
 			maxBatchBytes: 30, // Small batch size
 		});
@@ -125,3 +123,23 @@ describe("BatchTransform", () => {
 		reader.releaseLock();
 	});
 });
+
+it("emits the preceding batch before a non-fitting record overflows the sequence number", async () => {
+	const batcher = new Batcher({
+		maxBatchBytes: 17,
+		matchSeqNum: Number.MAX_SAFE_INTEGER - 1,
+		lingerDurationMillis: 60_000,
+	});
+	const reader = batcher.readable.getReader();
+	const writer = batcher.writable.getWriter();
+	const first = reader.read();
+	const record = AppendRecord.string({ body: "x" });
+	await writer.write(record);
+	await Promise.all([
+		expect(first).resolves.toMatchObject({ value: { records: [record] } }),
+		expect(writer.write(record)).rejects.toMatchObject({
+			name: "ValidationError",
+		}),
+		expect(reader.read()).rejects.toMatchObject({ name: "ValidationError" }),
+	]);
+}, 2_000);

@@ -2,8 +2,7 @@ import {
 	type AppendAck,
 	AppendInput,
 	AppendRecord,
-	BatchTransform,
-	Producer,
+	type Producer,
 	type ReadRecord,
 	randomToken,
 	S2,
@@ -264,20 +263,18 @@ export async function persistToS2<T>({
 			.catch(() => {});
 	};
 	try {
-		let session: Awaited<ReturnType<S2Stream["appendSession"]>>;
+		let producer: Producer;
 		try {
-			session = await handle.appendSession();
+			producer = await handle.producer({
+				lingerDurationMillis: lingerDuration,
+				maxBatchRecords: batchSize,
+				fencingToken,
+				matchSeqNum: matchSeqNumStart ?? 1,
+			});
 		} catch (err) {
 			await appendFinalDirect(err);
 			throw err;
 		}
-		const transform = new BatchTransform({
-			lingerDurationMillis: lingerDuration,
-			maxBatchRecords: batchSize,
-			fencingToken,
-			matchSeqNum: matchSeqNumStart ?? 1,
-		});
-		const producer = new Producer(transform, session);
 
 		let sourceError: unknown | undefined;
 		try {
