@@ -2,6 +2,9 @@ import { constants as h2Constants } from "node:http2";
 import net, { type AddressInfo, type Socket } from "node:net";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
+import retryAfter from "../../../../s2-specs/sdk/vectors/retry_after.json" with {
+	type: "json",
+};
 import {
 	FencingTokenMismatchError,
 	makeServerError,
@@ -733,30 +736,39 @@ describe("empty-body and split HTTP error responses", () => {
 		});
 	});
 
-	it("honors retry-after-ms on both S2SReadSession and S2SAppendSession and parses/caps values", async () => {
-		// Unit verification of retry-after-ms parsing edge cases (ASCII space/tab trim, 60s cap, invalid values)
-		const hintFor = (value: string | null) =>
-			retryAfterMillis(
-				makeServerError({
-					status: 429,
-					headers: { get: (n) => (n === "retry-after-ms" ? value : null) },
-				}),
-			);
-		expect(hintFor("0")).toBe(0);
-		expect(hintFor(" \t250\t ")).toBe(250);
-		expect(hintFor("00000000000100")).toBe(100);
-		expect(hintFor("60001")).toBe(60_000);
-		expect(hintFor("999999999999999999999999999999")).toBe(60_000);
-		expect(hintFor("")).toBeUndefined();
-		expect(hintFor(" \t ")).toBeUndefined();
-		expect(hintFor("\n250")).toBeUndefined();
-		expect(hintFor("250\r")).toBeUndefined();
-		expect(hintFor("+250")).toBeUndefined();
-		expect(hintFor("-1")).toBeUndefined();
-		expect(hintFor("12.5")).toBeUndefined();
-		expect(hintFor("250ms")).toBeUndefined();
+	// spec: r1 T3
+	it.each(retryAfter.cases)(
+		"retry-after-ms: $name",
+		async ({ values, expect: expected }) => {
+			const value = values.length ? values.join(", ") : null;
+			const error = makeServerError({
+				status: 429,
+				headers: { get: (name) => (name === "retry-after-ms" ? value : null) },
+			});
+			expect(retryAfterMillis(error)).toBe(expected ?? undefined);
+			if (values.length < 2) return;
 
-		let headerValue: string | string[] = "120";
+			const server = await serveHttp2((stream) => {
+				stream.once("data", () =>
+					stream.respond(
+						{ ":status": 429, "retry-after-ms": values },
+						{ endStream: true },
+					),
+				);
+			});
+			cleanup(server.close);
+			const transport = makeS2STransport(server.origin, "all", {
+				maxAttempts: 1,
+			});
+			const session = await transport.makeAppendSession("events");
+			const ticket = await session.submit(batch("a"));
+			const failure = await withinDeadline(ticket.ack()).catch((e) => e);
+			expect(failure).toMatchObject({ status: 429 });
+			expect(retryAfterMillis(failure)).toBe(expected ?? undefined);
+		},
+	);
+
+	it("honors retry-after-ms on read and append sessions", async () => {
 		let attempts = 0;
 		const timestamps: number[] = [];
 		const server = await serveHttp2((stream, headers) => {
@@ -765,7 +777,7 @@ describe("empty-body and split HTTP error responses", () => {
 			if (attempts === 1) {
 				const send = () => {
 					stream.respond(
-						{ ":status": 429, "retry-after-ms": headerValue },
+						{ ":status": 429, "retry-after-ms": "120" },
 						{ endStream: true },
 					);
 				};
@@ -805,16 +817,6 @@ describe("empty-body and split HTTP error responses", () => {
 		}
 		expect(attempts).toBe(2);
 		expect(timestamps[1]! - timestamps[0]!).toBeGreaterThanOrEqual(100);
-
-		// Repeated retry-after-ms headers are ignored (falls back to 1-5ms backoff)
-		headerValue = ["500", "500"];
-		attempts = 0;
-		timestamps.length = 0;
-		const dupTransport = makeS2STransport(server.origin, "all");
-		const dupSession = await dupTransport.makeAppendSession("events");
-		await withinDeadline((await dupSession.submit(batch("a"))).ack(), 2_000);
-		expect(attempts).toBe(2);
-		expect(timestamps[1]! - timestamps[0]!).toBeLessThan(200);
 	});
 
 	it("handles stalled non-2xx bodies, hot_server retirement, truncated error bodies, and read cancel during error buffering", async () => {

@@ -1,62 +1,72 @@
-import { describe, expect, it } from "vitest";
-import { S2Error, ValidationError } from "../error.js";
+import { expect, it } from "vitest";
+import keys from "../../../../s2-specs/sdk/vectors/keys.json" with {
+	type: "json",
+};
 import {
 	EncryptionKey,
 	EncryptionKeyFormatError,
 	EncryptionKeyLengthError,
+	S2,
+	S2Error,
+	ValidationError,
 } from "../index.js";
+import { cleanupAfterEach, serveHttp1 } from "./helpers.js";
 
-const KEY_B64 = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
-const KEY_BYTES = new Uint8Array([
-	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-	23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-]);
+const cleanup = cleanupAfterEach();
 
-describe("EncryptionKey", () => {
-	it("normalizes base64 strings and raw bytes and defers key length checks to the server", () => {
-		expect(EncryptionKey.from(KEY_B64)).toBe(KEY_B64);
-		expect(EncryptionKey.from(`  ${KEY_B64}\n`)).toBe(KEY_B64);
-		expect(EncryptionKey.from(KEY_BYTES)).toBe(KEY_B64);
-		// Short and long valid keys are accepted; cipher-specific length checks belong on the server.
-		expect(EncryptionKey.from("+/8=")).toBe("+/8=");
-		const longBytes = new Uint8Array(64).fill(0xab);
-		const longB64 = EncryptionKey.from(longBytes);
-		expect(longB64.length).toBe(88);
-		expect(EncryptionKey.from(longB64)).toBe(longB64);
-	});
-
-	it("rejects empty keys as an sdk error without an HTTP status", () => {
-		for (const input of ["", "   \n", new Uint8Array(0)]) {
-			try {
-				EncryptionKey.from(input);
-				throw new Error("expected EncryptionKey.from() to throw");
-			} catch (error) {
+// spec: r1 C4
+it.each(keys.cases)("$name", async ({ text, bytes_hex, expect: expected }) => {
+	const input = text ?? new Uint8Array(Buffer.from(bytes_hex!, "hex"));
+	if (expected.error) {
+		expect(expected.error).toBe("ValidationError");
+		try {
+			EncryptionKey.from(input);
+		} catch (error) {
+			expect(error).toBeInstanceOf(ValidationError);
+			expect(error).toBeInstanceOf(S2Error);
+			if (typeof input === "string" && input.trim()) {
+				expect(error).toBeInstanceOf(EncryptionKeyFormatError);
+			} else {
 				expect(error).toBeInstanceOf(EncryptionKeyLengthError);
-				expect(error).toBeInstanceOf(ValidationError);
-				expect(error).toBeInstanceOf(S2Error);
 				expect(error).toMatchObject({
 					message:
 						"invalid encryption key: key material length 0 is out of range",
 					length: 0,
 				});
-				expect("status" in (error as object)).toBe(false);
-				expect("code" in (error as object)).toBe(false);
+				expect(error).not.toHaveProperty("status");
+				expect(error).not.toHaveProperty("code");
 			}
+			return;
 		}
-	});
+		expect.fail("Accepted an invalid encryption key");
+	}
 
-	it("rejects non-standard base64 text", () => {
-		const invalid = [
-			"!!!INVALID!!!",
-			"AAECAwQFBgcICQoLDA0O\nDxAREhMUFRYXGBkaGxwdHh8=",
-			"AAECAwQFBgcICQoLDA0O DxAREhMUFRYXGBkaGxwdHh8=",
-			"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-			"-_8=",
-		];
-		for (const input of invalid) {
-			expect(() => EncryptionKey.from(input)).toThrowError(
-				EncryptionKeyFormatError,
-			);
-		}
+	expect(EncryptionKey.from(input)).toBe(expected.header);
+	const headers: (string | string[] | undefined)[] = [];
+	const server = await serveHttp1((req, res) => {
+		headers.push(req.headers["s2-encryption-key"]);
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		res.end("data: [DONE]\n\n");
 	});
+	cleanup(server.close);
+	const client = new S2({
+		accessToken: "test",
+		endpoints: { account: server.origin, basin: server.origin },
+		retry: { maxAttempts: 1 },
+	});
+	const stream = client.basin("test-basin").stream("events", {
+		encryptionKey: input,
+		forceTransport: "fetch",
+	});
+	const session = await stream.readSession({ stop: { waitSecs: 0 } });
+	expect((await session.getReader().read()).done).toBe(true);
+	expect(headers).toEqual([expected.header]);
+	client.close();
+});
+
+it("leaves cipher-specific length limits to the server", () => {
+	const bytes = new Uint8Array(64).fill(0xab);
+	const key = EncryptionKey.from(bytes);
+	expect(key).toBe(Buffer.from(bytes).toString("base64"));
+	expect(EncryptionKey.from(key)).toBe(key);
 });
