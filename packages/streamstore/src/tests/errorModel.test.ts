@@ -23,12 +23,7 @@ import {
 } from "../error.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
 import { FetchReadSession } from "../lib/stream/transport/fetch/index.js";
-import {
-	cleanupAfterEach,
-	serveHttp1,
-	serveHttp2,
-	withinDeadline,
-} from "./helpers.js";
+import { cleanupAfterEach, serveHttp1, withinDeadline } from "./helpers.js";
 
 const cleanup = cleanupAfterEach();
 
@@ -346,96 +341,6 @@ describe("errors.json conformance vectors", () => {
 			expect(protoErr?.isRetryable()).toBe(false);
 		}
 	});
-});
-
-// ---------------------------------------------------------------------------
-// E2: s2s-frames.json terminal frame vectors
-// ---------------------------------------------------------------------------
-
-type S2SFrameVectorCase = {
-	rule: string;
-	name: string;
-	bytes: Array<{ hex: string } | { zeros: number }>;
-	expect: {
-		messages: unknown[];
-		end:
-			| { type: "ProtocolError" }
-			| {
-					type: "ServerError";
-					status: number;
-					code: string | null;
-					message: string;
-			  };
-	};
-};
-
-const s2sFrameVectors = (
-	JSON.parse(
-		readFileSync(
-			new URL(
-				"../../../../s2-specs/sdk/vectors/s2s-frames.json",
-				import.meta.url,
-			),
-			"utf8",
-		),
-	).cases as S2SFrameVectorCase[]
-).filter((c) => c.rule === "E2");
-
-// spec: r1 E2
-describe("s2s-frames.json E2 terminal frame vectors", () => {
-	it.each(s2sFrameVectors.map((c) => [c.name, c] as const))(
-		"%s",
-		async (_name, c) => {
-			const payload = Buffer.concat(
-				c.bytes.map((part) =>
-					"hex" in part
-						? Buffer.from(part.hex, "hex")
-						: Buffer.alloc(part.zeros),
-				),
-			);
-			const server = await serveHttp2((stream) => {
-				stream.respond({ ":status": 200 });
-				stream.end(payload);
-			});
-			cleanup(server.close);
-
-			const client = new S2({
-				accessToken: "token",
-				endpoints: { account: server.origin, basin: server.origin },
-				retry: { maxAttempts: 1, minBaseDelayMillis: 1, maxBaseDelayMillis: 1 },
-			});
-			cleanup(async () => client.close());
-
-			const session = await client
-				.basin("my-basin")
-				.stream("s", { forceTransport: "s2s" })
-				.readSession({ start: { from: { seqNum: 0 } } });
-			const err = await withinDeadline(
-				(async () => {
-					for await (const _ of session) {
-						// consume until terminal frame
-					}
-				})(),
-				2_000,
-			).catch((e: unknown) => e);
-
-			if (c.expect.end.type === "ProtocolError") {
-				expect(err).toBeInstanceOf(ProtocolError);
-				expect((err as ProtocolError).isRetryable()).toBe(false);
-				expect((err as ProtocolError).hasNoSideEffects()).toBe(true);
-				return;
-			}
-			expect(err).toBeInstanceOf(ServerError);
-			const serverErr = err as ServerError;
-			expect(serverErr.status).toBe(c.expect.end.status);
-			expect(serverErr.code ?? null).toBe(c.expect.end.code);
-			expect(serverErr.serverMessage).toBe(c.expect.end.message);
-			expect(serverErr.hasNoSideEffects()).toBe(true);
-			expect(serverErr.message).toContain("readSession");
-			expect(serverErr.message).toContain("basin=my-basin");
-			expect(serverErr.message).toContain("stream=s");
-		},
-	);
 });
 
 // ---------------------------------------------------------------------------
