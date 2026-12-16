@@ -10,7 +10,7 @@ import {
 } from "@s2-dev/streamstore";
 import { ChatClient } from "@tanstack/ai-client";
 import { describe, expect, it, vi } from "vitest";
-import { openTestProducer } from "../../test-helpers.js";
+import { openTestProducer, testSessionState } from "../../test-helpers.js";
 import { createConnection } from "../tanstack-ai/client.js";
 
 interface SubmitTicket {
@@ -28,6 +28,7 @@ function makeAck(start: number, end: number): AppendAck {
 }
 
 class FakeAppendSession {
+	state = testSessionState;
 	readonly records: AppendRecordType[] = [];
 	readonly readRecords: ReadRecord<"string">[] = [];
 	closeCount = 0;

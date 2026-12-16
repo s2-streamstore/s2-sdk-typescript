@@ -8,7 +8,11 @@ import {
 	SessionClosedError,
 	ValidationError,
 } from "../error.js";
-import { AppendInput, AppendRecord } from "../index.js";
+import {
+	AppendInput,
+	AppendRecord,
+	type AppendSessionState,
+} from "../index.js";
 import type { AppendResult, CloseResult } from "../lib/result.js";
 import { err, ok, okClose } from "../lib/result.js";
 import { RetryAppendSession } from "../lib/retry.js";
@@ -22,6 +26,18 @@ import {
 import { Producer } from "../producer.js";
 import type { AppendAck } from "../types.js";
 import { waitFor, withinDeadline } from "./helpers.js";
+
+function sessionState(failure?: S2Error): AppendSessionState {
+	const counts = {
+		unackedBytes: 0,
+		unackedBatches: 0,
+		ackedBatches: 0,
+		lastAck: undefined,
+	};
+	return failure
+		? { ...counts, status: "failed", failure }
+		: { ...counts, status: "open", failure: undefined };
+}
 
 class MockAppendSession implements AppendSession {
 	async flush() {}
@@ -68,13 +84,7 @@ class MockAppendSession implements AppendSession {
 		return this.acksStream;
 	}
 
-	lastAckedPosition(): AppendAck | undefined {
-		return undefined;
-	}
-
-	failureCause(): undefined {
-		return undefined;
-	}
+	state = sessionState;
 
 	async [Symbol.asyncDispose](): Promise<void> {
 		await this.close();
@@ -144,13 +154,7 @@ class AsyncMockAppendSession implements AppendSession {
 		return this.acksStream;
 	}
 
-	lastAckedPosition(): AppendAck | undefined {
-		return undefined;
-	}
-
-	failureCause(): undefined {
-		return undefined;
-	}
+	state = sessionState;
 
 	async [Symbol.asyncDispose](): Promise<void> {
 		await this.close();
@@ -235,12 +239,8 @@ class ControlledAppendSession implements AppendSession {
 		return this.acksStream;
 	}
 
-	lastAckedPosition(): AppendAck | undefined {
-		return undefined;
-	}
-
-	failureCause(): S2Error | undefined {
-		return this.submitFailure?.error;
+	state() {
+		return sessionState(this.submitFailure?.error);
 	}
 
 	async [Symbol.asyncDispose](): Promise<void> {
@@ -284,7 +284,7 @@ describe("Producer", () => {
 		await expectPending(cancel);
 		batch.ack.resolve(makeAck(0, 1));
 		await withinDeadline(cancel);
-		expect((await ticket.ack()).seqNum()).toBe(0);
+		expect((await ticket.ack()).seqNum).toBe(0);
 	});
 
 	it("preserves record order when batching", async () => {
@@ -403,10 +403,10 @@ describe("Producer", () => {
 		await flushPromise;
 
 		const recordAcks = await Promise.all(tickets.map((ticket) => ticket.ack()));
-		expect(recordAcks.map((ack) => ack.seqNum())).toEqual([41, 42, 43]);
-		expect(recordAcks[0]?.batchAppendAck()).toBe(fullBatchAck);
-		expect(recordAcks[1]?.batchAppendAck()).toBe(fullBatchAck);
-		expect(recordAcks[2]?.batchAppendAck()).toBe(partialBatchAck);
+		expect(recordAcks.map((ack) => ack.seqNum)).toEqual([41, 42, 43]);
+		expect(recordAcks[0]?.batch).toBe(fullBatchAck);
+		expect(recordAcks[1]?.batch).toBe(fullBatchAck);
+		expect(recordAcks[2]?.batch).toBe(partialBatchAck);
 
 		await producer.close();
 	});
@@ -436,14 +436,14 @@ describe("Producer", () => {
 		firstSubmission.ack.resolve(makeAck(0, 1));
 		await firstFlushPromise;
 		const laterTicket = await laterTicketPromise;
-		expect((await firstTicket.ack()).seqNum()).toBe(0);
+		expect((await firstTicket.ack()).seqNum).toBe(0);
 		expect(session.submissionCount).toBe(1);
 
 		const secondFlushPromise = producer.flush();
 		const secondSubmission = await session.nextSubmission();
 		secondSubmission.ack.resolve(makeAck(1, 1));
 		await secondFlushPromise;
-		expect((await laterTicket.ack()).seqNum()).toBe(1);
+		expect((await laterTicket.ack()).seqNum).toBe(1);
 
 		await producer.close();
 	});
@@ -660,6 +660,121 @@ describe("Producer", () => {
 			return { transport, sent, closeCalls, ackNext };
 		}
 
+		// spec: r1 A6, A8a, A9
+		it("publishes the closing batch before tickets or readers resume", async () => {
+			const { transport, sent, ackNext } = createControllableTransport();
+			const session = await RetryAppendSession.create(async () => transport);
+			const producer = new Producer(
+				new Batcher({ lingerDurationMillis: 60_000 }),
+				session,
+			);
+			const reader = producer.readable.getReader();
+			const record = AppendRecord.string({ body: "x" });
+			const first = await producer.submit(record);
+			const last = await producer.submit(record);
+			const pending = producer.state();
+			expect(pending).toEqual({
+				status: "open",
+				failure: undefined,
+				unackedBytes: 2 * record.meteredBytes,
+				unackedRecords: 2,
+				ackedRecords: 0,
+				lastAck: undefined,
+			});
+			expect(session.state().unackedBatches).toBe(0);
+			const closing = producer.close();
+			expect(producer.state().status).toBe("closing");
+			await waitFor(() => sent.length === 1);
+			expect(session.state()).toMatchObject({
+				unackedBatches: 1,
+				unackedBytes: pending.unackedBytes,
+			});
+			const read = reader.read();
+			ackNext(0);
+			const ack = await first.ack();
+			expect(producer.state()).toEqual({
+				status: "closed",
+				failure: undefined,
+				unackedBytes: 0,
+				unackedRecords: 0,
+				ackedRecords: 2,
+				lastAck: ack.batch,
+			});
+			expect((await read).value).toEqual({ seqNum: 0, batch: ack.batch });
+			expect(await last.ack()).toEqual({ seqNum: 1, batch: ack.batch });
+			expect(pending.unackedRecords).toBe(2);
+			Object.assign(ack.batch.end, { seqNum: 99 });
+			Object.assign(producer.state().lastAck!.end, { seqNum: 88 });
+			await withinDeadline(closing);
+			expect(producer.state().lastAck?.end.seqNum).toBe(2);
+			expect(session.state().lastAck?.end.seqNum).toBe(2);
+		});
+
+		// spec: r1 A4c, A8a, A9
+		it("rejects an unawaited submit when close runs before validation", async () => {
+			const { transport, sent } = createControllableTransport();
+			const session = await RetryAppendSession.create(async () => transport);
+			const producer = new Producer(
+				new Batcher({ maxBatchRecords: 1 }),
+				session,
+			);
+			const submission = producer.submit(AppendRecord.string({ body: "x" }));
+			expect(producer.state()).toMatchObject({
+				status: "open",
+				unackedRecords: 0,
+				unackedBytes: 0,
+			});
+
+			const closing = producer.close();
+			const closedState = {
+				status: "closed",
+				failure: undefined,
+				unackedRecords: 0,
+				unackedBytes: 0,
+				ackedRecords: 0,
+				lastAck: undefined,
+			};
+			expect(producer.state()).toEqual(closedState);
+
+			const error = await withinDeadline(submission).catch((err) => err);
+			expect(error).toBeInstanceOf(SessionClosedError);
+			expect((error as SessionClosedError).failure).toBeUndefined();
+			await withinDeadline(closing);
+			expect(sent).toHaveLength(0);
+			expect(producer.state()).toEqual(closedState);
+		});
+
+		// spec: r1 A6, A9
+		it("delivers a valid ack before a protocol error in the same response", async () => {
+			const { transport, sent, ackNext } = createControllableTransport();
+			const session = await RetryAppendSession.create(async () => transport);
+			const producer = new Producer(
+				new Batcher({ maxBatchRecords: 1 }),
+				session,
+			);
+			const ticket = await producer.submit(
+				AppendRecord.string({ body: "one" }),
+			);
+			await waitFor(() => sent.length === 1);
+			const read = producer.readable.getReader().read();
+			ackNext(0);
+			transport.onIdleProtocolError!(new ProtocolError("Unexpected ack"));
+
+			const ack = await withinDeadline(ticket.ack());
+			expect((await withinDeadline(read)).value).toEqual(ack);
+			const failure = session.state().failure;
+			expect(failure).toBeInstanceOf(ProtocolError);
+			expect(producer.state()).toEqual({
+				status: "failed",
+				failure,
+				ackedRecords: 1,
+				lastAck: ack.batch,
+				unackedRecords: 0,
+				unackedBytes: 0,
+			});
+			await expect(producer.close()).rejects.toBe(failure);
+		});
+
 		// spec: r1 A7, T8
 		it.each(["session", "producer"])(
 			"canceling a %s flush leaves its batch and other waits intact",
@@ -720,9 +835,18 @@ describe("Producer", () => {
 			await withinDeadline(first.ack());
 			await withinDeadline(before);
 			await expect(after).rejects.toBeInstanceOf(ServerError);
+			const state = session.state();
+			expect(state).toMatchObject({
+				status: "failed",
+				failure: { status: 412 },
+				unackedBytes: 0,
+				unackedBatches: 0,
+				ackedBatches: 1,
+				lastAck: await first.ack(),
+			});
 			await expect(last.ack()).rejects.toBeInstanceOf(SessionClosedError);
-			await expect(session.close()).rejects.toBe(session.failureCause());
-			await expect(session.flush()).rejects.toBe(session.failureCause());
+			await expect(session.close()).rejects.toBe(session.state().failure);
+			await expect(session.flush()).rejects.toBe(session.state().failure);
 		});
 
 		// spec: r1 C2, A4a, A7
@@ -749,6 +873,10 @@ describe("Producer", () => {
 			const last = producer.submit(small);
 			await expectPending(next);
 			await expectPending(last);
+			expect(producer.state()).toMatchObject({
+				unackedRecords: 2,
+				unackedBytes: full.meteredBytes + small.meteredBytes,
+			});
 
 			const flush = producer.flush();
 			await waitFor(() => sent.length === 2);
@@ -828,7 +956,7 @@ describe("Producer", () => {
 			await withinDeadline(producer.close());
 
 			expect((await batches.read()).value?.start.seqNum).toBe(1);
-			expect((await records.read()).value?.seqNum()).toBe(1);
+			expect((await records.read()).value?.seqNum).toBe(1);
 			expect((await batches.read()).done).toBe(true);
 			expect((await records.read()).done).toBe(true);
 		});
@@ -876,9 +1004,9 @@ describe("Producer", () => {
 				}
 
 				await withinDeadline(producer.close());
-				expect(session.failureCause()).toBeUndefined();
-				expect((await ticket.ack()).seqNum()).toBe(0);
-				expect((await records.read()).value?.seqNum()).toBe(0);
+				expect(session.state().failure).toBeUndefined();
+				expect((await ticket.ack()).seqNum).toBe(0);
+				expect((await records.read()).value?.seqNum).toBe(0);
 				expect((await records.read()).done).toBe(true);
 			},
 		);
@@ -950,6 +1078,12 @@ describe("Producer", () => {
 			// retried) and r3 is mid-write.
 			const reason = Symbol("stop");
 			await withinDeadline(writer.abort(reason));
+			expect(producer.state()).toMatchObject({
+				status: "failed",
+				failure: { name: "AbortedError", cause: reason },
+				unackedBytes: 0,
+				unackedRecords: 0,
+			});
 
 			// Even if the transport later resolves r1, neither r2 nor r3 may be sent.
 			ackNext(0);
@@ -1074,7 +1208,7 @@ describe("Producer", () => {
 			// Already-accepted r1 still drains cleanly.
 			ackNext(0);
 			await expect(withinDeadline(r1.ack())).resolves.toMatchObject({
-				index: 0,
+				seqNum: 0,
 			});
 			await expect(withinDeadline(flushPromise)).rejects.toBe(flushError);
 			await expect(withinDeadline(producer.close())).rejects.toBe(flushError);
@@ -1129,8 +1263,7 @@ describe("Producer", () => {
 					parkedSubmit.reject(new SessionClosedError());
 				},
 				acks: () => new ReadableStream<AppendAck>() as AcksStream,
-				lastAckedPosition: () => undefined,
-				failureCause: () => undefined,
+				state: sessionState,
 				[Symbol.asyncDispose]: async () => {},
 			};
 			const producer = new Producer(

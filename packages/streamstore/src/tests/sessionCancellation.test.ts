@@ -303,9 +303,9 @@ it.each(TRANSPORTS)(
 		);
 		expect(later).toMatchObject({
 			name: "SessionClosedError",
-			failure: session.failureCause(),
+			failure: session.state().failure,
 		});
-		expect(later?.rootCause()).toBe(session.failureCause());
+		expect(later?.rootCause()).toBe(session.state().failure);
 		expect(later?.hasNoSideEffects()).toBe(true);
 		expect(later?.isRetryable()).toBe(false);
 		await waitFor(() => server.open() === 0);
@@ -636,7 +636,7 @@ describe.each(TRANSPORTS)(
 					withinDeadline(session.submit(record())),
 				).rejects.toMatchObject(SESSION_CLOSED);
 				await withinDeadline(session.close());
-				expect(session.failureCause()).toBeUndefined();
+				expect(session.state().failure).toBeUndefined();
 				const reader = session.readable.getReader();
 				expect((await withinDeadline(reader.read())).done).toBe(true);
 				// Cancelled, not left for the server to end.
@@ -663,7 +663,7 @@ describe.each(TRANSPORTS)(
 				controller.abort();
 				await expect(withinDeadline(ack)).rejects.toMatchObject(ABORTED);
 				await expect(session.readable.getReader().read()).rejects.toBe(
-					session.failureCause(),
+					session.state().failure,
 				);
 				await waitFor(() => server.open() === 0);
 				expect(server.requests()).toBe(1);

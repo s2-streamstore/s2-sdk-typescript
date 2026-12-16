@@ -282,7 +282,7 @@ export async function persistToS2<T>({
 				const ticket = await producer.submit(toRecord(value));
 				// A failed append must stop an idle source, not wait for its next chunk.
 				ticket.ack().then(
-					(ack) => onAppended?.(ack.seqNum()),
+					(ack) => onAppended?.(ack.seqNum),
 					() => abortSource?.(),
 				);
 			}

@@ -93,7 +93,7 @@ async function producerExample() {
 
 	// Get the exact sequence number for this record
 	const ack = await ticket.ack();
-	console.log(`Record durable at seqNum ${ack.seqNum()}`);
+	console.log(`Record durable at seqNum ${ack.seqNum}`);
 
 	await producer.close();
 	// ANCHOR_END: producer

@@ -164,7 +164,7 @@ describeIf("Correctness Integration Tests", () => {
 						await Promise.all(
 							pendingTickets.map(async (ticket) => {
 								const ack = await ticket.ack();
-								expect(ack.seqNum()).toBeGreaterThanOrEqual(0);
+								expect(ack.seqNum).toBeGreaterThanOrEqual(0);
 							}),
 						);
 					} finally {

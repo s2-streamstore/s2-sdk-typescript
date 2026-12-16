@@ -33,9 +33,9 @@ export {
 } from "./batching.js";
 /** High-level producer with automatic batching. */
 export {
-	IndexedAppendAck,
 	Producer,
 	type ProducerOptions,
+	type RecordAck,
 	RecordSubmitTicket,
 } from "./producer.js";
 
@@ -212,6 +212,10 @@ export {
 // =============================================================================
 
 export type { StreamOptions } from "./basin.js";
+export type {
+	AppendSessionState,
+	ProducerState,
+} from "./lib/stream/append-state.js";
 export type {
 	CaughtUpBatch,
 	CaughtUpBoundary,

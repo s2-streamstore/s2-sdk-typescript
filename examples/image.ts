@@ -94,20 +94,15 @@ await image
 	// Write to the S2 stream.
 	.pipeTo(producer.writable);
 
+const { ackedRecords } = producer.state();
 console.log(
-	`image written to S2 over ${producer.appendSession.lastAckedPosition()!.end!.seqNum - startAt.tail.seqNum} records, starting at seq_num=${startAt.tail.seqNum}`,
+	`image written to S2 over ${ackedRecords} records, starting at seq_num=${startAt.tail.seqNum}`,
 );
 
 let readSession = await stream.readSession(
 	{
 		start: { from: { seqNum: startAt.tail.seqNum } },
-		stop: {
-			limits: {
-				count:
-					producer.appendSession.lastAckedPosition()!.end.seqNum -
-					startAt.tail.seqNum,
-			},
-		},
+		stop: { limits: { count: ackedRecords } },
 	},
 	{ as: "bytes" },
 );

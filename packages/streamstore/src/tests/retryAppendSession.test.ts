@@ -27,10 +27,6 @@ class FakeAppendSession {
 	private closed = false;
 	public writes: AppendInput[] = [];
 
-	failureCause(): undefined {
-		return undefined;
-	}
-
 	constructor(
 		private readonly behavior: {
 			rejectWritesWith?: S2Error; // if provided, writer.write rejects with this error
@@ -111,10 +107,6 @@ class FakeAppendSession {
 	submit(input: AppendInput): Promise<AppendAck> {
 		const writer = this.writable.getWriter();
 		return writer.write(input) as any;
-	}
-
-	lastAckedPosition(): AppendAck | undefined {
-		return undefined;
 	}
 }
 
@@ -265,9 +257,14 @@ describe("AppendSessionImpl (unit)", () => {
 			},
 		);
 
-		const p = session.submit(
-			AppendInput.create([AppendRecord.string({ body: "x" })]),
-		);
+		const input = AppendInput.create([AppendRecord.string({ body: "x" })]);
+		const p = session.submit(input);
+		const closing = session.close();
+		expect(session.state()).toMatchObject({
+			status: "closing",
+			unackedBatches: 1,
+			unackedBytes: input.meteredBytes,
+		});
 		// Allow microtasks (acks error propagation) to run
 		await Promise.resolve();
 		await vi.advanceTimersByTimeAsync(10);
@@ -275,6 +272,15 @@ describe("AppendSessionImpl (unit)", () => {
 		const ticket = await p;
 		const ack = await ticket.ack();
 		expect(ack.end.seqNum - ack.start.seqNum).toBe(1);
+		expect(session.state()).toEqual({
+			status: "closed",
+			failure: undefined,
+			ackedBatches: 1,
+			unackedBatches: 0,
+			unackedBytes: 0,
+			lastAck: ack,
+		});
+		await closing;
 	});
 
 	it("fails immediately when retries are disabled and send-phase errors persist", async () => {
@@ -294,7 +300,7 @@ describe("AppendSessionImpl (unit)", () => {
 			AppendInput.create([AppendRecord.string({ body: "x" })]),
 		);
 		await expect(ticket.ack()).rejects.toBeInstanceOf(ServerError);
-		expect(session.failureCause()).toMatchObject({
+		expect(session.state().failure).toMatchObject({
 			serverMessage: "boom",
 			status: 500,
 		});
@@ -352,7 +358,7 @@ describe("AppendSessionImpl (unit)", () => {
 		await expect(withinDeadline(ticket.ack())).rejects.toBeInstanceOf(
 			SessionClosedError,
 		);
-		expect(session.failureCause()?.message).toContain("Message too large");
+		expect(session.state().failure?.message).toContain("Message too large");
 		await expect(withinDeadline(session.close())).rejects.toThrow(
 			"Message too large",
 		);
@@ -378,7 +384,7 @@ describe("AppendSessionImpl (unit)", () => {
 			AppendInput.create([AppendRecord.string({ body: "x" })]),
 		);
 		await expect(ticket1.ack()).rejects.toMatchObject({ status: 500 });
-		expect(session.failureCause()).toMatchObject({ status: 500 });
+		expect(session.state().failure).toMatchObject({ status: 500 });
 	});
 
 	it("preserves uncertainty for a batch whose earlier attempt may have taken effect", async () => {
@@ -422,7 +428,7 @@ describe("AppendSessionImpl (unit)", () => {
 		const indefinite = error as IndefiniteAppendError;
 		expect(indefinite.hasNoSideEffects()).toBe(false);
 		expect((indefinite.finalAttemptError as ServerError).status).toBe(403);
-		expect(session.failureCause()).toBeInstanceOf(IndefiniteAppendError);
+		expect(session.state().failure).toBeInstanceOf(IndefiniteAppendError);
 	});
 
 	it("retries under noSideEffects policy when error guarantees no mutation (rate_limited)", async () => {
@@ -531,7 +537,7 @@ describe("AppendSessionImpl (unit)", () => {
 			AppendInput.create([AppendRecord.string({ body: "x" })]),
 		);
 		await expect(ticket.ack()).rejects.toMatchObject({ status: 502 });
-		expect(session.failureCause()).toMatchObject({ status: 502 });
+		expect(session.state().failure).toMatchObject({ status: 502 });
 	});
 
 	it("retries immediate server_draining responses under noSideEffects", async () => {
@@ -572,7 +578,7 @@ describe("AppendSessionImpl (unit)", () => {
 		expect(ack.end.seqNum - ack.start.seqNum).toBe(1);
 		expect(sessions).toHaveLength(3);
 		expect(sessions[2]!.writes).toHaveLength(1);
-		expect(session.failureCause()).toBeUndefined();
+		expect(session.state().failure).toBeUndefined();
 	});
 
 	it("detects non-monotonic sequence numbers and aborts with fatal error", async () => {
@@ -610,8 +616,8 @@ describe("AppendSessionImpl (unit)", () => {
 		await expect(ticket2.ack()).rejects.toMatchObject({
 			name: "ProtocolError",
 		});
-		expect(session.failureCause()).toMatchObject({ name: "ProtocolError" });
-		expect(session.lastAckedPosition()).toEqual(ack1);
+		expect(session.state().failure).toMatchObject({ name: "ProtocolError" });
+		expect(session.state().lastAck).toEqual(ack1);
 
 		// Subsequent submits should also fail
 		await expect(
@@ -653,7 +659,7 @@ describe("AppendSessionImpl (unit)", () => {
 		);
 		const error = await ticket2.ack().catch((e) => e);
 		expect(error.name).toBe("ProtocolError");
-		expect(session.lastAckedPosition()).toEqual(ack1);
+		expect(session.state().lastAck).toEqual(ack1);
 	});
 
 	it("writable.abort() aborts immediately while write() is blocked on capacity", async () => {

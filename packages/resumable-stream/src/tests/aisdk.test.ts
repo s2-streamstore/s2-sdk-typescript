@@ -26,7 +26,7 @@ import {
 } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { describe, expect, it, vi } from "vitest";
-import { openTestProducer } from "../../test-helpers.js";
+import { openTestProducer, testSessionState } from "../../test-helpers.js";
 import { createResumableChat, readStoredChunks } from "../aisdk/index.js";
 
 const ZERO_USAGE = {
@@ -154,8 +154,7 @@ class InMemoryS2Stream {
 			readable: new ReadableStream<AppendAck>(),
 			writable: new WritableStream<AppendInput>(),
 			acks: () => new ReadableStream<AppendAck>(),
-			lastAckedPosition: () => undefined,
-			failureCause: () => undefined,
+			state: testSessionState,
 			async submit(input: AppendInput) {
 				const ack = await self.append(input);
 				return {
