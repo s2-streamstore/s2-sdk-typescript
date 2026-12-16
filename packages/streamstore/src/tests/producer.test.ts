@@ -710,6 +710,40 @@ describe("Producer", () => {
 			expect(session.state().lastAck?.end.seqNum).toBe(2);
 		});
 
+		// spec: r1 A4c, A8a, A9
+		it("rejects an unawaited submit when close runs before validation", async () => {
+			const { transport, sent } = createControllableTransport();
+			const session = await RetryAppendSession.create(async () => transport);
+			const producer = new Producer(
+				new Batcher({ maxBatchRecords: 1 }),
+				session,
+			);
+			const submission = producer.submit(AppendRecord.string({ body: "x" }));
+			expect(producer.state()).toMatchObject({
+				status: "open",
+				unackedRecords: 0,
+				unackedBytes: 0,
+			});
+
+			const closing = producer.close();
+			const closedState = {
+				status: "closed",
+				failure: undefined,
+				unackedRecords: 0,
+				unackedBytes: 0,
+				ackedRecords: 0,
+				lastAck: undefined,
+			};
+			expect(producer.state()).toEqual(closedState);
+
+			const error = await withinDeadline(submission).catch((err) => err);
+			expect(error).toBeInstanceOf(SessionClosedError);
+			expect((error as SessionClosedError).failure).toBeUndefined();
+			await withinDeadline(closing);
+			expect(sent).toHaveLength(0);
+			expect(producer.state()).toEqual(closedState);
+		});
+
 		// spec: r1 A6, A9
 		it("delivers a valid ack before a protocol error in the same response", async () => {
 			const { transport, sent, ackNext } = createControllableTransport();
