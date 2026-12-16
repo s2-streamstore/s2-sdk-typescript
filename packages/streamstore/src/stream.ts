@@ -41,7 +41,11 @@ import {
 	resolveStreamConfig,
 	streamConfigHeaders,
 } from "./lib/stream-config.js";
-import { Producer, type ProducerOptions } from "./producer.js";
+import {
+	type Producer,
+	ProducerImpl,
+	type ProducerOptions,
+} from "./producer.js";
 import * as Types from "./types.js";
 import { isCommandRecord } from "./utils.js";
 
@@ -483,7 +487,7 @@ export class S2Stream {
 		);
 		try {
 			this.ensureOpen(op);
-			return new Producer(batcher, session);
+			return new ProducerImpl(batcher, session);
 		} catch (error) {
 			await session.close().catch(() => {});
 			throw error;

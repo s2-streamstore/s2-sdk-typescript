@@ -128,7 +128,44 @@ type InflightRecord = {
  * await producer.close();
  * ```
  */
-export class Producer implements AsyncDisposable {
+export interface Producer extends AsyncDisposable {
+	/** Yields acknowledgments from first access. Canceling drains accepted records. */
+	readonly readable: ReadableStream<RecordAck>;
+	/** Writable stream that accepts individual records for batching and appending. */
+	readonly writable: WritableStream<AppendRecord>;
+	/** Current status and counts, including records still waiting for a batch. */
+	state(): ProducerState;
+	/**
+	 * Submit a single record for appending.
+	 *
+	 * Waits for capacity, accepts the record and returns its ticket.
+	 * Waiting records are admitted in order. Canceling before acceptance
+	 * withdraws the record. Once accepted, the signal has no effect.
+	 *
+	 * @throws S2Error if the Producer has failed, close() was called before this, or `record` has an invalid `timestamp` (only this record is rejected)
+	 */
+	submit(
+		record: AppendRecord,
+		options?: S2RequestOptions,
+	): Promise<RecordSubmitTicket>;
+	/**
+	 * Emit the partial batch and wait for all accepted records to be acknowledged.
+	 * Await writer.write() first to include queued writes. The signal cancels
+	 * only this wait.
+	 */
+	flush(options?: S2RequestOptions): Promise<void>;
+	/**
+	 * Close the Producer gracefully.
+	 *
+	 * Rejects submissions that have yet to be accepted. Waits for
+	 * accepted records to be acknowledged and reports any failure. Use
+	 * writer.close() to drain queued writes first.
+	 */
+	close(): Promise<void>;
+}
+
+/** @internal */
+export class ProducerImpl implements Producer {
 	readonly #batcher: Batcher;
 	readonly #transformWriter: WritableStreamDefaultWriter<AppendRecord>;
 	readonly #transformReader: ReadableStreamDefaultReader<AppendInput>;

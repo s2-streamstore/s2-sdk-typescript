@@ -12,7 +12,7 @@ import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import type { SessionTransports } from "../lib/stream/types.js";
-import { Producer } from "../producer.js";
+import { ProducerImpl as Producer } from "../producer.js";
 import type { S2Stream } from "../stream.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {

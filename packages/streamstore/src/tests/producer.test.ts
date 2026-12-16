@@ -23,7 +23,7 @@ import {
 	BatchSubmitTicket,
 	type TransportAppendSession,
 } from "../lib/stream/types.js";
-import { Producer } from "../producer.js";
+import { ProducerImpl as Producer } from "../producer.js";
 import type { AppendAck } from "../types.js";
 import { waitFor, withinDeadline } from "./helpers.js";
 
