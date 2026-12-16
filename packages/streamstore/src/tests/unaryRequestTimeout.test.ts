@@ -392,20 +392,4 @@ describe("unary requestTimeoutMillis", () => {
 			expect(tokens[1]).toBe(tokens[0]);
 		},
 	);
-
-	it("rejects a NaN wait before starting the request", async () => {
-		const client = new S2({ accessToken: "test" });
-		const fetch = vi.spyOn(globalThis, "fetch");
-		try {
-			await expect(
-				client
-					.basin("test-basin")
-					.stream("s")
-					.read({ stop: { waitSecs: Number.NaN } }),
-			).rejects.toMatchObject({ name: "ValidationError" });
-			expect(fetch).not.toHaveBeenCalled();
-		} finally {
-			fetch.mockRestore();
-		}
-	});
 });

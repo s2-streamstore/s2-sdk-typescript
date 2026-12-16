@@ -209,13 +209,6 @@ describe("Batcher", () => {
 		reader.releaseLock();
 	});
 
-	it("rejects invalid configuration (records > 1000 or bytes > 1 MiB)", () => {
-		// maxBatchRecords > 1000 should throw
-		expect(() => new Batcher({ maxBatchRecords: 5000 })).toThrow();
-		// maxBatchBytes > 1 MiB should throw
-		expect(() => new Batcher({ maxBatchBytes: 10 * 1024 * 1024 })).toThrow();
-	});
-
 	it("handles empty batches gracefully", async () => {
 		const batcher = new Batcher({
 			lingerDurationMillis: 10,

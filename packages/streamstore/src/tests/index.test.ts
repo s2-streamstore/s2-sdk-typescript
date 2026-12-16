@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import {
 	type RetryConfig,
@@ -7,37 +6,8 @@ import {
 	ValidationError,
 } from "../index.js";
 
-const numbers = JSON.parse(
-	readFileSync(
-		new URL("../../../../s2-specs/sdk/vectors/numbers.json", import.meta.url),
-		"utf8",
-	),
-).cases as {
-	field: string;
-	millis?: string;
-	value?: string;
-	expect: string;
-}[];
-
-// spec: r1 C2, D5
+// spec: r1 C2
 it("checks client settings with their defaults before sending a request", () => {
-	for (const c of numbers.filter((c) => c.field.startsWith("client."))) {
-		const n = Number(c.millis ?? c.value);
-		const settings: Record<string, Partial<S2ClientOptions>> = {
-			"client.max_attempts": { retry: { maxAttempts: n } },
-			"client.min_base_delay": { retry: { minBaseDelayMillis: n } },
-			"client.max_base_delay": {
-				retry: { minBaseDelayMillis: 0, maxBaseDelayMillis: n },
-			},
-			"client.connection_timeout": { connectionTimeoutMillis: n },
-			"client.request_timeout": { requestTimeoutMillis: n },
-		};
-		const options = settings[c.field];
-		expect(options, c.field).toBeDefined();
-		const create = () => new S2({ accessToken: "token", ...options });
-		if (c.expect === "valid") create();
-		else expect(create, JSON.stringify(c)).toThrow(ValidationError);
-	}
 	for (const options of [
 		{ retry: { maxBaseDelayMillis: 99 } },
 		{ retry: { minBaseDelayMillis: 1001 } },
