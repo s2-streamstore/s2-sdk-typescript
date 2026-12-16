@@ -33,15 +33,17 @@ function transformStreamInfo(stream: any): Types.StreamInfo {
 }
 
 /**
- * Validate a stream name (1-512 bytes, no NUL bytes).
+ * Validate a stream name (1-253 bytes, no NUL bytes).
  *
  * @throws {ValidationError} If the stream name is invalid.
  */
 export function validateStreamName(name: string): void {
+	if (name === "." || name === "..")
+		throw new ValidationError("Stream name cannot be '.' or '..'");
 	const bytes = utf8ByteLength(name);
-	if (bytes < 1 || bytes > 512 || name.includes("\0")) {
+	if (bytes < 1 || bytes > 253 || name.includes("\0")) {
 		throw new ValidationError(
-			`Invalid stream name: ${JSON.stringify(name)}. Stream names must be 1-512 bytes and must not contain NUL bytes.`,
+			`Invalid stream name: ${JSON.stringify(name)}. Stream names must be 1-253 bytes and must not contain NUL bytes.`,
 		);
 	}
 }
@@ -123,7 +125,7 @@ export class S2Streams {
 	/**
 	 * Create a stream.
 	 *
-	 * @param args.stream Stream name (1-512 bytes, no NUL bytes, unique within the basin)
+	 * @param args.stream Stream name (1-253 bytes, no NUL bytes, unique within the basin)
 	 * @param args.config Stream configuration (retentionPolicy, storageClass, timestamping, deleteOnEmpty)
 	 */
 	public async create(
@@ -173,7 +175,15 @@ export class S2Streams {
 		args: Types.GetStreamConfigInput,
 		options?: S2RequestOptions,
 	): Promise<Types.StreamConfig> {
-		const path = { stream: args.stream };
+		const stream = args.stream;
+		const op = {
+			operation: "getStreamConfig",
+			basin: this.basin,
+			stream,
+			readOnly: true,
+		};
+		withOpScope(op, () => validateStreamName(stream));
+		const path = { stream };
 		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
@@ -190,12 +200,7 @@ export class S2Streams {
 			{
 				client: this.client,
 				signal: options?.signal,
-				op: {
-					operation: "getStreamConfig",
-					basin: this.basin,
-					stream: args.stream,
-					readOnly: true,
-				},
+				op,
 			},
 		);
 	}
@@ -209,7 +214,15 @@ export class S2Streams {
 		args: Types.DeleteStreamInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
-		const path = { stream: args.stream };
+		const stream = args.stream;
+		const op = {
+			operation: "deleteStream",
+			basin: this.basin,
+			stream,
+			readOnly: false,
+		};
+		withOpScope(op, () => validateStreamName(stream));
+		const path = { stream };
 		await withRetries(
 			this.retryConfig,
 			(signal, headers) =>
@@ -224,12 +237,7 @@ export class S2Streams {
 			{
 				client: this.client,
 				signal: options?.signal,
-				op: {
-					operation: "deleteStream",
-					basin: this.basin,
-					stream: args.stream,
-					readOnly: false,
-				},
+				op,
 			},
 		);
 	}
@@ -298,7 +306,10 @@ export class S2Streams {
 			stream,
 			readOnly: false,
 		};
-		const apiArgs = withOpScope(op, () => toAPIStreamConfig(args, true));
+		const apiArgs = withOpScope(op, () => {
+			validateStreamName(stream);
+			return toAPIStreamConfig(args, true);
+		});
 		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		return await withRetries(
 			this.retryConfig,

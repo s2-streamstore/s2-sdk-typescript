@@ -65,6 +65,7 @@ interface Endpoint {
 	refCount: number;
 	connections: PooledConnection[];
 	pending?: Promise<PooledConnection>;
+	connecting?: ClientHttp2Session;
 	origin: string;
 	settings: ResolvedHttp2Settings;
 }
@@ -175,8 +176,7 @@ export class Http2ConnectionPool {
 		}
 		this.endpoints.delete(key);
 
-		// Wait for in-progress connects; successful ones land in `connections`.
-		await endpoint.pending?.catch(() => undefined);
+		endpoint.connecting?.destroy();
 		debug(
 			"closing %d connection(s) to %s",
 			endpoint.connections.length,
@@ -245,7 +245,7 @@ export class Http2ConnectionPool {
 			// a slot synchronously, so a low peer limit cannot be oversubscribed.
 			endpoint.pending ??= this.connect(key, endpoint, options)
 				.then((connection) => {
-					if (!connection.dead && !this.destroyed) {
+					if (!connection.dead && !this.destroyed && endpoint.refCount > 0) {
 						endpoint.connections.push(connection);
 						this.watchIdle(key, connection);
 					}
@@ -253,6 +253,7 @@ export class Http2ConnectionPool {
 				})
 				.finally(() => {
 					endpoint.pending = undefined;
+					endpoint.connecting = undefined;
 				});
 			const connection = await endpoint.pending;
 			if (connection.dead || connection.limit === 0) {
@@ -325,7 +326,9 @@ export class Http2ConnectionPool {
 		connection.activeStreams++;
 		stream.once("close", () => {
 			connection.activeStreams--;
-			this.watchIdle(key, connection);
+			if (connection.dead && connection.activeStreams === 0)
+				this.evict(key, connection);
+			else this.watchIdle(key, connection);
 		});
 		return stream;
 	}
@@ -339,6 +342,7 @@ export class Http2ConnectionPool {
 		debug("connecting to %s", origin);
 		const http2 = await loadHttp2();
 		if (this.destroyed) throw new ClientClosedError();
+		if (!endpoint.refCount) throw new AbortedError("HTTP/2 transport closed");
 		// A paused reader can hold its entire window. Leave room for every sibling.
 		const windowSize = settings.connectionWindowSize;
 		let limit = Math.min(
@@ -360,6 +364,7 @@ export class Http2ConnectionPool {
 			},
 		});
 
+		endpoint.connecting = session;
 		this.sessions.add(session);
 		session.once("close", () => this.sessions.delete(session));
 		const connection: PooledConnection = {
@@ -487,11 +492,10 @@ export class Http2ConnectionPool {
 		if (endpoint) {
 			removeFrom(endpoint.connections, connection);
 		}
-		if (opts?.close === false) {
+		if (opts?.close === false || connection.activeStreams > 0) {
 			return;
 		}
-		// The pool loses track of the connection here, so make sure it winds
-		// down instead of relying on the server to close it.
+		// Closing sooner can refuse sibling streams that Node has not flushed yet.
 		const { session } = connection;
 		if (!session.closed && !session.destroyed) {
 			session.close();

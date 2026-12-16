@@ -393,9 +393,13 @@ console.dir(tail, { depth: null });
 - `appendRetryPolicy: "noSideEffects"` retries transient failures only when the SDK knows the attempt could not have appended any pending records. For example, after `rate_limited`, `hot_server`, or `unprocessed`, the SDK can retry every unacknowledged batch, even without `matchSeqNum`.
 - `appendRetryPolicy: "all"` (the default) also retries transient failures when records might already have been appended. Use `matchSeqNum` to prevent duplicate appends.
 
+Browsers can resend a request on a reused connection independently of the SDK’s retry policy. Use `matchSeqNum` when duplicate appends would be harmful.
+
 ### Compression
 
 On Node.js and Bun, set `compression` to `"gzip"` or `"zstd"` on the client. The default is `"none"`. The SDK compresses request bodies and session messages of at least 1 KiB when this reduces their size. Zstd requires a runtime with built-in zstd support.
+
+The SDK limits non-streaming responses to 8 MiB and error bodies to 1 MiB. On Node.js, enabling compression routes non-streaming requests through the built-in HTTP client so the SDK can check for incomplete responses before decoding them.
 
 Browsers manage response compression themselves. Leave `compression` unset in browsers.
 

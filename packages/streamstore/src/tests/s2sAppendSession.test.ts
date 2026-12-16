@@ -130,6 +130,55 @@ describe("s2s append session", () => {
 		TEST_TIMEOUT_MS,
 	);
 
+	// spec: r1 T6a, T6b, T10
+	it("ends an advised request before the final ack and releases it without waiting for EOF", async () => {
+		let attempts = 0;
+		const server = await serveHttp2((stream) => {
+			stream.respond({ ":status": 200 });
+			if (++attempts === 1) {
+				stream.once("data", () =>
+					stream.end(
+						frameMessage({
+							terminal: true,
+							statusCode: 503,
+							body: Buffer.from('{"code":"server_draining","message":"move"}'),
+						}),
+					),
+				);
+				return;
+			}
+			let received = 0;
+			const parser = new S2SFrameParser();
+			stream.on("data", (chunk: Buffer) => {
+				parser.push(chunk);
+				while (parser.parseFrame()) received++;
+				if (received === 2) {
+					const first = s2sAckFrame(0, 1);
+					first[3] = first[3]! | 0x10;
+					stream.write(first);
+				}
+			});
+			stream.on("end", () => {
+				if (!stream.destroyed) stream.write(s2sAckFrame(1, 2));
+			});
+		});
+		cleanup(server.close);
+		const transport = new S2STransport({
+			baseUrl: server.origin + "/v1",
+			accessToken: Redacted.make("token"),
+			requestTimeoutMillis: 500,
+			retry: { maxAttempts: 2, minBaseDelayMillis: 0, maxBaseDelayMillis: 0 },
+		});
+		cleanup(() => withinDeadline(transport.close()));
+		const session = await transport.makeAppendSession("events");
+		const a = await session.submit(batch("a"));
+		const b = await session.submit(batch("b"));
+		expect((await withinDeadline(a.ack())).end.seqNum).toBe(1);
+		expect((await withinDeadline(b.ack())).end.seqNum).toBe(2);
+		await waitFor(() => server.open() === 0);
+		expect(attempts).toBe(2);
+	});
+
 	// spec: r1 A3, T9, T10
 	it.each(["idle timeout", "clean end", "server error"])(
 		"opens a fresh request on the next batch after %s",
@@ -297,7 +346,7 @@ describe("s2s append session", () => {
 			expect(attempts).toBe(2);
 
 			await withinDeadline(transport.close());
-			expect(server.open()).toBe(0);
+			await waitFor(() => server.open() === 0, 1000);
 		},
 		TEST_TIMEOUT_MS,
 	);

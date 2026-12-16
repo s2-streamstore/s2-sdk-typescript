@@ -47,8 +47,9 @@ export class EncryptionKeyFormatError extends ValidationError {
 	}
 }
 
+// Padding must leave the unused bits of the final sextet zero.
 const BASE64_PATTERN =
-	/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+	/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/;
 
 /**
  * Helpers for normalizing client-supplied encryption keys for server-side encryption.

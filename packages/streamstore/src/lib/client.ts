@@ -25,6 +25,7 @@ import {
 	assertCompressionSupported,
 	compressIfSmaller,
 	decodingSteps,
+	decompressFrameBody,
 } from "./stream/transport/s2s/compression.js";
 
 async function compressRequest(
@@ -37,6 +38,113 @@ async function compressRequest(
 	const result = new Request(request, { body: body as BodyInit });
 	if (body !== bytes) result.headers.set("content-encoding", compression);
 	return result;
+}
+
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_ERROR_BYTES = 1024 * 1024;
+
+// Node fetch can silently accept incomplete compressed bodies. Use the raw
+// HTTP response for compressed unary calls so we can check the entire frame.
+async function requestEncoded(request: Request): Promise<Response> {
+	const protocol = request.url.startsWith("https:")
+		? "node:https"
+		: "node:http";
+	const streamModule = "node:stream";
+	const http: typeof import("node:http") = await import(
+		/* webpackIgnore: true */ /* @vite-ignore */ protocol
+	);
+	const { Readable }: typeof import("node:stream") = await import(
+		/* webpackIgnore: true */ /* @vite-ignore */ streamModule
+	);
+	const data = request.body
+		? new Uint8Array(await request.arrayBuffer())
+		: undefined;
+	request.signal.throwIfAborted();
+	const headers: Record<string, string> = {};
+	request.headers.forEach((value, name) => {
+		headers[name] = value;
+	});
+	if (data) headers["content-length"] = String(data.length);
+	return new Promise((resolve, reject) => {
+		const req = http.request(
+			request.url,
+			{ method: request.method, headers, signal: request.signal },
+			(res) => {
+				try {
+					const status = res.statusCode!;
+					const headers = new Headers();
+					for (let i = 0; i < res.rawHeaders.length; i += 2)
+						headers.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
+					const empty = status === 204 || status === 205 || status === 304;
+					if (empty) res.resume();
+					resolve(
+						new Response(
+							empty
+								? null
+								: (Readable.toWeb(res, {
+										strategy: { highWaterMark: 1 },
+									}) as unknown as ReadableStream<Uint8Array>),
+							{ status, headers },
+						),
+					);
+				} catch (error) {
+					res.destroy();
+					reject(error);
+				}
+			},
+		);
+		req.on("error", reject);
+		req.end(data);
+	});
+}
+
+async function readBody(
+	body: ReadableStream<Uint8Array> | null,
+	compression: S2Compression,
+	steps: number,
+	limit: number,
+) {
+	if (!body) return new Uint8Array();
+	const reader = body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			total += value.length;
+			if (total > limit) {
+				void reader.cancel().catch(() => {});
+				throw new ProtocolError("Response body exceeds size limit");
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	let bytes: Uint8Array;
+	if (chunks.length === 1) {
+		bytes = chunks[0]!;
+	} else {
+		bytes = new Uint8Array(total);
+		let offset = 0;
+		for (const chunk of chunks) {
+			bytes.set(chunk, offset);
+			offset += chunk.length;
+		}
+	}
+	if (steps) {
+		await assertCompressionSupported(compression);
+		try {
+			for (let i = 0; i < steps; i++)
+				bytes = decompressFrameBody(bytes, compression, limit);
+		} catch (error) {
+			throw new ProtocolError("Invalid or oversized compressed response", {
+				cause: error,
+			});
+		}
+	}
+	return bytes;
 }
 
 function needsDecoder(encoding: string, compression: S2Compression): boolean {
@@ -84,6 +192,7 @@ function abortErrorFromSignal(signal: AbortSignal): S2Error {
 
 async function readNonOkError(
 	response: Response,
+	raw: boolean,
 	compression: S2Compression,
 	signal: AbortSignal | undefined,
 ): Promise<S2Error> {
@@ -116,19 +225,13 @@ async function readNonOkError(
 		signal?.addEventListener("abort", onAbort, { once: true });
 	}
 	try {
-		let targetResponse = response;
-		if (
-			steps > 0 &&
-			body &&
-			encoding !== null &&
-			needsDecoder(encoding, compression)
-		) {
-			let decoded: ReadableStream<Uint8Array> = body;
-			for (let i = 0; i < steps; i++)
-				decoded = decodeBody(decoded, compression);
-			targetResponse = new Response(decoded, response);
-		}
-		const bytes = new Uint8Array(await targetResponse.arrayBuffer());
+		const decode = steps > 0 && (raw || needsDecoder(encoding!, compression));
+		const bytes = await readBody(
+			body,
+			compression,
+			decode ? steps : 0,
+			MAX_ERROR_BYTES,
+		);
 		return decodeServerError(status, bytes, headers);
 	} catch {
 		if (isCallerAbort(signal)) {
@@ -145,21 +248,45 @@ async function readNonOkError(
 async function checkResponse(
 	response: Response,
 	compression: S2Compression,
-	signal: AbortSignal | undefined,
+	request: Request,
+	streaming: boolean,
+	raw: boolean,
 ): Promise<Response> {
 	if (!response.ok) {
-		throw await readNonOkError(response, compression, signal);
+		throw await readNonOkError(response, raw, compression, request.signal);
 	}
 	const { status, body } = response;
 	const encoding = response.headers.get("content-encoding");
-	if (encoding === null || detectRuntime() === "browser") return response;
-	const steps = decodingSteps(encoding, compression);
-	if (steps === 0) return response;
+	const steps =
+		encoding === null || detectRuntime() === "browser"
+			? 0
+			: decodingSteps(encoding, compression);
 	if (steps === undefined) {
 		void body?.cancel().catch(() => {});
 		throw new ProtocolError("Unexpected response encoding");
 	}
-	if (!body) return response;
+	if (!streaming) {
+		if (request.method === "DELETE" && !body) return response;
+		const bytes = await readBody(
+			body,
+			compression,
+			raw ? steps : 0,
+			MAX_RESPONSE_BYTES,
+		);
+		if (
+			request.method !== "DELETE" &&
+			!bytes.length &&
+			(status !== 200 ||
+				request.method !== "GET" ||
+				request.headers.get("accept") !== "application/protobuf")
+		)
+			throw new ProtocolError("Missing response body");
+		const headers = new Headers(response.headers);
+		headers.set("content-length", String(bytes.length));
+		headers.delete("content-encoding");
+		return new Response(bytes as BodyInit, { status, headers });
+	}
+	if (!body || !steps || encoding === null) return response;
 	let decoded: ReadableStream<Uint8Array> = body;
 	const decode = needsDecoder(encoding, compression);
 	if (decode) {
@@ -203,17 +330,19 @@ async function fetchReportingAborts(
 ): Promise<Response> {
 	if (compression !== "none" && request.body)
 		request = await compressRequest(request, compression);
+	const streaming = request.headers.get("accept") === "text/event-stream";
+	const runtime = detectRuntime();
+	const encoded = runtime === "node" && compression !== "none" && !streaming;
 	let response: Response;
 	try {
 		request.signal?.throwIfAborted();
 		// Following a redirect could forward the encryption key to another host.
-		if (detectRuntime() === "bun") {
+		if (encoded) {
+			response = await requestEncoded(request);
+		} else if (runtime === "bun") {
 			const init = { redirect: "manual" as const, decompress: false };
 			response = await fetch(request, init);
-		} else if (
-			request.method === "GET" &&
-			request.headers.get("accept") === "text/event-stream"
-		) {
+		} else if (streaming) {
 			// An explicit signal stops Next.js from sharing the response across reads.
 			response = await fetch(request.url, {
 				headers: request.headers,
@@ -226,14 +355,20 @@ async function fetchReportingAborts(
 				request = new Request(request, { redirect: "manual" });
 			response = await fetch(request);
 		}
+		return await checkResponse(
+			response,
+			compression,
+			request,
+			streaming,
+			encoded || runtime === "bun",
+		);
 	} catch (error) {
 		const signal = request.signal;
-		if (signal?.aborted) {
+		if (signal?.aborted && !(error instanceof S2Error)) {
 			throw abortErrorFromSignal(signal);
 		}
 		throw transportError(error);
 	}
-	return await checkResponse(response, compression, request.signal);
 }
 
 export type ApiClient = Client & { readonly lifecycle?: ClientLifecycle };

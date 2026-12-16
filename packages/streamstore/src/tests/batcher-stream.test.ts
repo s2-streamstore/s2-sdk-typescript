@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Batcher } from "../batching.js";
 import { S2Error } from "../error.js";
 import { AppendInput, AppendRecord } from "../index.js";
@@ -96,6 +96,39 @@ describe("Batcher", () => {
 		reader.releaseLock();
 	});
 
+	it("starts overflow linger only after a paused reader consumes the previous batch", async () => {
+		vi.useFakeTimers();
+		const batcher = new Batcher({
+			maxBatchBytes: 24,
+			lingerDurationMillis: 100,
+		});
+		const writer = batcher.writable.getWriter();
+		let reader = batcher.readable.getReader();
+		try {
+			const pending = reader.read().catch(() => {});
+			await writer.write(AppendRecord.string({ body: "1234567" }));
+			reader.releaseLock();
+			await pending;
+			await writer.write(AppendRecord.string({ body: "12345" }));
+			await vi.advanceTimersByTimeAsync(200);
+			reader = batcher.readable.getReader();
+			expect((await reader.read()).value?.records[0]?.body).toBe("1234567");
+			const delivered = vi.fn();
+			const next = reader.read().then((result) => {
+				delivered();
+				return result;
+			});
+			await vi.advanceTimersByTimeAsync(99);
+			expect(delivered).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect((await next).value?.records[0]?.body).toBe("12345");
+		} finally {
+			await reader.cancel();
+			vi.useRealTimers();
+		}
+	});
+
+	// spec: r1 A5b
 	it("works with bytes format", async () => {
 		const batcher = new Batcher({
 			lingerDurationMillis: 50,

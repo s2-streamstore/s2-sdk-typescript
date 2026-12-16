@@ -74,7 +74,7 @@ export class S2Basin {
 
 	/**
 	 * Create a stream-scoped helper bound to `this` basin.
-	 * @param name Stream name (1-512 bytes, no NUL bytes)
+	 * @param name Stream name (1-253 bytes, no NUL bytes)
 	 * @throws {ValidationError} If the stream name, `encryptionKey`, or `streamConfig` is invalid.
 	 */
 	public stream(name: string, options?: StreamOptions) {

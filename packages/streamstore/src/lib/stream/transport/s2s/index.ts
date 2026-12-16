@@ -951,14 +951,7 @@ class S2SAppendSession implements TransportAppendSession {
 			if (this.closed || this.terminalError) {
 				return;
 			}
-			if (isServerDraining(error)) {
-				poison();
-				if (!this.reconnectAdvised || this.reconnectDeclined) {
-					this.advisedReconnects.record();
-				}
-			} else if (isHotServer(error)) {
-				poison();
-			}
+			if (isServerDraining(error) || isHotServer(error)) poison();
 			safeError(error);
 		};
 		const finalizeHttpError = (status: number, truncated = false) => {
@@ -1074,16 +1067,10 @@ class S2SAppendSession implements TransportAppendSession {
 							throw new ProtocolError("Append ack with no batch in flight");
 						receivedAck = true;
 						pending.resolve(ok(ack));
-						if (this.pendingAcks.length === 0) {
-							// Everything submitted was acknowledged; half-close so the
-							// draining server can end the response cleanly.
-							if (
-								this.reconnectAdvised &&
-								!this.reconnectDeclined &&
-								!stream.writableEnded
-							) {
-								stream.end();
-							}
+						if (this.reconnectAdvised && !this.reconnectDeclined) {
+							// The server may wait for the request to end before sending more acks.
+							if (!stream.writableEnded) stream.end();
+							if (this.pendingAcks.length === 0) this.onIdleEnd?.();
 						}
 					}
 					frame = this.parser.parseFrame();

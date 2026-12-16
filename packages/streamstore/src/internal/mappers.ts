@@ -259,23 +259,47 @@ export function toAPIReadQuery(input?: Types.ReadInput): {
 // Stream config
 // =============================================================================
 
-/** Convert SDK RetentionPolicy (ageSecs) to API RetentionPolicy (age). */
-export function toAPIRetentionPolicy(
-	policy: Types.RetentionPolicy | null | undefined,
-): API.RetentionPolicy | null | undefined {
-	if (policy === null) return null;
-	if (policy === undefined) return undefined;
-	if (typeof policy === "object" && !("unknown" in policy)) {
-		const ageSecs = "ageSecs" in policy ? policy.ageSecs : undefined;
+export function snapshotRetentionPolicy(
+	policy: unknown,
+): Exclude<Types.RetentionPolicy, { unknown: string }> | null | undefined {
+	if (policy == null) return policy;
+	if (
+		typeof policy === "object" &&
+		!Array.isArray(policy) &&
+		!("unknown" in policy)
+	) {
+		const age = "ageSecs" in policy ? policy.ageSecs : undefined;
 		const infinite = "infinite" in policy ? policy.infinite : undefined;
-		if (ageSecs !== undefined && infinite === undefined) {
-			return { age: integer("ageSecs", ageSecs) };
+		const extra = Object.keys(policy).some(
+			(key) =>
+				key !== "ageSecs" &&
+				key !== "infinite" &&
+				Reflect.get(policy, key) !== undefined,
+		);
+		if (!extra && typeof age === "number" && infinite === undefined)
+			return { ageSecs: integer("ageSecs", age) };
+		if (
+			!extra &&
+			age === undefined &&
+			infinite !== null &&
+			typeof infinite === "object" &&
+			!Array.isArray(infinite)
+		) {
+			const proto = Object.getPrototypeOf(infinite);
+			if (proto === null || Object.getPrototypeOf(proto) === null)
+				return { infinite: { ...infinite } };
 		}
-		if (infinite !== undefined && ageSecs === undefined) return { infinite };
 	}
 	throw new ValidationError(
 		"Invalid retentionPolicy: expected either ageSecs or infinite",
 	);
+}
+
+export function toAPIRetentionPolicy(
+	policy: Types.RetentionPolicy | null | undefined,
+): API.RetentionPolicy | null | undefined {
+	const value = snapshotRetentionPolicy(policy);
+	return value && "ageSecs" in value ? { age: value.ageSecs } : value;
 }
 
 /** Convert API RetentionPolicy (age) to SDK RetentionPolicy (ageSecs). */
