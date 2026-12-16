@@ -1,5 +1,44 @@
 # @s2-dev/streamstore
 
+## 0.35.0
+
+### Minor Changes
+
+- c9f0041: **Breaking:**
+
+  - Access `session.readable`, `session.acks()`, or `producer.readable` before submitting writes to receive every acknowledgment. Writers that only use tickets no longer buffer a second copy of each acknowledgment.
+  - Canceling the reader now closes the session or producer and waits for accepted writes to finish instead of aborting immediately, and rejects if a drained write fails (including `producer.readable.cancel()`, which previously swallowed close errors). To stop immediately, abort the writable or the session's signal.
+
+  Aborting with no pending work now closes cleanly.
+
+- 92e7d75: Use `session.state()` or `producer.state()` to inspect status, pending bytes, pending and acknowledged counts, and the last acknowledged batch. Producers count records, including those in a partial batch.
+
+  **Breaking:** Replace `lastAckedPosition()` and `failureCause()` with `state().lastAck` and `state().failure`. Custom append sessions must implement `state()`. Await `producer.submit()` before closing to ensure acceptance. Pending submissions that have reserved space but have yet to pass validation now reject on close.
+
+  Producer tickets and `producer.readable` now return a `RecordAck` in place of `IndexedAppendAck`. Use `ack.seqNum` and `ack.batch` in place of `ack.seqNum()` and `ack.batchAppendAck()`. The record's index is `ack.seqNum - ack.batch.start.seqNum`. Upgrade `@s2-dev/resumable-stream` alongside the SDK.
+
+- fa8ce07: Add `AppendSession.flush()` and support `flush({ signal })` on append sessions and producers. Canceling a wait leaves accepted appends running.
+
+  **Breaking:** Custom `AppendSession` implementations must implement `flush()`. Direct `Producer.flush()` and `Producer.close()` now cover accepted records only. Await `writer.write()` before flushing or use `writer.close()` to drain queued writes.
+
+- 165d34c: Open a producer with `await stream.producer(options)`. Producers now count partial batches toward `maxUnackedBytes` and admit waiting records in order. The default for producers and append sessions increases from 3 MiB to 5 MiB.
+
+  **Breaking:** Rename `maxInflightBytes` to `maxUnackedBytes` on append sessions. Producers require room for at least two maximum-sized batches. For a 1 MiB limit, set `maxBatchBytes` to 512 KiB or less. Each producer needs its own append session. Invalid fencing tokens now fail when the batcher is created.
+
+- 39637ba: Use `batchRecords(records, options)` to split an iterable into append batches, or `BatchAccumulator` to build one batch at a time. When a record would exceed both the batch size and the safe sequence number range, the batcher now emits the previous batch before reporting the error.
+
+  **Breaking:** Replace `BatchTransform` with `Batcher`, `BatchTransformOptions` with `BatcherOptions`, `BatchOutput` with `AppendInput`, and `producer.batchTransform` with `producer.batcher`. For automatic batching and appending, use `await stream.producer(options)`.
+
+  Upgrade the two packages together. `@s2-dev/resumable-stream` now uses `stream.producer()` and requires `@s2-dev/streamstore` 0.35.0 or later.
+
+### Patch Changes
+
+- 2a13b23: Give each pending HTTP/2 append a full timeout once it becomes the oldest batch awaiting acknowledgment. Slow response headers or earlier batches could cause unnecessary retries and duplicate writes.
+- a99e10e: Pass `{ signal }` to `submit()` on an append session or producer to cancel a pending submission before acceptance. Pass `{ signal }` to `ticket.ack()` to stop waiting without interrupting the append. You can await the same ticket again.
+- e691526: Report Bun's `ConnectionRefused` fetch error as `ConnectError` so a refused connection can be retried under `noSideEffects`.
+- abef9e3: Release HTTP/2 append requests after 90 seconds without pending batches or when the server ends an idle response. The session stays open and sends the next batch on a fresh request.
+- b7846f9: With `appendRetryPolicy: "noSideEffects"`, HTTP/2 append sessions now retry all pending batches after a retryable error such as `rate_limited` or `hot_server` confirms that none were appended. Previously, the session could fail when a later batch had no `matchSeqNum`.
+
 ## 0.34.0
 
 ### Minor Changes

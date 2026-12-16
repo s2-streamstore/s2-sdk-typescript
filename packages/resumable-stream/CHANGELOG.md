@@ -1,5 +1,23 @@
 # @s2-dev/resumable-stream
 
+## 4.1.0
+
+### Minor Changes
+
+- 39637ba: Use `batchRecords(records, options)` to split an iterable into append batches, or `BatchAccumulator` to build one batch at a time. When a record would exceed both the batch size and the safe sequence number range, the batcher now emits the previous batch before reporting the error.
+
+  **Breaking:** Replace `BatchTransform` with `Batcher`, `BatchTransformOptions` with `BatcherOptions`, `BatchOutput` with `AppendInput`, and `producer.batchTransform` with `producer.batcher`. For automatic batching and appending, use `await stream.producer(options)`.
+
+  Upgrade the two packages together. `@s2-dev/resumable-stream` now uses `stream.producer()` and requires `@s2-dev/streamstore` 0.35.0 or later.
+
+### Patch Changes
+
+- 92e7d75: Use `session.state()` or `producer.state()` to inspect status, pending bytes, pending and acknowledged counts, and the last acknowledged batch. Producers count records, including those in a partial batch.
+
+  **Breaking:** Replace `lastAckedPosition()` and `failureCause()` with `state().lastAck` and `state().failure`. Custom append sessions must implement `state()`. Await `producer.submit()` before closing to ensure acceptance. Pending submissions that have reserved space but have yet to pass validation now reject on close.
+
+  Producer tickets and `producer.readable` now return a `RecordAck` in place of `IndexedAppendAck`. Use `ack.seqNum` and `ack.batch` in place of `ack.seqNum()` and `ack.batchAppendAck()`. The record's index is `ack.seqNum - ack.batch.start.seqNum`. Upgrade `@s2-dev/resumable-stream` alongside the SDK.
+
 ## 4.0.0
 
 ### Major Changes
