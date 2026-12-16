@@ -72,6 +72,7 @@ export const ERROR_CODES = {
 	stream_not_found: { status: 404, retryable: false, noSideEffects: true },
 	transaction_conflict: { status: 409, retryable: true, noSideEffects: true },
 	unavailable: { status: 503, retryable: true, noSideEffects: false },
+	unprocessed: { status: 503, retryable: true, noSideEffects: true },
 	upstream_timeout: { status: 504, retryable: true, noSideEffects: false },
 } as const satisfies Record<string, ErrorCodeInfo>;
 
