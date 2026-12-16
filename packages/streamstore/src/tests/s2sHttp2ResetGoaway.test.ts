@@ -385,6 +385,7 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 		"goaway_unprocessed",
 		"rate_limited",
 		"hot_server",
+		"unprocessed",
 	] as const)(
 		"retries pipelined non-idempotent batches under 'noSideEffects' on %s",
 		async (fault) => {
@@ -417,11 +418,17 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 					} else if (fault === "goaway_unprocessed") {
 						stream.session?.goaway(h2Constants.NGHTTP2_INTERNAL_ERROR, 1);
 					} else {
+						const statusCode =
+							fault === "rate_limited"
+								? 429
+								: fault === "hot_server"
+									? 502
+									: 503;
 						stream.respond({ ":status": 200 });
 						stream.end(
 							frameMessage({
 								terminal: true,
-								statusCode: fault === "rate_limited" ? 429 : 502,
+								statusCode,
 								body: Buffer.from(
 									JSON.stringify({ code: fault, message: "retry" }),
 								),
@@ -468,6 +475,11 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 			]);
 			expect(ack1.start.seqNum).toBe(0);
 			expect(ack2.start.seqNum).toBe(1);
+			if (fault === "unprocessed" || fault === "rate_limited") {
+				expect(server.sessionCount()).toBe(1);
+			} else if (fault === "hot_server") {
+				expect(server.sessionCount()).toBe(2);
+			}
 		},
 		TEST_TIMEOUT_MS,
 	);
