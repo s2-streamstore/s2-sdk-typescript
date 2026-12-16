@@ -1011,6 +1011,7 @@ type ErrorWithCode = Error & {
 
 const PRE_CONNECT_CODES = new Set([
 	"ECONNREFUSED",
+	"ConnectionRefused", // Older Bun fetch
 	"ENOTFOUND",
 	"EAI_AGAIN",
 	"ENETUNREACH",
