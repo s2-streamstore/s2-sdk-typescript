@@ -845,7 +845,7 @@ class S2SAppendSession implements TransportAppendSession {
 	private reconnectDeclined = false;
 	private rejecting = false;
 	private terminalError?: S2Error;
-	onIdleProtocolError?: (error: S2Error) => void;
+	onIdleEnd?: (failure?: S2Error) => void;
 	onTimeoutReset?: () => void;
 	private stalledHttpErrorFn?: () => S2Error | undefined;
 
@@ -924,17 +924,22 @@ class S2SAppendSession implements TransportAppendSession {
 		let responseHeaders: Record<string, unknown> | undefined;
 		const errorBody = createErrorBuffer(this.compression);
 
+		let receivedAck = false;
 		const safeError = (error: unknown) => {
-			if (this.terminalError) {
+			if (this.closed || this.terminalError) {
 				return;
 			}
 			const normalized = s2Error(error);
 			this.terminalError = normalized;
-			if (
-				normalized instanceof ProtocolError &&
-				this.pendingAcks.length === 0
-			) {
-				this.onIdleProtocolError?.(normalized);
+			if (this.pendingAcks.length === 0) {
+				if (
+					normalized instanceof ProtocolError ||
+					normalized instanceof TimeoutError
+				) {
+					this.onIdleEnd?.(normalized);
+				} else if (receivedAck) {
+					this.onIdleEnd?.();
+				}
 			}
 			// Resolve all pending acks with error result
 			for (const pending of this.pendingAcks) {
@@ -1067,6 +1072,7 @@ class S2SAppendSession implements TransportAppendSession {
 						const pending = this.pendingAcks.shift();
 						if (!pending)
 							throw new ProtocolError("Append ack with no batch in flight");
+						receivedAck = true;
 						pending.resolve(ok(ack));
 						if (this.pendingAcks.length === 0) {
 							// Everything submitted was acknowledged; half-close so the
@@ -1104,6 +1110,13 @@ class S2SAppendSession implements TransportAppendSession {
 					stream.rstCode !== NGHTTP2_NO_ERROR ||
 					stream.aborted;
 				finalizeHttpError(responseCode, bodyTruncated);
+			} else if (
+				responseCode === 200 &&
+				!isUnprocessedByGoaway() &&
+				!stream.aborted &&
+				stream.rstCode === NGHTTP2_NO_ERROR
+			) {
+				safeError(new ConnectionLostError("Append response ended"));
 			}
 		});
 
@@ -1132,19 +1145,12 @@ class S2SAppendSession implements TransportAppendSession {
 				finalizeHttpError(responseCode, bodyTruncated);
 				return;
 			}
-			// Stream closed - resolve any remaining pending acks with error.
 			// Capture reset / GOAWAY state synchronously before teardown.
-			if (
-				this.pendingAcks.length > 0 ||
-				isUnprocessedByGoaway() ||
-				stream.rstCode !== NGHTTP2_NO_ERROR
-			) {
-				const error =
-					isUnprocessedByGoaway() || stream.rstCode !== NGHTTP2_NO_ERROR
-						? http2StreamError(stream, isUnprocessedByGoaway)
-						: new ConnectionLostError("Stream closed with pending acks");
-				queueMicrotask(() => safeError(error));
-			}
+			const error =
+				isUnprocessedByGoaway() || stream.rstCode !== NGHTTP2_NO_ERROR
+					? http2StreamError(stream, isUnprocessedByGoaway)
+					: new ConnectionLostError("Append stream closed");
+			queueMicrotask(() => safeError(error));
 		});
 	}
 

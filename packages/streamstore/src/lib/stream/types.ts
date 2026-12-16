@@ -77,8 +77,8 @@ export interface TransportAppendSession {
 	readonly connecting?: boolean;
 	/** Start timing the request when it opens, then the first ack on HTTP 200. */
 	onTimeoutReset?: () => void;
-	/** A malformed or unsolicited frame can arrive with no pending submit. */
-	onIdleProtocolError?: (error: S2Error) => void;
+	/** With no ack pending, reopen on the next batch unless the response failed the session. */
+	onIdleEnd?: (failure?: S2Error) => void;
 	/**
 	 * Send `input`, calling `onSend` before any of it can reach the server. A
 	 * batch that fails without calling `onSend` was never sent, so is safe to

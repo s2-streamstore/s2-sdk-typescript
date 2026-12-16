@@ -1168,7 +1168,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 
 	private ackedBatches = 0;
 	private lastAck?: Types.AppendAck;
-	private idleProtocolError?: S2Error;
+	private idleEnd?: S2Error | "reopen";
 	private readonly ackStream = new AckStream<Types.AppendAck>(() =>
 		this.close(),
 	);
@@ -1469,7 +1469,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	}
 
 	private admitWaiters(): void {
-		if (this.idleProtocolError || this.closing) return;
+		if (this.idleEnd instanceof S2Error || this.closing) return;
 
 		for (
 			let next = this.capacityWaiters.peek();
@@ -1537,10 +1537,18 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				return;
 			}
 
-			// Process earlier acks from the same chunk before failing the session.
-			if (this.idleProtocolError && !this.inflight.peek()?.sent) {
-				await this.abort(this.idleProtocolError);
-				return;
+			// Apply earlier acks from the same response before ending the request.
+			if (this.idleEnd && !this.inflight.peek()?.sent) {
+				if (this.idleEnd instanceof S2Error) {
+					await this.abort(this.idleEnd);
+					return;
+				}
+				const session = this.session;
+				this.session = undefined;
+				this.idleEnd = undefined;
+				madeProgress = false;
+				await session?.close({ cancel: true });
+				continue;
 			}
 
 			// If closing and queue is empty, stop. close() has failed the
@@ -1554,14 +1562,22 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				return;
 			}
 
-			// If no entries, sleep and continue
 			if (this.inflight.length === 0) {
-				debugSession(
-					"[%s] [PUMP] no entries, parking until wakeup",
-					this.streamName,
-				);
 				await new Promise<void>((resolve) => {
-					this.pumpWakeup = resolve;
+					// Only s2s keeps a request open after the last ack.
+					if (!madeProgress) {
+						this.pumpWakeup = resolve;
+						return;
+					}
+					const timer = setTimeout(() => {
+						this.idleEnd = "reopen";
+						resolve();
+					}, 90_000);
+					timer.unref?.();
+					this.pumpWakeup = () => {
+						clearTimeout(timer);
+						resolve();
+					};
 				});
 				this.pumpWakeup = undefined;
 				continue;
@@ -1587,6 +1603,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				);
 				return;
 			}
+			// The response may have ended while the next batch was waiting to send.
+			if (this.idleEnd && !head.sent) continue;
 			if (!this.session) {
 				// Session creation failed - check retryability and max attempts before retrying
 				const sessionError =
@@ -1903,7 +1921,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	/** Send queued entries in order. Only s2s supports pipelining. */
 	private sendQueued(): void {
 		const session = this.session;
-		if (!session || this.idleProtocolError) return;
+		if (!session || this.idleEnd) return;
 		if (session.singleFlight) {
 			const head = this.inflight.peek();
 			if (head && this.toSubmit.peek() === head) {
@@ -1965,9 +1983,10 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			}
 			this.session = session;
 			this.lastSessionError = undefined;
-			session.onIdleProtocolError = (error) => {
+			this.idleEnd = undefined;
+			session.onIdleEnd = (failure) => {
 				if (this.session !== session || this.pumpStopped) return;
-				this.idleProtocolError = error;
+				this.idleEnd = failure ?? "reopen";
 				this.pumpWakeup?.();
 			};
 			debugSession("[%s] transport session created", this.streamName);
