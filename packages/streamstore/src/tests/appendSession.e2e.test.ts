@@ -144,30 +144,25 @@ describeIf("AppendSession Integration Tests", () => {
 	);
 
 	it.each(transports)(
-		"should update lastSeenPosition after successful append (%s)",
+		"retains acknowledged batches after close (%s)",
 		async (transport) => {
 			const basin = s2.basin(basinName);
 			const stream = basin.stream(streamName, { forceTransport: transport });
 
 			const session = await stream.appendSession();
 
-			// Initially, lastSeenPosition should be undefined
-			expect(session.lastAckedPosition()).toBeUndefined();
-
-			// Submit a record
+			expect(session.state().lastAck).toBeUndefined();
 			const ticket = await session.submit(
 				AppendInput.create([AppendRecord.string({ body: "position-test" })]),
 			);
 			const ack = await ticket.ack();
 
-			// Verify lastSeenPosition is updated
-			expect(session.lastAckedPosition()).toBeDefined();
-			expect(session.lastAckedPosition()?.end.seqNum).toBe(ack.end.seqNum);
-			expect(session.lastAckedPosition()?.end.timestamp).toBe(
-				ack.end.timestamp,
-			);
-
 			await session.close();
+			expect(session.state()).toMatchObject({
+				status: "closed",
+				ackedBatches: 1,
+				lastAck: ack,
+			});
 		},
 	);
 

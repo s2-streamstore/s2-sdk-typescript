@@ -195,7 +195,7 @@ describe("AppendSession", () => {
 		await session.close().catch(() => {});
 	});
 
-	it("updates lastSeenPosition after successful append", async () => {
+	it("updates state after a successful append", async () => {
 		const stream = makeStream();
 		streamAppendSpy.mockResolvedValue(makeAck(42));
 		const session = await stream.appendSession();
@@ -203,7 +203,7 @@ describe("AppendSession", () => {
 			AppendInput.create([AppendRecord.string({ body: "z" })]),
 		);
 		await ticket.ack();
-		expect(session.lastAckedPosition()?.end.seqNum).toBe(42);
+		expect(session.state().lastAck?.end.seqNum).toBe(42);
 	});
 
 	it("applies backpressure when queue exceeds maxQueuedBytes", async () => {

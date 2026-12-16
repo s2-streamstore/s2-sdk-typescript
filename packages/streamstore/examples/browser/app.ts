@@ -424,9 +424,9 @@ document.getElementById("btnProducer")!.addEventListener("click", async () => {
 		log(`Submitted ${count} records to producer, waiting for acks...`, "info");
 
 		for (const ticket of tickets) {
-			const indexedAck = await ticket.ack();
+			const recordAck = await ticket.ack();
 			ackedCount++;
-			const seqNum = indexedAck.seqNum();
+			const seqNum = recordAck.seqNum;
 			if (firstSeqNum === null) firstSeqNum = seqNum;
 			lastSeqNum = seqNum;
 		}

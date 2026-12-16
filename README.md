@@ -253,12 +253,12 @@ for (let i = 0; i < 10; i += 1) {
 
 const acks = await Promise.all(tickets.map((ticket) => ticket.ack()));
 for (const ack of acks) {
-	console.log("Record durable at seqNum:", ack.seqNum());
+	console.log("Record durable at seqNum:", ack.seqNum);
 }
 
-// Use the seqNum of the third ack as a coordinate for reading it back.
+// Read the fourth record back using its sequence number.
 let record3 = await stream.read({
-	start: { from: { seqNum: acks[3].seqNum() } },
+	start: { from: { seqNum: acks[3].seqNum } },
 	stop: { limits: { count: 1 } },
 });
 console.dir(record3, { depth: null });
@@ -268,9 +268,13 @@ await stream.close();
 ```
 <!-- snippet:end producer-core -->
 
+Calling `await ticket.ack()` on a producer ticket returns a `RecordAck` with the record’s `seqNum` and the full batch acknowledgment in `batch`. The same values are available through `producer.readable`.
+
+Use `producer.state()` to see the status, pending bytes, pending and acknowledged record counts, and the last acknowledged batch. `session.state()` counts batches. If `status` is `"failed"`, `failure` holds the error from `close()`.
+
 Use `await producer.flush()` to send a partial batch and wait for all accepted records to become durable. `await session.flush()` waits for accepted batches on an append session. Both keep the session open. Pass `{ signal }` to cancel just the wait.
 
-When using a Web Streams writer, await `writer.write()` before flushing. Direct `flush()` and `close()` exclude writes still queued in the writable. Use `writer.close()` to drain the queue and close.
+Await `submit()` or `writer.write()` to ensure a record is accepted before you flush or close. Direct `flush()` and `close()` exclude writes still queued in the writable. Use `writer.close()` to drain the queue and close.
 
 ### Standalone batching
 
@@ -318,7 +322,7 @@ To stop a read session early, break out of its loop, or abort the `signal` passe
 
 If you use `ticket.ack()`, you can leave the acknowledgment stream untouched. To receive every acknowledgment on a stream, access `session.acks()`, `session.readable`, or `producer.readable` before the first write. Only acknowledgments that arrive after that first access are buffered.
 
-Canceling the acknowledgment reader closes the session or producer and waits for accepted writes to finish. To stop immediately, abort the writable or the `signal` passed to `appendSession()`. An idle session closes cleanly. With pending work, appends that may have reached the server reject with `AbortedError`. Unsent and later appends reject with `SessionClosedError`, as do unsent `Producer` records. The error's `failure` (and `cause`), or `failureCause()`, gives the reason.
+Canceling the acknowledgment reader closes the session or producer and waits for accepted writes to finish. To stop immediately, abort the writable or the `signal` passed to `appendSession()`. An idle session closes cleanly. With pending work, appends that may have reached the server reject with `AbortedError`. Unsent and later appends reject with `SessionClosedError`, as do unsent `Producer` records. Inspect `session.state().failure` or the error’s `failure` to find the cause.
 
 `stream.close()` ends every session opened from that handle, then releases its connection: read sessions throw `AbortedError`, and append sessions finish their inflight appends, as `appendSession.close()` does.
 

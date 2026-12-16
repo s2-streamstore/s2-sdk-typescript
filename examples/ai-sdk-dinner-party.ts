@@ -232,7 +232,7 @@ async function postToBus(msg: BusMessage): Promise<number> {
 		}),
 	);
 	const ack = await ticket.ack();
-	return ack.seqNum();
+	return ack.seqNum;
 }
 
 /** Read bus messages after a given seqNum. Returns messages + their seqNums. */

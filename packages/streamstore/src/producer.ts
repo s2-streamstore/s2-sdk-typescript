@@ -17,8 +17,13 @@ import {
 import { FifoQueue } from "./lib/queue.js";
 import { DEFAULT_MAX_UNACKED_BYTES, RetryAppendSession } from "./lib/retry.js";
 import { AckStream } from "./lib/stream/ack-stream.js";
+import {
+	appendStatus,
+	copyAck,
+	type ProducerState,
+} from "./lib/stream/append-state.js";
 import { waitForFlush } from "./lib/stream/flush.js";
-import type { AppendSession, BatchSubmitTicket } from "./lib/stream/types.js";
+import type { AppendSession } from "./lib/stream/types.js";
 import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
 	type AppendAck,
@@ -47,31 +52,22 @@ const toS2Error = (err: unknown): S2Error => {
 
 const producerClosedError = (): SessionClosedError => new SessionClosedError();
 
-export class IndexedAppendAck {
-	constructor(
-		readonly index: number,
-		readonly ack: AppendAck,
-	) {}
-
-	batchAppendAck(): AppendAck {
-		return this.ack;
-	}
-
-	seqNum(): number {
-		return this.ack.start.seqNum + this.index;
-	}
+/** Acknowledgment for one record and its containing batch. */
+export interface RecordAck {
+	readonly seqNum: number;
+	readonly batch: AppendAck;
 }
 
 export class RecordSubmitTicket {
-	constructor(private readonly ackPromise: Promise<IndexedAppendAck>) {
+	constructor(private readonly ackPromise: Promise<RecordAck>) {
 		// Avoid unhandled rejections if the caller never awaits ack().
 		this.ackPromise.catch(() => {});
 	}
 
 	/**
-	 * Returns a promise that resolves with the IndexedAppendAck once the record is durable.
+	 * Returns a promise that resolves with the RecordAck once the record is durable.
 	 */
-	ack(): Promise<IndexedAppendAck> {
+	ack(): Promise<RecordAck> {
 		return this.ackPromise;
 	}
 }
@@ -90,8 +86,8 @@ type CapacityWaiter = {
 
 /** Record state shared by FIFO batch association and acknowledgement tracking. */
 type InflightRecord = {
-	ackPromise: Promise<IndexedAppendAck>;
-	resolveAck: (ack: IndexedAppendAck) => void;
+	ackPromise: Promise<RecordAck>;
+	resolveAck: (ack: RecordAck) => void;
 	rejectAck: (err: S2Error) => void;
 };
 
@@ -101,7 +97,7 @@ type InflightRecord = {
  * - submit(record) returns a Promise<RecordSubmitTicket> that resolves once the record
  *   has been accepted. Records count toward the byte limit until acknowledged,
  *   including while waiting for a batch to fill.
- * - ticket.ack() returns a Promise<IndexedAppendAck> that resolves once the record is durable.
+ * - ticket.ack() returns a Promise<RecordAck> that resolves once the record is durable.
  * - flush() emits the current partial batch and waits for accepted records
  *   to become durable, without closing the producer.
  *
@@ -114,7 +110,7 @@ type InflightRecord = {
  * await writer.close();
  *
  * for await (const ack of acks) {
- *   console.log("record durable at seq", ack.seqNum());
+ *   console.log("record durable at seq", ack.seqNum);
  * }
  *
  * await producer.close();
@@ -130,14 +126,18 @@ export class Producer implements AsyncDisposable {
 	readonly appendSession: AppendSession;
 
 	/** Yields acknowledgments from first access. Canceling drains accepted records. */
-	get readable(): ReadableStream<IndexedAppendAck> {
+	get readable(): ReadableStream<RecordAck> {
 		return this.ackStream.readable;
 	}
 
 	readonly writable: WritableStream<AppendRecord>;
 
 	private readonly maxUnackedBytes: number;
+	// Only count a reservation in state() after the record passes validation.
+	private reservedBytes = 0;
 	private unackedBytes = 0;
+	private ackedRecords = 0;
+	private lastAck?: AppendAck;
 	private readonly capacityWaiters = new FifoQueue<CapacityWaiter>();
 	private readonly inflightRecords: InflightRecord[] = [];
 	private readonly pendingAckEntries = new Set<InflightRecord>();
@@ -146,9 +146,7 @@ export class Producer implements AsyncDisposable {
 	// An idle failure after the final ack must not fail a later flush.
 	private recordFailed = false;
 	private terminalError: S2Error | null = null;
-	private readonly ackStream = new AckStream<IndexedAppendAck>(() =>
-		this.close(),
-	);
+	private readonly ackStream = new AckStream<RecordAck>(() => this.close());
 
 	private readonly debugName: string;
 	private submitCounter = 0;
@@ -235,7 +233,7 @@ export class Producer implements AsyncDisposable {
 			session.onTransportClose = () => this.close();
 			session.onAbort((error) => {
 				if (this.terminalError || this.aborted) return;
-				if (session.failureCause() || this.pendingAckEntries.size > 0) {
+				if (session.state().failure || this.pendingAckEntries.size > 0) {
 					this.fail(error);
 					this.fenceWritable(error);
 				} else {
@@ -247,12 +245,29 @@ export class Producer implements AsyncDisposable {
 		}
 	}
 
+	/** Current status and counts, including records still waiting for a batch. */
+	state(): ProducerState {
+		const failure = this.terminalError ?? undefined;
+		const unackedRecords = failure ? 0 : this.pendingAckEntries.size;
+		return {
+			...appendStatus(
+				this.closePromise !== null || this.aborted,
+				unackedRecords,
+				failure,
+			),
+			unackedBytes: failure ? 0 : this.unackedBytes,
+			unackedRecords,
+			ackedRecords: this.ackedRecords,
+			lastAck: this.lastAck && copyAck(this.lastAck),
+		};
+	}
+
 	/**
 	 * Main pump loop: reads batches from transform, submits to session, handles acks.
 	 */
 	private async runPump(): Promise<void> {
 		debugProducer("[%s] pump started", this.debugName);
-		const pendingAckHandlers = new Set<Promise<void>>();
+		const pendingAckHandlers = new Set<Promise<unknown>>();
 
 		try {
 			while (true) {
@@ -291,49 +306,36 @@ export class Producer implements AsyncDisposable {
 				}
 				const associatedRecords = this.inflightRecords.splice(0, recordCount);
 
-				// Submit to AppendSession (blocks on capacity)
-				let ticket: BatchSubmitTicket;
+				const onAck = (ack: AppendAck) => {
+					if (!this.terminalError) {
+						this.lastAck = copyAck(ack);
+						this.ackedRecords += recordCount;
+					}
+					for (const [i, record] of associatedRecords.entries()) {
+						const recordAck = { seqNum: ack.start.seqNum + i, batch: ack };
+						record.resolveAck(recordAck);
+						this.ackStream.enqueue(recordAck);
+					}
+				};
+
+				let pending: Promise<unknown>;
 				try {
-					debugProducer(
-						"[%s] pump submitting to session: records=%d, match_seq_num=%s",
-						this.debugName,
-						batch.records.length,
-						batch.matchSeqNum ?? "none",
-					);
-
-					ticket = await this.appendSession.submit(batch);
-
-					debugProducer("[%s] pump submit returned ticket", this.debugName);
+					const session = this.appendSession;
+					if (session instanceof RetryAppendSession) {
+						const ticket = await session.submitOwned(batch, onAck);
+						pending = ticket.ack();
+					} else {
+						const ticket = await session.submit(batch);
+						pending = ticket.ack().then(onAck);
+					}
 				} catch (err) {
 					// Never sent: fail() rejects these with the records still waiting.
 					this.inflightRecords.unshift(...associatedRecords);
-					const error = this.fail(err);
-					debugProducer(
-						"[%s] pump submit error: %s",
-						this.debugName,
-						error.name,
-					);
-
+					this.fail(err);
 					break;
 				}
 
-				// Handle ack asynchronously (non-blocking), tracked for awaiting
-				const ackHandler = ticket
-					.ack()
-					.then((ack) => {
-						debugProducer(
-							"[%s] pump ack received: seq_num=%d-%d",
-							this.debugName,
-							ack.start.seqNum,
-							ack.end.seqNum,
-						);
-
-						for (const [i, record] of associatedRecords.entries()) {
-							const indexedAck = new IndexedAppendAck(i, ack);
-							record.resolveAck(indexedAck);
-							this.ackStream.enqueue(indexedAck);
-						}
-					})
+				const ackHandler = pending
 					.catch((err) => {
 						const error = toS2Error(err);
 						for (const record of associatedRecords) {
@@ -386,16 +388,18 @@ export class Producer implements AsyncDisposable {
 	}
 
 	private hasCapacity(record: AppendRecord): boolean {
-		return record.meteredBytes <= this.maxUnackedBytes - this.unackedBytes;
+		return (
+			record.meteredBytes <=
+			this.maxUnackedBytes - this.unackedBytes - this.reservedBytes
+		);
 	}
 
 	private reserve(record: AppendRecord): Promise<RecordSubmitTicket> {
-		this.unackedBytes += record.meteredBytes;
+		this.reservedBytes += record.meteredBytes;
 		return this.enqueueOperation(() => this.submitInternal(record));
 	}
 
-	private releaseCapacity(bytes: number): void {
-		this.unackedBytes -= bytes;
+	private admitWaiters(): void {
 		for (
 			let next = this.capacityWaiters.peek();
 			next && this.hasCapacity(next.record);
@@ -436,19 +440,20 @@ export class Producer implements AsyncDisposable {
 		);
 
 		const bytes = record.meteredBytes;
+		this.reservedBytes -= bytes;
 		try {
 			if (this.terminalError) throw this.submissionError(this.terminalError);
-			if (this.aborted) throw producerClosedError();
+			if (this.aborted || this.closePromise) throw producerClosedError();
 			this.batcher.validateNext(record);
 		} catch (error) {
-			this.releaseCapacity(bytes);
+			this.admitWaiters();
 			throw error;
 		}
 
 		// Create the ack promise (resolved later by pump)
-		let resolveAck!: (ack: IndexedAppendAck) => void;
+		let resolveAck!: (ack: RecordAck) => void;
 		let rejectAck!: (err: S2Error) => void;
-		const ackPromise = new Promise<IndexedAppendAck>((resolve, reject) => {
+		const ackPromise = new Promise<RecordAck>((resolve, reject) => {
 			resolveAck = resolve;
 			rejectAck = reject;
 		});
@@ -456,18 +461,24 @@ export class Producer implements AsyncDisposable {
 		ackPromise.catch(() => {});
 		// Track this record; remove synchronously on settlement so an abort right
 		// after the final ack cannot observe stale pending entries.
+		const release = () => {
+			if (!this.pendingAckEntries.delete(entry)) return;
+			this.unackedBytes -= bytes;
+			this.admitWaiters();
+		};
 		const entry: InflightRecord = {
 			ackPromise,
 			resolveAck: (ack) => {
-				if (this.pendingAckEntries.delete(entry)) this.releaseCapacity(bytes);
+				release();
 				resolveAck(ack);
 			},
 			rejectAck: (err) => {
 				this.recordFailed = true;
-				if (this.pendingAckEntries.delete(entry)) this.releaseCapacity(bytes);
+				release();
 				rejectAck(err);
 			},
 		};
+		this.unackedBytes += bytes;
 		this.pendingAckEntries.add(entry);
 		this.inflightRecords.push(entry);
 
@@ -505,7 +516,7 @@ export class Producer implements AsyncDisposable {
 	 * only this wait.
 	 */
 	flush(options?: S2RequestOptions): Promise<void> {
-		if (this.unackedBytes === 0) {
+		if (this.unackedBytes === 0 && this.reservedBytes === 0) {
 			return this.recordFailed
 				? Promise.reject(this.terminalError)
 				: Promise.resolve();
@@ -546,7 +557,7 @@ export class Producer implements AsyncDisposable {
 	/**
 	 * Close the Producer gracefully.
 	 *
-	 * Rejects new submissions and those waiting for capacity. Waits for
+	 * Rejects submissions that have yet to be accepted. Waits for
 	 * accepted records to be acknowledged and reports any failure. Use
 	 * writer.close() to drain queued writes first.
 	 */
@@ -612,7 +623,7 @@ export class Producer implements AsyncDisposable {
 		// clean idle abort, a locked writable, or a custom AppendSession without a
 		// writable abort handler), close it now so teardown finishes and a parked
 		// submit() cannot block the pump.
-		if (!this.appendSession.failureCause()) {
+		if (!this.appendSession.state().failure) {
 			this.closeSession();
 		}
 	}
@@ -633,7 +644,7 @@ export class Producer implements AsyncDisposable {
 	private fail(cause: unknown, abort?: { reason: unknown }): S2Error {
 		if (!this.terminalError) {
 			// The session's own error, not the SessionClosedError a later batch gets.
-			const error = this.appendSession.failureCause() ?? toS2Error(cause);
+			const error = this.appendSession.state().failure ?? toS2Error(cause);
 			this.terminalError =
 				error instanceof SessionClosedError
 					? (error.failure ??
@@ -662,7 +673,7 @@ export class Producer implements AsyncDisposable {
 		// so parked capacity waiters reject while accepted batches still settle.
 		if (abort) {
 			this.abortSession(abort.reason);
-		} else if (!this.appendSession.failureCause()) {
+		} else if (!this.appendSession.state().failure) {
 			this.closeSession();
 		}
 

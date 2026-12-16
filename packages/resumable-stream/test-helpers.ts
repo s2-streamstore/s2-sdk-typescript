@@ -1,5 +1,6 @@
 import {
 	type AppendSession,
+	type AppendSessionState,
 	Batcher,
 	Producer,
 	type ProducerOptions,
@@ -11,4 +12,8 @@ export async function openTestProducer(
 	options?: ProducerOptions,
 ) {
 	return new Producer(new Batcher(options), await this.appendSession());
+}
+
+export function testSessionState(): AppendSessionState {
+	return { status: "open", failure: undefined, unackedBytes: 0, unackedBatches: 0, ackedBatches: 0, lastAck: undefined };
 }

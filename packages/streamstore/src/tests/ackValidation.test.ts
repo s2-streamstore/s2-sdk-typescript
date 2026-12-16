@@ -95,7 +95,7 @@ it("stops queued fetch writes on a regressing tail and preserves the accepted ac
 	await expect(withinDeadline(third.ack())).rejects.toMatchObject({
 		name: "SessionClosedError",
 	});
-	expect(session.lastAckedPosition()?.tail.seqNum).toBe(3);
+	expect(session.state().lastAck?.tail.seqNum).toBe(3);
 	expect(fetch).toHaveBeenCalledTimes(2);
 	sdk.close();
 });
@@ -123,7 +123,7 @@ it("settles the valid s2s ack before failing the session on an unsolicited ack",
 		await expect(withinDeadline(session.close())).rejects.toMatchObject({
 			name: "ProtocolError",
 		});
-		expect(session.lastAckedPosition()?.end.seqNum).toBe(1);
+		expect(session.state().lastAck?.end.seqNum).toBe(1);
 	} finally {
 		sdk.close();
 		await server.close();

@@ -406,7 +406,7 @@ describe("empty-body and split HTTP error responses", () => {
 				(e) => e,
 			);
 			expect(appendErr).toBeInstanceOf(ServerError);
-			expect(session.failureCause()).toBe(appendErr);
+			expect(session.state().failure).toBe(appendErr);
 			expect(appendErr.status).toBe(s);
 			expect(appendErr.hasNoSideEffects()).toBe(s === 412);
 			expect(appendErr.message.length).toBeGreaterThan(0);

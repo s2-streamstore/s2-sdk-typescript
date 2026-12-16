@@ -40,6 +40,11 @@ import type { AppendResult, CloseResult } from "./result.js";
 import { err, errClose, ok, okClose } from "./result.js";
 import { AckStream } from "./stream/ack-stream.js";
 import {
+	type AppendSessionState,
+	appendStatus,
+	copyAck,
+} from "./stream/append-state.js";
+import {
 	type CaughtUpBoundary,
 	CaughtUpTracker,
 } from "./stream/caught-up-tracker.js";
@@ -61,10 +66,6 @@ import type {
 } from "./stream/types.js";
 import { BatchSubmitTicket } from "./stream/types.js";
 import { WriteSnapshots } from "./write-snapshots.js";
-
-function copyAck({ start, end, tail }: Types.AppendAck): Types.AppendAck {
-	return { start: { ...start }, end: { ...end }, tail: { ...tail } };
-}
 
 const debugWith = createDebug("s2:retry:with");
 
@@ -1119,6 +1120,7 @@ type HeadResult =
 
 type CapacityWaiter = {
 	input: Types.AppendInput;
+	onAck?: (ack: Types.AppendAck) => void;
 	resolve: (ticket: BatchSubmitTicket) => void;
 	reject: (error: S2Error) => void;
 };
@@ -1157,7 +1159,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	// Tickets settle in order, including across retries.
 	private lastAcceptedAck?: Promise<Types.AppendAck>;
 
-	private _lastAckedPosition?: Types.AppendAck;
+	private ackedBatches = 0;
+	private lastAck?: Types.AppendAck;
 	private idleProtocolError?: S2Error;
 	private readonly ackStream = new AckStream<Types.AppendAck>(() =>
 		this.close(),
@@ -1179,13 +1182,15 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		return this.stopped.signal.aborted;
 	}
 
-	/**
-	 * The error the session failed with, as the acks stream and `close()`
-	 * report it, or undefined. It is an {@link IndefiniteAppendError} if
-	 * an earlier attempt may have applied an inflight append.
-	 */
-	failureCause(): S2Error | undefined {
-		return this.fatalError;
+	state(): AppendSessionState {
+		const unackedBatches = this.fatalError ? 0 : this.inflight.length;
+		return {
+			...appendStatus(this.closing, unackedBatches, this.fatalError),
+			unackedBytes: this.fatalError ? 0 : this.queuedBytes,
+			unackedBatches,
+			ackedBatches: this.ackedBatches,
+			lastAck: this.lastAck && copyAck(this.lastAck),
+		};
 	}
 
 	/** @internal A producer may still have a partial batch when the session aborts idle. */
@@ -1341,8 +1346,10 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		}
 	}
 
-	private async submitOwned(
+	/** @internal Apply a producer's ack before a later failure can close it. */
+	async submitOwned(
 		input: Types.AppendInput,
+		onAck?: (ack: Types.AppendAck) => void,
 	): Promise<BatchSubmitTicket> {
 		if (this.fatalError || this.closing)
 			throw attachErrorContext(
@@ -1355,14 +1362,14 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 
 		// Behind any earlier submit still waiting, so batches keep their order.
 		if (this.capacityWaiters.length === 0 && this.hasCapacity(input)) {
-			return this.enqueue(input);
+			return this.enqueue(input, onAck);
 		}
 		debugSession(
 			"[%s] [CAPACITY] no capacity, waiting for release",
 			this.streamName,
 		);
 		return new Promise((resolve, reject) => {
-			this.capacityWaiters.push({ input, resolve, reject });
+			this.capacityWaiters.push({ input, onAck, resolve, reject });
 		});
 	}
 
@@ -1375,7 +1382,10 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	}
 
 	/** Reserve capacity for `input` and queue it for the pump, in one step. */
-	private enqueue(input: Types.AppendInput): BatchSubmitTicket {
+	private enqueue(
+		input: Types.AppendInput,
+		onAck?: (ack: Types.AppendAck) => void,
+	): BatchSubmitTicket {
 		const bytes = input.meteredBytes;
 		debugSession(
 			"[%s] [SUBMIT] enqueueing %d records (%d bytes), match_seq_num=%s: inflight=%d->%d, queuedBytes=%d->%d",
@@ -1394,8 +1404,14 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				input,
 				expectedCount: input.records.length,
 				innerPromise: new Promise(() => {}), // Never-resolving placeholder
-				settle: (result) =>
-					result.ok ? resolve(result.value) : reject(result.error),
+				settle: (result) => {
+					if (result.ok) {
+						resolve(result.value);
+						onAck?.(result.value);
+					} else {
+						reject(result.error);
+					}
+				},
 				sent: false,
 				priorUncertainty: false,
 			};
@@ -1422,6 +1438,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			this.capacityWaiters.length,
 		);
 		this.queuedBytes -= bytes;
+		if (this.idleProtocolError) return;
 
 		for (
 			let next = this.capacityWaiters.peek();
@@ -1429,7 +1446,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			next = this.capacityWaiters.peek()
 		) {
 			this.capacityWaiters.shift();
-			next.resolve(this.enqueue(next.input));
+			next.resolve(this.enqueue(next.input, next.onAck));
 		}
 	}
 
@@ -1635,28 +1652,20 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					ack.end.seqNum,
 				);
 				try {
-					validateAppendAck(ack, head.input, this._lastAckedPosition);
+					validateAppendAck(ack, head.input, this.lastAck);
 				} catch (error) {
 					await this.abort(s2Error(error), this.currentAttempt + 1);
 					return;
 				}
 
-				// Callers can mutate the ack returned by a ticket.
-				this._lastAckedPosition = copyAck(ack);
+				this.lastAck = copyAck(ack);
+				this.ackedBatches++;
+				this.inflight.shift();
+				if (this.inflight.length === 0) this.lastAcceptedAck = undefined;
+				this.releaseCapacity(head.input.meteredBytes);
 
 				head.settle(ok(ack));
 				this.ackStream.enqueue(ack);
-
-				// Remove from inflight and release capacity
-				debugSession(
-					"[%s] [PUMP] removing head from inflight, releasing %d bytes",
-					this.streamName,
-					head.input.meteredBytes,
-				);
-				this.inflight.shift();
-				if (this.inflight.length === 0) this.lastAcceptedAck = undefined;
-				if (!this.idleProtocolError)
-					this.releaseCapacity(head.input.meteredBytes);
 
 				// Fetch sends each batch on a separate request.
 				madeProgress = !this.session.singleFlight;
@@ -2114,12 +2123,5 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	 */
 	acks(): AcksStream {
 		return this.readable as AcksStream;
-	}
-
-	/**
-	 * Get the last acknowledged position.
-	 */
-	lastAckedPosition(): Types.AppendAck | undefined {
-		return this._lastAckedPosition && copyAck(this._lastAckedPosition);
 	}
 }

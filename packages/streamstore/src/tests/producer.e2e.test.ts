@@ -112,7 +112,7 @@ describeIf("Producer Integration Tests", () => {
 				const indexesToVerify = pickSampleIndexes(TOTAL_RECORDS, SAMPLE_SIZE);
 				for (const index of indexesToVerify) {
 					const ack = await tickets[index]!.ack();
-					const seqNum = ack.seqNum();
+					const seqNum = ack.seqNum;
 
 					const batch = await stream.read(
 						{

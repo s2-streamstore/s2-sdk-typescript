@@ -11,7 +11,7 @@ import {
 	ReadUnwrittenError,
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
-import { openTestProducer } from "../../test-helpers.js";
+import { openTestProducer, testSessionState } from "../../test-helpers.js";
 import { createResumableStreamContext } from "../index.js";
 import { createPartAssembler, dataRecords, persistToS2 } from "../protocol.js";
 
@@ -65,13 +65,7 @@ class RecordingAppendSession {
 		return this.ackStream as typeof this.ackStream & AsyncIterable<AppendAck>;
 	}
 
-	lastAckedPosition(): AppendAck | undefined {
-		return undefined;
-	}
-
-	failureCause(): undefined {
-		return undefined;
-	}
+	state = testSessionState;
 
 	async [Symbol.asyncDispose](): Promise<void> {
 		await this.close();
@@ -363,8 +357,7 @@ describe("Vercel resumable-stream drop-in context", () => {
 					readable: new ReadableStream<AppendAck>(),
 					writable: new WritableStream<AppendInput>(),
 					acks: () => new ReadableStream<AppendAck>(),
-					lastAckedPosition: () => undefined,
-					failureCause: () => undefined,
+					state: testSessionState,
 					async submit(input: AppendInput) {
 						const start = stored.length;
 						for (const record of input.records) {
@@ -635,8 +628,7 @@ describe("Vercel resumable-stream drop-in context", () => {
 						readable: new ReadableStream<AppendAck>(),
 						writable: new WritableStream<AppendInput>(),
 						acks: () => new ReadableStream<AppendAck>(),
-						lastAckedPosition: () => undefined,
-						failureCause: () => undefined,
+						state: testSessionState,
 						async submit(input: AppendInput) {
 							const ack = push(input.records);
 							return {

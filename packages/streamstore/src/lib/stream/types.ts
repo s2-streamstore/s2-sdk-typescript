@@ -5,6 +5,7 @@ import type * as Types from "../../types.js";
 import type { ClientLifecycle } from "../lifecycle.js";
 import type * as Redacted from "../redacted.js";
 import type * as Result from "../result.js";
+import type { AppendSessionState } from "./append-state.js";
 import type { CompressionType } from "./transport/s2s/framing.js";
 
 export type ReadHeaders<Format extends "string" | "bytes" = "string"> =
@@ -164,14 +165,8 @@ export interface AppendSession extends AsyncDisposable {
 	 * Returns the same stream as {@link AppendSession.readable}.
 	 */
 	acks(): AcksStream;
-	/**
-	 * Get the last acknowledged position, if any.
-	 */
-	lastAckedPosition(): Types.AppendAck | undefined;
-	/**
-	 * If the session failed, returns the fatal error that caused it to stop.
-	 */
-	failureCause(): S2Error | undefined;
+	/** Current status, counts, and last acknowledged batch. */
+	state(): AppendSessionState;
 }
 
 /** Result from a transport read session. */
