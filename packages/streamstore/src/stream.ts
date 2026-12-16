@@ -186,8 +186,10 @@ export class S2Stream {
 	 *
 	 * @throws {EncryptionKeyLengthError} If the key is empty.
 	 * @throws {EncryptionKeyFormatError} If a string key is not valid standard padded base64.
+	 * @throws {ClientClosedError} If the stream or client is closed.
 	 */
 	public withEncryptionKey(encryptionKey: EncryptionKeyInput): S2Stream {
+		this.ensureOpen(this.opScope("withEncryptionKey", true));
 		return new S2Stream(
 			this.name,
 			this.client,
@@ -211,8 +213,10 @@ export class S2Stream {
 	 *
 	 * @throws {ValidationError} If `streamConfig` is invalid (for example, contains an
 	 * unrecognized `retentionPolicy` variant or an invalid whole-second duration).
+	 * @throws {ClientClosedError} If the stream or client is closed.
 	 */
 	public withStreamConfig(streamConfig: Types.StreamConfig): S2Stream {
+		this.ensureOpen(this.opScope("withStreamConfig", true));
 		return new S2Stream(
 			this.name,
 			this.client,
@@ -458,7 +462,18 @@ export class S2Stream {
 		sessionOptions?: Types.AppendSessionOptions,
 		requestOptions?: S2RequestOptions,
 	): Promise<AppendSession> {
-		const op = this.opScope("appendSession", false);
+		return this.openAppendSession(
+			this.opScope("appendSession", false),
+			sessionOptions,
+			requestOptions,
+		);
+	}
+
+	private async openAppendSession(
+		op: OpScope,
+		sessionOptions?: Types.AppendSessionOptions,
+		requestOptions?: S2RequestOptions,
+	): Promise<AppendSession> {
 		this.ensureOpen(op);
 		const signal = requestOptions?.signal;
 		const snapshotOptions = sessionOptions
@@ -470,6 +485,7 @@ export class S2Stream {
 			this.name,
 			snapshotOptions,
 			signal ? { signal } : undefined,
+			op.operation,
 		);
 	}
 
@@ -480,14 +496,15 @@ export class S2Stream {
 	): Promise<Producer> {
 		const op = this.opScope("producer", false);
 		this.ensureOpen(op);
-		const batcher = new Batcher(options);
-		const session = await this.appendSession(
+		const batcher = withOpScope(op, () => new Batcher(options));
+		const session = await this.openAppendSession(
+			op,
 			{ maxUnackedBytes: options?.maxUnackedBytes },
 			requestOptions,
 		);
 		try {
 			this.ensureOpen(op);
-			return new ProducerImpl(batcher, session);
+			return withOpScope(op, () => new ProducerImpl(batcher, session));
 		} catch (error) {
 			await session.close().catch(() => {});
 			throw error;

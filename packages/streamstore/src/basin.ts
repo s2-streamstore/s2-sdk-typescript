@@ -65,8 +65,7 @@ export class S2Basin {
 			options.baseUrl,
 			() => Redacted.value(this.transportConfig.accessToken),
 			headers,
-			options.compression,
-			options.lifecycle,
+			this.transportConfig,
 		);
 
 		this.streams = new S2Streams(this.client, this.retryConfig, name);

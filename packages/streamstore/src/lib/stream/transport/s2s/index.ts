@@ -334,6 +334,7 @@ export class S2STransport implements SessionTransport {
 		stream: string,
 		sessionOptions?: AppendSessionOptions,
 		requestOptions?: S2RequestOptions,
+		operation = "appendSession",
 	): Promise<AppendSession> {
 		const snapshotOptions = sessionOptions ? { ...sessionOptions } : undefined;
 		await assertCompressionSupported(this.compression);
@@ -359,7 +360,7 @@ export class S2STransport implements SessionTransport {
 				signal: requestOptions?.signal,
 				sessions: this.sessions,
 				op: {
-					operation: "appendSession",
+					operation,
 					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
 					stream,
 					readOnly: false,

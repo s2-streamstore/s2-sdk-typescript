@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
-import { S2 } from "../index.js";
+import { ClientClosedError, S2 } from "../index.js";
 import { waitFor, withinDeadline } from "./helpers.js";
 
 afterEach(() => {
@@ -139,4 +139,47 @@ it("closes active calls even if fetch ignores cancellation and rejects new reque
 		name: "ClientClosedError",
 	});
 	expect(requests).toHaveLength(2);
+});
+
+// NEW-72
+it("keeps existing siblings usable but cannot derive a new handle after close", async () => {
+	const sdk = client();
+	const stream = sdk.basin("test-basin").stream("events");
+	const sibling = stream.withStreamConfig({});
+	vi.stubGlobal("fetch", async () =>
+		Response.json({ tail: { seq_num: 1, timestamp: 1 } }),
+	);
+	try {
+		await stream.close();
+		expect(() => stream.withStreamConfig({})).toThrow(ClientClosedError);
+		expect(() => stream.withEncryptionKey("YQ==")).toThrow(ClientClosedError);
+		await expect(sibling.checkTail()).resolves.toMatchObject({
+			tail: { seqNum: 1 },
+		});
+	} finally {
+		sdk.close();
+	}
+});
+
+// NEW-86
+// spec: r1 E7
+it("reports producer context for batcher, session and capacity errors", async () => {
+	const sdk = client();
+	const stream = sdk.basin("test-basin").stream("events");
+	try {
+		for (const options of [
+			{ lingerMillis: -1 },
+			{ maxUnackedBytes: 0 },
+			{ maxUnackedBytes: 1024 * 1024 },
+		]) {
+			await expect(stream.producer(options)).rejects.toMatchObject({
+				name: "ValidationError",
+				message: expect.stringContaining(
+					"producer (basin=test-basin, stream=events)",
+				),
+			});
+		}
+	} finally {
+		sdk.close();
+	}
 });

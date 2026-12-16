@@ -329,6 +329,7 @@ export interface SessionTransport {
 		stream: string,
 		args?: AppendSessionOptions,
 		options?: S2RequestOptions,
+		operation?: string,
 	): Promise<AppendSession>;
 	makeReadSession<Format extends "string" | "bytes" = "string">(
 		stream: string,

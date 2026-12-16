@@ -69,12 +69,9 @@ export type RetryConfig = {
 	requestTimeoutMillis?: number;
 
 	/**
-	 * Maximum time in milliseconds to wait for connection establishment.
-	 * This is a "fail fast" timeout that aborts slow connections early.
-	 * Connection time counts toward requestTimeoutMillis.
-	 *
-	 * Only applies to S2S (HTTP/2) transport when establishing new connections.
-	 * Reused pooled connections are not subject to this timeout.
+	 * Time in milliseconds to connect, including TLS, for HTTP/2 sessions and
+	 * compressed unary requests on Node.js. The request timeout starts after
+	 * connecting. When using fetch, the request timeout covers both phases.
 	 *
 	 * @default 3000
 	 * @deprecated Use `connectionTimeoutMillis` on {@link S2ClientOptions} instead.
@@ -151,12 +148,9 @@ export type S2ClientOptions = {
 	 */
 	requestTimeoutMillis?: number;
 	/**
-	 * Maximum time in milliseconds to wait for connection establishment.
-	 * This is a "fail fast" timeout that aborts slow connections early.
-	 * Connection time counts toward requestTimeoutMillis.
-	 *
-	 * Only applies to S2S (HTTP/2) transport when establishing new connections.
-	 * Reused pooled connections are not subject to this timeout.
+	 * Time in milliseconds to connect, including TLS, for HTTP/2 sessions and
+	 * compressed unary requests on Node.js. The request timeout starts after
+	 * connecting. When using fetch, the request timeout covers both phases.
 	 *
 	 * @default 3000
 	 */

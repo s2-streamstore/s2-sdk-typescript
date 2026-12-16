@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { withOpScope, withS2Data } from "./error.js";
+import { ValidationError, withOpScope, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	createNetworkPolicy,
@@ -15,6 +15,14 @@ import { decodeVariant, validateVariant } from "./internal/variants.js";
 import { listing } from "./lib/paginate.js";
 import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
+
+function networkPolicyPath(id: string) {
+	// A URL normalizes dot segments before sending the request.
+	if (typeof id !== "string" || !id || id === "." || id === "..") {
+		throw new ValidationError("Expected a network policy slug or reference");
+	}
+	return { id };
+}
 
 function transformPolicyInfo(
 	info: API.NetworkPolicyInfo,
@@ -144,7 +152,8 @@ export class S2NetworkPolicies {
 		args: Types.GetNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<Types.NetworkPolicyInfo> {
-		const path = { id: args.id };
+		const op = { operation: "getNetworkPolicy", readOnly: true };
+		const path = withOpScope(op, () => networkPolicyPath(args.id));
 		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
@@ -161,7 +170,7 @@ export class S2NetworkPolicies {
 			{
 				client: this.client,
 				signal: options?.signal,
-				op: { operation: "getNetworkPolicy", readOnly: true },
+				op,
 			},
 		);
 	}
@@ -175,7 +184,8 @@ export class S2NetworkPolicies {
 		args: Types.DeleteNetworkPolicyInput,
 		options?: S2RequestOptions,
 	): Promise<void> {
-		const path = { id: args.id };
+		const op = { operation: "deleteNetworkPolicy", readOnly: false };
+		const path = withOpScope(op, () => networkPolicyPath(args.id));
 		await withRetries(
 			this.retryConfig,
 			(signal, headers) =>
@@ -190,7 +200,7 @@ export class S2NetworkPolicies {
 			{
 				client: this.client,
 				signal: options?.signal,
-				op: { operation: "deleteNetworkPolicy", readOnly: false },
+				op,
 			},
 		);
 	}
