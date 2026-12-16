@@ -187,7 +187,7 @@ export type S2ClientOptions = {
  */
 export type S2RequestOptions = {
 	/**
-	 * Optional abort signal to cancel the underlying HTTP request.
+	 * Cancel the operation. For flush(), this cancels only the wait.
 	 */
 	signal?: AbortSignal;
 };

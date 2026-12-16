@@ -152,6 +152,11 @@ export interface AppendSession extends AsyncDisposable {
 	 */
 	submit(input: Types.AppendInput): Promise<BatchSubmitTicket>;
 	/**
+	 * Wait for all accepted batches to be acknowledged. Await writer.write()
+	 * first to include queued writes. The signal cancels only this wait.
+	 */
+	flush(options?: S2RequestOptions): Promise<void>;
+	/**
 	 * Close the append session, waiting for all inflight appends to settle.
 	 */
 	close(): Promise<void>;
