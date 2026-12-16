@@ -496,7 +496,7 @@ export type ProvisionResult = "created" | "updated" | "noop";
 export interface CreateStreamInput {
 	/**
 	 * Stream name that is unique to the basin.
-	 * It can be between 1 and 512 bytes in length, and must not contain NUL bytes.
+	 * It can be between 1 and 253 bytes in length, and must not contain NUL bytes.
 	 */
 	stream: string;
 	/** Stream configuration. */

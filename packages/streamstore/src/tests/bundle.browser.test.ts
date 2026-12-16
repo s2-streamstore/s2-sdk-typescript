@@ -52,6 +52,7 @@ describe("browser bundling", () => {
 			// Worker fetch returns decoded bytes and can retain the original header.
 			const worker = {
 				WorkerGlobalScope: class {},
+				Response,
 				Request,
 				Headers,
 				URL,

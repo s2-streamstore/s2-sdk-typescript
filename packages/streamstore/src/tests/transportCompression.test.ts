@@ -215,3 +215,65 @@ it("checks compression for each HTTP/2 session even after another client loaded 
 	}
 	expect(advertised).toEqual(["gzip", "identity", "identity"]);
 });
+
+// spec: r1 C6, R3, T9
+it.skipIf(typeof zstdCompressSync !== "function")(
+	"rejects a truncated zstd read even when the prefix is a valid batch",
+	async () => {
+		// Put the second record in a separate zstd block.
+		const encode = (seqNum: bigint, size: number) =>
+			Proto.ReadBatch.toBinary({
+				records: [
+					{ seqNum, timestamp: 1n, headers: [], body: Buffer.alloc(size, 65) },
+				],
+			});
+		const block = 128 * 1024;
+		const first = encode(0n, 2 * block - encode(0n, block).length);
+		const full = zstdCompressSync(Buffer.concat([first, encode(1n, 64000)]));
+		let body = full;
+		const server = await serveHttp1((_req, res) => {
+			res.writeHead(200, {
+				"content-type": "application/protobuf",
+				"content-encoding": "zstd",
+				"content-length": body.length,
+			});
+			res.end(body);
+		});
+		cleanup(server.close);
+		const sdk = client(server.origin, "zstd");
+		cleanup(async () => sdk.close());
+		const stream = sdk.basin("test-basin").stream("events");
+		const read = () => stream.read({}, { as: "bytes" });
+		expect((await read()).records).toHaveLength(2);
+		body = full.subarray(0, -1);
+		await expect(read()).rejects.toMatchObject({ name: "ProtocolError" });
+	},
+);
+
+// spec: r1 C6, R3, T9
+it("distinguishes an empty protobuf batch from a missing or oversized response", async () => {
+	let status = 200;
+	let body = gzipSync("");
+	const server = await serveHttp1((_req, res) => {
+		if (status === 204) {
+			res.writeHead(status);
+			res.end();
+			return;
+		}
+		res.writeHead(status, { "content-encoding": "gzip" });
+		res.end(body);
+	});
+	cleanup(server.close);
+	const sdk = client(server.origin, "gzip");
+	cleanup(async () => sdk.close());
+	const stream = sdk.basin("test-basin").stream("events");
+	const read = () => stream.read({}, { as: "bytes" });
+	expect((await read()).records).toEqual([]);
+	status = 204;
+	await expect(read()).rejects.toMatchObject({ name: "ProtocolError" });
+	status = 200;
+	body = gzipSync('{"records":[]}').subarray(0, -8);
+	await expect(stream.read()).rejects.toMatchObject({ name: "ProtocolError" });
+	body = gzipSync('{"records":[]}' + " ".repeat(8 * 1024 * 1024));
+	await expect(stream.read()).rejects.toMatchObject({ name: "ProtocolError" });
+});

@@ -1,6 +1,9 @@
 import { ValidationError } from "../error.js";
 import { toSnakeCase } from "../internal/case-transform.js";
-import { toAPIStreamConfig } from "../internal/mappers.js";
+import {
+	snapshotRetentionPolicy,
+	toAPIStreamConfig,
+} from "../internal/mappers.js";
 import type * as Types from "../types.js";
 
 /**
@@ -48,50 +51,6 @@ function validateAndSnapshotDeleteOnEmpty(
 			"streamConfig.deleteOnEmpty.minAgeSecs",
 		),
 	};
-}
-
-function validateAndSnapshotRetentionPolicy(
-	value: unknown,
-): Types.RetentionPolicy | null | undefined {
-	if (value === undefined || value === null) {
-		return value;
-	}
-	if (!isPlainObject(value)) {
-		throw new ValidationError(
-			"Invalid streamConfig.retentionPolicy: expected an object or null",
-		);
-	}
-	const variants = Object.entries(value).filter(([, v]) => v !== undefined);
-	if (variants.length === 0) {
-		throw new ValidationError(
-			"Invalid streamConfig.retentionPolicy: must specify either ageSecs or infinite",
-		);
-	}
-	if (variants.length > 1) {
-		throw new ValidationError(
-			"Invalid streamConfig.retentionPolicy: must specify exactly one variant (ageSecs or infinite)",
-		);
-	}
-	const [tag, variant] = variants[0]!;
-	if (tag === "ageSecs") {
-		return {
-			ageSecs: validateWholeSeconds(
-				variant,
-				"streamConfig.retentionPolicy.ageSecs",
-			),
-		};
-	}
-	if (tag === "infinite") {
-		if (!isPlainObject(variant)) {
-			throw new ValidationError(
-				"Invalid streamConfig.retentionPolicy.infinite: expected an object",
-			);
-		}
-		return { infinite: { ...variant } };
-	}
-	throw new ValidationError(
-		`Invalid streamConfig.retentionPolicy: unrecognized variant ${JSON.stringify(tag)}`,
-	);
 }
 
 function validateAndSnapshotTimestamping(
@@ -152,7 +111,7 @@ export function resolveStreamConfig(
 		if (key === "deleteOnEmpty") {
 			snapshot.deleteOnEmpty = validateAndSnapshotDeleteOnEmpty(field);
 		} else if (key === "retentionPolicy") {
-			snapshot.retentionPolicy = validateAndSnapshotRetentionPolicy(field);
+			snapshot.retentionPolicy = snapshotRetentionPolicy(field);
 		} else if (key === "storageClass") {
 			if (field !== null && typeof field !== "string") {
 				throw new ValidationError(

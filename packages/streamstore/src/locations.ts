@@ -1,5 +1,5 @@
 import type { RetryConfig, S2RequestOptions } from "./common.js";
-import { withS2Data } from "./error.js";
+import { ProtocolError, withS2Data } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import {
 	getDefaultLocation,
@@ -13,6 +13,11 @@ import { withRetries } from "./lib/retry.js";
 import type * as Types from "./types.js";
 
 function transformLocationInfo(location: API.LocationInfo): Types.LocationInfo {
+	if (
+		typeof location?.name !== "string" ||
+		typeof location.is_private !== "boolean"
+	)
+		throw new ProtocolError("Invalid location in response");
 	const { private_net, ...rest } = location;
 	return {
 		...toCamelCase<typeof rest>(rest),
@@ -40,16 +45,19 @@ export class S2Locations {
 	public async list(
 		options?: S2RequestOptions,
 	): Promise<Types.ListLocationsResponse> {
-		const response = await withRetries(
+		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					listLocations({
 						client: this.client,
 						headers,
 						signal,
 					}),
 				);
+				if (!Array.isArray(response))
+					throw new ProtocolError("Expected a list of locations");
+				return response.map(transformLocationInfo);
 			},
 			{
 				client: this.client,
@@ -57,7 +65,6 @@ export class S2Locations {
 				op: { operation: "listLocations", readOnly: true },
 			},
 		);
-		return response.map(transformLocationInfo);
 	}
 
 	/**
@@ -66,16 +73,17 @@ export class S2Locations {
 	public async getDefault(
 		options?: S2RequestOptions,
 	): Promise<Types.GetDefaultLocationResponse> {
-		const response = await withRetries(
+		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					getDefaultLocation({
 						client: this.client,
 						headers,
 						signal,
 					}),
 				);
+				return transformLocationInfo(response);
 			},
 			{
 				client: this.client,
@@ -83,7 +91,6 @@ export class S2Locations {
 				op: { operation: "getDefaultLocation", readOnly: true },
 			},
 		);
-		return transformLocationInfo(response);
 	}
 
 	/**
@@ -96,10 +103,10 @@ export class S2Locations {
 		options?: S2RequestOptions,
 	): Promise<Types.SetDefaultLocationResponse> {
 		const body = args.location;
-		const response = await withRetries(
+		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
-				return await withS2Data(() =>
+				const response = await withS2Data(() =>
 					setDefaultLocation({
 						client: this.client,
 						body,
@@ -107,6 +114,7 @@ export class S2Locations {
 						signal,
 					}),
 				);
+				return transformLocationInfo(response);
 			},
 			{
 				client: this.client,
@@ -114,6 +122,5 @@ export class S2Locations {
 				op: { operation: "setDefaultLocation", readOnly: false },
 			},
 		);
-		return transformLocationInfo(response);
 	}
 }

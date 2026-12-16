@@ -191,6 +191,13 @@ function* split(
 	if (last) yield last;
 }
 
+// A producer holds its reader for the whole session. Its pump supplies backpressure.
+const owned = new WeakSet<Batcher>();
+export function producerReader(batcher: Batcher) {
+	owned.add(batcher);
+	return batcher.readable.getReader();
+}
+
 /**
  * Group records by size, count and time. Cancel the readable side to stop.
  *
@@ -200,6 +207,28 @@ function* split(
  * ```
  */
 export class Batcher extends TransformStream<AppendRecord, AppendInput> {
+	private output?: ReadableStream<AppendInput>;
+	private readonly onConsumed: () => void;
+	override get readable() {
+		if (this.output) return this.output;
+		if (owned.has(this)) return super.readable;
+		const reader = super.readable.getReader();
+		// A single slot gives us a pull notification when a queued batch is consumed.
+		this.output = new ReadableStream<AppendInput>({
+			start(out) {
+				void reader.closed.catch((error) => out.error(error));
+			},
+			pull: async (out) => {
+				this.onConsumed();
+				const result = await reader.read();
+				if (result.done) out.close();
+				else out.enqueue(result.value);
+			},
+			cancel: (reason) => reader.cancel(reason),
+		});
+		return this.output;
+	}
+
 	private readonly batch: BatchBuffer;
 	/** Emit any partial batch. Use Producer.flush() to wait for acknowledgment. */
 	readonly flush: () => void;
@@ -219,7 +248,9 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		);
 		let controller!: TransformStreamDefaultController<AppendInput>;
 		let cancelTimer: (() => void) | undefined;
+		let overflow = false;
 		const discard = () => {
+			overflow = false;
 			writes.clear();
 			cancelTimer?.();
 			batch.clear();
@@ -227,6 +258,7 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		const flush = () => {
 			cancelTimer?.();
 			cancelTimer = undefined;
+			overflow = false;
 			const input = batch.take();
 			if (input) controller.enqueue(input);
 		};
@@ -238,23 +270,26 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 				controller.error(error);
 			}
 		};
+		const emitWhenReady = () => {
+			if (batch.isFull) flush();
+			else if (batch.length === 1)
+				cancelTimer = scheduleTimeout(onLinger, lingerDurationMillis);
+		};
 		const transformer: Transformer<AppendRecord, AppendInput> & {
 			cancel(): void;
 		} = {
 			start(c) {
 				controller = c;
 			},
-			transform(chunk) {
+			transform: (chunk) => {
 				try {
 					const record = writes.take(chunk);
 					if (!batch.tryPush(record)) {
 						flush();
 						batch.tryPush(record);
-					}
-					if (batch.isFull) flush();
-					else if (batch.length === 1) {
-						cancelTimer = scheduleTimeout(onLinger, lingerDurationMillis);
-					}
+						if (!this.output) emitWhenReady();
+						else overflow = true;
+					} else emitWhenReady();
 				} catch (error) {
 					discard();
 					throw error;
@@ -264,6 +299,12 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 			cancel: discard,
 		};
 		super(transformer, { size: writes.size });
+		this.onConsumed = () => {
+			if (overflow) {
+				overflow = false;
+				emitWhenReady();
+			}
+		};
 		this.flush = flush;
 		this.batch = batch;
 	}

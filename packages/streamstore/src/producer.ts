@@ -2,6 +2,7 @@ import createDebug from "debug";
 import {
 	type Batcher,
 	type BatcherOptions,
+	producerReader,
 	validateRecordSize,
 } from "./batching.js";
 import type { S2RequestOptions } from "./common.js";
@@ -9,6 +10,7 @@ import {
 	AbortedError,
 	abortedFromReason,
 	appendSessionClosedError,
+	attachErrorContext,
 	ProtocolError,
 	S2Error,
 	SessionClosedError,
@@ -161,7 +163,7 @@ export class Producer implements AsyncDisposable {
 
 	private readonly debugName: string;
 	private submitCounter = 0;
-	private operationChain: Promise<void> = Promise.resolve();
+	private operationChain?: Promise<void>;
 	private closePromise: Promise<void> | null = null;
 	private closed = false;
 	private aborted = false;
@@ -195,7 +197,7 @@ export class Producer implements AsyncDisposable {
 		this.debugName = debugName ?? `producer-${Date.now()}`;
 		this.batcher = batcher;
 		this.transformWriter = batcher.writable.getWriter();
-		this.transformReader = batcher.readable.getReader();
+		this.transformReader = producerReader(batcher);
 
 		this.appendSession = appendSession;
 		debugProducer("[%s] created", this.debugName);
@@ -221,6 +223,7 @@ export class Producer implements AsyncDisposable {
 						await this.submitRecord(this.writes.take(chunk));
 					} catch (err) {
 						this.endWritable();
+						if (err instanceof S2Error) throw attachErrorContext(err, this.op);
 						throw err;
 					}
 				},
@@ -383,15 +386,22 @@ export class Producer implements AsyncDisposable {
 		record: AppendRecord,
 		options?: S2RequestOptions,
 	): Promise<RecordSubmitTicket> {
-		if (this.terminalError) throw this.submissionError(this.terminalError);
-		if (this.closePromise || this.aborted) throw producerClosedError();
-		const copy = snapshotAppendRecord(record);
-		return this.submitRecord(copy, options?.signal);
+		try {
+			if (this.terminalError || this.closePromise || this.aborted)
+				throw appendSessionClosedError(this.terminalError ?? undefined);
+			return await this.submitRecord(
+				snapshotAppendRecord(record),
+				options?.signal,
+			);
+		} catch (error) {
+			if (error instanceof S2Error) throw attachErrorContext(error, this.op);
+			throw error;
+		}
 	}
 
 	private get op() {
 		return this.appendSession instanceof RetryAppendSession
-			? this.appendSession.op
+			? { ...this.appendSession.op, operation: "producer" }
 			: undefined;
 	}
 
@@ -458,6 +468,7 @@ export class Producer implements AsyncDisposable {
 			waiter.resolve(await this.submitInternal(waiter.record, id));
 		} catch (error) {
 			waiter.reject(error);
+			this.admitWaiters();
 		}
 	}
 
@@ -495,14 +506,9 @@ export class Producer implements AsyncDisposable {
 		);
 
 		const bytes = record.meteredBytes;
-		try {
-			if (this.terminalError) throw this.submissionError(this.terminalError);
-			if (this.aborted || this.closePromise) throw producerClosedError();
-			this.batcher.validateNext(record);
-		} catch (error) {
-			this.admitWaiters();
-			throw error;
-		}
+		if (this.terminalError) throw this.submissionError(this.terminalError);
+		if (this.aborted || this.closePromise) throw producerClosedError();
+		this.batcher.validateNext(record);
 
 		// Create the ack promise (resolved later by pump)
 		let resolveAck!: (ack: RecordAck) => void;
@@ -618,7 +624,7 @@ export class Producer implements AsyncDisposable {
 	async close(): Promise<void> {
 		if (!this.closePromise) {
 			this.rejectCapacityWaiters();
-			this.closePromise = this.operationChain
+			this.closePromise = (this.operationChain ?? Promise.resolve())
 				.then(() => this.closeInternal())
 				.then(
 					() => this.fenceWritable(producerClosedError()),
@@ -641,11 +647,15 @@ export class Producer implements AsyncDisposable {
 	}
 
 	private enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
-		const operationPromise = this.operationChain.then(operation);
-		this.operationChain = operationPromise.then(
-			() => undefined,
-			() => undefined,
-		);
+		// Start an uncontended submission before close() or state() can observe it.
+		const operationPromise = this.operationChain
+			? this.operationChain.then(operation)
+			: operation();
+		const clear = () => {
+			if (this.operationChain === tail) this.operationChain = undefined;
+		};
+		const tail = operationPromise.then(clear, clear);
+		this.operationChain = tail;
 		return operationPromise;
 	}
 

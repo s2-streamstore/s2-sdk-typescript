@@ -11,6 +11,7 @@ import type * as API from "./generated/types.gen.js";
 import { metricDate, metricSeconds } from "./internal/dates.js";
 import { unknownVariant } from "./internal/variants.js";
 import { withRetries } from "./lib/retry.js";
+import { validateStreamName } from "./streams.js";
 import type * as Types from "./types.js";
 
 /** Convert API metric response to SDK types with Date conversions. */
@@ -177,6 +178,7 @@ export class S2Metrics {
 		const stream = args.stream;
 		const op = { operation: "streamMetrics", basin, stream, readOnly: true };
 		const query = withOpScope(op, () => {
+			validateStreamName(stream);
 			validateBasinName(basin);
 			return {
 				set: args.set,

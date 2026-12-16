@@ -39,6 +39,8 @@ function transformTokenInfo(token: API.AccessTokenInfo): Types.AccessTokenInfo {
  * @throws {ValidationError} If the access token ID is invalid.
  */
 function validateAccessTokenId(id: string): void {
+	if (id === "." || id === "..")
+		throw new ValidationError("Access token ID cannot be '.' or '..'");
 	const bytes = utf8ByteLength(id);
 	if (bytes < 1 || bytes > 96 || id.includes("\0")) {
 		throw new ValidationError(
@@ -170,6 +172,8 @@ export class S2AccessTokens {
 		options?: S2RequestOptions,
 	): Promise<void> {
 		const path = { id: args.id };
+		const op = { operation: "revokeAccessToken", readOnly: false };
+		withOpScope(op, () => validateAccessTokenId(path.id));
 		await withRetries(
 			this.retryConfig,
 			(signal, headers) =>
@@ -184,7 +188,7 @@ export class S2AccessTokens {
 			{
 				client: this.client,
 				signal: options?.signal,
-				op: { operation: "revokeAccessToken", readOnly: false },
+				op,
 			},
 		);
 	}

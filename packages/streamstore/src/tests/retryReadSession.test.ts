@@ -259,6 +259,28 @@ describe("ReadSession caught-up signal (unit)", () => {
 		timestamp: 1000,
 	});
 
+	it("delivers a record queued after a reader released its lock", async () => {
+		const transport = new ManualReadSession();
+		const session = await RetryReadSession.create(
+			async () => transport,
+			{},
+			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 1 },
+		);
+		const reader = session.getReader();
+		const pending = reader.read().catch(() => {});
+		await vi.waitFor(() => expect(transport.locked).toBe(true));
+		reader.releaseLock();
+		await pending;
+		transport.push(readBatch([record(0)], tailAt(2)));
+		await vi.waitFor(() => expect(session.nextReadPosition()).toBeDefined());
+		transport.push(readBatch([record(1)], tailAt(2)));
+		const seen = [];
+		for await (const record of session.untilCaughtUp())
+			seen.push(record.seqNum);
+		expect(seen).toEqual([0, 1]);
+		await session.cancel();
+	});
+
 	it("signals caught up after the last record is read", async () => {
 		const transport = new ManualReadSession();
 		const session = await RetryReadSession.create(

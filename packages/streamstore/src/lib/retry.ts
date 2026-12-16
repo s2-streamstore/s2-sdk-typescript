@@ -143,7 +143,7 @@ export function calculateDelay(
 	minBaseDelayMillis: number,
 	maxBaseDelayMillis: number,
 ): number {
-	// Calculate exponential backoff: minDelay * 2^attempt, capped at maxDelay
+	if (minBaseDelayMillis === 0) return 0;
 	const baseDelay = Math.min(
 		minBaseDelayMillis * Math.pow(2, attempt),
 		maxBaseDelayMillis,
@@ -852,7 +852,7 @@ abstract class BaseRetryReadSession<
 				this.remainingWait() > 0
 			) {
 				// This request served new records after asking for a shorter wait (R10d).
-				this.idleSince = undefined;
+				this.idleSince = performance.now();
 			} else this.finish();
 			return;
 		}
@@ -928,15 +928,18 @@ abstract class BaseRetryReadSession<
 	}
 
 	async *untilCaughtUp(): AsyncIterableIterator<Item> {
-		if (
-			this.locked ||
-			this.catchingUp ||
-			this.pulling ||
-			(this.controller.desiredSize ?? 0) < 0
-		)
+		if (this.locked || this.catchingUp || this.pulling)
 			throw new TypeError("A read session already has an active consumer");
 		this.catchingUp = true;
 		try {
+			// A reader released mid-pull can leave one already-accounted record queued.
+			if ((this.controller.desiredSize ?? 0) < 0) {
+				const reader = this.getReader();
+				const queued = reader.read();
+				reader.releaseLock();
+				const result = await queued;
+				if (!result.done) yield result.value;
+			}
 			while (!this.isCaughtUp()) {
 				if (this.locked)
 					throw new TypeError("A read session already has an active consumer");
@@ -1536,20 +1539,6 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				return;
 			}
 
-			// Apply earlier acks from the same response before ending the request.
-			if (this.idleEnd && !this.inflight.peek()?.sent) {
-				if (this.idleEnd instanceof S2Error) {
-					await this.abort(this.idleEnd);
-					return;
-				}
-				const session = this.session;
-				this.session = undefined;
-				this.idleEnd = undefined;
-				madeProgress = false;
-				await session?.close({ cancel: true });
-				continue;
-			}
-
 			// If closing and queue is empty, stop. close() has failed the
 			// submits waiting for capacity.
 			if (this.closing && this.inflight.length === 0) {
@@ -1559,6 +1548,19 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				);
 				this.stopped.abort();
 				return;
+			}
+
+			// Apply earlier acks from the same response before ending the request.
+			if (this.idleEnd && !this.inflight.peek()?.sent) {
+				if (this.idleEnd instanceof S2Error) {
+					await this.abort(this.idleEnd);
+					return;
+				}
+				// Advice may have refused an unsent submission while earlier acks drained.
+				madeProgress = false;
+				await this.recover(false, 0);
+				this.idleEnd = undefined;
+				continue;
 			}
 
 			if (this.inflight.length === 0) {
@@ -1887,7 +1889,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			minDelayMillis ?? 0,
 		);
 		debugSession("[%s] backing off for %dms", this.streamName, delay);
-		await sleep(delay, this.stopped.signal);
+		if (delay > 0) await sleep(delay, this.stopped.signal);
 	}
 
 	/** Send queued entries in order. Only s2s supports pipelining. */
@@ -2116,7 +2118,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		this.session = undefined;
 		if (session) {
 			try {
-				const result = await session.close();
+				const result = await session.close({ cancel: true });
 				if (!result.ok) {
 					debugSession(
 						"[%s] error closing inner session: %s",

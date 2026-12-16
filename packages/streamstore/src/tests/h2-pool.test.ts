@@ -117,6 +117,36 @@ describe("Http2ConnectionPool", () => {
 		return server;
 	}
 
+	it("lets an unflushed sibling finish on an evicted connection", async () => {
+		const server = await serveHttp2((stream) => {
+			stream.on("end", () => stream.end("ok"));
+			stream.resume();
+		});
+		const pool = new Http2ConnectionPool();
+		pool.attach(server.origin);
+		try {
+			const open = () =>
+				pool.request(server.origin, { ":method": "POST", ":path": "/" });
+			const first = await open();
+			await waitFor(() => server.open() === 1);
+			const sibling = await open();
+			const done = new Promise<void>((resolve, reject) => {
+				sibling.stream.on("error", reject);
+				sibling.stream.on("end", resolve);
+				sibling.stream.resume();
+			});
+			first.poison();
+			first.stream.resume();
+			first.stream.end();
+			sibling.stream.end();
+			await withinDeadline(done);
+			expect(server.sessionCount()).toBe(1);
+		} finally {
+			pool.destroy();
+			await server.close();
+		}
+	});
+
 	it("bounds connection attempts when the peer allows no streams", async () => {
 		const server = await serveHttp2(() => {}, { maxConcurrentStreams: 0 });
 		const pool = new Http2ConnectionPool();
@@ -592,34 +622,43 @@ describe("S2STransport read cancellation", () => {
 	);
 });
 
-it("client close cancels a connection waiting for HTTP/2 settings", async () => {
-	const server = await startServer();
-	const proxy = await startProxy(server.origin);
-	const client = new S2({
-		accessToken: "test",
-		endpoints: { account: proxy.origin, basin: proxy.origin },
-		connectionTimeoutMillis: 30_000,
-	});
-	try {
-		proxy.blackhole();
-		const stream = client
-			.basin("test-basin")
-			.stream("events", { forceTransport: "s2s" });
-		const pending = stream
-			.readSession()
-			.then((session) => session.getReader().read());
-		await waitFor(() => server.sessionCount() === 1);
-		client.close();
-		await expect(withinDeadline(pending)).rejects.toMatchObject({
-			name: "AbortedError",
+// spec: r1 C12, C13
+it.each(["client", "stream"])(
+	"%s close cancels a connection waiting for HTTP/2 settings",
+	async (owner) => {
+		const server = await startServer();
+		const proxy = await startProxy(server.origin);
+		const client = new S2({
+			accessToken: "test",
+			endpoints: { account: proxy.origin, basin: proxy.origin },
+			connectionTimeoutMillis: 30_000,
 		});
-		await waitFor(() => proxy.clients() === 0);
-	} finally {
-		client.close();
-		await proxy.close();
-		await server.close();
-	}
-});
+		try {
+			proxy.blackhole();
+			const stream = client
+				.basin("test-basin")
+				.stream("events", { forceTransport: "s2s" });
+			const pending = stream
+				.readSession()
+				.then((session) => session.getReader().read());
+			await waitFor(() => server.sessionCount() === 1);
+			const result = expect(withinDeadline(pending)).rejects.toMatchObject({
+				name: "AbortedError",
+			});
+			await withinDeadline(
+				Promise.all([
+					result,
+					owner === "client" ? client.close() : stream.close(),
+				]),
+			);
+			await waitFor(() => proxy.clients() === 0);
+		} finally {
+			client.close();
+			await proxy.close();
+			await server.close();
+		}
+	},
+);
 
 it(
 	"shares HTTP/2 connections within one client and isolates other clients",

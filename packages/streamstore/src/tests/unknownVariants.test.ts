@@ -96,7 +96,11 @@ it("preserves metric names with and without a payload", async () => {
 it("reads new network kinds and rejects each unsupported policy before sending", async () => {
 	fetch
 		.mockResolvedValueOnce(
-			Response.json({ name: "here", private_net: "future_link" }),
+			Response.json({
+				name: "here",
+				is_private: true,
+				private_net: "future_link",
+			}),
 		)
 		.mockResolvedValueOnce(
 			Response.json({

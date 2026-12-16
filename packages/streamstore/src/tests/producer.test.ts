@@ -711,37 +711,30 @@ describe("Producer", () => {
 		});
 
 		// spec: r1 A4c, A8a, A9
-		it("rejects an unawaited submit when close runs before validation", async () => {
-			const { transport, sent } = createControllableTransport();
+		it("drains a submit that had capacity even if close runs in the same turn", async () => {
+			const { transport, sent, ackNext } = createControllableTransport();
 			const session = await RetryAppendSession.create(async () => transport);
 			const producer = new Producer(
-				new Batcher({ maxBatchRecords: 1 }),
+				new Batcher({ lingerDurationMillis: 60_000 }),
 				session,
 			);
 			const submission = producer.submit(AppendRecord.string({ body: "x" }));
 			expect(producer.state()).toMatchObject({
 				status: "open",
-				unackedRecords: 0,
-				unackedBytes: 0,
+				unackedRecords: 1,
+				unackedBytes: 9,
 			});
-
 			const closing = producer.close();
-			const closedState = {
-				status: "closed",
-				failure: undefined,
-				unackedRecords: 0,
-				unackedBytes: 0,
-				ackedRecords: 0,
-				lastAck: undefined,
-			};
-			expect(producer.state()).toEqual(closedState);
-
-			const error = await withinDeadline(submission).catch((err) => err);
-			expect(error).toBeInstanceOf(SessionClosedError);
-			expect((error as SessionClosedError).failure).toBeUndefined();
+			expect(producer.state().status).toBe("closing");
+			await waitFor(() => sent.length === 1);
+			ackNext(0);
 			await withinDeadline(closing);
-			expect(sent).toHaveLength(0);
-			expect(producer.state()).toEqual(closedState);
+			expect((await (await submission).ack()).seqNum).toBe(0);
+			expect(producer.state()).toMatchObject({
+				status: "closed",
+				unackedRecords: 0,
+				ackedRecords: 1,
+			});
 		});
 
 		// spec: r1 A6, A9

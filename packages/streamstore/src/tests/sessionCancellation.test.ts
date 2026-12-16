@@ -584,7 +584,7 @@ it("closes an idle producer when the signal aborts before a queued write is acce
 	const { controller, session } = await abortableSession(server, "fetch");
 	const producer = new Producer(new Batcher(), session);
 	const writer = producer.writable.getWriter();
-	await writer.ready;
+	// Abort before the writable dispatches to the producer.
 	const write = writer.write(AppendRecord.string({ body: "a" }));
 	controller.abort();
 	await expect(withinDeadline(write)).rejects.toBeInstanceOf(
