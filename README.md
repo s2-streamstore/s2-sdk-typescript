@@ -268,6 +268,10 @@ await stream.close();
 ```
 <!-- snippet:end producer-core -->
 
+Use `await producer.flush()` to send a partial batch and wait for all accepted records to become durable. `await session.flush()` waits for accepted batches on an append session. Both keep the session open. Pass `{ signal }` to cancel just the wait.
+
+When using a Web Streams writer, await `writer.write()` before flushing. Direct `flush()` and `close()` exclude writes still queued in the writable. Use `writer.close()` to drain the queue and close.
+
 ### Standalone batching
 
 Use `batchRecords` to split an iterable into `AppendInput` batches as you consume it. Each batch respects both the record count and the metered byte limit.

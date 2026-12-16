@@ -8,9 +8,9 @@ import {
 	SessionClosedError,
 	ValidationError,
 } from "../error.js";
-import { AppendRecord } from "../index.js";
+import { AppendInput, AppendRecord } from "../index.js";
 import type { AppendResult, CloseResult } from "../lib/result.js";
-import { ok, okClose } from "../lib/result.js";
+import { err, ok, okClose } from "../lib/result.js";
 import { RetryAppendSession } from "../lib/retry.js";
 import {
 	type AcksStream,
@@ -20,10 +20,11 @@ import {
 	type TransportAppendSession,
 } from "../lib/stream/types.js";
 import { Producer } from "../producer.js";
-import { type AppendAck, type AppendInput } from "../types.js";
+import type { AppendAck } from "../types.js";
 import { waitFor, withinDeadline } from "./helpers.js";
 
 class MockAppendSession implements AppendSession {
+	async flush() {}
 	readonly readable = new ReadableStream<AppendAck>();
 	readonly writable = new WritableStream<AppendInput>();
 	private readonly acksStream: AcksStream =
@@ -85,6 +86,7 @@ class MockAppendSession implements AppendSession {
 }
 
 class AsyncMockAppendSession implements AppendSession {
+	async flush() {}
 	readonly readable = new ReadableStream<AppendAck>();
 	readonly writable = new WritableStream<AppendInput>();
 	private readonly acksStream: AcksStream =
@@ -181,6 +183,7 @@ type PendingSubmission = {
 };
 
 class ControlledAppendSession implements AppendSession {
+	async flush() {}
 	readonly readable = new ReadableStream<AppendAck>();
 	readonly writable = new WritableStream<AppendInput>();
 	private readonly acksStream = new ReadableStream<AppendAck>() as AcksStream;
@@ -493,45 +496,70 @@ describe("Producer", () => {
 		},
 	);
 
-	// Detail bug_9237d4a1-1b52-42bc-861a-9362ee04b6e0: close() dropped records
-	// still queued in the writable and resolved successfully.
-	it("close appends records already written to the writable and rejects later writes", async () => {
-		const session = new MockAppendSession();
+	// spec: r1 A4, A7
+	it("cuts the batch before later submissions even with writes queued", async () => {
+		const session = new ControlledAppendSession();
 		const producer = new Producer(
-			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 2 }),
+			new Batcher({ lingerDurationMillis: 60_000 }),
 			session,
 		);
 		const writer = producer.writable.getWriter();
-
-		const writes = ["a", "b", "c"].map((body) =>
-			writer.write(AppendRecord.string({ body })),
-		);
-		const closePromise = producer.close();
-		const lateWrite = expect(
-			writer.write(AppendRecord.string({ body: "late" })),
-		).rejects.toBeInstanceOf(SessionClosedError);
-
-		await closePromise;
-		expect(session.getValues()).toEqual(["a", "b", "c"]);
-		await Promise.all(writes);
-		await lateWrite;
+		const record = (body: string) => AppendRecord.string({ body });
+		await writer.write(record("accepted"));
+		const writes = [writer.write(record("a")), writer.write(record("b"))];
+		const first = producer.flush();
+		const later = producer.submit(record("later"));
+		const batch = await withinDeadline(session.nextSubmission());
+		const bodies = batch.input.records.map((r) => r.body);
+		expect(bodies).toContain("accepted");
+		expect(bodies).not.toContain("later");
+		expect(bodies).not.toContain("b");
+		batch.ack.resolve(makeAck(0, bodies.length));
+		await withinDeadline(first);
+		await Promise.all([...writes, later]);
+		const closing = writer.close();
+		const rest = await withinDeadline(session.nextSubmission());
+		expect(
+			[...bodies, ...rest.input.records.map((r) => r.body)].sort(),
+		).toEqual(["a", "accepted", "b", "later"]);
+		rest.ack.resolve(makeAck(bodies.length, rest.input.records.length));
+		await withinDeadline(closing);
 	});
 
-	it("flush covers records already written to the writable", async () => {
+	it("direct close drains accepted records and rejects undispatched writes", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
 			new Batcher({ lingerDurationMillis: 60_000 }),
 			session,
 		);
 		const writer = producer.writable.getWriter();
-
-		const writes = ["a", "b"].map((body) =>
-			writer.write(AppendRecord.string({ body })),
+		await writer.write(AppendRecord.string({ body: "accepted" }));
+		const queued = Promise.allSettled(
+			["a", "b"].map((body) => writer.write(AppendRecord.string({ body }))),
 		);
+		await producer.close();
+		expect((await queued)[1]).toMatchObject({
+			status: "rejected",
+			reason: { name: "SessionClosedError" },
+		});
+		expect(session.getValues()).toContain("accepted");
+		expect(session.getValues()).not.toContain("b");
 		await producer.flush();
-		expect(session.getValues()).toEqual(["a", "b"]);
+	});
 
-		await Promise.all(writes);
+	it("an invalid writable record does not fail an accepted flush or close", async () => {
+		const session = new MockAppendSession();
+		const producer = new Producer(
+			new Batcher({ maxBatchBytes: 16, lingerDurationMillis: 60_000 }),
+			session,
+		);
+		const writer = producer.writable.getWriter();
+		await writer.write(AppendRecord.string({ body: "ok" }));
+		await expect(
+			writer.write(AppendRecord.string({ body: "too large" })),
+		).rejects.toBeInstanceOf(ValidationError);
+		await producer.flush();
+		expect(session.getValues()).toEqual(["ok"]);
 		await producer.close();
 	});
 
@@ -543,8 +571,8 @@ describe("Producer", () => {
 		{
 			name: "a write rejected after writer.close()",
 			drop: (writer) => {
-				void writer.write(AppendRecord.string({ body: "a" }));
-				void writer.close();
+				void writer.write(AppendRecord.string({ body: "a" })).catch(() => {});
+				void writer.close().catch(() => {});
 				void writer.write(AppendRecord.string({ body: "x" })).catch(() => {});
 			},
 		},
@@ -631,6 +659,71 @@ describe("Producer", () => {
 
 			return { transport, sent, closeCalls, ackNext };
 		}
+
+		// spec: r1 A7, T8
+		it.each(["session", "producer"])(
+			"canceling a %s flush leaves its batch and other waits intact",
+			async (kind) => {
+				const { transport, sent, ackNext } = createControllableTransport();
+				const session = await RetryAppendSession.create(async () => transport);
+				const producer =
+					kind === "producer"
+						? new Producer(
+								new Batcher({ lingerDurationMillis: 60_000 }),
+								session,
+							)
+						: undefined;
+				const target = producer ?? session;
+				const record = AppendRecord.string({ body: "ok" });
+				const ticket = producer
+					? await producer.submit(record)
+					: await session.submit(AppendInput.create([record]));
+				const controller = new AbortController();
+				const canceled = target.flush({ signal: controller.signal });
+				const reason = new Error("stop waiting");
+				controller.abort(reason);
+				await expect(withinDeadline(canceled)).rejects.toMatchObject({
+					name: "AbortedError",
+					cause: reason,
+				});
+				await waitFor(() => sent.length === 1);
+				const flush = target.flush();
+				await expectPending(flush);
+				ackNext(0);
+				await withinDeadline(flush);
+				await ticket.ack();
+				await target.close();
+				await target.flush();
+				expect(sent).toHaveLength(1);
+			},
+		);
+
+		// spec: r1 A7
+		it("flush uses the accepted batch boundary and reports the session failure", async () => {
+			const { transport, sent, ackNext } = createControllableTransport();
+			const session = await RetryAppendSession.create(async () => transport);
+			const batch = AppendInput.create([AppendRecord.string({ body: "a" })]);
+			await session.flush();
+			const first = await session.submit(batch);
+			const before = session.flush();
+			await session.submit(batch);
+			const last = await session.submit(batch);
+			const after = session.flush();
+			await waitFor(() => sent.length === 3);
+			await expectPending(before);
+			ackNext(0);
+			const error = new ServerError({
+				message: "sequence mismatch",
+				status: 412,
+			});
+			sent[1]!.ack.resolve(err(error));
+			await withinDeadline(first.ack());
+			await withinDeadline(before);
+			await expect(after).rejects.toBeInstanceOf(ServerError);
+			await expect(last.ack()).rejects.toBeInstanceOf(SessionClosedError);
+			await expect(session.close()).rejects.toBe(session.failureCause());
+			await expect(session.flush()).rejects.toBe(session.failureCause());
+		});
 
 		// spec: r1 C2, A4a, A7
 		it("counts partial batches and grants freed bytes in submission order during flush", async () => {
@@ -1028,6 +1121,7 @@ describe("Producer", () => {
 		it("writer.abort() falls back to closing a custom AppendSession without a writable abort handler", async () => {
 			const parkedSubmit = deferred<BatchSubmitTicket>();
 			const customSession: AppendSession = {
+				async flush() {},
 				readable: new ReadableStream<AppendAck>(),
 				writable: new WritableStream<AppendInput>(),
 				submit: () => parkedSubmit.promise,

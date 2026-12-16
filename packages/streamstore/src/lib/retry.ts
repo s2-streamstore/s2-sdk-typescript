@@ -1,5 +1,5 @@
 import createDebug from "debug";
-import type { RetryConfig } from "../common.js";
+import type { RetryConfig, S2RequestOptions } from "../common.js";
 import {
 	AbortedError,
 	abortedError,
@@ -43,6 +43,7 @@ import {
 	type CaughtUpBoundary,
 	CaughtUpTracker,
 } from "./stream/caught-up-tracker.js";
+import { waitForFlush } from "./stream/flush.js";
 import type { OpenSessions } from "./stream/open-sessions.js";
 import type {
 	AcksStream,
@@ -1153,6 +1154,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	private abortPromise?: Promise<void>;
 	private closePromise?: Promise<void>;
 	private fatalError?: S2Error;
+	// Tickets settle in order, including across retries.
+	private lastAcceptedAck?: Promise<Types.AppendAck>;
 
 	private _lastAckedPosition?: Types.AppendAck;
 	private idleProtocolError?: S2Error;
@@ -1169,7 +1172,8 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	public readonly writable: WritableStream<Types.AppendInput>;
 
 	private readonly streamName: string;
-	private readonly op: OpScope;
+	/** @internal Also used for errors from the owning producer. */
+	readonly op: OpScope;
 
 	private get pumpStopped(): boolean {
 		return this.stopped.signal.aborted;
@@ -1398,6 +1402,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			this.inflight.push(entry);
 			this.toSubmit.push(entry);
 		});
+		this.lastAcceptedAck = ack;
 		this.queuedBytes += bytes;
 		// Prevent early rejections from surfacing as unhandled when callers delay ack()
 		ack.catch(() => {});
@@ -1649,6 +1654,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					head.input.meteredBytes,
 				);
 				this.inflight.shift();
+				if (this.inflight.length === 0) this.lastAcceptedAck = undefined;
 				if (!this.idleProtocolError)
 					this.releaseCapacity(head.input.meteredBytes);
 
@@ -2016,6 +2022,20 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			}
 		})();
 		return this.abortPromise;
+	}
+
+	flush(options?: S2RequestOptions): Promise<void> {
+		const ack = this.lastAcceptedAck;
+		if (!ack) return Promise.resolve();
+		if (this.fatalError) return Promise.reject(this.fatalError);
+		return waitForFlush(
+			ack.catch((error) => {
+				// An unsent ticket can reject with SessionClosedError.
+				throw this.fatalError ?? error;
+			}),
+			options?.signal,
+			this.op,
+		);
 	}
 
 	/**
