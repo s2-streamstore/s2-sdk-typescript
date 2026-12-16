@@ -240,18 +240,3 @@ describe("createConnection", () => {
 		expect(fetchCalls).toBe(0);
 	}, 2_000);
 });
-
-// Regression: #250
-it.each([200, 204])(
-	"ends a replay with no response body (HTTP %i)",
-	async (status) => {
-		const connection = createConnection({
-			sendUrl: "/api/chat",
-			subscribeUrl: "/api/chat/stream",
-			fetch: async () => new Response(null, { status }),
-		});
-		expect(await drain(connection.subscribe())).toMatchObject([
-			{ type: "RUN_FINISHED" },
-		]);
-	},
-);

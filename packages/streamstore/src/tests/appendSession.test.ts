@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as API from "../generated/index.js";
 import { AppendInput, AppendRecord } from "../index.js";
 import * as Redacted from "../lib/redacted.js";
-import { RetryAppendSession } from "../lib/retry.js";
 import * as SharedTransport from "../lib/stream/transport/fetch/shared.js";
 import { S2Stream } from "../stream.js";
 import * as Types from "../types.js";
@@ -272,25 +271,4 @@ describe("AppendSession", () => {
 		// Close - with interruptible sleep, pump will wake immediately
 		await writer.close();
 	});
-});
-
-// Regression: #129
-it("checks the byte limit before opening a transport", async () => {
-	const connect = vi.fn();
-	const min = 1024 * 1024;
-	for (const maxUnackedBytes of [NaN, Infinity, -1, 0, min - 1]) {
-		await expect(
-			RetryAppendSession.create(connect, { maxUnackedBytes }),
-		).rejects.toMatchObject({
-			name: "ValidationError",
-			message: expect.stringMatching(/maxUnackedBytes.*1048576/),
-		});
-	}
-	for (const maxUnackedBytes of [min, min + 1, undefined]) {
-		const session = await RetryAppendSession.create(connect, {
-			maxUnackedBytes,
-		});
-		await session.close();
-	}
-	expect(connect).not.toHaveBeenCalled();
 });

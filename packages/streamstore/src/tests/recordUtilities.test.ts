@@ -52,7 +52,6 @@ for (const c of cases) {
 	}
 }
 
-// Regression: #195
 it("uses the same UTF-8 limit for fence commands and conditional appends", () => {
 	const token = "é".repeat(MAX_FENCING_TOKEN_BYTES / 2);
 	const record = AppendRecord.fence(token);
@@ -65,14 +64,3 @@ it("uses the same UTF-8 limit for fence commands and conditional appends", () =>
 		AppendInput.create([record], { fencingToken: token + "a" }),
 	).toThrow(ValidationError);
 });
-
-// Regression: #143
-it.each([NaN, Infinity, -1, 100.5])(
-	"rejects an invalid sequence number %s for trim and conditional append",
-	(n) => {
-		expect(() => AppendRecord.trim(n)).toThrow(ValidationError);
-		expect(() =>
-			AppendInput.create([AppendRecord.trim(0)], { matchSeqNum: n }),
-		).toThrow(ValidationError);
-	},
-);

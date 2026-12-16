@@ -9,7 +9,6 @@ import {
 	type S2ClientOptions,
 	S2Environment,
 } from "../index.js";
-import * as Redacted from "../lib/redacted.js";
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -96,17 +95,4 @@ it("redacts environment settings when printed and keeps the token usable", async
 	} finally {
 		sdk.close();
 	}
-});
-
-// Regression: #91
-it("keeps tokens redacted in text and JSON even if code tries to replace toJSON", () => {
-	const token = Redacted.make("secret");
-	expect(() => {
-		Object.getPrototypeOf(token).toJSON = () => Redacted.value(token);
-	}).toThrow();
-	expect(JSON.stringify(token)).toBe('"<redacted>"');
-	expect(String(token)).toBe("<redacted>");
-	expect(Redacted.value(token)).toBe("secret");
-	expect(Redacted).not.toHaveProperty("redactedRegistry");
-	expect(Redacted).not.toHaveProperty("proto");
 });

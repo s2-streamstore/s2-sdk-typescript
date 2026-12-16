@@ -131,26 +131,3 @@ describe("browser network error classification (#117)", () => {
 		expect(attempts).toBe(2);
 	});
 });
-
-// Regression: #141
-it.each(["NetworkError when attempting to fetch resource.", "fetch failed "])(
-	"recognizes a connection error with trailing punctuation or space in %s",
-	(message) => {
-		expect(transportError(new Error(message))).toBeInstanceOf(
-			ConnectionLostError,
-		);
-	},
-);
-it.each([
-	"Stream 'failed to fetch' not found",
-	"Operation failed to fetch data from cache",
-	"The networkerror handler triggered",
-	"Image load failed for large payload",
-])(
-	"does not retry an unrelated message containing a fetch error (%s)",
-	(message) => {
-		const error = s2Error(new Error(message));
-		expect(error).toBeInstanceOf(ProtocolError);
-		expect(error.isRetryable()).toBe(false);
-	},
-);

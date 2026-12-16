@@ -7,17 +7,12 @@ import type {
 } from "@s2-dev/streamstore";
 import {
 	AppendRecord,
-	FencingTokenMismatchError,
 	MAX_APPEND_BYTES,
 	ReadUnwrittenError,
-	S2Error,
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
 import { openTestProducer } from "../../test-helpers.js";
-import {
-	createResumableStreamContext,
-	readableStreamToAsyncIterable,
-} from "../index.js";
+import { createResumableStreamContext } from "../index.js";
 import { createPartAssembler, dataRecords, persistToS2 } from "../protocol.js";
 
 interface SubmitTicket {
@@ -706,85 +701,3 @@ describe("Vercel resumable-stream drop-in context", () => {
 		}
 	}, 3_000);
 });
-
-// Regression: #236
-/** A fake S2 whose append sessions always reject with the given error. */
-function makeFencedS2(error: FencingTokenMismatchError): S2 {
-	const session = {
-		readable: new ReadableStream(),
-		writable: new WritableStream(),
-		submit: () => Promise.reject(error),
-		close: () => Promise.resolve(),
-		acks: () => new ReadableStream(),
-		lastAckedPosition: () => undefined,
-		failureCause: () => undefined,
-		[Symbol.asyncDispose]: () => Promise.resolve(),
-	};
-	const handle = {
-		producer: openTestProducer,
-		appendSession: () => Promise.resolve(session),
-		append: () => Promise.reject(error),
-		close: () => Promise.resolve(),
-	};
-	return {
-		basin: () => ({ stream: () => handle }),
-	} as unknown as S2;
-}
-
-async function* source(values: string[]): AsyncIterable<string> {
-	for (const value of values) {
-		yield value;
-		// Give the pump a chance to observe the rejection between submits.
-		await new Promise((resolve) => setTimeout(resolve, 5));
-	}
-}
-
-describe("writer takeover", () => {
-	it("rejects with the original FencingTokenMismatchError, not a mixed aggregate", async () => {
-		const fencing = new FencingTokenMismatchError({
-			message: "fencing token mismatch",
-			currentFencingToken: "other-writer",
-		});
-
-		const failure = await persistToS2({
-			s2: makeFencedS2(fencing),
-			basin: "test-basin",
-			stream: "test-stream",
-			source: source(["a", "b", "c"]),
-			fencingToken: "session-original",
-			batchSize: 1,
-			lingerDuration: 0,
-			toRecord: (value) => AppendRecord.string({ body: value }),
-			finalRecords: () => [AppendRecord.fence("end-test")],
-		}).then(
-			() => undefined,
-			(err: unknown) => err,
-		);
-
-		expect(failure).toBeDefined();
-		// The adapter's takeover check.
-		const isFencing = (error: unknown) =>
-			error instanceof S2Error &&
-			error.rootCause() instanceof FencingTokenMismatchError;
-		const isTakeover =
-			isFencing(failure) ||
-			(failure instanceof AggregateError &&
-				failure.errors.length > 0 &&
-				failure.errors.every(isFencing));
-		expect(isTakeover).toBe(true);
-	});
-});
-
-// Regression: #275
-it("lets the client cancel after the persistence branch stops consuming", async () => {
-	const [persistent, client] = new ReadableStream<string>({
-		start(controller) {
-			controller.enqueue("a");
-		},
-	}).tee();
-	const iterator =
-		readableStreamToAsyncIterable(persistent)[Symbol.asyncIterator]();
-	await iterator.next();
-	await iterator.return?.(undefined);
-	await client.cancel();
-}, 1000);

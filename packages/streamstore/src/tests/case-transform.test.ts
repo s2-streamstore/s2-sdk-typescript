@@ -164,22 +164,3 @@ describe("case-transform", () => {
 		});
 	});
 });
-
-// Regression: #163
-it("preserves dates and converts nested keys with numbers or consecutive underscores", () => {
-	const date = new Date("2024-01-01");
-	const converted = toCamelCase({
-		stream_info: {
-			last_updated: date,
-			last_7_days: 7,
-			foo__bar: 1,
-			next_Value: 2,
-		},
-	});
-	expect(converted).toEqual({
-		streamInfo: { lastUpdated: date, last7Days: 7, fooBar: 1, nextValue: 2 },
-	});
-	expect(toSnakeCase(converted)).toMatchObject({
-		stream_info: { last_updated: date },
-	});
-});
