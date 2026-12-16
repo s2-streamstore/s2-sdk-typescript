@@ -1,23 +1,38 @@
 {
   "$schema": "https://typedoc.org/schema.json",
-  "entryPoints": ["./packages/streamstore/src/index.ts"],
+  "name": "S2 TypeScript SDK",
+  "entryPointStrategy": "packages",
+  "entryPoints": [
+    "./packages/streamstore",
+    "./packages/patterns",
+    "./packages/resumable-stream"
+  ],
   "out": "docs",
   "plugin": [],
-  "skipErrorChecking": true,
-  "excludePrivate": true,
-  "excludeProtected": false,
-  "excludeInternal": true,
   "readme": "README.md",
-  "gitRevision": "main",
-  "intentionallyNotExported": [
-    "src/generated/core/types.gen.ts:Client",
-    "src/generated/client/types.gen.ts:RequestFn",
-    "src/generated/client/types.gen.ts:Config",
-    "src/generated/client/types.gen.ts:MethodFn",
-    "src/generated/client/types.gen.ts:BuildUrlFn",
-    "src/generated/client/types.gen.ts:SseFn",
-    "src/generated/client/utils.gen.ts:Middleware",
-    "src/generated/client/types.gen.ts:ResolvedRequestOptions"
+  "includeVersion": false,
+  "sortEntryPoints": false,
+  "highlightLanguages": [
+    "bash",
+    "console",
+    "css",
+    "diff",
+    "html",
+    "javascript",
+    "json",
+    "jsonc",
+    "json5",
+    "yaml",
+    "tsx",
+    "typescript"
   ],
-  "includeVersion": true
+  "packageOptions": {
+    "skipErrorChecking": true,
+    "excludePrivate": true,
+    "excludeProtected": false,
+    "excludeInternal": true,
+    "gitRevision": "main",
+    "includeVersion": true,
+    "sortEntryPoints": false
+  }
 }

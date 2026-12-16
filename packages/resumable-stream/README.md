@@ -6,7 +6,7 @@
     <!-- Discord (chat) -->
     <a href="https://discord.gg/vTCs7kMkAf"><img src="https://img.shields.io/discord/1209937852528599092?logo=discord" /></a>
     <!-- LICENSE -->
-    <a href="../../LICENSE"><img src="https://img.shields.io/github/license/s2-streamstore/s2-sdk-typescript" /></a>
+    <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/LICENSE"><img src="https://img.shields.io/github/license/s2-streamstore/s2-sdk-typescript" /></a>
   </p>
 </div>
 
@@ -327,14 +327,14 @@ return new Response(null, { status: 204 });
 
 For reading stored chunks directly without waiting for new records (for example to inspect or reconstruct history), `readStoredChunks(stream, fromSeqNum?)` from `@s2-dev/resumable-stream/aisdk` reassembles multipart chunks and yields `{ chunk, nextSeqNum }`.
 
-See the [runnable Bun example](../../examples/ai-sdk-resumable-chat/) for a text chat with a separate S2 transcript stream.
+See the [runnable Bun example](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/ai-sdk-resumable-chat) for a text chat with a separate S2 transcript stream.
 
 ## Anthropic
 
 The `./anthropic` subpath persists raw `client.messages.stream(...)` events to
 S2 and replays them as SSE that matches the Anthropic wire format.
 
-Demo (Bun server + vanilla-JS client): [`examples/anthropic-resumable-chat`](../../examples/anthropic-resumable-chat/).
+Demo (Bun server + vanilla-JS client): [`examples/anthropic-resumable-chat`](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/anthropic-resumable-chat).
 
 For chat apps, use `mode: "session"` and read responses from a replay route:
 
@@ -516,5 +516,5 @@ Stop a generation from a server route with `await chat.stop(streamName)`.
 The stop is stored in S2, so it works even when another server owns the
 generation; the source's signal then aborts the upstream model call. Retry a
 failed stop request to finish closing the generation. See
-[`examples/tanstack-ai-chat`](../../examples/tanstack-ai-chat) for a complete
+[`examples/tanstack-ai-chat`](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/tanstack-ai-chat) for a complete
 TanStack `useChat` setup.

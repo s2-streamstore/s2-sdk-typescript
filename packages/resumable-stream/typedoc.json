@@ -1,0 +1,12 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "entryPoints": [
+    "./src/index.ts",
+    "./src/aisdk/index.ts",
+    "./src/anthropic/index.ts",
+    "./src/anthropic/client.ts",
+    "./src/tanstack-ai/index.ts",
+    "./src/tanstack-ai/client.ts"
+  ],
+  "tsconfig": "./tsconfig.json"
+}

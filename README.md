@@ -29,8 +29,9 @@ Streams can be appended to, with all new records added to the tail of the stream
 See it in action on the [playground](https://s2.dev/playground).
 
 **Quick links:**
-- Runnable [examples](./examples) directory
+- Runnable [examples](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples) directory
 - Patterns [package](packages/patterns)
+- Resumable stream [package](packages/resumable-stream)
 - SDK [documentation](https://s2-streamstore.github.io/s2-sdk-typescript/)
 - S2 REST API [documentation](https://s2.dev/docs/rest/protocol)
 
@@ -54,7 +55,7 @@ export S2_ACCESS_TOKEN="<token>"
 export S2_BASIN="<basin>"
 ```
 
-From there, you can run the following snippet (or any of the other [examples](./examples)).
+From there, you can run the following snippet (or any of the other [examples](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples)).
 
 <!-- snippet:start quick-start -->
 ```ts
@@ -458,6 +459,10 @@ These settings have no effect on the `fetch` transport.
 ## Patterns
 
 For higher-level, more opinionated building blocks (typed append/read sessions, framing, dedupe helpers), see the [patterns](packages/patterns/README.md) package.
+
+## Resumable streams
+
+For resumable streaming backed by S2 (a drop-in replacement for Vercel's `resumable-stream`, plus AI SDK, Anthropic, and TanStack AI adapters), see the [resumable-stream](packages/resumable-stream/README.md) package.
 
 ## Feedback
 
