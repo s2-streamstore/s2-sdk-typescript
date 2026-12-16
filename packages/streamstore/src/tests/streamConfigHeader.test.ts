@@ -93,7 +93,7 @@ describe("s2-stream-config header", () => {
 		const client = makeClient();
 		const baseStream = makeStream(client);
 		const stream = baseStream
-			.withEncryptionKey(KEY_B64)
+			.withEncryptionKey(` ${KEY_B64}\n`)
 			.withStreamConfig(streamConfig);
 
 		await stream.checkTail();
