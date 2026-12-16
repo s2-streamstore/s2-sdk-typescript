@@ -1,145 +1,160 @@
-import { describe, expect, it } from "vitest";
-import { AppendRecord, Batcher } from "../index.js";
+import { expect, it } from "vitest";
+import cases from "../../../../s2-specs/sdk/vectors/batcher.json" with {
+	type: "json",
+};
+import state from "../../../../s2-specs/sdk/vectors/batcher_state.json" with {
+	type: "json",
+};
+import {
+	type AppendInput,
+	AppendRecord,
+	Batcher,
+	batchRecords,
+	ValidationError,
+} from "../index.js";
+import { withinDeadline } from "./helpers.js";
 
-describe("Batcher", () => {
-	it("close() flushes remaining records", async () => {
-		const batcher = new Batcher({
-			lingerDurationMillis: 1000,
-			maxBatchRecords: 10,
+const upstream = new Error("upstream");
+type Case = (typeof cases.cases)[number];
+
+function* records(c: Case) {
+	for (const [i, r] of c.records.entries()) {
+		yield AppendRecord.bytes({
+			body: new Uint8Array(r.body_len).fill(i + 1),
+			timestamp: "timestamp" in r ? Number(r.timestamp) : undefined,
 		});
+	}
+	if (typeof c.input_end !== "string") throw upstream;
+}
 
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
+function expected(c: Case) {
+	if ("batches" in c.expect && c.expect.batches) return c.expect;
+	const { if_representable, otherwise } = c.expect;
+	const safe = if_representable.batches.every(
+		(b) =>
+			BigInt(b.match_seq_num) + BigInt(b.records.length) <=
+			BigInt(Number.MAX_SAFE_INTEGER),
+	);
+	return safe ? if_representable : otherwise;
+}
 
-		const writePromise = (async () => {
-			await writer.write(AppendRecord.string({ body: "x" }));
-			await writer.close();
-		})();
-
-		const result = await reader.read();
-		expect(result.done).toBe(false);
-		expect(result.value?.records).toHaveLength(1);
-
-		await writePromise;
-		reader.releaseLock();
-	});
-
-	it("propagates fencingToken and auto-increments matchSeqNum across batches", async () => {
-		const batcher = new Batcher({
-			lingerDurationMillis: 0,
-			maxBatchRecords: 2,
-			fencingToken: "ft",
-			matchSeqNum: 10,
-		});
-
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
-
-		const writePromise = (async () => {
-			// First batch: two records
-			await writer.write(AppendRecord.string({ body: "a" }));
-			await writer.write(AppendRecord.string({ body: "b" }));
-			// Second batch: one record
-			await writer.write(AppendRecord.string({ body: "c" }));
-			await writer.close();
-		})();
-
-		// First batch should have matchSeqNum: 10 (2 records)
-		const result1 = await reader.read();
-		expect(result1.done).toBe(false);
-		expect(result1.value?.records).toHaveLength(2);
-		expect(result1.value?.fencingToken).toBe("ft");
-		expect(result1.value?.matchSeqNum).toBe(10);
-
-		// Second batch should have matchSeqNum: 12 (incremented by 2)
-		const result2 = await reader.read();
-		expect(result2.done).toBe(false);
-		expect(result2.value?.records).toHaveLength(1);
-		expect(result2.value?.fencingToken).toBe("ft");
-		expect(result2.value?.matchSeqNum).toBe(12);
-
-		await writePromise;
-		reader.releaseLock();
-	});
-
-	it("flushes immediately when max records reached", async () => {
-		const batcher = new Batcher({
-			lingerDurationMillis: 1000, // Long linger
-			maxBatchRecords: 2,
-		});
-
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
-
-		const writePromise = (async () => {
-			await writer.write(AppendRecord.string({ body: "a" }));
-			await writer.write(AppendRecord.string({ body: "b" }));
-			await writer.write(AppendRecord.string({ body: "c" }));
-			await writer.close();
-		})();
-
-		// First batch should flush immediately with 2 records
-		const result1 = await reader.read();
-		expect(result1.done).toBe(false);
-		expect(result1.value?.records).toHaveLength(2);
-
-		// Second batch should have 1 record (flushed on close)
-		const result2 = await reader.read();
-		expect(result2.done).toBe(false);
-		expect(result2.value?.records).toHaveLength(1);
-
-		await writePromise;
-		reader.releaseLock();
-	});
-
-	it("flushes when max bytes reached", async () => {
-		const batcher = new Batcher({
-			lingerDurationMillis: 1000,
-			maxBatchBytes: 30, // Small batch size
-		});
-
-		const writer = batcher.writable.getWriter();
-		const reader = batcher.readable.getReader();
-
-		const writePromise = (async () => {
-			// Each record is ~13 bytes (8 overhead + 5 body)
-			await writer.write(AppendRecord.string({ body: "hello" }));
-			await writer.write(AppendRecord.string({ body: "world" }));
-			await writer.write(AppendRecord.string({ body: "test!" }));
-			await writer.close();
-		})();
-
-		// Should get first batch with 2 records
-		const result1 = await reader.read();
-		expect(result1.done).toBe(false);
-		expect(result1.value?.records).toHaveLength(2);
-
-		// Third record starts new batch
-		const result2 = await reader.read();
-		expect(result2.done).toBe(false);
-		expect(result2.value?.records).toHaveLength(1);
-
-		await writePromise;
-		reader.releaseLock();
-	});
-});
-
-it("emits the preceding batch before a non-fitting record overflows the sequence number", async () => {
-	const batcher = new Batcher({
-		maxBatchBytes: 17,
-		matchSeqNum: Number.MAX_SAFE_INTEGER - 1,
-		lingerDurationMillis: 60_000,
-	});
-	const reader = batcher.readable.getReader();
+async function transform(
+	batcher: Batcher,
+	source: Iterable<AppendRecord>,
+	batches: AppendInput[],
+) {
 	const writer = batcher.writable.getWriter();
-	const first = reader.read();
-	const record = AppendRecord.string({ body: "x" });
-	await writer.write(record);
-	await Promise.all([
-		expect(first).resolves.toMatchObject({ value: { records: [record] } }),
-		expect(writer.write(record)).rejects.toMatchObject({
-			name: "ValidationError",
+	const read = batcher.readable.pipeTo(
+		new WritableStream({
+			write(batch) {
+				batches.push(batch);
+			},
 		}),
-		expect(reader.read()).rejects.toMatchObject({ name: "ValidationError" }),
-	]);
-}, 2_000);
+	);
+	const write = async () => {
+		try {
+			for (const record of source) await writer.write(record);
+			await writer.close();
+		} catch (error) {
+			await writer.abort(error);
+			throw error;
+		}
+	};
+	const [output, input] = await withinDeadline(
+		Promise.allSettled([read, write()]),
+	);
+	if (output.status === "rejected") {
+		expect(input).toMatchObject({ status: "rejected", reason: output.reason });
+		throw output.reason;
+	}
+	expect(input.status).toBe("fulfilled");
+}
+
+// spec: r1 A2, A5, A5b, A5c
+for (const mode of ["Batcher", "batchRecords"]) {
+	it.each(cases.cases)(mode + " $name", async (c) => {
+		const { max_batch_bytes, max_batch_records, match_seq_num, fencing_token } =
+			c.options;
+		const options = {
+			maxBatchBytes: max_batch_bytes,
+			maxBatchRecords: max_batch_records,
+			matchSeqNum:
+				match_seq_num === undefined ? undefined : Number(match_seq_num),
+			fencingToken: fencing_token,
+		};
+		const batches: AppendInput[] = [];
+		const want = expected(c);
+		const run = async () => {
+			if (mode === "Batcher") {
+				await transform(
+					new Batcher({ ...options, lingerDurationMillis: 60_000 }),
+					records(c),
+					batches,
+				);
+			} else {
+				for (const batch of batchRecords(records(c), options))
+					batches.push(batch);
+			}
+		};
+		if (want.end === "upstream") await expect(run()).rejects.toBe(upstream);
+		else if (want.end === "ValidationError")
+			await expect(run()).rejects.toBeInstanceOf(ValidationError);
+		else {
+			expect(want.end).toBe("clean");
+			await run();
+		}
+		expect(batches).toHaveLength(want.batches.length);
+		for (const [i, b] of want.batches.entries()) {
+			const batch = batches[i]!;
+			expect(batch.matchSeqNum?.toString()).toBe(
+				"match_seq_num" in b ? b.match_seq_num : undefined,
+			);
+			expect(batch.fencingToken).toBe(
+				"fencing_token" in b ? b.fencing_token : undefined,
+			);
+			expect(batch.records.map((r) => r.body)).toEqual(
+				b.records.map((j) =>
+					new Uint8Array(c.records[j]!.body_len).fill(j + 1),
+				),
+			);
+		}
+	});
+}
+
+// TypeScript has a writable input, so there is no pull source to inspect.
+for (const c of state.cases) {
+	it.skipIf(c.input === "pull")(c.name, async () => {
+		const batcher = new Batcher({ lingerDurationMillis: c.options.linger_ms });
+		const reader = batcher.readable.getReader();
+		const writer = batcher.writable.getWriter();
+		let offered: Promise<void> | undefined;
+		for (const step of c.steps) {
+			switch (step.op) {
+				case "offer": {
+					offered = writer.write(
+						AppendRecord.bytes({ body: Buffer.from(step.body_hex!, "hex") }),
+					);
+					if ("expect" in step && step.expect === "unconsumed")
+						await expect(withinDeadline(offered)).rejects.toBe("stop");
+					break;
+				}
+				case "expect_batch": {
+					const [{ value }] = await withinDeadline(
+						Promise.all([reader.read(), offered]),
+					);
+					expect(
+						value?.records.map((r) =>
+							Buffer.from(r.body as Uint8Array).toString("hex"),
+						),
+					).toEqual(step.bodies_hex);
+					break;
+				}
+				case "stop":
+					await reader.cancel("stop");
+					break;
+				default:
+					throw new Error(step.op);
+			}
+		}
+	});
+}
