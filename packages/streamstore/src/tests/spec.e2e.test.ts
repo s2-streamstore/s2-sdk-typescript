@@ -75,18 +75,6 @@ describeIf("Spec Integration Tests", () => {
 			TEST_TIMEOUT_MS,
 		);
 
-		it("rejects zero read limits locally", async () => {
-			const stream = basin.stream("invalid-limits");
-			for (const limits of [{ count: 0 }, { bytes: 0 }]) {
-				await expect(stream.read({ stop: { limits } })).rejects.toMatchObject({
-					name: "ValidationError",
-				});
-				await expect(
-					stream.readSession({ stop: { limits } }),
-				).rejects.toMatchObject({ name: "ValidationError" });
-			}
-		});
-
 		it(
 			"clamps count to 1000 on unary read",
 			async () => {

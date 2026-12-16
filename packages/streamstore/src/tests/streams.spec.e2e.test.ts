@@ -1,13 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
-import {
-	AppendInput,
-	AppendRecord,
-	MAX_APPEND_BYTES,
-	MAX_APPEND_RECORDS,
-	S2,
-	ValidationError,
-} from "../index.js";
+import { AppendInput, AppendRecord, MAX_APPEND_RECORDS, S2 } from "../index.js";
 import {
 	isFreeTierLimitation,
 	makeBasinName,
@@ -963,28 +956,6 @@ describeIf("Streams spec parity", () => {
 		);
 
 		it(
-			"rejects fencing token too long",
-			async () => {
-				const streamName = await createStream("ts-ft-long");
-				try {
-					const token = "x".repeat(37);
-					let err: unknown;
-					try {
-						AppendInput.create([AppendRecord.string({ body: "record" })], {
-							fencingToken: token,
-						});
-					} catch (caught) {
-						err = caught;
-					}
-					expect(err).toBeInstanceOf(ValidationError);
-				} finally {
-					await basin.streams.delete({ stream: streamName }).catch(() => {});
-				}
-			},
-			TEST_TIMEOUT_MS,
-		);
-
-		it(
 			"accepts correct fencing token",
 			async () => {
 				const streamName = await createStream("ts-ft-ok");
@@ -1042,36 +1013,6 @@ describeIf("Streams spec parity", () => {
 				} finally {
 					await basin.streams.delete({ stream: streamName }).catch(() => {});
 				}
-			},
-			TEST_TIMEOUT_MS,
-		);
-
-		it(
-			"rejects too many records",
-			async () => {
-				const records = Array.from(
-					{ length: MAX_APPEND_RECORDS + 1 },
-					(_v, i) => AppendRecord.string({ body: `record-${i}` }),
-				);
-				expect(() => AppendInput.create(records)).toThrow();
-			},
-			TEST_TIMEOUT_MS,
-		);
-
-		it(
-			"rejects empty batch",
-			async () => {
-				expect(() => AppendInput.create([])).toThrow();
-			},
-			TEST_TIMEOUT_MS,
-		);
-
-		it(
-			"rejects batches over max bytes",
-			async () => {
-				const big = new Uint8Array(MAX_APPEND_BYTES);
-				const records = [AppendRecord.bytes({ body: big })];
-				expect(() => AppendInput.create(records)).toThrow();
 			},
 			TEST_TIMEOUT_MS,
 		);

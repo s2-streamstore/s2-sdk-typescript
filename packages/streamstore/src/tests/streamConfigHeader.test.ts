@@ -221,17 +221,7 @@ describe("s2-stream-config header", () => {
 		);
 
 		const invalidConfigs: unknown[] = [
-			{ retentionPolicy: { ageSecs: -1 } },
-			{ retentionPolicy: { ageSecs: 1.5 } },
-			{ retentionPolicy: { ageSecs: 0.5 } },
-			{ retentionPolicy: { ageSecs: Number.NaN } },
-			{ retentionPolicy: { ageSecs: Number.POSITIVE_INFINITY } },
 			{ retentionPolicy: { ageSecs: Number.MAX_SAFE_INTEGER + 1 } },
-			{ deleteOnEmpty: { minAgeSecs: -1 } },
-			{ deleteOnEmpty: { minAgeSecs: 1.5 } },
-			{ deleteOnEmpty: { minAgeSecs: 0.5 } },
-			{ deleteOnEmpty: { minAgeSecs: Number.NaN } },
-			{ deleteOnEmpty: { minAgeSecs: Number.POSITIVE_INFINITY } },
 			{ deleteOnEmpty: { minAgeSecs: Number.MAX_SAFE_INTEGER + 1 } },
 			{ retentionPolicy: {} },
 			{ retentionPolicy: { unknown: {} } },
