@@ -1,5 +1,5 @@
 import type { ServerHttp2Stream } from "node:http2";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { RetryConfig } from "../common.js";
 import * as Proto from "../generated/proto/s2.js";
 import * as Redacted from "../lib/redacted.js";
@@ -128,6 +128,70 @@ describe("s2s append session", () => {
 			expect(bodies).toEqual(["a", "b"]);
 		},
 		TEST_TIMEOUT_MS,
+	);
+
+	// spec: r1 A3, T9, T10
+	it.each(["idle timeout", "clean end", "server error"])(
+		"opens a fresh request on the next batch after %s",
+		async (ending) => {
+			const attempts: string[] = [];
+			let next = 0;
+			const server = await serveHttp2((stream, headers) => {
+				attempts.push(String(headers["s2-attempt"]));
+				stream.respond({ ":status": 200 });
+				const parser = new S2SFrameParser();
+				stream.on("data", (chunk: Buffer) => {
+					parser.push(chunk);
+					while (parser.parseFrame()) {
+						const ack = s2sAckFrame(next, next + 1);
+						next++;
+						if (next === 2 && ending === "clean end") {
+							stream.end(ack);
+						} else if (next === 2 && ending === "server error") {
+							const error = frameMessage({
+								terminal: true,
+								statusCode: 403,
+								body: new TextEncoder().encode(
+									'{"code":"permission_denied","message":"denied"}',
+								),
+							});
+							stream.write(Buffer.concat([ack, error]));
+						} else {
+							// Keep the response open to check that the client resets the request.
+							stream.write(ack);
+						}
+					}
+				});
+			});
+			cleanup(server.close);
+			const transport = new S2STransport({
+				baseUrl: `${server.origin}/v1`,
+				accessToken: Redacted.make("token"),
+				retry: { maxAttempts: 1 },
+			});
+			cleanup(() => withinDeadline(transport.close()));
+			const session = await transport.makeAppendSession("events");
+
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			try {
+				await (await session.submit(batch("a"))).ack();
+				await vi.advanceTimersByTimeAsync(89_999);
+				await (await session.submit(batch("b"))).ack();
+				if (ending === "idle timeout") {
+					await vi.advanceTimersByTimeAsync(89_999);
+					expect(server.open()).toBe(1);
+					await vi.advanceTimersByTimeAsync(1);
+				}
+			} finally {
+				vi.useRealTimers();
+			}
+			await waitFor(() => server.open() === 0, 1_000);
+			expect(attempts).toEqual(["1"]);
+			const ticket = await session.submit(batch("c"));
+			expect((await withinDeadline(ticket.ack())).end.seqNum).toBe(3);
+			expect(attempts).toEqual(["1", "1"]);
+			expect(session.state().ackedBatches).toBe(3);
+		},
 	);
 
 	// spec: r1 T7b, T7c

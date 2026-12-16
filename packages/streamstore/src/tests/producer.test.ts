@@ -758,7 +758,7 @@ describe("Producer", () => {
 			await waitFor(() => sent.length === 1);
 			const read = producer.readable.getReader().read();
 			ackNext(0);
-			transport.onIdleProtocolError!(new ProtocolError("Unexpected ack"));
+			transport.onIdleEnd!(new ProtocolError("Unexpected ack"));
 
 			const ack = await withinDeadline(ticket.ack());
 			expect((await withinDeadline(read)).value).toEqual(ack);
