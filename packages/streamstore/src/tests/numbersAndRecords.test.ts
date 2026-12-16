@@ -13,6 +13,7 @@ import {
 	type BatcherOptions,
 	batchRecords,
 	isCommandRecord,
+	MAX_FENCING_TOKEN_BYTES,
 	MIN_RECORD_BYTES,
 	meteredBytes,
 	type ReadInput,
@@ -70,9 +71,73 @@ for (const c of numbers.cases) {
 				: isValid(c.expect);
 		const client = (options: Omit<S2ClientOptions, "accessToken">) =>
 			check(valid, () => new S2({ accessToken: "test", ...options }).close());
-		const config = (streamConfig: StreamConfig) => {
+		const config = async (
+			streamConfig: StreamConfig,
+			wire: Record<string, unknown>,
+		) => {
 			check(valid, () => basin.stream("events", { streamConfig }));
 			check(valid, () => stream.withStreamConfig(streamConfig));
+			const fetch = vi.fn(async (_request: Request) =>
+				Response.json({
+					name: "events",
+					state: "active",
+					created_at: "2026-01-01T00:00:00Z",
+				}),
+			);
+			vi.stubGlobal("fetch", fetch);
+			const calls: [() => Promise<unknown>, Record<string, unknown>][] = [
+				[
+					() =>
+						basin.streams.create({ stream: "events", config: streamConfig }),
+					{ config: wire },
+				],
+				[
+					() =>
+						basin.streams.ensure({ stream: "events", config: streamConfig }),
+					wire,
+				],
+				[
+					() =>
+						basin.streams.reconfigure({ stream: "events", ...streamConfig }),
+					wire,
+				],
+				[
+					() =>
+						sdk.basins.create({
+							basin: "test-basin",
+							config: { defaultStreamConfig: streamConfig },
+						}),
+					{ config: { default_stream_config: wire } },
+				],
+				[
+					() =>
+						sdk.basins.ensure({
+							basin: "test-basin",
+							config: { defaultStreamConfig: streamConfig },
+						}),
+					{ config: { default_stream_config: wire } },
+				],
+				[
+					() =>
+						sdk.basins.reconfigure({
+							basin: "test-basin",
+							defaultStreamConfig: streamConfig,
+						}),
+					{ default_stream_config: wire },
+				],
+			];
+			for (const [i, [call, expectedBody]] of calls.entries()) {
+				if (!valid) {
+					await expect(call()).rejects.toBeInstanceOf(ValidationError);
+					expect(fetch).not.toHaveBeenCalled();
+					continue;
+				}
+				await call();
+				expect(await fetch.mock.calls[i]![0].json()).toMatchObject(
+					expectedBody,
+				);
+			}
+			if (valid) expect(fetch).toHaveBeenCalledTimes(calls.length);
 		};
 		const read = async (input: ReadInput) => {
 			const fetch = vi.fn(async (_request: Request) =>
@@ -126,9 +191,15 @@ for (const c of numbers.cases) {
 			"read_session.stop.count": () => sessions({ count: n }),
 			"read_session.stop.bytes": () => sessions({ bytes: n }),
 			"stream_config.retention_age": () =>
-				config({ retentionPolicy: { ageSecs: n / 1000 } }),
+				config(
+					{ retentionPolicy: { ageSecs: n / 1000 } },
+					{ retention_policy: { age: n / 1000 } },
+				),
 			"stream_config.delete_on_empty.min_age": () =>
-				config({ deleteOnEmpty: { minAgeSecs: n / 1000 } }),
+				config(
+					{ deleteOnEmpty: { minAgeSecs: n / 1000 } },
+					{ delete_on_empty: { min_age_secs: n / 1000 } },
+				),
 			"session.max_unacked_bytes": () =>
 				checkOpen(valid, stream.appendSession({ maxUnackedBytes: n })),
 			"producer.max_unacked_bytes": () =>
@@ -206,6 +277,9 @@ it.each(records.cases)("$rule $name", async (c) => {
 	} else if (c.fencing_token !== undefined) {
 		const fencingToken = c.fencing_token;
 		const valid = isValid(expected);
+		expect(Buffer.byteLength(fencingToken) <= MAX_FENCING_TOKEN_BYTES).toBe(
+			valid,
+		);
 		check(valid, () => {
 			expect(isCommandRecord(AppendRecord.fence(fencingToken))).toBe(true);
 		});
