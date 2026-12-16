@@ -747,96 +747,6 @@ describe("ReadSession (unit)", () => {
 	// Note: Not using fake timers here because they don't play well with async iteration
 	// Instead, we use very short backoff times (1ms) to make tests run fast
 
-	it("adjusts count parameter on retry after partial read", async () => {
-		const records: InternalReadRecord<"string">[] = [
-			{ seq_num: 0, timestamp: 0, body: "a" },
-			{ seq_num: 1, timestamp: 0, body: "b" },
-			{ seq_num: 2, timestamp: 0, body: "c" },
-		];
-
-		let callCount = 0;
-		const capturedArgs: Array<ReadArgs<"string">> = [];
-
-		const session = await RetryReadSession.create(
-			async (args) => {
-				capturedArgs.push({ ...args });
-				callCount++;
-				if (callCount === 1) {
-					// First call: emit 3 records then error
-					return new FakeReadSession({
-						records,
-						errorAfterRecords: 3,
-						error: new ServerError({ message: "transient error", status: 500 }),
-					});
-				}
-				// Second call: emit remaining records (none in this case, but succeed)
-				return new FakeReadSession({ records: [] });
-			},
-			{ count: 10 }, // Request 10 records
-			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 2 },
-		);
-
-		// Consume all records
-		const results: SDKReadRecord<"string">[] = [];
-		for await (const record of session) {
-			results.push(record);
-		}
-
-		// Verify we got all 3 records (transport explicitly emits them as success before error)
-		expect(results).toHaveLength(3);
-
-		// Verify retry adjusted count: 10 - 3 = 7
-		expect(capturedArgs).toHaveLength(2);
-		expect(capturedArgs[0]?.count).toBe(10);
-		expect(capturedArgs[1]?.count).toBe(7);
-	});
-
-	it("adjusts bytes parameter on retry after partial read", async () => {
-		// Each record is ~50 bytes (rough estimate with body + overhead)
-		const records: InternalReadRecord<"string">[] = [
-			{ seq_num: 0, timestamp: 0, body: "x".repeat(42) }, // ~50 bytes
-			{ seq_num: 1, timestamp: 0, body: "y".repeat(42) }, // ~50 bytes
-		];
-
-		let callCount = 0;
-		const capturedArgs: Array<ReadArgs<"string">> = [];
-
-		const session = await RetryReadSession.create(
-			async (args) => {
-				capturedArgs.push({ ...args });
-				callCount++;
-				if (callCount === 1) {
-					// First call: emit 2 records (~100 bytes) then error
-					return new FakeReadSession({
-						records,
-						errorAfterRecords: 2,
-						error: new ServerError({ message: "transient error", status: 500 }),
-					});
-				}
-				// Second call: succeed
-				return new FakeReadSession({ records: [] });
-			},
-			{ bytes: 500 }, // Request 500 bytes
-			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 2 },
-		);
-
-		// Consume all records
-		const results: SDKReadRecord<"string">[] = [];
-		for await (const record of session) {
-			results.push(record);
-		}
-
-		// Verify we got both records (transport explicitly emits them as success before error)
-		expect(results).toHaveLength(2);
-
-		// Verify retry adjusted bytes: should be less than 500
-		expect(capturedArgs).toHaveLength(2);
-		expect(capturedArgs[0]?.bytes).toBe(500);
-		expect(capturedArgs[1]?.bytes).toBeLessThan(500);
-		// Each record is approximately 50 bytes, so should be around 500 - 100 = 400
-		expect(capturedArgs[1]?.bytes).toBeGreaterThan(350);
-	});
-
 	it("rounds a fractional remaining wait up to whole seconds", async () => {
 		const tail: StreamPosition = { seq_num: 100, timestamp: 0 };
 		const records: InternalReadRecord<"string">[] = [
@@ -878,50 +788,6 @@ describe("ReadSession (unit)", () => {
 		expect(capturedArgs.map((args) => args.wait)).toEqual([10, 10]);
 	});
 
-	it("adjusts seq_num to resume from next position on retry", async () => {
-		const records: InternalReadRecord<"string">[] = [
-			{ seq_num: 100, timestamp: 0, body: "a" },
-			{ seq_num: 101, timestamp: 0, body: "b" },
-			{ seq_num: 102, timestamp: 0, body: "c" },
-		];
-
-		let callCount = 0;
-		const capturedArgs: Array<ReadArgs<"string">> = [];
-
-		const session = await RetryReadSession.create(
-			async (args) => {
-				capturedArgs.push({ ...args });
-				callCount++;
-				if (callCount === 1) {
-					// First call: emit 3 records (seq_num 100-102) then error
-					return new FakeReadSession({
-						records,
-						errorAfterRecords: 3,
-						error: new ServerError({ message: "transient error", status: 500 }),
-					});
-				}
-				// Second call: succeed
-				return new FakeReadSession({ records: [] });
-			},
-			{ seq_num: 100, wait: 0 }, // Start from seq_num 100
-			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 2 },
-		);
-
-		// Consume all records (including through retry)
-		const results: SDKReadRecord<"string">[] = [];
-		for await (const record of session) {
-			results.push(record);
-		}
-
-		// Verify we got all 3 records (transport explicitly emits them as success before error)
-		expect(results).toHaveLength(3);
-
-		// Verify retry adjusted seq_num to 103 (102 + 1)
-		expect(capturedArgs).toHaveLength(2);
-		expect(capturedArgs[0]?.seq_num).toBe(100);
-		expect(capturedArgs[1]?.seq_num).toBe(103);
-	});
-
 	it("retries when a transport stream throws a raw browser network error", async () => {
 		let callCount = 0;
 		const capturedArgs: Array<ReadArgs<"string">> = [];
@@ -955,49 +821,6 @@ describe("ReadSession (unit)", () => {
 		expect(results[0]?.body).toBe("recovered");
 		expect(capturedArgs).toHaveLength(2);
 		expect(capturedArgs[1]?.seq_num).toBe(10);
-	});
-
-	it("does not adjust until parameter on retry (absolute boundary)", async () => {
-		const records: InternalReadRecord<"string">[] = [
-			{ seq_num: 0, timestamp: 0, body: "a" },
-			{ seq_num: 1, timestamp: 0, body: "b" },
-		];
-
-		let callCount = 0;
-		const capturedArgs: Array<ReadArgs<"string">> = [];
-
-		const session = await RetryReadSession.create(
-			async (args) => {
-				capturedArgs.push({ ...args });
-				callCount++;
-				if (callCount === 1) {
-					// First call: emit 2 records then error
-					return new FakeReadSession({
-						records,
-						errorAfterRecords: 2,
-						error: new ServerError({ message: "transient error", status: 500 }),
-					});
-				}
-				// Second call: succeed
-				return new FakeReadSession({ records: [] });
-			},
-			{ until: 1000 }, // Read until seq_num 1000
-			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 2 },
-		);
-
-		// Consume all records
-		const results: SDKReadRecord<"string">[] = [];
-		for await (const record of session) {
-			results.push(record);
-		}
-
-		// Verify we got both records (transport explicitly emits them as success before error)
-		expect(results).toHaveLength(2);
-
-		// Verify until remains unchanged (it's an absolute boundary)
-		expect(capturedArgs).toHaveLength(2);
-		expect(capturedArgs[0]?.until).toBe(1000);
-		expect(capturedArgs[1]?.until).toBe(1000);
 	});
 
 	it("combines all parameter adjustments on retry", async () => {
