@@ -679,7 +679,7 @@ describe("AppendSessionImpl (unit)", () => {
 				},
 				close: async () => okClose(),
 			}),
-			{ maxInflightBatches: 1 },
+			{ maxUnackedBytes: 1024 * 1024 },
 			{
 				maxAttempts: 3,
 				requestTimeoutMillis: 10_000,
@@ -689,8 +689,9 @@ describe("AppendSessionImpl (unit)", () => {
 		);
 
 		const writer = session.writable.getWriter();
+		const full = "a".repeat(1024 * 1024 - 8);
 		const t1 = await session.submit(
-			AppendInput.create([AppendRecord.string({ body: "first" })]),
+			AppendInput.create([AppendRecord.string({ body: full })]),
 		);
 		const write2 = writer
 			.write(AppendInput.create([AppendRecord.string({ body: "second" })]))
@@ -711,7 +712,7 @@ describe("AppendSessionImpl (unit)", () => {
 		);
 		await new Promise((r) => setTimeout(r, 20));
 
-		expect(sent).toEqual(["first"]);
+		expect(sent).toEqual([full]);
 		await expect(withinDeadline(t1.ack())).rejects.toMatchObject({
 			name: "AbortedError",
 			cause: reason,

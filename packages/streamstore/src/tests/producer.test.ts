@@ -275,7 +275,7 @@ describe("Producer", () => {
 	it("canceling the ack reader flushes a partial batch and waits for its ack", async () => {
 		const session = new ControlledAppendSession();
 		const producer = new Producer(
-			new Batcher({ lingerDurationMillis: 60_000 }),
+			new Batcher({ lingerMillis: 60_000 }),
 			session,
 		);
 		const ticket = await producer.submit(AppendRecord.string({ body: "a" }));
@@ -290,7 +290,7 @@ describe("Producer", () => {
 	it("preserves record order when batching", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 5 }),
+			new Batcher({ lingerMillis: 0, maxBatchRecords: 5 }),
 			session,
 		);
 
@@ -309,7 +309,7 @@ describe("Producer", () => {
 	it("takes each record at submit or write, before the batch flushes", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new Batcher({ lingerDurationMillis: 60_000 }),
+			new Batcher({ lingerMillis: 60_000 }),
 			session,
 		);
 		const record = { body: "one", meteredBytes: 1 };
@@ -328,7 +328,7 @@ describe("Producer", () => {
 	it("rejects only the submit of an invalid hand-built record", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new Batcher({ lingerDurationMillis: 10, maxBatchRecords: 3 }),
+			new Batcher({ lingerMillis: 10, maxBatchRecords: 3 }),
 			session,
 		);
 
@@ -350,7 +350,7 @@ describe("Producer", () => {
 		const session = new AsyncMockAppendSession();
 		const producer = new Producer(
 			new Batcher({
-				lingerDurationMillis: 0,
+				lingerMillis: 0,
 				maxBatchRecords: 2,
 				matchSeqNum: 0,
 			}),
@@ -375,7 +375,7 @@ describe("Producer", () => {
 		const session = new ControlledAppendSession();
 		const producer = new Producer(
 			new Batcher({
-				lingerDurationMillis: 60_000,
+				lingerMillis: 60_000,
 				maxBatchRecords: 2,
 			}),
 			session,
@@ -415,7 +415,7 @@ describe("Producer", () => {
 		const session = new ControlledAppendSession();
 		const producer = new Producer(
 			new Batcher({
-				lingerDurationMillis: 60_000,
+				lingerMillis: 60_000,
 				maxBatchRecords: 100,
 			}),
 			session,
@@ -460,7 +460,7 @@ describe("Producer", () => {
 			);
 			const producer = new Producer(
 				new Batcher({
-					lingerDurationMillis: 60_000,
+					lingerMillis: 60_000,
 					maxBatchRecords: 1,
 				}),
 				session,
@@ -500,7 +500,7 @@ describe("Producer", () => {
 	it("cuts the batch before later submissions even with writes queued", async () => {
 		const session = new ControlledAppendSession();
 		const producer = new Producer(
-			new Batcher({ lingerDurationMillis: 60_000 }),
+			new Batcher({ lingerMillis: 60_000 }),
 			session,
 		);
 		const writer = producer.writable.getWriter();
@@ -529,7 +529,7 @@ describe("Producer", () => {
 	it("direct close drains accepted records and rejects undispatched writes", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new Batcher({ lingerDurationMillis: 60_000 }),
+			new Batcher({ lingerMillis: 60_000 }),
 			session,
 		);
 		const writer = producer.writable.getWriter();
@@ -550,7 +550,7 @@ describe("Producer", () => {
 	it("an invalid writable record does not fail an accepted flush or close", async () => {
 		const session = new MockAppendSession();
 		const producer = new Producer(
-			new Batcher({ maxBatchBytes: 16, lingerDurationMillis: 60_000 }),
+			new Batcher({ maxBatchBytes: 16, lingerMillis: 60_000 }),
 			session,
 		);
 		const writer = producer.writable.getWriter();
@@ -599,7 +599,7 @@ describe("Producer", () => {
 		},
 	])("close settles after $name", async ({ session, drop }) => {
 		const producer = new Producer(
-			new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+			new Batcher({ lingerMillis: 0, maxBatchRecords: 1 }),
 			session ?? new MockAppendSession(),
 		);
 		drop(producer.writable.getWriter());
@@ -609,7 +609,7 @@ describe("Producer", () => {
 
 	it("close ends a pipe into the writable", async () => {
 		const producer = new Producer(
-			new Batcher({ lingerDurationMillis: 0 }),
+			new Batcher({ lingerMillis: 0 }),
 			new MockAppendSession(),
 		);
 		const piped = new ReadableStream<AppendRecordType>().pipeTo(
@@ -622,10 +622,6 @@ describe("Producer", () => {
 		);
 	});
 
-	// Detail bug_5cd32435-2401-46c3-8ea3-ac956ef8d9cf: aborting or failing a
-	// Producer while the pump is parked in a capacity-blocked session.submit()
-	// let the parked batch append once capacity freed up and stalled close() for
-	// the session's retry budget.
 	describe("backpressure teardown with RetryAppendSession", () => {
 		function createControllableTransport() {
 			const sent: Array<{
@@ -665,7 +661,7 @@ describe("Producer", () => {
 			const { transport, sent, ackNext } = createControllableTransport();
 			const session = await RetryAppendSession.create(async () => transport);
 			const producer = new Producer(
-				new Batcher({ lingerDurationMillis: 60_000 }),
+				new Batcher({ lingerMillis: 60_000 }),
 				session,
 			);
 			const reader = producer.readable.getReader();
@@ -715,7 +711,7 @@ describe("Producer", () => {
 			const { transport, sent, ackNext } = createControllableTransport();
 			const session = await RetryAppendSession.create(async () => transport);
 			const producer = new Producer(
-				new Batcher({ lingerDurationMillis: 60_000 }),
+				new Batcher({ lingerMillis: 60_000 }),
 				session,
 			);
 			const submission = producer.submit(AppendRecord.string({ body: "x" }));
@@ -826,9 +822,16 @@ describe("Producer", () => {
 
 		it("withdraws a producer reservation while an earlier write is blocked", async () => {
 			const { transport, sent, ackNext } = createControllableTransport();
-			const session = await RetryAppendSession.create(async () => transport, {
-				maxInflightBatches: 1,
-			});
+			const session = await RetryAppendSession.create(async () => transport);
+			// Hold the pump on its second submission so the third write cannot finish.
+			const submitBatch = session.submitOwned.bind(session);
+			const resume = deferred<void>();
+			vi.spyOn(session, "submitOwned")
+				.mockImplementationOnce(submitBatch)
+				.mockImplementationOnce(async (...args) => {
+					await resume.promise;
+					return submitBatch(...args);
+				});
 			const producer = new Producer(
 				new Batcher({ maxBatchRecords: 1 }),
 				session,
@@ -846,6 +849,7 @@ describe("Producer", () => {
 			await expect(withinDeadline(canceled)).rejects.toBeInstanceOf(
 				AbortedError,
 			);
+			resume.resolve();
 			for (let i = 0; i < 3; i++) {
 				await waitFor(() => sent.length > i);
 				ackNext(i);
@@ -864,10 +868,7 @@ describe("Producer", () => {
 				const session = await RetryAppendSession.create(async () => transport);
 				const producer =
 					kind === "producer"
-						? new Producer(
-								new Batcher({ lingerDurationMillis: 60_000 }),
-								session,
-							)
+						? new Producer(new Batcher({ lingerMillis: 60_000 }), session)
 						: undefined;
 				const target = producer ?? session;
 				const record = AppendRecord.string({ body: "ok" });
@@ -947,7 +948,7 @@ describe("Producer", () => {
 			const producer = new Producer(
 				new Batcher({
 					maxBatchBytes: limit / 2,
-					lingerDurationMillis: 60_000,
+					lingerMillis: 60_000,
 				}),
 				session,
 			);
@@ -1110,7 +1111,7 @@ describe("Producer", () => {
 					{ maxAttempts: 1, requestTimeoutMillis: delay },
 				);
 				const producer = new Producer(
-					new Batcher({ lingerDurationMillis: delay }),
+					new Batcher({ lingerMillis: delay }),
 					session,
 				);
 				const ticket = await producer.submit(
@@ -1129,12 +1130,13 @@ describe("Producer", () => {
 			}
 		});
 
-		it("writer.abort() under backpressure drops parked and blocked records and cancels inflight retries", async () => {
+		it("writer.abort() under backpressure rejects a blocked write and cancels inflight retries", async () => {
 			const { transport, sent, closeCalls, ackNext } =
 				createControllableTransport();
+			const limit = 1024 * 1024;
 			const session = await RetryAppendSession.create(
 				async () => transport,
-				{ maxInflightBatches: 1 },
+				{ maxUnackedBytes: limit },
 				{
 					maxAttempts: 3,
 					requestTimeoutMillis: 10_000,
@@ -1143,27 +1145,26 @@ describe("Producer", () => {
 				},
 			);
 			const producer = new Producer(
-				new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+				new Batcher({ lingerMillis: 60_000, maxBatchBytes: limit / 2 }),
 				session,
 			);
 			const writer = producer.writable.getWriter();
 
-			// r1 occupies the single inflight slot; r2 parks in session.submit()'s
-			// capacityWaiters; r3 blocks inside writable's write() on backpressure.
-			const r1 = await producer.submit(AppendRecord.string({ body: "r1" }));
+			// One full batch and a partial batch leave just eight bytes free.
+			const r1 = await producer.submit(
+				AppendRecord.string({ body: "a".repeat(limit / 2 - 8) }),
+			);
 			await waitFor(() => sent.length === 1);
-			const r2 = await producer.submit(AppendRecord.string({ body: "r2" }));
-			await waitFor(() => (session as any).capacityWaiters.length === 1);
+			const r2 = await producer.submit(
+				AppendRecord.string({ body: "b".repeat(limit / 2 - 16) }),
+			);
 			const r3Write = writer.write(AppendRecord.string({ body: "r3" })).then(
 				() => undefined,
 				(err: unknown) => err,
 			);
-			// Wait until r3 has entered submitInternal() and is parked on transform
-			// backpressure before aborting.
-			await waitFor(() => (producer as any).inflightRecords.length === 1);
+			await expectPending(r3Write);
+			expect(producer.state().unackedBytes).toBe(limit - 8);
 
-			// Abort with a Symbol reason while r1 is held open (would stall 30s if
-			// retried) and r3 is mid-write.
 			const reason = Symbol("stop");
 			await withinDeadline(writer.abort(reason));
 			expect(producer.state()).toMatchObject({
@@ -1176,7 +1177,7 @@ describe("Producer", () => {
 			// Even if the transport later resolves r1, neither r2 nor r3 may be sent.
 			ackNext(0);
 			await new Promise((r) => setTimeout(r, 20));
-			expect(sent.map((entry) => entry.bodies)).toEqual([["r1"]]);
+			expect(sent).toHaveLength(1);
 			expect(closeCalls).toContainEqual({ cancel: true });
 
 			await expect(withinDeadline(r1.ack())).rejects.toMatchObject({
@@ -1188,8 +1189,8 @@ describe("Producer", () => {
 				cause: expect.objectContaining({ name: "AbortedError", cause: reason }),
 			});
 			expect(await withinDeadline(r3Write)).toMatchObject({
-				name: "AbortedError",
-				cause: reason,
+				name: "SessionClosedError",
+				failure: { name: "AbortedError", cause: reason },
 			});
 			await expect(withinDeadline(producer.close())).rejects.toMatchObject({
 				name: "AbortedError",
@@ -1197,11 +1198,11 @@ describe("Producer", () => {
 			});
 		});
 
-		it("pipeTo source error between writes aborts without appending a capacity-parked batch or masking the source error", async () => {
+		it("pipeTo source error between writes aborts without appending the partial batch or masking the source error", async () => {
 			const { transport, sent, ackNext } = createControllableTransport();
 			const session = await RetryAppendSession.create(
 				async () => transport,
-				{ maxInflightBatches: 1 },
+				undefined,
 				{
 					maxAttempts: 3,
 					requestTimeoutMillis: 10_000,
@@ -1210,7 +1211,7 @@ describe("Producer", () => {
 				},
 			);
 			const producer = new Producer(
-				new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+				new Batcher({ lingerMillis: 60_000, maxBatchBytes: 18 }),
 				session,
 			);
 
@@ -1220,7 +1221,7 @@ describe("Producer", () => {
 				async pull(controller) {
 					step += 1;
 					if (step === 1) {
-						controller.enqueue(AppendRecord.string({ body: "r1" }));
+						controller.enqueue(AppendRecord.string({ body: "first" }));
 						return;
 					}
 					if (step === 2) {
@@ -1228,8 +1229,7 @@ describe("Producer", () => {
 						controller.enqueue(AppendRecord.string({ body: "r2" }));
 						return;
 					}
-					// Wait until r2 is parked in capacityWaiters before failing upstream.
-					await waitFor(() => (session as any).capacityWaiters.length === 1);
+					await waitFor(() => producer.state().unackedRecords === 2);
 					controller.error(sourceError);
 				},
 			});
@@ -1239,50 +1239,34 @@ describe("Producer", () => {
 
 			ackNext(0);
 			await new Promise((r) => setTimeout(r, 20));
-			expect(sent.map((entry) => entry.bodies)).toEqual([["r1"]]);
+			expect(sent.map((entry) => entry.bodies)).toEqual([["first"]]);
 			await expect(withinDeadline(producer.close())).rejects.toMatchObject({
 				name: "AbortedError",
 				cause: sourceError,
 			});
 		});
 
-		it("flush failure rejects a capacity-parked batch without appending it while draining already-accepted batches", async () => {
+		it("flush failure rejects a partial batch while draining an accepted batch", async () => {
 			const { transport, sent, ackNext } = createControllableTransport();
 			const session = await RetryAppendSession.create(
 				async () => transport,
-				{ maxInflightBatches: 1 },
+				undefined,
 				{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
 			);
-			const batcher = new Batcher({
-				lingerDurationMillis: 60_000,
-				maxBatchRecords: 10,
-				maxBatchBytes: 60,
-			});
+			const batcher = new Batcher({ lingerMillis: 60_000, maxBatchBytes: 60 });
 			const producer = new Producer(batcher, session);
-
-			// Each 30-byte string has 38 metered bytes: two exceed maxBatchBytes (60),
-			// flushing the prior record while keeping the current one in currentBatch.
 			const r1 = await producer.submit(
-				AppendRecord.string({ body: "a".repeat(30) }),
-			);
-			const r2 = await producer.submit(
-				AppendRecord.string({ body: "b".repeat(30) }),
+				AppendRecord.string({ body: "a".repeat(52) }),
 			);
 			await waitFor(() => sent.length === 1);
-			// r3 flushes r2 into the pump (parked in capacityWaiters) and stays in
-			// currentBatch.
-			const r3 = await producer.submit(
-				AppendRecord.string({ body: "c".repeat(30) }),
-			);
-			await waitFor(() => (session as any).capacityWaiters.length === 1);
+			const r2 = await producer.submit(AppendRecord.string({ body: "b" }));
+			const r3 = await producer.submit(AppendRecord.string({ body: "c" }));
 
 			const flushError = new ProtocolError("batch flush failed");
 			vi.spyOn(batcher, "flush").mockImplementationOnce(() => {
 				throw flushError;
 			});
 
-			// flush() fails: r2 and r3 must reject as never sent immediately, and r2
-			// must never be sent once r1 acks.
 			const flushPromise = producer.flush();
 			await Promise.all([
 				expect(withinDeadline(r2.ack())).rejects.toBeInstanceOf(
@@ -1300,18 +1284,18 @@ describe("Producer", () => {
 			});
 			await expect(withinDeadline(flushPromise)).rejects.toBe(flushError);
 			await expect(withinDeadline(producer.close())).rejects.toBe(flushError);
-			expect(sent.map((entry) => entry.bodies)).toEqual([["a".repeat(30)]]);
+			expect(sent.map((entry) => entry.bodies)).toEqual([["a".repeat(52)]]);
 		});
 
 		it("writer.abort() after a local failure cancels draining batches with the abort reason", async () => {
 			const { transport, sent } = createControllableTransport();
 			const session = await RetryAppendSession.create(
 				async () => transport,
-				{ maxInflightBatches: 1 },
+				undefined,
 				{ maxAttempts: 3, requestTimeoutMillis: 10_000 },
 			);
 			const batcher = new Batcher({
-				lingerDurationMillis: 60_000,
+				lingerMillis: 60_000,
 				maxBatchRecords: 1,
 			});
 			const producer = new Producer(batcher, session);
@@ -1355,7 +1339,7 @@ describe("Producer", () => {
 				[Symbol.asyncDispose]: async () => {},
 			};
 			const producer = new Producer(
-				new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
+				new Batcher({ lingerMillis: 0, maxBatchRecords: 1 }),
 				customSession,
 			);
 

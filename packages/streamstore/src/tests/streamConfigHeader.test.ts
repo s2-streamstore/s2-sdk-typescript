@@ -101,7 +101,7 @@ describe("s2-stream-config header", () => {
 			AppendInput.create([AppendRecord.string({ body: "a" })]),
 		);
 		await stream.read();
-		await stream.appendSession({ maxInflightBatches: 2 });
+		await stream.appendSession({ maxUnackedBytes: 2 * 1024 * 1024 });
 		await stream.readSession({ start: { from: { seqNum: 7 } } });
 
 		const checkTailCall = client.get.mock.calls[0]?.[0];
@@ -132,7 +132,7 @@ describe("s2-stream-config header", () => {
 		).toEqual(streamConfig);
 		expect(makeAppendSession).toHaveBeenCalledWith(
 			"events",
-			{ maxInflightBatches: 2 },
+			{ maxUnackedBytes: 2 * 1024 * 1024 },
 			undefined,
 		);
 		expect(makeReadSession.mock.calls[0]?.[1]).toMatchObject({ seq_num: 7 });

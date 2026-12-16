@@ -51,7 +51,7 @@ describe("Batcher + AppendSession integration", () => {
 		});
 
 		const batcher = new Batcher({
-			lingerDurationMillis: 10,
+			lingerMillis: 10,
 			maxBatchRecords: 100,
 		});
 
@@ -88,7 +88,7 @@ describe("Batcher + AppendSession integration", () => {
 		});
 
 		const batcher = new Batcher({
-			lingerDurationMillis: 0,
+			lingerMillis: 0,
 			maxBatchRecords: 2,
 			matchSeqNum: 5,
 		});
@@ -132,7 +132,7 @@ describe("Batcher + AppendSession integration", () => {
 		});
 
 		const batcher = new Batcher({
-			lingerDurationMillis: 0,
+			lingerMillis: 0,
 			maxBatchRecords: 10,
 		});
 

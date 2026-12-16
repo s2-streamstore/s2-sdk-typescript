@@ -1,8 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
-import { AppendRecord, Batcher, S2 } from "../index.js";
+import { AppendRecord, type Producer, S2 } from "../index.js";
 import type { SessionTransports } from "../lib/stream/types.js";
-import { Producer } from "../producer.js";
 import { hasBasinEnv, useTestBasin } from "./e2eBasin.js";
 
 const transports: SessionTransports[] = ["fetch", "s2s"];
@@ -26,16 +25,7 @@ const pickSampleIndexes = (count: number, sampleSize: number): number[] => {
 };
 
 const encoder = new TextEncoder();
-/**
- * This e2e test codifies what we learned while debugging the Producer bug:
- * 1. Producer must await appendSession.submit per batch; otherwise, a later batch
- *    whose submit promise resolves earlier (because it hit available capacity) can
- *    overtake the slower batch that started first, violating matchSeqNum.
- * 2. The race only shows up under real-world pressure: large byte records, a tiny
- *    session window, matchSeqNum pinning, and highly parallel submit() calls.
- * 3. When the fix is reverted, this test deterministically fails with a
- *    SeqNumMismatchError (matching the image.ts repro), giving us regression coverage.
- */
+// Concurrent submissions must preserve matchSeqNum order when the byte limit stalls a write.
 const buildChunk = (index: number): Uint8Array => {
 	const chunk = new Uint8Array(CHUNK_SIZE_BYTES);
 	chunk.fill((index % 251) + 1);
@@ -75,19 +65,13 @@ describeIf("Producer Integration Tests", () => {
 
 			const startTail = await stream.checkTail();
 
-			const appendSession = await stream.appendSession({
+			const producer = await stream.producer({
 				maxUnackedBytes: 2 * 1024 * 1024,
-				maxInflightBatches: 4,
+				lingerMillis: 10,
+				maxBatchRecords: 1000,
+				maxBatchBytes: 1024 * 1024,
+				matchSeqNum: startTail.tail.seqNum,
 			});
-			const producer = new Producer(
-				new Batcher({
-					lingerDurationMillis: 10,
-					maxBatchRecords: 1000,
-					maxBatchBytes: 1024 * 1024,
-					matchSeqNum: startTail.tail.seqNum,
-				}),
-				appendSession,
-			);
 
 			try {
 				const tickets: Array<Awaited<ReturnType<Producer["submit"]>>> = [];
@@ -150,19 +134,12 @@ describeIf("Producer Integration Tests", () => {
 				forceTransport: transport,
 			});
 
-			const appendSession = await stream.appendSession({
+			const producer = await stream.producer({
 				maxUnackedBytes: 2 * 1024 * 1024,
-				maxInflightBatches: 2,
+				lingerMillis: 0,
+				maxBatchRecords: 1,
+				matchSeqNum: (await stream.checkTail()).tail.seqNum,
 			});
-			const producer = new Producer(
-				new Batcher({
-					lingerDurationMillis: 0,
-					maxBatchRecords: 1,
-					matchSeqNum: (await stream.checkTail()).tail.seqNum,
-				}),
-				appendSession,
-			);
-			producer.pump.catch(() => {});
 
 			const oversized = new Uint8Array(ILLEGAL_RECORD_BYTES);
 			oversized.fill(0xab);

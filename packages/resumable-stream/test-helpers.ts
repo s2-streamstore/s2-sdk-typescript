@@ -2,9 +2,9 @@ import {
 	type AppendSession,
 	type AppendSessionState,
 	Batcher,
-	Producer,
 	type ProducerOptions,
 } from "@s2-dev/streamstore";
+import { Producer } from "../streamstore/src/producer.js";
 
 /** Run the SDK's batching and acknowledgment logic over the test stream's session. */
 export async function openTestProducer(

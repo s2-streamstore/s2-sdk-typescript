@@ -140,7 +140,7 @@ if (tail.seqNum > 0) {
 // Producer for appending messages
 // ---------------------------------------------------------------------------
 
-const producer = await stream.producer({ lingerDurationMillis: 10 });
+const producer = await stream.producer({ lingerMillis: 10 });
 
 // ---------------------------------------------------------------------------
 // Chat loop

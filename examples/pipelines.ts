@@ -37,7 +37,7 @@ const startTail = await stream.checkTail();
 
 // Producer lets us treat batches as a writable stream with built-in retry/backpressure.
 const producer = await stream.producer({
-	lingerDurationMillis: 500,
+	lingerMillis: 500,
 	maxBatchRecords: 200,
 	matchSeqNum: startTail.tail.seqNum,
 	maxUnackedBytes: 4 * 1024 * 1024,

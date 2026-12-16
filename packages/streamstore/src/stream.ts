@@ -458,10 +458,7 @@ export class S2Stream {
 		this.ensureOpen(op);
 		const signal = requestOptions?.signal;
 		const snapshotOptions = sessionOptions
-			? {
-					maxUnackedBytes: sessionOptions.maxUnackedBytes,
-					maxInflightBatches: sessionOptions.maxInflightBatches,
-				}
+			? { maxUnackedBytes: sessionOptions.maxUnackedBytes }
 			: undefined;
 		const transport = await this.getTransport(op);
 		this.ensureOpen(op); // Re-check after async gap

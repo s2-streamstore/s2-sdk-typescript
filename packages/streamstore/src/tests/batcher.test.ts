@@ -87,7 +87,7 @@ for (const mode of ["Batcher", "batchRecords"]) {
 		const run = async () => {
 			if (mode === "Batcher") {
 				await transform(
-					new Batcher({ ...options, lingerDurationMillis: 60_000 }),
+					new Batcher({ ...options, lingerMillis: 60_000 }),
 					records(c),
 					batches,
 				);
@@ -124,7 +124,7 @@ for (const mode of ["Batcher", "batchRecords"]) {
 // TypeScript has a writable input, so there is no pull source to inspect.
 for (const c of state.cases) {
 	it.skipIf(c.input === "pull")(c.name, async () => {
-		const batcher = new Batcher({ lingerDurationMillis: c.options.linger_ms });
+		const batcher = new Batcher({ lingerMillis: c.options.linger_ms });
 		const reader = batcher.readable.getReader();
 		const writer = batcher.writable.getWriter();
 		let offered: Promise<void> | undefined;

@@ -43,7 +43,7 @@ const tail = await stream.checkTail();
 
 // snippet-region producer-core start
 const producer = await stream.producer({
-	lingerDurationMillis: 25,
+	lingerMillis: 25,
 	maxBatchRecords: 200,
 });
 

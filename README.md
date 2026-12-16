@@ -230,14 +230,14 @@ Streams can support up to 200 appended batches per second (per single stream), b
 
 For throughput, you typically want fewer, but larger batches.
 
-`stream.producer()` batches records and owns its append session. Both producers and append sessions default to 5 MiB of unacknowledged records. Set `maxUnackedBytes` to change this limit. A producer needs room for at least two maximum-sized batches. If you use `new Producer(batcher, session)`, give each producer its own session.
+`stream.producer()` batches records and owns its append session. Both producers and append sessions default to 5 MiB of unacknowledged records. Set `maxUnackedBytes` to change this limit. A producer needs room for at least two maximum-sized batches. The `lingerMillis` option sets how long a partial batch waits for more records (5 ms by default).
 
 Records count toward the limit as soon as the producer accepts them, including records waiting for a batch to fill. When capacity runs out, submissions wait in order until acknowledgments free space. Closing the producer rejects submissions still waiting for capacity and drains accepted records.
 
 <!-- snippet:start producer-core -->
 ```ts
 const producer = await stream.producer({
-	lingerDurationMillis: 25,
+	lingerMillis: 25,
 	maxBatchRecords: 200,
 });
 

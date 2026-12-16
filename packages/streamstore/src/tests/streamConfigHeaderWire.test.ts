@@ -151,7 +151,7 @@ async function exercise(transport: SessionTransport, server: TestServer) {
 
 	// Producer uses the stream's append session, so it also sends the handle's streamConfig.
 	const producer = new Producer(
-		new Batcher({ lingerDurationMillis: 1 }),
+		new Batcher({ lingerMillis: 1 }),
 		await transport.makeAppendSession("events"),
 	);
 	const recordTicket = await producer.submit(

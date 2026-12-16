@@ -272,7 +272,7 @@ await basin.streams.create({ stream: streamName }).catch((err: unknown) => {
 
 const streamClient = basin.stream(streamName);
 
-const producer = await streamClient.producer({ lingerDurationMillis: 10 });
+const producer = await streamClient.producer({ lingerMillis: 10 });
 
 // Helper to append a typed event to the session stream.
 const enc = new TextEncoder();

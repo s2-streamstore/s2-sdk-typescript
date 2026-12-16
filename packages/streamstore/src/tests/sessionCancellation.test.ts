@@ -1,6 +1,5 @@
 import { getEventListeners } from "node:events";
 import { describe, expect, it } from "vitest";
-import { Batcher } from "../batching.js";
 import type { RetryConfig } from "../common.js";
 import {
 	AbortedError,
@@ -12,13 +11,8 @@ import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import type { SessionTransports } from "../lib/stream/types.js";
-import { Producer } from "../producer.js";
 import type { S2Stream } from "../stream.js";
-import {
-	AppendInput,
-	AppendRecord,
-	type AppendSessionOptions,
-} from "../types.js";
+import { AppendInput, AppendRecord } from "../types.js";
 import {
 	cleanupAfterEach,
 	type LocalServer,
@@ -322,10 +316,7 @@ it("client close rejects producer records still waiting for the linger timer", a
 	const stream = client
 		.basin("test-basin")
 		.stream("events", { forceTransport: "fetch" });
-	const producer = new Producer(
-		new Batcher({ lingerDurationMillis: 60_000 }),
-		await stream.appendSession(),
-	);
+	const producer = await stream.producer({ lingerMillis: 60_000 });
 	const ticket = await producer.submit(
 		AppendRecord.string({ body: "waiting" }),
 	);
@@ -445,14 +436,14 @@ const record = () => AppendInput.create([AppendRecord.string({ body: "b" })]);
 async function abortableSession(
 	server: SessionServer,
 	transport: SessionTransports,
-	options?: { retry?: RetryConfig; session?: AppendSessionOptions },
+	options?: { retry?: RetryConfig },
 ) {
 	const controller = new AbortController();
 	const session = await streamOn(
 		server,
 		transport,
 		options?.retry,
-	).appendSession(options?.session, { signal: controller.signal });
+	).appendSession(undefined, { signal: controller.signal });
 	return { controller, session };
 }
 
@@ -565,10 +556,7 @@ it.each(TRANSPORTS)(
 	async (transport) => {
 		const server = await startSessionServer(transport);
 		const stream = streamOn(server, transport);
-		const producer = new Producer(
-			new Batcher({ lingerDurationMillis: 60_000 }),
-			await stream.appendSession(),
-		);
+		const producer = await stream.producer({ lingerMillis: 60_000 });
 		const ticket = await producer.submit(AppendRecord.string({ body: "last" }));
 		expect(server.requests()).toBe(0);
 		await withinDeadline(stream.close());
@@ -579,14 +567,15 @@ it.each(TRANSPORTS)(
 );
 
 // spec: r1 A8c
-it("closes an idle producer when the signal aborts before a queued write is accepted", async () => {
+it("aborting an idle producer closes its writer before it can accept a record", async () => {
 	const server = await startSessionServer("fetch");
-	const { controller, session } = await abortableSession(server, "fetch");
-	const producer = new Producer(new Batcher(), session);
+	const controller = new AbortController();
+	const producer = await streamOn(server, "fetch").producer(undefined, {
+		signal: controller.signal,
+	});
 	const writer = producer.writable.getWriter();
-	// Abort before the writable dispatches to the producer.
-	const write = writer.write(AppendRecord.string({ body: "a" }));
 	controller.abort();
+	const write = writer.write(AppendRecord.string({ body: "a" }));
 	await expect(withinDeadline(write)).rejects.toBeInstanceOf(
 		SessionClosedError,
 	);
@@ -707,18 +696,15 @@ describe.each(TRANSPORTS)(
 				const server = await startSessionServer(transport, {
 					appends: "hold",
 				});
-				const { controller, session } = await abortableSession(
-					server,
-					transport,
-					{ session: { maxInflightBatches: 1 } },
+				const controller = new AbortController();
+				const producer = await streamOn(server, transport).producer(
+					{ lingerMillis: 60_000, maxBatchBytes: 20 },
+					{ signal: controller.signal },
 				);
-				// The second batch waits for capacity, so the session never
-				// accepts it.
-				const producer = new Producer(
-					new Batcher({ lingerDurationMillis: 0, maxBatchRecords: 1 }),
-					session,
+				// The first record fills its batch. The second is still lingering at abort.
+				const sent = await producer.submit(
+					AppendRecord.string({ body: "first-batch!" }),
 				);
-				const sent = await producer.submit(AppendRecord.string({ body: "a" }));
 				await waitFor(() => server.requests() === 1);
 				const unsent = await producer.submit(
 					AppendRecord.string({ body: "b" }),

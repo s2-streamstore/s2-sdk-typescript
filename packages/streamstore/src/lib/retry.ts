@@ -1139,7 +1139,6 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	readonly maxUnackedBytes: number;
 	/** Let an owning producer flush its partial batch before the transport closes. */
 	onTransportClose?: () => Promise<void>;
-	private readonly maxInflightBatches?: number;
 	private readonly retryConfig: Required<RetryConfig> & {
 		requestTimeoutMillis: number;
 	};
@@ -1240,11 +1239,6 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				maxUnackedBytes,
 				MAX_APPEND_BYTES,
 			);
-			const batches = this.sessionOptions?.maxInflightBatches;
-			this.maxInflightBatches =
-				batches === undefined
-					? undefined
-					: integer("maxInflightBatches", batches, 1);
 		} catch (error) {
 			if (error instanceof S2Error) {
 				throw attachErrorContext(error, this.op, 1);
@@ -1400,11 +1394,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	}
 
 	private hasCapacity(input: Types.AppendInput): boolean {
-		return (
-			input.meteredBytes <= this.maxUnackedBytes - this.queuedBytes &&
-			(this.maxInflightBatches === undefined ||
-				this.inflight.length < this.maxInflightBatches)
-		);
+		return input.meteredBytes <= this.maxUnackedBytes - this.queuedBytes;
 	}
 
 	/** Reserve capacity for `input` and queue it for the pump, in one step. */

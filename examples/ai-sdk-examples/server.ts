@@ -169,7 +169,7 @@ function messagePreview(msg: ModelMessage): string {
 async function initChat() {
 	const streamName = "ai-sdk-demo/chat";
 	chatStream = basin.stream(streamName);
-	chatProducer = await chatStream.producer({ lingerDurationMillis: 10 });
+	chatProducer = await chatStream.producer({ lingerMillis: 10 });
 
 	const { tail } = await chatStream.checkTail();
 	if (tail.seqNum > 0) {
@@ -486,7 +486,7 @@ async function handleAgentRun(req: Request): Promise<Response> {
 	const streamName = `ai-sdk-demo/agent/run-${runId}`;
 
 	const streamClient = basin.stream(streamName);
-	const producer = await streamClient.producer({ lingerDurationMillis: 10 });
+	const producer = await streamClient.producer({ lingerMillis: 10 });
 
 	const runState: AgentRunState = {
 		clients: new Set<SSEClient>(),
@@ -710,7 +710,7 @@ let dinnerRecords: { seq: number; stream: string; type: string; preview: string 
 async function initDinnerGuest(guest: Guest): Promise<DinnerGuestState> {
 	const streamName = `${DINNER_PREFIX}/guest/${guest.name.toLowerCase().replace(/\s+/g, "-")}`;
 	const stream = basin.stream(streamName);
-	const producer = await stream.producer({ lingerDurationMillis: 10 });
+	const producer = await stream.producer({ lingerMillis: 10 });
 
 	const messages: ModelMessage[] = [];
 	let lastBusSeqNum = -1;
@@ -839,7 +839,7 @@ async function dinnerSaveReasoning(
 async function initDinner() {
 	const busStreamName = `${DINNER_PREFIX}/bus`;
 	dinnerBusStream = basin.stream(busStreamName);
-	dinnerBusProducer = await dinnerBusStream.producer({ lingerDurationMillis: 10 });
+	dinnerBusProducer = await dinnerBusStream.producer({ lingerMillis: 10 });
 
 	dinnerGuestStates = [];
 	for (const guest of guests) {

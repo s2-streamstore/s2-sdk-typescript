@@ -81,7 +81,7 @@ describeIf("Correctness Integration Tests", () => {
 			try {
 				const producer = await stream.producer(
 					{
-						lingerDurationMillis: 5,
+						lingerMillis: 5,
 						maxBatchRecords: 4,
 						maxBatchBytes: 512 * 1024,
 						maxUnackedBytes: 1024 * 1024,

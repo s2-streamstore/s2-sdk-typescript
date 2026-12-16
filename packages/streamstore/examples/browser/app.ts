@@ -395,7 +395,7 @@ document.getElementById("btnProducer")!.addEventListener("click", async () => {
 		btn.disabled = true;
 
 		const producer = await ctx.stream.producer({
-			lingerDurationMillis: linger,
+			lingerMillis: linger,
 			maxBatchRecords: maxRecords,
 		});
 
