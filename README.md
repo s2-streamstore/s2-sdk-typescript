@@ -390,8 +390,8 @@ console.dir(tail, { depth: null });
 ```
 <!-- snippet:end client-config -->
 
-- `appendRetryPolicy: "noSideEffects"` only retries appends that are naturally idempotent via `matchSeqNum`.
-- `appendRetryPolicy: "all"` can retry any failure (higher durability, but can duplicate data without idempotency).
+- `appendRetryPolicy: "noSideEffects"` retries transient failures only when the SDK knows the attempt could not have appended any pending records. For example, after `rate_limited` or `hot_server`, the SDK can retry every unacknowledged batch, even without `matchSeqNum`.
+- `appendRetryPolicy: "all"` (the default) also retries transient failures when records might already have been appended. Use `matchSeqNum` to prevent duplicate appends.
 
 ### Compression
 

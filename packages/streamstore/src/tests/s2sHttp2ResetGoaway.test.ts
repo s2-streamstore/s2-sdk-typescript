@@ -1,12 +1,7 @@
 import { constants as h2Constants } from "node:http2";
 import net, { type AddressInfo, type Socket } from "node:net";
 import { describe, expect, it } from "vitest";
-import {
-	ConnectionLostError,
-	isUnprocessedHttp2StreamError,
-	S2Error,
-	s2Error,
-} from "../error.js";
+import { ConnectionLostError, S2Error, s2Error } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
 import * as Redacted from "../lib/redacted.js";
 import { isRetryable } from "../lib/retry.js";
@@ -129,7 +124,6 @@ describe("HTTP/2 error classification", () => {
 		expect(internal).toBeInstanceOf(ConnectionLostError);
 		expect(isRetryable(internal)).toBe(true);
 		expect(internal.hasNoSideEffects()).toBe(false);
-		expect(isUnprocessedHttp2StreamError(internal)).toBe(false);
 
 		const refused = s2Error(
 			makeH2Err(
@@ -141,7 +135,6 @@ describe("HTTP/2 error classification", () => {
 		expect(isRetryable(refused)).toBe(true);
 		// Only the stream reset code confirms refusal.
 		expect(refused.hasNoSideEffects()).toBe(false);
-		expect(isUnprocessedHttp2StreamError(refused)).toBe(false);
 
 		const sessionErr = s2Error(
 			makeH2Err("ERR_HTTP2_SESSION_ERROR", "Session closed with error code 2"),
@@ -159,33 +152,17 @@ describe("HTTP/2 error classification", () => {
 		expect(goawayErr).toBeInstanceOf(ConnectionLostError);
 		expect(isRetryable(goawayErr)).toBe(true);
 		expect(goawayErr.hasNoSideEffects()).toBe(true);
-		expect(isUnprocessedHttp2StreamError(goawayErr)).toBe(true);
 	});
 });
 
 describe("S2SReadSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 	it.each([
-		[
-			"NGHTTP2_INTERNAL_ERROR",
-			h2Constants.NGHTTP2_INTERNAL_ERROR,
-			"ERR_HTTP2_STREAM_ERROR",
-			false,
-		],
-		[
-			"NGHTTP2_REFUSED_STREAM",
-			h2Constants.NGHTTP2_REFUSED_STREAM,
-			"NGHTTP2_REFUSED_STREAM",
-			true,
-		],
-		[
-			"NGHTTP2_CANCEL",
-			h2Constants.NGHTTP2_CANCEL,
-			"ERR_HTTP2_STREAM_ERROR",
-			false,
-		],
+		["NGHTTP2_INTERNAL_ERROR", h2Constants.NGHTTP2_INTERNAL_ERROR],
+		["NGHTTP2_REFUSED_STREAM", h2Constants.NGHTTP2_REFUSED_STREAM],
+		["NGHTTP2_CANCEL", h2Constants.NGHTTP2_CANCEL],
 	])(
 		"retries mid-read %s instead of truncating as clean EOF and resumes to completion",
-		async (_label, rstCode, expectedCode, expectedNoSideEffects) => {
+		async (_label, rstCode) => {
 			let attempts = 0;
 			const paths: string[] = [];
 			const server = await serveHttp2((stream, headers) => {
@@ -269,7 +246,6 @@ describe("S2SReadSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 			expect(err).toBeInstanceOf(ConnectionLostError);
 			expect(isRetryable(err)).toBe(true);
 			expect(err.hasNoSideEffects()).toBe(true);
-			expect(isUnprocessedHttp2StreamError(err)).toBe(expectedNoSideEffects);
 			expect(attempts).toBe(1);
 		},
 		TEST_TIMEOUT_MS,
@@ -403,41 +379,54 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 		TEST_TIMEOUT_MS,
 	);
 
-	it.each(["refused_stream", "goaway_unprocessed"] as const)(
+	// spec: r1 A6a, T2c
+	it.each([
+		"refused_stream",
+		"goaway_unprocessed",
+		"rate_limited",
+		"hot_server",
+	] as const)(
 		"retries pipelined non-idempotent batches under 'noSideEffects' on %s",
 		async (fault) => {
-			let postAttempts = 0;
+			const attempts: string[][] = [];
 			const server = await serveHttp2((stream, headers) => {
 				if (headers[":method"] === "GET") {
 					stream.respond({ ":status": 200 }, { endStream: true });
 					return;
 				}
-				postAttempts++;
+				const received: string[] = [];
+				const first = attempts.length === 0;
+				attempts.push(received);
 				const parser = new S2SFrameParser();
-				let received = 0;
-				if (postAttempts === 1) {
-					stream.on("data", (chunk: Buffer) => {
-						parser.push(chunk);
-						while (parser.parseFrame()) {
-							received++;
-						}
-						if (received >= 2) {
-							if (fault === "refused_stream") {
-								stream.close(h2Constants.NGHTTP2_REFUSED_STREAM);
-							} else {
-								stream.session?.goaway(h2Constants.NGHTTP2_INTERNAL_ERROR, 1);
-							}
-						}
-					});
-					return;
-				}
-				stream.respond({ ":status": 200 });
-				let nextSeq = 0;
+				if (!first) stream.respond({ ":status": 200 });
 				stream.on("data", (chunk: Buffer) => {
 					parser.push(chunk);
-					while (parser.parseFrame()) {
-						stream.write(s2sAckFrame(nextSeq, nextSeq + 1));
-						nextSeq++;
+					for (
+						let frame = parser.parseFrame();
+						frame;
+						frame = parser.parseFrame()
+					) {
+						const input = Proto.AppendInput.fromBinary(frame.body);
+						received.push(new TextDecoder().decode(input.records[0]!.body));
+						if (!first)
+							stream.write(s2sAckFrame(received.length - 1, received.length));
+					}
+					if (!first || received.length < 2) return;
+					if (fault === "refused_stream") {
+						stream.close(h2Constants.NGHTTP2_REFUSED_STREAM);
+					} else if (fault === "goaway_unprocessed") {
+						stream.session?.goaway(h2Constants.NGHTTP2_INTERNAL_ERROR, 1);
+					} else {
+						stream.respond({ ":status": 200 });
+						stream.end(
+							frameMessage({
+								terminal: true,
+								statusCode: fault === "rate_limited" ? 429 : 502,
+								body: Buffer.from(
+									JSON.stringify({ code: fault, message: "retry" }),
+								),
+							}),
+						);
 					}
 				});
 				stream.on("end", () => stream.end());
@@ -473,7 +462,10 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 				5_000,
 			);
 
-			expect(postAttempts).toBe(2);
+			expect(attempts).toEqual([
+				["a", "b"],
+				["a", "b"],
+			]);
 			expect(ack1.start.seqNum).toBe(0);
 			expect(ack2.start.seqNum).toBe(1);
 		},
@@ -631,7 +623,6 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 				5_000,
 			).catch((e) => e);
 			expect(definiteErr).toBeInstanceOf(ConnectionLostError);
-			expect(isUnprocessedHttp2StreamError(definiteErr)).toBe(true);
 			expect(definiteErr.hasNoSideEffects()).toBe(true);
 			expect(postAttempts).toBe(1);
 

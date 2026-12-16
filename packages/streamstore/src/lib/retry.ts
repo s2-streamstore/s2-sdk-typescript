@@ -11,7 +11,6 @@ import {
 	ConnectionLostError,
 	isReconnectAdvised,
 	isServerDraining,
-	isUnprocessedHttp2StreamError,
 	type OpScope,
 	ProtocolError,
 	requestTimeoutError,
@@ -1737,13 +1736,11 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				const handover = isReconnectAdvised(error) || isServerDraining(error);
 				const draining = madeProgress && handover;
 
-				// Check policy compliance: under noSideEffects, only retry when
-				// we can determine no mutation occurred. This is true if either:
-				// 1. The error itself guarantees no side effects (e.g. rate_limited, hot_server)
-				// 2. No inflight batch may have reached the server in this attempt
+				// A definite error covers every unacknowledged batch on this attempt.
+				const definite = error.hasNoSideEffects();
 				if (
 					this.retryConfig.appendRetryPolicy === "noSideEffects" &&
-					!error.hasNoSideEffects() &&
+					!definite &&
 					this.inflight.some((entry) => entry.sent)
 				) {
 					debugSession(
@@ -1752,31 +1749,6 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					);
 					await this.abort(error, this.currentAttempt + 1);
 					return;
-				}
-
-				// Under noSideEffects, also check that all inflight entries
-				// are idempotent. Non-idempotent entries that were already
-				// sent may have been processed, and resubmitting would cause
-				// duplicates. Drain handoffs and unprocessed HTTP/2 streams
-				// (REFUSED_STREAM or stream.id > GOAWAY lastStreamID) are
-				// exempt: no unacknowledged batch on the stream was processed.
-				if (
-					!handover &&
-					!isUnprocessedHttp2StreamError(error) &&
-					this.retryConfig.appendRetryPolicy === "noSideEffects"
-				) {
-					const hasNonIdempotentSent = this.inflight.some(
-						(entry, index) =>
-							index > 0 && entry.sent && entry.input.matchSeqNum === undefined,
-					);
-					if (hasNonIdempotentSent) {
-						debugSession(
-							"[%s] non-idempotent pipelined entries already sent, aborting under noSideEffects",
-							this.streamName,
-						);
-						await this.abort(error, this.currentAttempt + 1);
-						return;
-					}
 				}
 
 				const effectiveMax = Math.max(1, this.retryConfig.maxAttempts);
@@ -1811,7 +1783,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 
 				madeProgress = false;
 				await this.recover(
-					!error.hasNoSideEffects(),
+					!definite,
 					draining ? 0 : undefined,
 					draining ? undefined : retryAfterMillis(error),
 				);
