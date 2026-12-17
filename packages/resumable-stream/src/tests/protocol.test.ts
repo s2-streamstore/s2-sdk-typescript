@@ -697,73 +697,108 @@ describe("Vercel resumable-stream drop-in context", () => {
 		}
 	}, 3_000);
 
-	it("closes the owned S2 client in createResumableStream when the returned lazy reader is discarded", async () => {
-		const stored: ReadRecord<"string">[] = [];
-		const push = (records: ReadonlyArray<AppendRecordType>) => {
-			const start = stored.length;
-			for (const record of records) {
-				stored.push({
-					seqNum: stored.length,
-					body: toText(record.body),
-					headers: (record.headers ?? []).map(([k, v]) => [
-						toText(k),
-						toText(v),
-					]),
-					timestamp: Date.now(),
-				});
-			}
-			return makeAck(start, stored.length);
-		};
-		const fakeHandle = {
-			async read() {
-				if (stored.length === 0) {
-					throw new ReadUnwrittenError({ tail: { seqNum: 0, timestamp: 0 } });
+	it("manages owned S2 client lifecycles in createResumableStream across discard, read-after-persist, and mid-read cancel", async () => {
+		const makeStore = () => {
+			const stored: ReadRecord<"string">[] = [];
+			const push = (records: ReadonlyArray<AppendRecordType>) => {
+				const start = stored.length;
+				for (const record of records) {
+					stored.push({
+						seqNum: stored.length,
+						body: toText(record.body),
+						headers: (record.headers ?? []).map(([k, v]) => [
+							toText(k),
+							toText(v),
+						]),
+						timestamp: Date.now(),
+					});
 				}
-				return { records: stored.slice(-1) };
-			},
-			async append(input: AppendInput) {
-				return push(input.records);
-			},
-			producer: openTestProducer,
-			async appendSession() {
-				return {
-					readable: new ReadableStream<AppendAck>(),
-					writable: new WritableStream<AppendInput>(),
-					acks: () => new ReadableStream<AppendAck>(),
-					state: testSessionState,
-					async submit(input: AppendInput) {
-						const ack = push(input.records);
+				return makeAck(start, stored.length);
+			};
+			return {
+				stored,
+				handle: {
+					async read() {
+						if (stored.length === 0) {
+							throw new ReadUnwrittenError({
+								tail: { seqNum: 0, timestamp: 0 },
+							});
+						}
+						return { records: stored.slice(-1) };
+					},
+					async append(input: AppendInput) {
+						return push(input.records);
+					},
+					producer: openTestProducer,
+					async appendSession() {
 						return {
-							ack: async () => ack,
-							bytes: 0,
-							numRecords: input.records.length,
+							readable: new ReadableStream<AppendAck>(),
+							writable: new WritableStream<AppendInput>(),
+							acks: () => new ReadableStream<AppendAck>(),
+							state: testSessionState,
+							async submit(input: AppendInput) {
+								const ack = push(input.records);
+								return {
+									ack: async () => ack,
+									bytes: 0,
+									numRecords: input.records.length,
+								};
+							},
+							async close() {},
+							async [Symbol.asyncDispose]() {},
 						};
 					},
+					async readSession(input?: {
+						start?: { from?: { seqNum?: number } };
+					}) {
+						const from = input?.start?.from?.seqNum ?? 0;
+						let idx = from;
+						return new ReadableStream<ReadRecord<"string">>(
+							{
+								async pull(controller) {
+									while (idx >= stored.length) {
+										await new Promise((r) => setTimeout(r, 5));
+									}
+									controller.enqueue(stored[idx++]!);
+								},
+							},
+							{ highWaterMark: 0 },
+						);
+					},
 					async close() {},
-					async [Symbol.asyncDispose]() {},
-				};
-			},
-			async close() {},
+				},
+			};
 		};
-		const basinSpy = vi
-			.spyOn(S2Client.prototype, "basin")
-			.mockReturnValue({ stream: () => fakeHandle } as any);
+
+		const stores = new Map<string, ReturnType<typeof makeStore>>();
+		const basinSpy = vi.spyOn(S2Client.prototype, "basin").mockReturnValue({
+			stream: (name: string) => {
+				let store = stores.get(name);
+				if (!store) {
+					store = makeStore();
+					stores.set(name, store);
+				}
+				return store.handle;
+			},
+		} as any);
 		const closeSpy = vi
 			.spyOn(S2Client.prototype, "close")
 			.mockResolvedValue(undefined);
+		const config = {
+			accessToken: "test-token",
+			basin: "test-basin",
+			batchSize: 1,
+			lingerDuration: 0,
+		};
 		try {
-			let bg!: Promise<unknown>;
-			const stream = await createResumableStream(
+			// 1. Discarding the lazy reader closes the persist client once done.
+			let bg1!: Promise<unknown>;
+			const discarded = await createResumableStream(
 				{
 					waitUntil: (p) => {
-						bg = p;
+						bg1 = p;
 					},
-					config: {
-						accessToken: "test-token",
-						basin: "test-basin",
-						batchSize: 1,
-						lingerDuration: 0,
-					},
+					config,
 				},
 				() =>
 					new ReadableStream<string>({
@@ -774,9 +809,68 @@ describe("Vercel resumable-stream drop-in context", () => {
 					}),
 				"discarded-stream",
 			);
-			expect(stream).not.toBeNull();
-			await bg;
-			expect(closeSpy).toHaveBeenCalledOnce();
+			expect(discarded).not.toBeNull();
+			await bg1;
+			expect(closeSpy).toHaveBeenCalledTimes(1);
+
+			// 2. Consuming the lazy reader after persistence finishes creates and closes its own client.
+			closeSpy.mockClear();
+			let bg2!: Promise<unknown>;
+			const afterPersist = await createResumableStream(
+				{
+					waitUntil: (p) => {
+						bg2 = p;
+					},
+					config,
+				},
+				() =>
+					new ReadableStream<string>({
+						start(c) {
+							c.enqueue("after");
+							c.close();
+						},
+					}),
+				"read-after-persist",
+			);
+			await bg2;
+			expect(closeSpy).toHaveBeenCalledTimes(1);
+			const r2 = afterPersist!.getReader();
+			expect(await r2.read()).toEqual({ done: false, value: "after" });
+			expect(await r2.read()).toEqual({ done: true, value: undefined });
+			expect(closeSpy).toHaveBeenCalledTimes(2);
+
+			// 3. Reading before persistence finishes and cancelling closes both clients.
+			closeSpy.mockClear();
+			let bg3!: Promise<unknown>;
+			let release!: () => void;
+			const gate = new Promise<void>((r) => {
+				release = r;
+			});
+			const midCancel = await createResumableStream(
+				{
+					waitUntil: (p) => {
+						bg3 = p;
+					},
+					config,
+				},
+				() =>
+					new ReadableStream<string>({
+						async start(c) {
+							c.enqueue("part-1");
+							await gate;
+							c.enqueue("part-2");
+							c.close();
+						},
+					}),
+				"read-mid-cancel",
+			);
+			const r3 = midCancel!.getReader();
+			expect(await r3.read()).toEqual({ done: false, value: "part-1" });
+			await r3.cancel("disconnect");
+			expect(closeSpy).toHaveBeenCalledTimes(1);
+			release();
+			await bg3;
+			expect(closeSpy).toHaveBeenCalledTimes(2);
 		} finally {
 			basinSpy.mockRestore();
 			closeSpy.mockRestore();

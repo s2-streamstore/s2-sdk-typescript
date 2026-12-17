@@ -343,24 +343,26 @@ function createLazyTailStream(
 						if (cancelled) return;
 						if (done) {
 							sessionDone = true;
-							controller.close();
 							await cleanup();
+							if (!cancelled) controller.close();
 							return;
 						}
 						if (isFenceRecord(record)) {
 							assembler.reset();
 							if (isTerminalFence(record)) {
-								if (record.body.startsWith("error-")) {
-									const failure = options?.getError?.();
-									controller.error(
-										failure
-											? failure.value
-											: new Error("Stream ended with an error"),
-									);
-								} else {
-									controller.close();
-								}
 								await cleanup();
+								if (!cancelled) {
+									if (record.body.startsWith("error-")) {
+										const failure = options?.getError?.();
+										controller.error(
+											failure
+												? failure.value
+												: new Error("Stream ended with an error"),
+										);
+									} else {
+										controller.close();
+									}
+								}
 								return;
 							}
 							continue;
@@ -381,11 +383,11 @@ function createLazyTailStream(
 					}
 				} catch (error: unknown) {
 					sessionDone = true;
+					await cleanup();
 					if (!cancelled) {
 						debugLog("Error processing stream:", streamId, error);
 						controller.error(error);
 					}
-					await cleanup();
 				}
 			},
 			async cancel(reason) {
