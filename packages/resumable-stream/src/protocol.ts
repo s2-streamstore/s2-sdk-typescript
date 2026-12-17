@@ -13,6 +13,7 @@ import {
 } from "@s2-dev/streamstore";
 
 const PART_HEADER = "part";
+const STOP_POLL_MS = 1000;
 const MAX_PLAIN_BODY_BYTES = AppendRecord.maxBodyBytes();
 const MAX_PART_BODY_BYTES = AppendRecord.maxBodyBytes([[PART_HEADER, "first"]]);
 // FetchTransport sends string-only batches as JSON, where escapes (\", \\, \u001b)
@@ -323,4 +324,108 @@ export async function persistToS2<T>({
 	} finally {
 		await handle.close();
 	}
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+	if (ms <= 0 || signal.aborted) return Promise.resolve();
+	return new Promise<void>((resolve) => {
+		const finish = () => {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", finish);
+			resolve();
+		};
+		const timer = setTimeout(finish, ms);
+		signal.addEventListener("abort", finish, { once: true });
+	});
+}
+
+export interface StopWatcher {
+	markWrite(): void;
+	markAppended(seqNum: number): void;
+	stop(): void;
+	finish(): Promise<void>;
+}
+
+/**
+ * Polls the stream tail while a writer is idle so a remote stop or takeover
+ * fence aborts the producer without waiting for the next source chunk.
+ */
+export function startStopWatcher({
+	s2,
+	basin,
+	stream,
+	fromSeqNum,
+	onStop,
+	pollMs = STOP_POLL_MS,
+}: {
+	s2: S2;
+	basin: string;
+	stream: string;
+	fromSeqNum: number;
+	onStop: () => void;
+	pollMs?: number;
+}): StopWatcher {
+	const watchAbort = new AbortController();
+	let lastWrite = Date.now();
+	let finishing = false;
+	let from = fromSeqNum;
+
+	const run = (async () => {
+		let watchHandle: S2Stream | undefined;
+		try {
+			while (!finishing && !watchAbort.signal.aborted) {
+				await sleepAbortable(pollMs, watchAbort.signal);
+				if (
+					finishing ||
+					watchAbort.signal.aborted ||
+					Date.now() - lastWrite < pollMs
+				) {
+					continue;
+				}
+				watchHandle ??= s2.basin(basin).stream(stream);
+				if (typeof watchHandle.checkTail === "function") {
+					const tail = await watchHandle
+						.checkTail({ signal: watchAbort.signal })
+						.catch(() => undefined);
+					if (tail && tail.tail.seqNum <= from) continue;
+				}
+				if (finishing || watchAbort.signal.aborted) break;
+				const batch = await watchHandle
+					.read(
+						{ start: { from: { seqNum: from } }, stop: { waitSecs: 0 } },
+						{ as: "string", signal: watchAbort.signal },
+					)
+					.catch(() => undefined);
+				const records = batch?.records ?? [];
+				if (records.length === 0) continue;
+				from = records.at(-1)!.seqNum + 1;
+				if (records.some(isFenceRecord) && !finishing) {
+					onStop();
+					return;
+				}
+			}
+		} finally {
+			await watchHandle?.close?.();
+		}
+	})();
+
+	const stop = () => {
+		finishing = true;
+		watchAbort.abort();
+	};
+
+	return {
+		markWrite() {
+			lastWrite = Date.now();
+		},
+		markAppended(seqNum: number) {
+			lastWrite = Date.now();
+			from = Math.max(from, seqNum + 1);
+		},
+		stop,
+		async finish() {
+			stop();
+			await run;
+		},
+	};
 }
