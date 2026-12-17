@@ -260,6 +260,18 @@ export async function persistToS2<T>({
 	let nextSeqNum = startSeqNum;
 	const unacked: TrackedRecord[] = [];
 	let producer: Producer | undefined;
+	let finished = false;
+	let backgroundRecoveryError: unknown | undefined;
+	let opChain: Promise<void> = Promise.resolve();
+
+	const serialized = <R>(fn: () => Promise<R>): Promise<R> => {
+		const next = opChain.then(fn, fn);
+		opChain = next.then(
+			() => {},
+			() => {},
+		);
+		return next;
+	};
 
 	const advanceAcked = (upToSeqNum: number, notify: boolean) => {
 		if (upToSeqNum <= ackedNextSeqNum) return;
@@ -306,8 +318,9 @@ export async function persistToS2<T>({
 		ticket: Awaited<ReturnType<Producer["submit"]>>,
 		entry: TrackedRecord,
 	) => {
-		// A failed append must stop an idle source, not wait for its next chunk,
-		// unless the error is a recoverable seq-num mismatch from our own retry.
+		// A failed append must stop an idle source, not wait for its next chunk.
+		// On a recoverable seq-num mismatch from our own retry, start recovery
+		// immediately so queued records flush even while the source is idle.
 		ticket.ack().then(
 			(ack) => {
 				if (entry.isSource && !entry.notified) {
@@ -317,7 +330,15 @@ export async function persistToS2<T>({
 				advanceAcked(ack.seqNum + 1, false);
 			},
 			(err) => {
-				if (recoverableSeqNum(err) === undefined) {
+				if (recoverableSeqNum(err) !== undefined) {
+					void serialized(async () => {
+						if (finished || backgroundRecoveryError !== undefined) return;
+						await recoverFromMismatch(err);
+					}).catch((recoveryErr) => {
+						backgroundRecoveryError ??= recoveryErr;
+						abortSource?.();
+					});
+				} else {
 					abortSource?.();
 				}
 			},
@@ -357,29 +378,33 @@ export async function persistToS2<T>({
 		}
 	};
 
-	const submitRecord = async (
+	const submitRecord = (
 		record: AppendRecord,
 		isSource: boolean,
-	): Promise<void> => {
-		while (true) {
-			producer ??= await openProducer(ackedNextSeqNum);
-			try {
-				const ticket = await producer.submit(record);
-				const entry: TrackedRecord = {
-					seqNum: nextSeqNum++,
-					record,
-					isSource,
-					notified: false,
-				};
-				unacked.push(entry);
-				trackTicket(ticket, entry);
-				return;
-			} catch (err) {
-				if (await recoverFromMismatch(err)) continue;
-				throw err;
+	): Promise<void> =>
+		serialized(async () => {
+			if (backgroundRecoveryError !== undefined) {
+				throw backgroundRecoveryError;
 			}
-		}
-	};
+			while (true) {
+				producer ??= await openProducer(ackedNextSeqNum);
+				try {
+					const ticket = await producer.submit(record);
+					const entry: TrackedRecord = {
+						seqNum: nextSeqNum++,
+						record,
+						isSource,
+						notified: false,
+					};
+					unacked.push(entry);
+					trackTicket(ticket, entry);
+					return;
+				} catch (err) {
+					if (await recoverFromMismatch(err)) continue;
+					throw err;
+				}
+			}
+		});
 
 	try {
 		try {
@@ -408,18 +433,25 @@ export async function persistToS2<T>({
 		}
 
 		let closeError: unknown | undefined;
-		while (producer) {
-			const err = await closeProducer();
-			if (err === undefined) break;
-			try {
-				if (await recoverFromMismatch(err)) continue;
-			} catch (recoveryErr) {
-				closeError = recoveryErr;
+		await serialized(async () => {
+			if (backgroundRecoveryError !== undefined) {
+				closeError = backgroundRecoveryError;
+				await closeProducer();
+				return;
+			}
+			while (producer) {
+				const err = await closeProducer();
+				if (err === undefined) break;
+				try {
+					if (await recoverFromMismatch(err)) continue;
+				} catch (recoveryErr) {
+					closeError = recoveryErr;
+					break;
+				}
+				closeError = err;
 				break;
 			}
-			closeError = err;
-			break;
-		}
+		});
 
 		const failure = combineErrors([sourceError, finalizationError, closeError]);
 		if (failure !== undefined) {
@@ -429,6 +461,8 @@ export async function persistToS2<T>({
 			throw failure;
 		}
 	} finally {
+		finished = true;
+		await opChain;
 		await handle.close();
 	}
 }

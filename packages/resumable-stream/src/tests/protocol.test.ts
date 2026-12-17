@@ -254,13 +254,18 @@ describe("persistToS2", () => {
 		expect(finalRecordsError).toBeInstanceOf(Error);
 	});
 
-	it("recovers from a retried append SeqNumMismatchError without dropping records, duplicating data, or aborting the source", async () => {
+	it("recovers from a retried append SeqNumMismatchError without dropping records, duplicating data, stalling queued chunks, or aborting the source", async () => {
 		const committed: AppendRecordType[] = [];
 		const appendedSeqs: number[] = [];
 		const abortSource = vi.fn();
 		let nextSeq = 1;
 		let droppedMidBatch = false;
 		let droppedFinalBatch = false;
+		let releaseGammaAck!: () => void;
+		const gammaCommitted = new Promise<void>((resolve) => {
+			releaseGammaAck = resolve;
+		});
+		let rejectBetaAck!: (err: unknown) => void;
 
 		const handle = {
 			producer: openTestProducer,
@@ -280,20 +285,44 @@ describe("persistToS2", () => {
 								assignableSeqNum: nextSeq,
 							});
 						}
-						const start = nextSeq;
-						committed.push(...input.records);
-						nextSeq += input.records.length;
-
-						// Simulate a transport drop right after S2 commits the batch,
-						// so the retry fails with SeqNumMismatchError(assignableSeqNum).
 						const firstBody = toText(input.records[0]!.body);
+
+						// Simulate a pipelined session where "beta" commits on S2 before
+						// a connection drop rejects its ack with SeqNumMismatchError while
+						// "gamma" is already queued behind it and the source is idle.
 						if (!droppedMidBatch && firstBody === "beta") {
 							droppedMidBatch = true;
-							throw new SeqNumMismatchError({
+							committed.push(...input.records);
+							nextSeq += input.records.length;
+							const ackPromise = new Promise<AppendAck>((_, reject) => {
+								rejectBetaAck = reject;
+							});
+							return {
+								ack: () => ackPromise,
+								bytes: 0,
+								numRecords: input.records.length,
+							};
+						}
+						if (droppedMidBatch && rejectBetaAck && firstBody === "gamma") {
+							const fail = rejectBetaAck;
+							rejectBetaAck = undefined as unknown as (err: unknown) => void;
+							const err = new SeqNumMismatchError({
 								message: "retry saw already-committed batch",
 								assignableSeqNum: nextSeq,
 							});
+							queueMicrotask(() => fail(err));
+							return {
+								ack: () => Promise.reject(err),
+								bytes: 0,
+								numRecords: input.records.length,
+							};
 						}
+
+						const start = nextSeq;
+						committed.push(...input.records);
+						nextSeq += input.records.length;
+						if (firstBody === "gamma") releaseGammaAck();
+
 						if (!droppedFinalBatch && firstBody === "end-token") {
 							droppedFinalBatch = true;
 							throw new SeqNumMismatchError({
@@ -319,11 +348,21 @@ describe("persistToS2", () => {
 			async close() {},
 		};
 
+		async function* sourceWithIdleWait() {
+			yield "alpha";
+			yield "beta";
+			yield "gamma";
+			// Pause like a model waiting on a client tool result: "gamma" must
+			// flush via background recovery before the source yields again.
+			await gammaCommitted;
+			yield "delta";
+		}
+
 		await persistToS2({
 			s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
 			basin: "test-basin",
 			stream: "test-stream",
-			source: fromValues(["alpha", "beta", "gamma", "delta"]),
+			source: sourceWithIdleWait(),
 			fencingToken: "session-1",
 			batchSize: 1,
 			lingerDuration: 0,
@@ -343,7 +382,7 @@ describe("persistToS2", () => {
 			{ body: "end-token", headers: [["", "fence"]] },
 		]);
 		expect(appendedSeqs).toEqual([1, 2, 3, 4]);
-	});
+	}, 3_000);
 });
 
 describe("multipart chunking and reassembly", () => {
