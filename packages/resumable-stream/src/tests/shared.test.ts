@@ -14,6 +14,7 @@ import { createResumableStreamContext } from "../index.js";
 import {
 	claimSessionGeneration,
 	claimSharedGeneration,
+	isMissingStreamError,
 	replayActiveGenerationStringRecords,
 	replaySessionStringRecords,
 	tailGenerationStringRecords,
@@ -662,48 +663,6 @@ describe("tailStringRecords", () => {
 		expect(records).toEqual([]);
 	});
 
-	it("treats stream_deletion_pending (HTTP 409) as missing across read probes and replay", async () => {
-		const deletionPending = () =>
-			new ServerError({
-				message: "stream deletion pending",
-				status: 409,
-				code: "stream_deletion_pending",
-			});
-		const deletingHandle = {
-			async read() {
-				throw deletionPending();
-			},
-			async readSession() {
-				throw deletionPending();
-			},
-			async checkTail() {
-				throw deletionPending();
-			},
-			async close() {},
-		};
-		const fakeS2 = {
-			basin: () => ({ stream: () => deletingHandle }),
-			close: async () => {},
-		} as unknown as S2;
-
-		const ctx = createResumableStreamContext({
-			waitUntil: null,
-			s2: fakeS2,
-			basin: "b",
-		});
-		const chat = createChat(
-			{ waitUntil: null, s2: fakeS2, basin: "b", mode: "shared" },
-			{ makeErrorChunk: () => ({}), responseHeaders: {} },
-		);
-
-		expect(await ctx.hasExistingStream("expired")).toBeNull();
-		expect(await ctx.resumeExistingStream("expired")).toBeNull();
-		expect((await chat.replay("expired")).status).toBe(204);
-		expect(
-			await drainAsyncIterable(tailStringRecords(deletingHandle as any, 5)),
-		).toEqual([]);
-	});
-
 	it("respects fromSeqNum when provided", async () => {
 		const handle = new MockStreamHandle([
 			readRecord({
@@ -740,6 +699,90 @@ describe("tailStringRecords", () => {
 			{ body: "first", nextSeqNum: 2 },
 			{ body: "second", nextSeqNum: 3 },
 		]);
+	});
+});
+
+describe("isMissingStreamError", () => {
+	const serverError = (status: number, code?: string) =>
+		new ServerError({ message: "error", status, code });
+
+	it("matches stream_not_found, unstructured 404s and stream_deletion_pending only", () => {
+		expect(isMissingStreamError(serverError(404, "stream_not_found"))).toBe(
+			true,
+		);
+		expect(isMissingStreamError(serverError(404))).toBe(true);
+		expect(
+			isMissingStreamError(serverError(409, "stream_deletion_pending")),
+		).toBe(true);
+
+		expect(isMissingStreamError(serverError(404, "basin_not_found"))).toBe(
+			false,
+		);
+		expect(
+			isMissingStreamError(serverError(409, "basin_deletion_pending")),
+		).toBe(false);
+		expect(isMissingStreamError(serverError(409, "transaction_conflict"))).toBe(
+			false,
+		);
+		expect(isMissingStreamError(serverError(409))).toBe(false);
+		expect(
+			isMissingStreamError(serverError(500, "stream_deletion_pending")),
+		).toBe(false);
+		expect(isMissingStreamError(new Error("stream_not_found"))).toBe(false);
+	});
+
+	it("treats a stream pending deletion as missing in read probes and replay", async () => {
+		const reject = async () => {
+			throw serverError(409, "stream_deletion_pending");
+		};
+		const handle = {
+			read: reject,
+			readSession: reject,
+			checkTail: reject,
+			close: async () => {},
+		};
+		const s2 = {
+			basin: () => ({ stream: () => handle }),
+			close: async () => {},
+		} as unknown as S2;
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2,
+			basin: "b",
+		});
+		const chat = createChat(
+			{ waitUntil: null, s2, basin: "b", mode: "shared" },
+			{ makeErrorChunk: () => ({}), responseHeaders: {} },
+		);
+
+		expect(await ctx.hasExistingStream("deleted")).toBeNull();
+		expect(await ctx.resumeExistingStream("deleted")).toBeNull();
+		expect((await chat.replay("deleted")).status).toBe(204);
+		expect(
+			await drainAsyncIterable(tailStringRecords(handle as any, 5)),
+		).toEqual([]);
+	});
+
+	it("still throws when the basin is pending deletion", async () => {
+		const error = serverError(409, "basin_deletion_pending");
+		const s2 = {
+			basin: () => ({
+				stream: () => ({
+					read: async () => {
+						throw error;
+					},
+					close: async () => {},
+				}),
+			}),
+			close: async () => {},
+		} as unknown as S2;
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2,
+			basin: "b",
+		});
+
+		await expect(ctx.hasExistingStream("deleted")).rejects.toBe(error);
 	});
 });
 
