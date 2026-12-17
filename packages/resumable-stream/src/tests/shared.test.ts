@@ -67,6 +67,42 @@ it("PR #398: cancellation releases a reader while its transport is still opening
 	}
 }, 3000);
 
+it("replay returns 200 headers immediately for an active generation before the first chunk arrives", async () => {
+	const openingFence = readRecord({
+		seqNum: 0,
+		body: "session-active",
+		headers: [["", "fence"]],
+		timestamp: Date.now(),
+	});
+	const cancel = vi.fn();
+	const handle = {
+		async read() {
+			return { records: [openingFence] };
+		},
+		async readSession() {
+			return new ReadableStream<ReadRecord<"string">>({
+				start() {},
+				cancel,
+			});
+		},
+		close: vi.fn(),
+	};
+	const chat = createChat(
+		{ waitUntil: null, accessToken: "t", basin: "b", mode: "shared" },
+		{ makeErrorChunk: () => ({}), responseHeaders: {} },
+		{ basin: () => ({ stream: () => handle }) } as unknown as S2,
+	);
+
+	// Must resolve 200 immediately without waiting for any data record.
+	const response = await chat.replay("s");
+	expect(response.status).toBe(200);
+	expect(handle.close).not.toHaveBeenCalled();
+
+	// Cancelling the response closes the handle cleanly.
+	await response.body!.cancel();
+	expect(handle.close).toHaveBeenCalled();
+}, 1000);
+
 function readRecord(partial: {
 	seqNum: number;
 	body: string;
