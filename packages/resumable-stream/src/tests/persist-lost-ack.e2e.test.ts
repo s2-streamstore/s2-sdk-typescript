@@ -5,6 +5,7 @@ import {
 	AppendRecord,
 	S2,
 	S2Environment,
+	type S2Stream,
 } from "@s2-dev/streamstore";
 import { afterAll, describe, expect, it } from "vitest";
 import { persistToS2 } from "../protocol.js";
@@ -31,8 +32,14 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 		}
 	});
 
-	/** A proxy that forwards one matching append to S2 but drops its reply. */
-	async function proxyDroppingReplyTo(marker: string): Promise<string> {
+	/**
+	 * A proxy that forwards the first request containing `marker` to S2, runs
+	 * `beforeDrop`, then drops the reply.
+	 */
+	async function proxyDroppingReplyTo(
+		marker: string | undefined,
+		beforeDrop?: () => Promise<unknown>,
+	) {
 		const upstream = new URL(endpoint!);
 		let dropped = false;
 		const server = http.createServer((req, res) => {
@@ -51,9 +58,14 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 					(upstreamRes) => {
 						const reply: Buffer[] = [];
 						upstreamRes.on("data", (chunk) => reply.push(chunk));
-						upstreamRes.on("end", () => {
-							if (!dropped && body.toString("latin1").includes(marker)) {
+						upstreamRes.on("end", async () => {
+							if (
+								marker !== undefined &&
+								!dropped &&
+								body.toString("latin1").includes(marker)
+							) {
 								dropped = true;
+								await beforeDrop?.();
 								req.socket.destroy();
 								return;
 							}
@@ -67,10 +79,16 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 		});
 		servers.push(server);
 		await new Promise<void>((resolve) => server.listen(0, resolve));
-		return `http://localhost:${(server.address() as AddressInfo).port}`;
+		return {
+			url: `http://localhost:${(server.address() as AddressInfo).port}`,
+			dropped: () => dropped,
+		};
 	}
 
-	async function setup(dropReplyTo: string) {
+	async function setup(
+		dropReplyTo?: string,
+		beforeDrop?: (stream: S2Stream) => Promise<unknown>,
+	) {
 		const basin = `lost-ack-${Math.random().toString(36).slice(2, 10)}`;
 		basins.push(basin);
 		await direct.basins.create({
@@ -84,10 +102,12 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 				matchSeqNum: 0,
 			}),
 		);
-		const proxy = await proxyDroppingReplyTo(dropReplyTo);
+		const proxy = await proxyDroppingReplyTo(dropReplyTo, () =>
+			beforeDrop ? beforeDrop(stream) : Promise.resolve(),
+		);
 		const viaProxy = new S2({
 			accessToken: "test",
-			endpoints: { account: proxy, basin: proxy },
+			endpoints: { account: proxy.url, basin: proxy.url },
 		});
 		const s2 = {
 			basin: (name: string) => ({
@@ -102,7 +122,7 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 			);
 			return batch.records.map((record) => record.body);
 		};
-		return { basin, stream, s2, bodies };
+		return { basin, stream, s2, bodies, dropped: proxy.dropped };
 	}
 
 	function persist(s2: S2, basin: string, values: string[]) {
@@ -132,7 +152,7 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 	}
 
 	it("continues after a lost mid-stream reply without losing or repeating records", async () => {
-		const { basin, s2, bodies } = await setup("beta");
+		const { basin, s2, bodies, dropped } = await setup("beta");
 		const { done, appended } = persist(s2, basin, [
 			"alpha",
 			"beta",
@@ -141,6 +161,7 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 		]);
 
 		await done;
+		expect(dropped()).toBe(true);
 		expect(await bodies()).toEqual([
 			"session-1",
 			"alpha",
@@ -153,10 +174,11 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 	}, 30_000);
 
 	it("finishes when the terminal fence's reply is lost", async () => {
-		const { basin, s2, bodies } = await setup("end-1-done");
+		const { basin, s2, bodies, dropped } = await setup("end-1-done");
 		const { done } = persist(s2, basin, ["alpha", "beta"]);
 
 		await done;
+		expect(dropped()).toBe(true);
 		expect(await bodies()).toEqual([
 			"session-1",
 			"alpha",
@@ -166,7 +188,7 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 	}, 30_000);
 
 	it("fails when another writer's trim moved the stream, instead of counting it as ours", async () => {
-		const { basin, stream, s2 } = await setup("no-reply-is-dropped");
+		const { basin, stream, s2 } = await setup();
 		await stream.append(
 			AppendInput.create([AppendRecord.trim(0)], { fencingToken: "session-1" }),
 		);
@@ -174,5 +196,22 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 
 		await expect(done).rejects.toThrow();
 		expect(appended).toEqual([]);
+	}, 30_000);
+
+	it("fails when another writer's trim lands while an append's reply is lost", async () => {
+		const { basin, s2, bodies, dropped } = await setup("alpha", (stream) =>
+			stream.append(
+				AppendInput.create([AppendRecord.trim(0)], {
+					fencingToken: "session-1",
+				}),
+			),
+		);
+		const { done, appended } = persist(s2, basin, ["alpha", "beta", "gamma"]);
+
+		await expect(done).rejects.toThrow(/Another writer appended/);
+		expect(dropped()).toBe(true);
+		expect(appended).not.toContain(2);
+		// The error fence still ends readers.
+		expect((await bodies()).at(-1)).toBe("error-1-x");
 	}, 30_000);
 });

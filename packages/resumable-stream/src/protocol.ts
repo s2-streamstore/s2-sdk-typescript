@@ -6,6 +6,7 @@ import {
 	IndefiniteAppendError,
 	type Producer,
 	type ReadRecord,
+	ReadUnwrittenError,
 	type RecordSubmitTicket,
 	randomToken,
 	S2,
@@ -213,6 +214,30 @@ function fenceTokenOf(record: AppendRecord): string | undefined {
 		: undefined;
 }
 
+function bytesOf(value: string | Uint8Array): Uint8Array {
+	return typeof value === "string" ? textEncoder.encode(value) : value;
+}
+
+function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+function isSameRecord(
+	stored: ReadRecord<"bytes">,
+	sent: AppendRecord,
+): boolean {
+	const sentHeaders = sent.headers ?? [];
+	return (
+		equalBytes(stored.body, bytesOf(sent.body)) &&
+		stored.headers.length === sentHeaders.length &&
+		sentHeaders.every(
+			([name, value], i) =>
+				equalBytes(stored.headers[i]![0], bytesOf(name)) &&
+				equalBytes(stored.headers[i]![1], bytesOf(value)),
+		)
+	);
+}
+
 function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
 	// Dedupe by identity: a terminal pump error surfaces from multiple phases.
 	const failures = [...new Set(errors.filter((error) => error !== undefined))];
@@ -303,8 +328,9 @@ export async function persistToS2<T>({
 	};
 
 	/**
-	 * Where our own records end in the stream after an append that may have
-	 * landed, or undefined when the failure does not prove they are ours.
+	 * Where our records would end if an append that may have landed did, or
+	 * undefined when the failure rules that out. Another writer can also move
+	 * the stream, so recovery checks the stored records before trusting this.
 	 */
 	const landedUpTo = (error: unknown): number | undefined => {
 		const final = indefiniteFinalError(error);
@@ -388,14 +414,56 @@ export async function persistToS2<T>({
 		);
 	};
 
+	/** Whether every record before `upTo` that S2 has not confirmed is ours. */
+	const storedAsSent = async (upTo: number): Promise<boolean> => {
+		const expected = unacked.filter((entry) => entry.seqNum < upTo);
+		let i = 0;
+		while (i < expected.length) {
+			let records: ReadonlyArray<ReadRecord<"bytes">>;
+			try {
+				({ records } = await handle.read(
+					{
+						start: { from: { seqNum: expected[i]!.seqNum } },
+						stop: { limits: { count: expected.length - i }, waitSecs: 0 },
+					},
+					{ as: "bytes" },
+				));
+			} catch (err) {
+				if (err instanceof ReadUnwrittenError) return false;
+				throw err;
+			}
+			if (records.length === 0) return false;
+			for (const record of records) {
+				const entry = expected[i];
+				if (
+					!entry ||
+					record.seqNum !== entry.seqNum ||
+					!isSameRecord(record, entry.record)
+				) {
+					return false;
+				}
+				i += 1;
+			}
+		}
+		return true;
+	};
+
 	const recoverFromAmbiguousAppend = async (
 		error: unknown,
 	): Promise<boolean> => {
-		let landed = landedUpTo(error);
+		let cause = error;
+		let landed = landedUpTo(cause);
 		if (landed === undefined) return false;
 
 		await closeProducer();
 		while (true) {
+			if (!(await storedAsSent(landed))) {
+				// Not an S2Error, so callers never mistake it for a takeover.
+				throw new Error(
+					"[resumable-stream] Another writer appended to the stream while an append's outcome was unknown.",
+					{ cause },
+				);
+			}
 			advanceAcked(landed, true);
 			if (unacked.length === 0) return true;
 
@@ -419,9 +487,8 @@ export async function persistToS2<T>({
 
 			const replayCloseErr = await closeProducer();
 			const nextLanded = landedUpTo(replayErr) ?? landedUpTo(replayCloseErr);
-			if (nextLanded === undefined) {
-				throw combineErrors([replayErr, replayCloseErr]);
-			}
+			cause = combineErrors([replayErr, replayCloseErr]);
+			if (nextLanded === undefined) throw cause;
 			landed = nextLanded;
 		}
 	};
