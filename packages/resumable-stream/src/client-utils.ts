@@ -252,9 +252,13 @@ export async function* subscribeSse<T>(
 				}
 				if (!frame.data) continue;
 				attempt = 0;
+				let parsed: T;
 				try {
-					yield JSON.parse(frame.data) as T;
-				} catch {}
+					parsed = JSON.parse(frame.data) as T;
+				} catch {
+					continue;
+				}
+				yield parsed;
 			}
 		} catch (err) {
 			// A mid-stream error (e.g. the body drops) is recoverable: fall

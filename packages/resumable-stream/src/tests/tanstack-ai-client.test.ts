@@ -219,6 +219,34 @@ describe("createConnection", () => {
 		expect(collected[0]!.type).toBe("RUN_FINISHED");
 	});
 
+	it("does not yield a duplicate synthetic RUN_FINISHED when reconnect ends in 204 after a terminal chunk", async () => {
+		const started: StreamChunk = {
+			type: "RUN_STARTED",
+			runId: "r1",
+			timestamp: 1,
+		};
+		const finished: StreamChunk = {
+			type: "RUN_FINISHED",
+			runId: "r1",
+			timestamp: 2,
+		} as StreamChunk;
+		const { fetch, calls } = recordingFetch([
+			sseResponse([chunkFrame(started, 2), chunkFrame(finished, 3)]),
+			new Response(null, { status: 204 }),
+		]);
+		const connection = createConnection({
+			sendUrl: "/api/chat",
+			subscribeUrl: "/api/chat/stream",
+			reconnectBackoffMs: [0],
+			fetch,
+		});
+
+		const collected = await drain(connection.subscribe());
+		expect(collected).toEqual([started, finished]);
+		expect(calls).toHaveLength(2);
+		expect(calls[1]!.url).toBe("/api/chat/stream?from=3");
+	});
+
 	it("surfaces errors thrown by lazy headers or subscribeUrl factories instead of retrying forever", async () => {
 		let fetchCalls = 0;
 		const fetch: typeof globalThis.fetch = async () => {

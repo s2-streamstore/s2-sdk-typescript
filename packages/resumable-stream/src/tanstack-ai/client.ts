@@ -100,6 +100,7 @@ async function* subscribeChunks(
 	const backoffMs = options.reconnectBackoffMs ?? [];
 	let attempt = 0;
 	let needsReconnect = false;
+	let sawTerminal = false;
 
 	while (!signal.aborted) {
 		if (needsReconnect) {
@@ -142,32 +143,32 @@ async function* subscribeChunks(
 		if (response.status === 204 || !response.body) {
 			// A 204 means there is nothing (more) to replay, so it is terminal
 			// even when `reconnectBackoffMs` is set: retrying would busy-loop on
-			// a genuinely idle replay. Yield a synthetic terminal chunk so
-			// TanStack's `processingComplete` resolves instead of hanging. (Live
-			// setups should forward `live` to the replay so it streams rather
-			// than returning 204 in the first place.)
-			yield makeSyntheticRunFinished();
+			// a genuinely idle replay. Yield a synthetic terminal chunk only if
+			// no terminal chunk was already emitted in this subscription.
+			if (!sawTerminal) yield makeSyntheticRunFinished();
 			return;
 		}
 
-		let sawTerminal = false;
 		try {
 			for await (const frame of pipeSseFrames(response.body, signal)) {
 				advanceCursor(state, frame.id);
 				if (!frame.data) continue;
 				attempt = 0;
+				let chunk: StreamChunk;
 				try {
-					const chunk = JSON.parse(frame.data) as StreamChunk;
-					if (chunk.type === "RUN_STARTED") {
-						sawTerminal = false;
-					} else if (
-						chunk.type === "RUN_FINISHED" ||
-						chunk.type === "RUN_ERROR"
-					) {
-						sawTerminal = true;
-					}
-					yield chunk;
-				} catch {}
+					chunk = JSON.parse(frame.data) as StreamChunk;
+				} catch {
+					continue;
+				}
+				if (chunk.type === "RUN_STARTED") {
+					sawTerminal = false;
+				} else if (
+					chunk.type === "RUN_FINISHED" ||
+					chunk.type === "RUN_ERROR"
+				) {
+					sawTerminal = true;
+				}
+				yield chunk;
 			}
 		} catch (err) {
 			if (signal.aborted) return;
