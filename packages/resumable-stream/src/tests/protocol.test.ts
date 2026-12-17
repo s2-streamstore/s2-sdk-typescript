@@ -726,5 +726,27 @@ describe("Vercel resumable-stream drop-in context", () => {
 		).rejects.toBe(authErr);
 		await expect(ctx.resumeStream("s1")).rejects.toBe(authErr);
 		await expect(ctx.hasExistingStream("s1")).rejects.toBe(authErr);
+
+		// Also cover the claim append error branch of resumableStream when the
+		// initial tail check indicates an unwritten stream.
+		const claimFailHandle = {
+			async read() {
+				throw new ReadUnwrittenError({ tail: { seqNum: 0, timestamp: 0 } });
+			},
+			async append() {
+				throw authErr;
+			},
+			async close() {},
+		};
+		const claimCtx = createResumableStreamContext({
+			waitUntil: null,
+			s2: {
+				basin: () => ({ stream: () => claimFailHandle }),
+			} as unknown as S2,
+			basin: "test-basin",
+		});
+		await expect(
+			claimCtx.resumableStream("s1", () => new ReadableStream()),
+		).rejects.toBe(authErr);
 	}, 3_000);
 });
