@@ -512,9 +512,11 @@ async function createNewStream(
 ): Promise<ReadableStream<string> | null> {
 	const { basin, batchSize, lingerDuration } = config;
 	const sessionFencingToken = `session-${generateFencingToken()}`;
-	const handle = s2.basin(basin).stream(streamId);
+	let handle: S2Stream | undefined;
 	let matchSeqNumStart = 1;
 	try {
+		// Inside the try: basin() and stream() throw ValidationError synchronously.
+		handle = s2.basin(basin).stream(streamId);
 		const ack = await appendFenceCommand(handle, "", sessionFencingToken, {
 			matchSeqNum: 0,
 		});
@@ -529,7 +531,7 @@ async function createNewStream(
 		reportPersistError(ctx, streamId, error);
 		return null;
 	} finally {
-		await handle.close?.();
+		await handle?.close?.();
 	}
 
 	let inputStream: ReadableStream<string>;
