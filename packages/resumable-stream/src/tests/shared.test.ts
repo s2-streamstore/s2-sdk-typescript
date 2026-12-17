@@ -232,10 +232,11 @@ describe("claimSharedGeneration lease takeover", () => {
 			now: () => now,
 		});
 
-		expect(result).not.toBeNull();
-		expect(handle.appends).toHaveLength(2);
+		expect(result).toEqual({ fromSeqNum: 5, matchSeqNumStart: 7 });
+		expect(handle.appends).toHaveLength(1);
 		expect(handle.appends[0]?.fencingToken).toBe("holder-2");
-		expect(handle.appends[1]?.records[0]).toEqual(AppendRecord.trim(3));
+		expect(handle.appends[0]?.records).toHaveLength(2);
+		expect(handle.appends[0]?.records[1]).toEqual(AppendRecord.trim(3));
 	});
 
 	it("takes over a fence-only stream (no data records) once its fence is stale", async () => {
@@ -320,10 +321,11 @@ describe("claimSharedGeneration lease takeover", () => {
 			now: () => now,
 		});
 
-		expect(result).not.toBeNull();
+		expect(result).toEqual({ fromSeqNum: 6, matchSeqNumStart: 8 });
 		expect(handle.readSessionCalls).toBe(0);
+		expect(handle.appends).toHaveLength(1);
 		expect(handle.appends[0]?.fencingToken).toBe("end-3-BBBB");
-		expect(handle.appends[1]?.records[0]).toEqual(AppendRecord.trim(3));
+		expect(handle.appends[0]?.records[1]).toEqual(AppendRecord.trim(3));
 	});
 
 	it("readLastFence expands its window past 64 records without rescanning checked records", async () => {

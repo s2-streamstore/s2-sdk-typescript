@@ -94,18 +94,6 @@ export async function appendFenceCommand(
 	);
 }
 
-export async function appendTrimCommand(
-	stream: S2Stream,
-	currentToken: string | null | undefined,
-	trimBeforeSeqNum: number,
-): Promise<AppendAck> {
-	return await stream.append(
-		AppendInput.create([AppendRecord.trim(trimBeforeSeqNum)], {
-			fencingToken: currentToken ?? undefined,
-		}),
-	);
-}
-
 export function dataRecords(body: string): AppendRecord[] {
 	// Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs
 	// take 2 code units for 4 bytes), so small strings never need a full scan.
