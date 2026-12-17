@@ -257,9 +257,9 @@ export async function claimSharedGeneration({
 } | null> {
 	const lastRecord = await readTailRecord(stream);
 	if (!lastRecord) {
-		const fenceAck = await appendFenceCommand(stream, "", fencingToken, {
-			matchSeqNum: 0,
-		});
+		// No readable records does not mean an empty log: S2 keeps sequence
+		// numbers after a trim, so matchSeqNum: 0 would fail forever there.
+		const fenceAck = await appendFenceCommand(stream, "", fencingToken);
 		return {
 			fromSeqNum: fenceAck.start.seqNum,
 			matchSeqNumStart: fenceAck.end.seqNum,

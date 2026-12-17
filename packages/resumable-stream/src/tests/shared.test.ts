@@ -239,6 +239,36 @@ describe("claimSharedGeneration lease takeover", () => {
 		expect(handle.appends[0]?.records[1]).toEqual(AppendRecord.trim(3));
 	});
 
+	it("claims a fully trimmed stream whose sequence numbers did not restart", async () => {
+		// Nothing is readable, but S2 kept the next sequence number at 5.
+		const handle = new (class extends MockStreamHandle {
+			override async append(input: AppendInput): Promise<AppendAck> {
+				if (input.matchSeqNum !== undefined && input.matchSeqNum !== 5) {
+					throw new SeqNumMismatchError({
+						message: "tail is 5",
+						assignableSeqNum: 5,
+					});
+				}
+				this.appends.push(input);
+				const end = 5 + input.records.length;
+				return {
+					start: { seqNum: 5, timestamp: 0 },
+					end: { seqNum: end, timestamp: 0 },
+					tail: { seqNum: end, timestamp: 0 },
+				};
+			}
+		})([]);
+
+		const result = await claimSharedGeneration({
+			stream: handle as any,
+			fencingToken: "holder-2",
+			leaseDurationMs: 60_000,
+		});
+
+		expect(result).toEqual({ fromSeqNum: 5, matchSeqNumStart: 6 });
+		expect(handle.appends).toHaveLength(1);
+	});
+
 	it("takes over a fence-only stream (no data records) once its fence is stale", async () => {
 		const now = 10_000_000;
 		const handle = new MockStreamHandle([
