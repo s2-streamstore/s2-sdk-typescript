@@ -469,8 +469,9 @@ export async function* replayActiveGenerationStringRecords(
 	stream: S2Stream,
 	fromSeqNum = 0,
 	signal?: AbortSignal,
+	state?: { fence: LastFence | null; nextSeqNum: number },
 ): AsyncIterable<TailedStringRecord> {
-	const { fence, nextSeqNum } = await readLastFence(stream);
+	const { fence, nextSeqNum } = state ?? (await readLastFence(stream));
 	if (!fence?.active) return;
 
 	// Like the POST, stop at a takeover even if the old writer never finished.

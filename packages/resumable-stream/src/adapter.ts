@@ -590,15 +590,25 @@ export function createChat<T>(
 				);
 			}
 
-			return streamResponse(
-				handle,
-				(signal) =>
-					replayActiveGenerationStringRecords(
-						handle,
-						options?.fromSeqNum,
-						signal,
-					),
-				true,
+			const state = await readLastFence(handle).catch(async (err) => {
+				await handle.close();
+				throw err;
+			});
+			if (!state.fence?.active) {
+				await handle.close();
+				return new Response(null, {
+					status: 204,
+					headers: { "Cache-Control": "no-store" },
+				});
+			}
+
+			return streamResponse(handle, (signal) =>
+				replayActiveGenerationStringRecords(
+					handle,
+					options?.fromSeqNum,
+					signal,
+					state,
+				),
 			);
 		},
 
