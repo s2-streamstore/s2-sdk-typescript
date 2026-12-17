@@ -10,6 +10,7 @@ import {
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
 import { createChat } from "../adapter.js";
+import { createResumableStreamContext } from "../index.js";
 import {
 	claimSessionGeneration,
 	claimSharedGeneration,
@@ -659,6 +660,48 @@ describe("tailStringRecords", () => {
 			tailStringRecords(new MissingStreamHandle() as any),
 		);
 		expect(records).toEqual([]);
+	});
+
+	it("treats stream_deletion_pending (HTTP 409) as missing across read probes and replay", async () => {
+		const deletionPending = () =>
+			new ServerError({
+				message: "stream deletion pending",
+				status: 409,
+				code: "stream_deletion_pending",
+			});
+		const deletingHandle = {
+			async read() {
+				throw deletionPending();
+			},
+			async readSession() {
+				throw deletionPending();
+			},
+			async checkTail() {
+				throw deletionPending();
+			},
+			async close() {},
+		};
+		const fakeS2 = {
+			basin: () => ({ stream: () => deletingHandle }),
+			close: async () => {},
+		} as unknown as S2;
+
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2: fakeS2,
+			basin: "b",
+		});
+		const chat = createChat(
+			{ waitUntil: null, s2: fakeS2, basin: "b", mode: "shared" },
+			{ makeErrorChunk: () => ({}), responseHeaders: {} },
+		);
+
+		expect(await ctx.hasExistingStream("expired")).toBeNull();
+		expect(await ctx.resumeExistingStream("expired")).toBeNull();
+		expect((await chat.replay("expired")).status).toBe(204);
+		expect(
+			await drainAsyncIterable(tailStringRecords(deletingHandle as any, 5)),
+		).toEqual([]);
 	});
 
 	it("respects fromSeqNum when provided", async () => {
