@@ -103,6 +103,10 @@ interface CreateResumableStreamContext {
 	config?: S2Config;
 }
 
+/**
+ * A `null` result describes only stream state. S2 errors, such as
+ * authentication, missing basin, network, or 5xx errors, reject.
+ */
 export interface ResumableStreamContext {
 	/**
 	 * Creates a resumable stream from the provided input stream, or resumes it
@@ -511,12 +515,7 @@ async function createNewStream(
 			debugLog("Stream already exists:", streamId, error);
 			return null;
 		}
-		console.error(
-			"[resumable-stream] Error initializing stream:",
-			streamId,
-			error,
-		);
-		return null;
+		throw error;
 	} finally {
 		await handle.close?.();
 	}
@@ -605,13 +604,8 @@ export async function createResumableStream(
 		if (error instanceof ReadUnwrittenError || isMissingStreamError(error)) {
 			debugLog("Got ReadUnwrittenError:", error);
 		} else {
-			console.error(
-				"[resumable-stream] Error checking stream status:",
-				streamId,
-				error,
-			);
 			await ownedS2?.close();
-			return null;
+			throw error;
 		}
 	} finally {
 		await checkHandle.close?.();
@@ -632,13 +626,8 @@ export async function createResumableStream(
 			);
 			return await resumeStream(streamId, skipCharacters, s2, config, ownedS2);
 		}
-		console.error(
-			"[resumable-stream] Error initializing stream:",
-			streamId,
-			error,
-		);
 		await ownedS2?.close();
-		return null;
+		throw error;
 	} finally {
 		await claimHandle.close?.();
 	}
@@ -855,18 +844,13 @@ async function resumeStream(
 			},
 		});
 	} catch (error: unknown) {
-		if (isMissingStreamError(error)) {
-			debugLog("Stream not found:", streamId);
-		} else {
-			console.error(
-				"[resumable-stream] Error reading stream:",
-				streamId,
-				error,
-			);
-		}
 		await handle.close?.();
 		await ownedS2?.close();
-		return null;
+		if (isMissingStreamError(error)) {
+			debugLog("Stream not found:", streamId);
+			return null;
+		}
+		throw error;
 	}
 }
 
