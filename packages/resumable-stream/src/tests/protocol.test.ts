@@ -6,11 +6,14 @@ import type {
 } from "@s2-dev/streamstore";
 import {
 	AppendRecord,
+	FencingTokenMismatchError,
+	IndefiniteAppendError,
 	MAX_APPEND_BYTES,
 	ReadUnwrittenError,
 	S2,
 	SeqNumMismatchError,
 	ServerError,
+	SessionClosedError,
 	ValidationError,
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
@@ -254,7 +257,7 @@ describe("persistToS2", () => {
 		expect(finalRecordsError).toBeInstanceOf(Error);
 	});
 
-	it("recovers from a retried append SeqNumMismatchError without dropping records, duplicating data, stalling queued chunks, or aborting the source", async () => {
+	it("recovers from appends that landed before their retry failed, mid-stream and on the terminal fence, without dropping, duplicating or stalling records", async () => {
 		const committed: AppendRecordType[] = [];
 		const appendedSeqs: number[] = [];
 		const abortSource = vi.fn();
@@ -265,7 +268,7 @@ describe("persistToS2", () => {
 		const gammaCommitted = new Promise<void>((resolve) => {
 			releaseGammaAck = resolve;
 		});
-		let rejectBetaAck!: (err: unknown) => void;
+		let rejectBetaAck: ((err: unknown) => void) | undefined;
 
 		const handle = {
 			producer: openTestProducer,
@@ -305,14 +308,17 @@ describe("persistToS2", () => {
 						}
 						if (droppedMidBatch && rejectBetaAck && firstBody === "gamma") {
 							const fail = rejectBetaAck;
-							rejectBetaAck = undefined as unknown as (err: unknown) => void;
-							const err = new SeqNumMismatchError({
-								message: "retry saw already-committed batch",
-								assignableSeqNum: nextSeq,
-							});
+							rejectBetaAck = undefined;
+							// The retry of "beta" sees its own commit, which fails the session.
+							const err = new IndefiniteAppendError(
+								new SeqNumMismatchError({
+									message: "retry saw already-committed batch",
+									assignableSeqNum: nextSeq,
+								}),
+							);
 							queueMicrotask(() => fail(err));
 							return {
-								ack: () => Promise.reject(err),
+								ack: () => Promise.reject(new SessionClosedError(err)),
 								bytes: 0,
 								numRecords: input.records.length,
 							};
@@ -325,10 +331,19 @@ describe("persistToS2", () => {
 
 						if (!droppedFinalBatch && firstBody === "end-token") {
 							droppedFinalBatch = true;
-							throw new SeqNumMismatchError({
-								message: "retry saw already-committed terminal fence",
-								assignableSeqNum: nextSeq,
-							});
+							// The fence landed and set its token, so the retry fails the
+							// token check before the seq num check.
+							const err = new IndefiniteAppendError(
+								new FencingTokenMismatchError({
+									message: "retry saw already-committed terminal fence",
+									currentFencingToken: "end-token",
+								}),
+							);
+							return {
+								ack: () => Promise.reject(err),
+								bytes: 0,
+								numRecords: input.records.length,
+							};
 						}
 
 						const ack = makeAck(start, nextSeq);
@@ -383,6 +398,71 @@ describe("persistToS2", () => {
 		]);
 		expect(appendedSeqs).toEqual([1, 2, 3, 4]);
 	}, 3_000);
+
+	it("does not count a definite SeqNumMismatchError as its own landed records", async () => {
+		// Another writer's trim took seq 1 without changing the fencing token.
+		const handle = new RecordingStreamHandle();
+		let nextSeq = 2;
+		handle.session.submit = async (input: AppendInput) => {
+			if (input.matchSeqNum !== nextSeq) {
+				throw new SeqNumMismatchError({
+					message: "foreign trim",
+					assignableSeqNum: nextSeq,
+				});
+			}
+			handle.session.records.push(...input.records);
+			const ack = makeAck(nextSeq, nextSeq + input.records.length);
+			nextSeq = ack.end.seqNum;
+			return { ack: async () => ack, bytes: 0, numRecords: 1 };
+		};
+		const appendedSeqs: number[] = [];
+
+		await expect(
+			persistToS2({
+				s2: makeFakeS2(handle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: fromValues(["alpha", "beta", "gamma"]),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+				onAppended: (seqNum) => appendedSeqs.push(seqNum),
+			}),
+		).rejects.toThrow();
+
+		expect(appendedSeqs).toEqual([]);
+		expect(handle.session.records).toEqual([]);
+	});
+
+	it("does not count another writer's fence as its own terminal fence", async () => {
+		const handle = new RecordingStreamHandle();
+		handle.session.submit = async () => {
+			throw new IndefiniteAppendError(
+				new FencingTokenMismatchError({
+					message: "stopped",
+					currentFencingToken: "stop-1-abcd",
+				}),
+			);
+		};
+
+		await expect(
+			persistToS2({
+				s2: makeFakeS2(handle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: fromValues(["alpha"]),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+			}),
+		).rejects.toThrow();
+	});
 });
 
 describe("multipart chunking and reassembly", () => {

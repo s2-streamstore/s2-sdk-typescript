@@ -2,13 +2,17 @@ import {
 	type AppendAck,
 	AppendInput,
 	AppendRecord,
+	FencingTokenMismatchError,
+	IndefiniteAppendError,
 	type Producer,
 	type ReadRecord,
+	type RecordSubmitTicket,
 	randomToken,
 	S2,
 	S2Error,
 	type S2Stream,
 	SeqNumMismatchError,
+	SessionClosedError,
 	utf8ByteLength,
 } from "@s2-dev/streamstore";
 
@@ -195,7 +199,19 @@ type TrackedRecord = {
 	record: AppendRecord;
 	isSource: boolean;
 	notified: boolean;
+	/** The token this record sets, if it is a fence command. */
+	fenceToken: string | undefined;
 };
+
+function fenceTokenOf(record: AppendRecord): string | undefined {
+	const header = record.headers?.[0];
+	return typeof record.body === "string" &&
+		record.headers?.length === 1 &&
+		header?.[0] === "" &&
+		header[1] === "fence"
+		? record.body
+		: undefined;
+}
 
 function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
 	// Dedupe by identity: a terminal pump error surfaces from multiple phases.
@@ -209,24 +225,25 @@ function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
 }
 
 /**
- * Locate a {@link SeqNumMismatchError} in a persist failure. Under an
- * exclusive fencing token, a mismatch after a retryable transport error means
- * an earlier attempt already committed records up to `assignableSeqNum`.
+ * The final attempt's error when a failed append may still have landed in an
+ * earlier attempt. A definite error, such as a bare {@link SeqNumMismatchError},
+ * means nothing landed and another writer moved the stream.
  */
-function findSeqNumMismatch(failure: unknown): SeqNumMismatchError | undefined {
-	if (failure instanceof S2Error) {
-		const root = failure.rootCause();
-		if (root instanceof SeqNumMismatchError) return root;
-	}
+function indefiniteFinalError(failure: unknown): S2Error | undefined {
 	if (failure instanceof AggregateError) {
 		for (const error of failure.errors) {
-			if (error instanceof S2Error) {
-				const root = error.rootCause();
-				if (root instanceof SeqNumMismatchError) return root;
-			}
+			const found = indefiniteFinalError(error);
+			if (found) return found;
 		}
+		return undefined;
 	}
-	return undefined;
+	let error = failure;
+	while (error instanceof SessionClosedError && error.failure) {
+		error = error.failure;
+	}
+	return error instanceof IndefiniteAppendError
+		? error.finalAttemptError
+		: undefined;
 }
 
 export async function persistToS2<T>({
@@ -285,13 +302,26 @@ export async function persistToS2<T>({
 		}
 	};
 
-	const recoverableSeqNum = (error: unknown): number | undefined => {
-		const mismatch = findSeqNumMismatch(error);
-		if (!mismatch) return undefined;
-		const assignable = mismatch.assignableSeqNum;
-		return assignable > ackedNextSeqNum && assignable <= nextSeqNum
-			? assignable
-			: undefined;
+	/**
+	 * Where our own records end in the stream after an append that may have
+	 * landed, or undefined when the failure does not prove they are ours.
+	 */
+	const landedUpTo = (error: unknown): number | undefined => {
+		const final = indefiniteFinalError(error);
+		if (final instanceof SeqNumMismatchError) {
+			const assignable = final.assignableSeqNum;
+			return assignable > ackedNextSeqNum && assignable <= nextSeqNum
+				? assignable
+				: undefined;
+		}
+		// A retry after our own fence landed fails on the token that fence set.
+		if (final instanceof FencingTokenMismatchError) {
+			const fence = unacked.find(
+				(entry) => entry.fenceToken === final.currentFencingToken,
+			);
+			return fence ? fence.seqNum + 1 : undefined;
+		}
+		return undefined;
 	};
 
 	const openProducer = (matchSeqNum: number): Promise<Producer> =>
@@ -314,13 +344,14 @@ export async function persistToS2<T>({
 		}
 	};
 
+	// The producer whose failure is already being recovered.
+	let recovering: Producer | undefined;
+
 	const trackTicket = (
-		ticket: Awaited<ReturnType<Producer["submit"]>>,
+		ticket: RecordSubmitTicket,
 		entry: TrackedRecord,
+		owner: Producer,
 	) => {
-		// A failed append must stop an idle source, not wait for its next chunk.
-		// On a recoverable seq-num mismatch from our own retry, start recovery
-		// immediately so queued records flush even while the source is idle.
 		ticket.ack().then(
 			(ack) => {
 				if (entry.isSource && !entry.notified) {
@@ -330,28 +361,42 @@ export async function persistToS2<T>({
 				advanceAcked(ack.seqNum + 1, false);
 			},
 			(err) => {
-				if (recoverableSeqNum(err) !== undefined) {
-					void serialized(async () => {
-						if (finished || backgroundRecoveryError !== undefined) return;
-						await recoverFromMismatch(err);
-					}).catch((recoveryErr) => {
-						backgroundRecoveryError ??= recoveryErr;
-						abortSource?.();
-					});
-				} else {
+				// A replaced producer's records were already recovered or resent.
+				if (owner !== producer || recovering === owner) return;
+				if (landedUpTo(err) === undefined) {
+					// A failed append must stop an idle source, not wait for its next chunk.
 					abortSource?.();
+					return;
 				}
+				// Recover once per producer, right away, so queued records flush
+				// even while the source is idle.
+				recovering = owner;
+				void serialized(async () => {
+					if (
+						finished ||
+						backgroundRecoveryError !== undefined ||
+						producer !== owner
+					) {
+						return;
+					}
+					await recoverFromAmbiguousAppend(err);
+				}).catch((recoveryErr) => {
+					backgroundRecoveryError ??= recoveryErr;
+					abortSource?.();
+				});
 			},
 		);
 	};
 
-	const recoverFromMismatch = async (error: unknown): Promise<boolean> => {
-		let assignable = recoverableSeqNum(error);
-		if (assignable === undefined) return false;
+	const recoverFromAmbiguousAppend = async (
+		error: unknown,
+	): Promise<boolean> => {
+		let landed = landedUpTo(error);
+		if (landed === undefined) return false;
 
 		await closeProducer();
 		while (true) {
-			advanceAcked(assignable, true);
+			advanceAcked(landed, true);
 			if (unacked.length === 0) return true;
 
 			const nextProducer = await openProducer(ackedNextSeqNum);
@@ -360,7 +405,11 @@ export async function persistToS2<T>({
 			for (const entry of [...unacked]) {
 				if (entry.seqNum < ackedNextSeqNum) continue;
 				try {
-					trackTicket(await nextProducer.submit(entry.record), entry);
+					trackTicket(
+						await nextProducer.submit(entry.record),
+						entry,
+						nextProducer,
+					);
 				} catch (err) {
 					replayErr = err;
 					break;
@@ -369,12 +418,11 @@ export async function persistToS2<T>({
 			if (replayErr === undefined) return true;
 
 			const replayCloseErr = await closeProducer();
-			const nextAssignable =
-				recoverableSeqNum(replayErr) ?? recoverableSeqNum(replayCloseErr);
-			if (nextAssignable === undefined) {
+			const nextLanded = landedUpTo(replayErr) ?? landedUpTo(replayCloseErr);
+			if (nextLanded === undefined) {
 				throw combineErrors([replayErr, replayCloseErr]);
 			}
-			assignable = nextAssignable;
+			landed = nextLanded;
 		}
 	};
 
@@ -388,19 +436,21 @@ export async function persistToS2<T>({
 			}
 			while (true) {
 				producer ??= await openProducer(ackedNextSeqNum);
+				const current = producer;
 				try {
-					const ticket = await producer.submit(record);
+					const ticket = await current.submit(record);
 					const entry: TrackedRecord = {
 						seqNum: nextSeqNum++,
 						record,
 						isSource,
 						notified: false,
+						fenceToken: fenceTokenOf(record),
 					};
 					unacked.push(entry);
-					trackTicket(ticket, entry);
+					trackTicket(ticket, entry, current);
 					return;
 				} catch (err) {
-					if (await recoverFromMismatch(err)) continue;
+					if (await recoverFromAmbiguousAppend(err)) continue;
 					throw err;
 				}
 			}
@@ -443,7 +493,7 @@ export async function persistToS2<T>({
 				const err = await closeProducer();
 				if (err === undefined) break;
 				try {
-					if (await recoverFromMismatch(err)) continue;
+					if (await recoverFromAmbiguousAppend(err)) continue;
 				} catch (recoveryErr) {
 					closeError = recoveryErr;
 					break;
