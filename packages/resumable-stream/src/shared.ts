@@ -9,7 +9,6 @@ import {
 } from "@s2-dev/streamstore";
 import {
 	appendFenceCommand,
-	appendTrimCommand,
 	createPartAssembler,
 	isFenceRecord,
 	isTerminalFence,
@@ -258,6 +257,8 @@ export async function claimSharedGeneration({
 } | null> {
 	const lastRecord = await readTailRecord(stream);
 	if (!lastRecord) {
+		// No readable records does not mean an empty log: S2 keeps sequence
+		// numbers after a trim, so matchSeqNum: 0 would fail forever there.
 		const fenceAck = await appendFenceCommand(stream, "", fencingToken);
 		return {
 			fromSeqNum: fenceAck.start.seqNum,
@@ -284,29 +285,25 @@ export async function claimSharedGeneration({
 		trimBeforeSeqNum = fence.seqNum;
 	}
 
-	// The writer may have resumed or changed during a large fence lookup.
-	const fenceAck = await appendFenceCommand(
-		stream,
-		currentToken,
-		fencingToken,
-		{
-			matchSeqNum: lastRecord.seqNum + 1,
-		},
-	);
-	let matchSeqNumStart = fenceAck.end.seqNum;
+	const records =
+		trim && trimBeforeSeqNum && trimBeforeSeqNum > 0
+			? [
+					AppendRecord.fence(fencingToken, now()),
+					AppendRecord.trim(trimBeforeSeqNum),
+				]
+			: [AppendRecord.fence(fencingToken, now())];
 
-	if (trim && trimBeforeSeqNum && trimBeforeSeqNum > 0) {
-		const trimAck = await appendTrimCommand(
-			stream,
-			fencingToken,
-			trimBeforeSeqNum,
-		);
-		matchSeqNumStart = trimAck.end.seqNum;
-	}
+	// The writer may have resumed or changed during a large fence lookup.
+	const claimAck = await stream.append(
+		AppendInput.create(records, {
+			fencingToken: currentToken ?? undefined,
+			matchSeqNum: lastRecord.seqNum + 1,
+		}),
+	);
 
 	return {
-		fromSeqNum: fenceAck.start.seqNum,
-		matchSeqNumStart,
+		fromSeqNum: claimAck.start.seqNum,
+		matchSeqNumStart: claimAck.end.seqNum,
 	};
 }
 
