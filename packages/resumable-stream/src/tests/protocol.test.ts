@@ -3,13 +3,14 @@ import type {
 	AppendInput,
 	AppendRecord as AppendRecordType,
 	ReadRecord,
-	S2,
 } from "@s2-dev/streamstore";
 import {
 	AppendRecord,
 	MAX_APPEND_BYTES,
 	ReadUnwrittenError,
+	S2,
 	ServerError,
+	ValidationError,
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
 import { openTestProducer, testSessionState } from "../../test-helpers.js";
@@ -694,7 +695,7 @@ describe("Vercel resumable-stream drop-in context", () => {
 		}
 	}, 3_000);
 
-	it("propagates non-conflict/non-missing S2 errors instead of returning null", async () => {
+	it("propagates non-conflict/non-missing S2 errors instead of returning null, except from createNewResumableStream", async () => {
 		const authErr = new ServerError({
 			message: "unauthorized",
 			status: 401,
@@ -712,15 +713,23 @@ describe("Vercel resumable-stream drop-in context", () => {
 			},
 			async close() {},
 		};
+		const onPersistError = vi.fn();
 		const ctx = createResumableStreamContext({
 			waitUntil: null,
 			s2: { basin: () => ({ stream: () => fakeHandle }) } as unknown as S2,
 			basin: "test-basin",
+			onPersistError,
 		});
 
+		// The AI SDK does not await consumeSseStream, so this must not reject.
+		const makeStream = vi.fn(() => new ReadableStream<string>());
 		await expect(
-			ctx.createNewResumableStream("s1", () => new ReadableStream()),
-		).rejects.toBe(authErr);
+			ctx.createNewResumableStream("s1", makeStream),
+		).resolves.toBeNull();
+		expect(onPersistError).toHaveBeenCalledTimes(1);
+		expect(onPersistError).toHaveBeenCalledWith(authErr);
+		expect(makeStream).not.toHaveBeenCalled();
+
 		await expect(
 			ctx.resumableStream("s1", () => new ReadableStream()),
 		).rejects.toBe(authErr);
@@ -748,5 +757,35 @@ describe("Vercel resumable-stream drop-in context", () => {
 		await expect(
 			claimCtx.resumableStream("s1", () => new ReadableStream()),
 		).rejects.toBe(authErr);
+	}, 3_000);
+
+	it("reports SDK validation errors from createNewResumableStream instead of rejecting", async () => {
+		// A real client: basin() and stream() validate names before any request.
+		const s2 = new S2({ accessToken: "test-token" });
+		try {
+			for (const [basin, streamId] of [
+				["Invalid_Basin!", "s1"],
+				["valid-basin", ""],
+			] as const) {
+				const onPersistError = vi.fn();
+				const ctx = createResumableStreamContext({
+					waitUntil: null,
+					s2,
+					basin,
+					onPersistError,
+				});
+				const makeStream = vi.fn(() => new ReadableStream<string>());
+				await expect(
+					ctx.createNewResumableStream(streamId, makeStream),
+				).resolves.toBeNull();
+				expect(onPersistError).toHaveBeenCalledTimes(1);
+				expect(onPersistError.mock.calls[0]![0]).toBeInstanceOf(
+					ValidationError,
+				);
+				expect(makeStream).not.toHaveBeenCalled();
+			}
+		} finally {
+			await s2.close();
+		}
 	}, 3_000);
 });

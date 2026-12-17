@@ -71,7 +71,10 @@ interface CreateResumableStreamContextBaseOptions {
 	batchSize?: number;
 	/** Maximum time to wait before flushing a batch (ms). Defaults to `S2_LINGER_DURATION_MS` or 50. */
 	lingerDuration?: number;
-	/** Called when background persistence fails. */
+	/**
+	 * Called when background persistence fails, or when
+	 * `createNewResumableStream` cannot claim its stream. Defaults to `console.error`.
+	 */
 	onPersistError?: (error: unknown) => void;
 }
 
@@ -105,7 +108,9 @@ interface CreateResumableStreamContext {
 
 /**
  * A `null` result describes only stream state. S2 errors, such as
- * authentication, missing basin, network, or 5xx errors, reject.
+ * authentication, missing basin, network, or 5xx errors, reject. The exception
+ * is `createNewResumableStream`, which reports them to `onPersistError` and
+ * returns `null`.
  */
 export interface ResumableStreamContext {
 	/**
@@ -129,6 +134,10 @@ export interface ResumableStreamContext {
 	 * Persists directly from `makeStream()` without buffering an unread tee
 	 * branch in memory; the returned `ReadableStream` reads from S2 lazily only
 	 * if consumed.
+	 *
+	 * Returns `null` if the stream already exists. S2 errors are reported to
+	 * `onPersistError` and also return `null`, because the AI SDK does not await
+	 * `consumeSseStream`.
 	 *
 	 * @param streamId - Unique identifier for the new stream.
 	 * @param makeStream - Factory function that creates the ReadableStream to persist.
@@ -503,9 +512,11 @@ async function createNewStream(
 ): Promise<ReadableStream<string> | null> {
 	const { basin, batchSize, lingerDuration } = config;
 	const sessionFencingToken = `session-${generateFencingToken()}`;
-	const handle = s2.basin(basin).stream(streamId);
+	let handle: S2Stream | undefined;
 	let matchSeqNumStart = 1;
 	try {
+		// Inside the try: basin() and stream() throw ValidationError synchronously.
+		handle = s2.basin(basin).stream(streamId);
 		const ack = await appendFenceCommand(handle, "", sessionFencingToken, {
 			matchSeqNum: 0,
 		});
@@ -515,9 +526,12 @@ async function createNewStream(
 			debugLog("Stream already exists:", streamId, error);
 			return null;
 		}
-		throw error;
+		// The AI SDK calls `consumeSseStream` without awaiting it, so a rejection
+		// here would be unhandled. Report the error and return null instead.
+		reportPersistError(ctx, streamId, error);
+		return null;
 	} finally {
-		await handle.close?.();
+		await handle?.close?.();
 	}
 
 	let inputStream: ReadableStream<string>;

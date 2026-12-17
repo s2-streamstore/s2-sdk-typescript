@@ -170,7 +170,7 @@ return new Response(stream.pipeThrough(new TextEncoderStream()), {
 | `s2` | Existing `S2` client to reuse. The caller owns its lifecycle. |
 | `batchSize` | Max records per S2 append batch. Defaults to `S2_BATCH_SIZE` or `10`. |
 | `lingerDuration` | Max wait in ms before flushing a batch. Defaults to `S2_LINGER_DURATION_MS` or `50`. |
-| `onPersistError` | Called when background persistence fails. Defaults to `console.error`. |
+| `onPersistError` | Called when background persistence fails, or when `createNewResumableStream` cannot claim its stream. Defaults to `console.error`. |
 
 `ResumableStreamContext` methods:
 
@@ -184,7 +184,7 @@ return new Response(stream.pipeThrough(new TextEncoderStream()), {
 | `stopStream(streamId)` | Appends a terminal fence to close an active stream for readers. |
 | `close()` | Closes the underlying `S2` client if created by this context (no-op when external `s2` was passed). |
 
-A `null` result describes only stream state. S2 errors, such as authentication, missing basin, network, or 5xx errors, reject the returned promise.
+A `null` result describes only stream state. S2 errors, such as authentication, missing basin, network, or 5xx errors, reject the returned promise. The exception is `createNewResumableStream`: the AI SDK does not await `consumeSseStream`, so it reports S2 errors to `onPersistError` and returns `null`.
 
 ## How the generic resumer works
 
