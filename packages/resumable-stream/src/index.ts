@@ -281,18 +281,19 @@ async function* chunkedStringRecords(
 }
 
 function createLazyTailStream(
-	s2: S2,
+	s2: S2 | undefined,
 	basin: string,
 	streamId: string,
 	fromSeqNum: number,
 	skipCharacters?: number,
 	options?: {
-		onClose?: () => void;
+		createS2?: () => S2;
 		getError?: () => { value: unknown } | undefined;
 	},
 ): ReadableStream<string> {
 	let remainingSkip =
 		skipCharacters !== undefined && skipCharacters > 0 ? skipCharacters : 0;
+	let ownedS2: S2 | undefined;
 	let handle: S2Stream | undefined;
 	let reader: ReadableStreamDefaultReader<ReadRecord<"string">> | undefined;
 	let sessionDone = false;
@@ -309,7 +310,7 @@ function createLazyTailStream(
 			} finally {
 				reader?.releaseLock();
 				await handle?.close?.();
-				options?.onClose?.();
+				await ownedS2?.close();
 			}
 		})();
 		return cleanupPromise;
@@ -322,7 +323,8 @@ function createLazyTailStream(
 			async pull(controller) {
 				try {
 					if (!reader) {
-						handle = s2.basin(basin).stream(streamId);
+						const client = s2 ?? (ownedS2 = options!.createS2!());
+						handle = client.basin(basin).stream(streamId);
 						const session = await handle.readSession(
 							{ start: { from: { seqNum: fromSeqNum } } },
 							{ as: "string" },
@@ -657,14 +659,7 @@ export async function createResumableStream(
 		throw error;
 	}
 
-	let persistDone = false;
-	let readerDone = false;
 	let persistFailure: { value: unknown } | undefined;
-	const closeOwnedIfDone = () => {
-		if (ownedS2 && persistDone && readerDone) {
-			ownedS2.close();
-		}
-	};
 
 	const persistStream = async () => {
 		try {
@@ -700,8 +695,7 @@ export async function createResumableStream(
 		} catch (error) {
 			reportPersistError(ctx, streamId, error);
 		} finally {
-			persistDone = true;
-			closeOwnedIfDone();
+			await ownedS2?.close();
 		}
 	};
 
@@ -709,19 +703,21 @@ export async function createResumableStream(
 	ctx.waitUntil?.(persistPromise);
 
 	return createLazyTailStream(
-		s2,
+		ctx.s2,
 		basin,
 		streamId,
 		matchSeqNumStart,
 		skipCharacters,
 		{
 			getError: () => persistFailure,
-			onClose: ownedS2
-				? () => {
-						readerDone = true;
-						closeOwnedIfDone();
-					}
-				: undefined,
+			createS2: ctx.s2
+				? undefined
+				: () =>
+						new S2({
+							accessToken: config.accessToken!,
+							endpoints: config.endpoints,
+							compression: config.compression,
+						}),
 		},
 	);
 }

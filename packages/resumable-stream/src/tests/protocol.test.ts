@@ -9,10 +9,14 @@ import {
 	AppendRecord,
 	MAX_APPEND_BYTES,
 	ReadUnwrittenError,
+	S2 as S2Client,
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
 import { openTestProducer, testSessionState } from "../../test-helpers.js";
-import { createResumableStreamContext } from "../index.js";
+import {
+	createResumableStream,
+	createResumableStreamContext,
+} from "../index.js";
 import { createPartAssembler, dataRecords, persistToS2 } from "../protocol.js";
 
 interface SubmitTicket {
@@ -690,6 +694,92 @@ describe("Vercel resumable-stream drop-in context", () => {
 			const reader = stream!.getReader();
 			expect(await reader.read()).toEqual({ done: false, value: "partial" });
 			await expect(reader.read()).rejects.toBe(boom);
+		}
+	}, 3_000);
+
+	it("closes the owned S2 client in createResumableStream when the returned lazy reader is discarded", async () => {
+		const stored: ReadRecord<"string">[] = [];
+		const push = (records: ReadonlyArray<AppendRecordType>) => {
+			const start = stored.length;
+			for (const record of records) {
+				stored.push({
+					seqNum: stored.length,
+					body: toText(record.body),
+					headers: (record.headers ?? []).map(([k, v]) => [
+						toText(k),
+						toText(v),
+					]),
+					timestamp: Date.now(),
+				});
+			}
+			return makeAck(start, stored.length);
+		};
+		const fakeHandle = {
+			async read() {
+				if (stored.length === 0) {
+					throw new ReadUnwrittenError({ tail: { seqNum: 0, timestamp: 0 } });
+				}
+				return { records: stored.slice(-1) };
+			},
+			async append(input: AppendInput) {
+				return push(input.records);
+			},
+			producer: openTestProducer,
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					state: testSessionState,
+					async submit(input: AppendInput) {
+						const ack = push(input.records);
+						return {
+							ack: async () => ack,
+							bytes: 0,
+							numRecords: input.records.length,
+						};
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			async close() {},
+		};
+		const basinSpy = vi
+			.spyOn(S2Client.prototype, "basin")
+			.mockReturnValue({ stream: () => fakeHandle } as any);
+		const closeSpy = vi
+			.spyOn(S2Client.prototype, "close")
+			.mockResolvedValue(undefined);
+		try {
+			let bg!: Promise<unknown>;
+			const stream = await createResumableStream(
+				{
+					waitUntil: (p) => {
+						bg = p;
+					},
+					config: {
+						accessToken: "test-token",
+						basin: "test-basin",
+						batchSize: 1,
+						lingerDuration: 0,
+					},
+				},
+				() =>
+					new ReadableStream<string>({
+						start(c) {
+							c.enqueue("hello");
+							c.close();
+						},
+					}),
+				"discarded-stream",
+			);
+			expect(stream).not.toBeNull();
+			await bg;
+			expect(closeSpy).toHaveBeenCalledOnce();
+		} finally {
+			basinSpy.mockRestore();
+			closeSpy.mockRestore();
 		}
 	}, 3_000);
 });
