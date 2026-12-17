@@ -694,7 +694,7 @@ describe("Vercel resumable-stream drop-in context", () => {
 		}
 	}, 3_000);
 
-	it("propagates non-conflict/non-missing S2 errors instead of returning null", async () => {
+	it("propagates non-conflict/non-missing S2 errors instead of returning null, except from createNewResumableStream", async () => {
 		const authErr = new ServerError({
 			message: "unauthorized",
 			status: 401,
@@ -712,15 +712,23 @@ describe("Vercel resumable-stream drop-in context", () => {
 			},
 			async close() {},
 		};
+		const onPersistError = vi.fn();
 		const ctx = createResumableStreamContext({
 			waitUntil: null,
 			s2: { basin: () => ({ stream: () => fakeHandle }) } as unknown as S2,
 			basin: "test-basin",
+			onPersistError,
 		});
 
+		// The AI SDK does not await consumeSseStream, so this must not reject.
+		const makeStream = vi.fn(() => new ReadableStream<string>());
 		await expect(
-			ctx.createNewResumableStream("s1", () => new ReadableStream()),
-		).rejects.toBe(authErr);
+			ctx.createNewResumableStream("s1", makeStream),
+		).resolves.toBeNull();
+		expect(onPersistError).toHaveBeenCalledTimes(1);
+		expect(onPersistError).toHaveBeenCalledWith(authErr);
+		expect(makeStream).not.toHaveBeenCalled();
+
 		await expect(
 			ctx.resumableStream("s1", () => new ReadableStream()),
 		).rejects.toBe(authErr);
