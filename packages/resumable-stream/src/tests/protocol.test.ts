@@ -9,6 +9,7 @@ import {
 	AppendRecord,
 	MAX_APPEND_BYTES,
 	ReadUnwrittenError,
+	ServerError,
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
 import { openTestProducer, testSessionState } from "../../test-helpers.js";
@@ -691,5 +692,39 @@ describe("Vercel resumable-stream drop-in context", () => {
 			expect(await reader.read()).toEqual({ done: false, value: "partial" });
 			await expect(reader.read()).rejects.toBe(boom);
 		}
+	}, 3_000);
+
+	it("propagates non-conflict/non-missing S2 errors instead of returning null", async () => {
+		const authErr = new ServerError({
+			message: "unauthorized",
+			status: 401,
+			code: "permission_denied",
+		});
+		const fakeHandle = {
+			async read() {
+				throw authErr;
+			},
+			async append() {
+				throw authErr;
+			},
+			async readSession() {
+				throw authErr;
+			},
+			async close() {},
+		};
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2: { basin: () => ({ stream: () => fakeHandle }) } as unknown as S2,
+			basin: "test-basin",
+		});
+
+		await expect(
+			ctx.createNewResumableStream("s1", () => new ReadableStream()),
+		).rejects.toBe(authErr);
+		await expect(
+			ctx.resumableStream("s1", () => new ReadableStream()),
+		).rejects.toBe(authErr);
+		await expect(ctx.resumeStream("s1")).rejects.toBe(authErr);
+		await expect(ctx.hasExistingStream("s1")).rejects.toBe(authErr);
 	}, 3_000);
 });
