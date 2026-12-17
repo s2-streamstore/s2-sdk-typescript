@@ -14,7 +14,12 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { openTestProducer, testSessionState } from "../../test-helpers.js";
 import { createResumableStreamContext } from "../index.js";
-import { createPartAssembler, dataRecords, persistToS2 } from "../protocol.js";
+import {
+	createPartAssembler,
+	dataRecords,
+	persistToS2,
+	startStopWatcher,
+} from "../protocol.js";
 
 interface SubmitTicket {
 	ack(): Promise<AppendAck>;
@@ -816,4 +821,56 @@ describe("Vercel resumable-stream drop-in context", () => {
 		expect(readSignal).toBeInstanceOf(AbortSignal);
 		expect(checkTailSignal?.aborted).toBe(true);
 	}, 4_000);
+
+	it.each(["checkTail", "read"] as const)(
+		"aborts a pending stop-watcher %s poll and closes its handle when persistence finishes",
+		async (pendingMethod) => {
+			let pollStarted!: () => void;
+			const started = new Promise<void>((resolve) => {
+				pollStarted = resolve;
+			});
+			const waitForAbort = (signal?: AbortSignal) =>
+				new Promise<never>((_, reject) => {
+					pollStarted();
+					const onAbort = () => reject(new Error("aborted"));
+					if (signal?.aborted) onAbort();
+					else signal?.addEventListener("abort", onAbort, { once: true });
+				});
+
+			const watchClose = vi.fn(async () => {});
+			const watchHandle = {
+				async checkTail(options?: { signal?: AbortSignal }) {
+					if (pendingMethod === "checkTail") {
+						return waitForAbort(options?.signal);
+					}
+					return { tail: { seqNum: 2, timestamp: 0 } };
+				},
+				async read(_input?: unknown, options?: { signal?: AbortSignal }) {
+					if (pendingMethod === "read") {
+						return waitForAbort(options?.signal);
+					}
+					return { records: [] };
+				},
+				close: watchClose,
+			};
+
+			const watcher = startStopWatcher({
+				s2: {
+					basin: () => ({ stream: () => watchHandle }),
+				} as unknown as S2,
+				basin: "test-basin",
+				stream: "s1",
+				fromSeqNum: 1,
+				pollMs: 10,
+				onStop: () => {},
+			});
+
+			await started;
+			expect(watchClose).not.toHaveBeenCalled();
+
+			await watcher.finish();
+			expect(watchClose).toHaveBeenCalledOnce();
+		},
+		2_000,
+	);
 });
