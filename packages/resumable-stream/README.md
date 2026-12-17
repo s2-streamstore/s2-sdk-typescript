@@ -134,8 +134,13 @@ return createUIMessageStreamResponse({
   stream: toUIMessageStream({ stream: result.stream, originalMessages: messages }),
   async consumeSseStream({ stream }) {
     const streamId = generateId();
-    const created = await streamContext.createNewResumableStream(streamId, () => stream);
-    if (created) await saveActiveStreamId(chatId, streamId);
+    // The AI SDK does not await this callback, so catch errors here.
+    try {
+      const created = await streamContext.createNewResumableStream(streamId, () => stream);
+      if (created) await saveActiveStreamId(chatId, streamId);
+    } catch (error) {
+      console.error("[resumable-stream] Failed to persist stream:", error);
+    }
   },
 });
 ```
