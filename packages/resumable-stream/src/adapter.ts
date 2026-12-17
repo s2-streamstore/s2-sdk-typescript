@@ -14,8 +14,8 @@ import {
 import {
 	appendFenceCommand,
 	dataRecords,
-	isFenceRecord,
 	persistToS2,
+	startStopWatcher,
 	stoppingGenerationStart,
 	terminalFenceToken,
 } from "./protocol.js";
@@ -39,7 +39,6 @@ export type { SseFrame } from "./shared.js";
 const DEFAULT_BATCH_SIZE = 10;
 const DEFAULT_LINGER_DURATION = 50;
 const DEFAULT_LEASE_DURATION_MS = 60 * 1000;
-const STOP_POLL_MS = 1000;
 
 export const DEFAULT_ERROR_TEXT = "An error occurred.";
 const STREAM_IN_USE_TEXT = "Stream already in use";
@@ -278,19 +277,6 @@ async function* sourceChunks<T>(
 	}
 }
 
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-	if (ms <= 0 || signal.aborted) return Promise.resolve();
-	return new Promise<void>((resolve) => {
-		const finish = () => {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", finish);
-			resolve();
-		};
-		const timer = setTimeout(finish, ms);
-		signal.addEventListener("abort", finish, { once: true });
-	});
-}
-
 export function createChat<T>(
 	config: ResumableChatConfig,
 	adapter: ChatAdapter<T>,
@@ -445,56 +431,22 @@ export function createChat<T>(
 			}
 
 			const abort = new AbortController();
-			const watchAbort = new AbortController();
-			let lastWrite = Date.now();
-			let finishing = false;
-			// Records after our own durable appends can only be a stop or takeover.
-			let from = matchSeqNumStart;
-			const watchForStop = async () => {
-				const watchHandle = s2.basin(basin).stream(streamName);
-				try {
-					while (
-						!finishing &&
-						!abort.signal.aborted &&
-						!watchAbort.signal.aborted
-					) {
-						await sleepAbortable(STOP_POLL_MS, watchAbort.signal);
-						if (
-							finishing ||
-							watchAbort.signal.aborted ||
-							Date.now() - lastWrite < STOP_POLL_MS
-						) {
-							continue;
-						}
-						if (typeof watchHandle.checkTail === "function") {
-							const tail = await watchHandle.checkTail().catch(() => undefined);
-							if (tail && tail.tail.seqNum <= from) continue;
-						}
-						const batch = await watchHandle
-							.read(
-								{ start: { from: { seqNum: from } }, stop: { waitSecs: 0 } },
-								{ as: "string" },
-							)
-							.catch(() => undefined);
-						const records = batch?.records ?? [];
-						if (records.length === 0) continue;
-						from = records.at(-1)!.seqNum + 1;
-						if (records.some(isFenceRecord) && !finishing) abort.abort();
-					}
-				} finally {
-					await watchHandle.close();
-				}
-			};
-			const watchPromise =
+			const stopWatcher =
 				typeof source === "function" || "getReader" in source
-					? watchForStop()
-					: Promise.resolve();
+					? startStopWatcher({
+							s2,
+							basin,
+							stream: streamName,
+							fromSeqNum: matchSeqNumStart,
+							onStop: () => abort.abort(),
+						})
+					: undefined;
 
 			async function* sourceRecords(): AsyncIterable<AppendRecord> {
 				const chunks =
 					typeof source === "function" ? await source(abort.signal) : source;
 				for await (const chunk of sourceChunks(chunks, abort.signal)) {
-					lastWrite = Date.now();
+					stopWatcher?.markWrite();
 					yield* dataRecords(toBody(chunk));
 				}
 			}
@@ -505,18 +457,14 @@ export function createChat<T>(
 				stream: streamName,
 				source: sourceRecords(),
 				abortSource: () => abort.abort(),
-				onAppended: (seqNum) => {
-					lastWrite = Date.now();
-					from = Math.max(from, seqNum + 1);
-				},
+				onAppended: (seqNum) => stopWatcher?.markAppended(seqNum),
 				fencingToken,
 				batchSize,
 				lingerDuration,
 				matchSeqNumStart,
 				toRecord: (record) => record,
 				finalRecords: (sourceError) => {
-					finishing = true;
-					watchAbort.abort();
+					stopWatcher?.stop();
 					return sourceError === undefined
 						? [
 								AppendRecord.fence(
@@ -539,9 +487,7 @@ export function createChat<T>(
 					onPersistError(err);
 				})
 				.finally(async () => {
-					finishing = true;
-					watchAbort.abort();
-					await watchPromise;
+					await stopWatcher?.finish();
 				});
 
 			config.waitUntil?.(persisted);

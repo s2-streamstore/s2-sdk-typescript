@@ -24,6 +24,7 @@ import {
 	isTerminalFence,
 	isTrimRecord,
 	persistToS2,
+	startStopWatcher,
 	terminalFenceToken,
 } from "./protocol.js";
 import { isMissingStreamError } from "./shared.js";
@@ -274,8 +275,10 @@ async function appendErrorFenceBestEffort(
 
 async function* chunkedStringRecords(
 	source: AsyncIterable<string>,
+	onChunk?: () => void,
 ): AsyncIterable<AppendRecord> {
 	for await (const value of source) {
+		onChunk?.();
 		yield* dataRecords(value);
 	}
 }
@@ -533,17 +536,31 @@ async function createNewStream(
 	}
 
 	let persistFailure: { value: unknown } | undefined;
+	const abort = new AbortController();
+	const stopWatcher = startStopWatcher({
+		s2,
+		basin,
+		stream: streamId,
+		fromSeqNum: matchSeqNumStart,
+		onStop: () => abort.abort(),
+	});
 	const persistPromise = persistToS2({
 		s2,
 		basin,
 		stream: streamId,
-		source: chunkedStringRecords(readableStreamToAsyncIterable(inputStream)),
+		source: chunkedStringRecords(
+			readableStreamToAsyncIterable(inputStream, abort.signal),
+			() => stopWatcher.markWrite(),
+		),
+		abortSource: () => abort.abort(),
+		onAppended: (seqNum) => stopWatcher.markAppended(seqNum),
 		fencingToken: sessionFencingToken,
 		batchSize,
 		lingerDuration,
 		matchSeqNumStart,
 		toRecord: (record) => record,
 		finalRecords: (sourceError) => {
+			stopWatcher.stop();
 			if (sourceError !== undefined && persistFailure === undefined) {
 				persistFailure = { value: sourceError };
 			}
@@ -556,9 +573,17 @@ async function createNewStream(
 		onSeqNumMismatch: () => {
 			debugLog("seqNum mismatch, skipping record");
 		},
-	}).catch((error) => {
-		reportPersistError(ctx, streamId, error);
-	});
+	})
+		.catch((error) => {
+			if (isExpectedTakeover(error)) {
+				abort.abort();
+				return;
+			}
+			reportPersistError(ctx, streamId, error);
+		})
+		.finally(async () => {
+			await stopWatcher.finish();
+		});
 
 	ctx.waitUntil?.(persistPromise);
 	return createLazyTailStream(
@@ -667,20 +692,32 @@ export async function createResumableStream(
 	};
 
 	const persistStream = async () => {
+		const abort = new AbortController();
+		const stopWatcher = startStopWatcher({
+			s2,
+			basin,
+			stream: streamId,
+			fromSeqNum: matchSeqNumStart,
+			onStop: () => abort.abort(),
+		});
 		try {
 			await persistToS2({
 				s2,
 				basin,
 				stream: streamId,
 				source: chunkedStringRecords(
-					readableStreamToAsyncIterable(inputStream),
+					readableStreamToAsyncIterable(inputStream, abort.signal),
+					() => stopWatcher.markWrite(),
 				),
+				abortSource: () => abort.abort(),
+				onAppended: (seqNum) => stopWatcher.markAppended(seqNum),
 				fencingToken: sessionFencingToken,
 				batchSize,
 				lingerDuration,
 				matchSeqNumStart,
 				toRecord: (record) => record,
 				finalRecords: (sourceError) => {
+					stopWatcher.stop();
 					if (sourceError !== undefined && persistFailure === undefined) {
 						persistFailure = { value: sourceError };
 					}
@@ -698,8 +735,13 @@ export async function createResumableStream(
 				},
 			});
 		} catch (error) {
-			reportPersistError(ctx, streamId, error);
+			if (isExpectedTakeover(error)) {
+				abort.abort();
+			} else {
+				reportPersistError(ctx, streamId, error);
+			}
 		} finally {
+			await stopWatcher.finish();
 			persistDone = true;
 			closeOwnedIfDone();
 		}
@@ -916,17 +958,24 @@ function isStreamDone(readBatch: ReadBatch): boolean {
 /** @internal */
 export async function* readableStreamToAsyncIterable(
 	stream: ReadableStream<string>,
+	signal?: AbortSignal,
 ): AsyncIterable<string> {
 	const reader = stream.getReader();
+	const cancel = () => {
+		void reader.cancel(signal?.reason).catch(() => {});
+	};
+	if (signal?.aborted) cancel();
+	else signal?.addEventListener("abort", cancel, { once: true });
 	try {
-		while (true) {
+		while (!signal?.aborted) {
 			const { done, value } = await reader.read();
 			if (done) return;
 			yield value;
 		}
 	} finally {
+		signal?.removeEventListener("abort", cancel);
 		// Cancel so the other tee branch's cancel() can resolve.
-		reader.cancel().catch(() => {});
+		cancel();
 		reader.releaseLock();
 	}
 }
