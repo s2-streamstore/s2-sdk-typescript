@@ -1,6 +1,6 @@
 ---
 "@s2-dev/streamstore": minor
-"@s2-dev/resumable-stream": minor
+"@s2-dev/resumable-stream": major
 ---
 
 **Breaking:** Create a producer with `await stream.producer(options)` and import `Producer` as a type. The producer owns its append session. Its batcher, reader, writer, pump, and underlying session are private. Use `producer.readable` and `producer.writable` for Web Streams.
