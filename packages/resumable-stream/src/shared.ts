@@ -191,10 +191,11 @@ export interface SessionReplayState {
 }
 
 export function isMissingStreamError(error: unknown): boolean {
+	if (!(error instanceof ServerError)) return false;
 	return (
-		error instanceof ServerError &&
-		error.status === 404 &&
-		(error.code === "stream_not_found" || error.code === undefined)
+		error.hasErrorCode("stream_not_found") ||
+		error.hasErrorCode("stream_deletion_pending") ||
+		(error.status === 404 && error.code === undefined)
 	);
 }
 
