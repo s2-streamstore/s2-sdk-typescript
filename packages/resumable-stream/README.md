@@ -134,8 +134,13 @@ return createUIMessageStreamResponse({
   stream: toUIMessageStream({ stream: result.stream, originalMessages: messages }),
   async consumeSseStream({ stream }) {
     const streamId = generateId();
-    const created = await streamContext.createNewResumableStream(streamId, () => stream);
-    if (created) await saveActiveStreamId(chatId, streamId);
+    // The AI SDK does not await this callback, so catch errors here.
+    try {
+      const created = await streamContext.createNewResumableStream(streamId, () => stream);
+      if (created) await saveActiveStreamId(chatId, streamId);
+    } catch (error) {
+      console.error("[resumable-stream] Failed to persist stream:", error);
+    }
   },
 });
 ```
@@ -178,6 +183,8 @@ return new Response(stream.pipeThrough(new TextEncoderStream()), {
 | `resumeStream(streamId, skipCharacters?)` | Tails an S2 stream from `seqNum: 0`, replaying records even after completion. |
 | `stopStream(streamId)` | Appends a terminal fence to close an active stream for readers. |
 | `close()` | Closes the underlying `S2` client if created by this context (no-op when external `s2` was passed). |
+
+A `null` result describes only stream state. S2 errors, such as authentication, missing basin, network, or 5xx errors, reject the returned promise.
 
 ## How the generic resumer works
 

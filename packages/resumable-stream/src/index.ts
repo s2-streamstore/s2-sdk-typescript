@@ -103,6 +103,10 @@ interface CreateResumableStreamContext {
 	config?: S2Config;
 }
 
+/**
+ * A `null` result describes only stream state. S2 errors, such as
+ * authentication, missing basin, network, or 5xx errors, reject.
+ */
 export interface ResumableStreamContext {
 	/**
 	 * Creates a resumable stream from the provided input stream, or resumes it
