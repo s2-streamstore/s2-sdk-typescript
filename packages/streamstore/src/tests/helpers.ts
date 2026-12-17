@@ -60,8 +60,7 @@ export const waitForBasinReady = async (
 				err && typeof err === "object" && "status" in err
 					? (err as { status?: number }).status
 					: undefined;
-			// 429: parallel test files share the account's getBasinConfig rate limit.
-			if (status === 503 || status === 429) {
+			if (status === 503) {
 				await sleep(500);
 				continue;
 			}
