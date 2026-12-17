@@ -27,7 +27,6 @@ import {
 	ReadSession,
 	ValidationError,
 } from "@s2-dev/streamstore";
-import { nanoid } from "nanoid";
 import { chunkBytes, MAX_CHUNK_BODY_BYTES } from "./chunking.js";
 import { DedupeFilter, injectDedupeHeaders } from "./dedupe.js";
 import {
@@ -54,6 +53,13 @@ type MessageRange = {
 	start: number;
 	end: number;
 };
+
+// 9 random bytes encode to 12 base64 chars: the 12-byte header that
+// computeOverheads() budgets for, with 72 bits of entropy.
+function randomWriterId(): string {
+	const bytes = crypto.getRandomValues(new Uint8Array(9));
+	return btoa(String.fromCharCode(...bytes));
+}
 
 // TODO: rework to use the Producer API
 export class SerializingAppendSession<Message> extends WritableStream<Message> {
@@ -116,7 +122,7 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 		this.maxFrameBytes = options?.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
 		this.matchSeqNum = options?.matchSeqNum;
 		this.dedupeSeq = options?.dedupeSeq;
-		this.writerId = nanoid(12);
+		this.writerId = randomWriterId();
 	}
 
 	private nextDedupeSeq(): number | undefined {

@@ -34,7 +34,7 @@ function computeOverheads(): {
 		[FRAME_RECORDS_HEADER_BYTES, new Uint8Array(8)],
 		[FRAME_BYTES_HEADER_BYTES, new Uint8Array(8)],
 		[DEDUPE_SEQ_HEADER_BYTES, new Uint8Array(8)],
-		[DEDUPE_WRITER_UNIQ_ID, new Uint8Array(12)], // 12 bytes for nanoid(12)
+		[DEDUPE_WRITER_UNIQ_ID, new Uint8Array(12)], // 12-byte writer ID
 	];
 
 	const withHeaders = AppendRecord.bytes({ body: new Uint8Array(0), headers });
