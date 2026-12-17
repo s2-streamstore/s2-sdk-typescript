@@ -1,5 +1,29 @@
 # @s2-dev/streamstore
 
+## 0.36.0
+
+### Minor Changes
+
+- da766a0: **Breaking:** Create a producer with `await stream.producer(options)` and import `Producer` as a type. The producer owns its append session. Its batcher, reader, writer, pump, and underlying session are private. Use `producer.readable` and `producer.writable` for Web Streams.
+
+  Rename `lingerDurationMillis` to `lingerMillis` on producers and batchers. Append sessions now use only `maxUnackedBytes` for backpressure. Remove `maxInflightBatches` and choose a byte limit if the 5 MiB default is unsuitable.
+
+  Upgrade both packages together. `@s2-dev/resumable-stream` requires `@s2-dev/streamstore` `^0.36.0`. Its own `lingerDuration` option is unchanged.
+
+### Patch Changes
+
+- 2bdf3b8: Reject incomplete compressed reads and missing response bodies. Limit non-streaming responses to 8 MiB and error bodies to 1 MiB.
+
+  Drain accepted producer submissions on close, respect batch backpressure, and release HTTP/2 requests promptly during shutdown and reconnects.
+
+  Validate the 253-byte stream name limit, reject dot segments in stream names and access token IDs, and report invalid retention policies, encryption keys, and location responses as SDK errors.
+
+- b9b7f90: Honor the connection timeout through TLS for compressed requests on Node.js. Appends can safely retry failed handshakes.
+
+  Reject empty and dot-segment network policy IDs, prevent deriving handles from closed streams, and include the basin and stream in producer setup errors.
+
+- 8d8ddf1: Recognize the `unprocessed` server error code (HTTP 503) as retryable with no side effects, allowing non-idempotent operations (including appends and append sessions under `appendRetryPolicy: "noSideEffects"`) to retry safely.
+
 ## 0.35.0
 
 ### Minor Changes
