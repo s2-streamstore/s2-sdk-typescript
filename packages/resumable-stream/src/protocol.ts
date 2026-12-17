@@ -184,12 +184,18 @@ export interface PersistToS2Options<T> {
 	toRecord: (value: T) => AppendRecord;
 	finalRecords: (sourceError: unknown) => ReadonlyArray<AppendRecord>;
 	matchSeqNumStart?: number;
-	onSeqNumMismatch?: (error: SeqNumMismatchError) => void;
 	/** Called when an append fails while the source is still running. */
 	abortSource?: () => void;
 	/** Called with a source record's sequence number once it is durable. */
 	onAppended?: (seqNum: number) => void;
 }
+
+type TrackedRecord = {
+	seqNum: number;
+	record: AppendRecord;
+	isSource: boolean;
+	notified: boolean;
+};
 
 function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
 	// Dedupe by identity: a terminal pump error surfaces from multiple phases.
@@ -203,10 +209,9 @@ function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
 }
 
 /**
- * Locate a {@link SeqNumMismatchError} in a persist failure. A mismatch is a
- * terminal pump error, so it surfaces from `producer.close()` and may be
- * combined with distinct errors from other phases (e.g. a source failure) —
- * hence the `AggregateError` case.
+ * Locate a {@link SeqNumMismatchError} in a persist failure. Under an
+ * exclusive fencing token, a mismatch after a retryable transport error means
+ * an earlier attempt already committed records up to `assignableSeqNum`.
  */
 function findSeqNumMismatch(failure: unknown): SeqNumMismatchError | undefined {
 	if (failure instanceof S2Error) {
@@ -235,7 +240,6 @@ export async function persistToS2<T>({
 	toRecord,
 	finalRecords,
 	matchSeqNumStart,
-	onSeqNumMismatch,
 	abortSource,
 	onAppended,
 }: PersistToS2Options<T>): Promise<void> {
@@ -250,15 +254,136 @@ export async function persistToS2<T>({
 			.catch(() => appendDirect(records.slice(-1)))
 			.catch(() => {});
 	};
-	try {
-		let producer: Producer;
+
+	const startSeqNum = matchSeqNumStart ?? 1;
+	let ackedNextSeqNum = startSeqNum;
+	let nextSeqNum = startSeqNum;
+	const unacked: TrackedRecord[] = [];
+	let producer: Producer | undefined;
+
+	const advanceAcked = (upToSeqNum: number, notify: boolean) => {
+		if (upToSeqNum <= ackedNextSeqNum) return;
+		ackedNextSeqNum = upToSeqNum;
+		while (unacked.length > 0 && unacked[0]!.seqNum < ackedNextSeqNum) {
+			const entry = unacked.shift()!;
+			if (notify && entry.isSource && !entry.notified) {
+				entry.notified = true;
+				onAppended?.(entry.seqNum);
+			}
+		}
+	};
+
+	const recoverableSeqNum = (error: unknown): number | undefined => {
+		const mismatch = findSeqNumMismatch(error);
+		if (!mismatch) return undefined;
+		const assignable = mismatch.assignableSeqNum;
+		return assignable > ackedNextSeqNum && assignable <= nextSeqNum
+			? assignable
+			: undefined;
+	};
+
+	const openProducer = (matchSeqNum: number): Promise<Producer> =>
+		handle.producer({
+			lingerMillis: lingerDuration,
+			maxBatchRecords: batchSize,
+			fencingToken,
+			matchSeqNum,
+		});
+
+	const closeProducer = async (): Promise<unknown> => {
+		const current = producer;
+		producer = undefined;
+		if (!current) return undefined;
 		try {
-			producer = await handle.producer({
-				lingerMillis: lingerDuration,
-				maxBatchRecords: batchSize,
-				fencingToken,
-				matchSeqNum: matchSeqNumStart ?? 1,
-			});
+			await current.close();
+			return undefined;
+		} catch (err) {
+			return err;
+		}
+	};
+
+	const trackTicket = (
+		ticket: Awaited<ReturnType<Producer["submit"]>>,
+		entry: TrackedRecord,
+	) => {
+		// A failed append must stop an idle source, not wait for its next chunk,
+		// unless the error is a recoverable seq-num mismatch from our own retry.
+		ticket.ack().then(
+			(ack) => {
+				if (entry.isSource && !entry.notified) {
+					entry.notified = true;
+					onAppended?.(ack.seqNum);
+				}
+				advanceAcked(ack.seqNum + 1, false);
+			},
+			(err) => {
+				if (recoverableSeqNum(err) === undefined) {
+					abortSource?.();
+				}
+			},
+		);
+	};
+
+	const recoverFromMismatch = async (error: unknown): Promise<boolean> => {
+		let assignable = recoverableSeqNum(error);
+		if (assignable === undefined) return false;
+
+		await closeProducer();
+		while (true) {
+			advanceAcked(assignable, true);
+			if (unacked.length === 0) return true;
+
+			const nextProducer = await openProducer(ackedNextSeqNum);
+			producer = nextProducer;
+			let replayErr: unknown;
+			for (const entry of [...unacked]) {
+				if (entry.seqNum < ackedNextSeqNum) continue;
+				try {
+					trackTicket(await nextProducer.submit(entry.record), entry);
+				} catch (err) {
+					replayErr = err;
+					break;
+				}
+			}
+			if (replayErr === undefined) return true;
+
+			const replayCloseErr = await closeProducer();
+			const nextAssignable =
+				recoverableSeqNum(replayErr) ?? recoverableSeqNum(replayCloseErr);
+			if (nextAssignable === undefined) {
+				throw combineErrors([replayErr, replayCloseErr]);
+			}
+			assignable = nextAssignable;
+		}
+	};
+
+	const submitRecord = async (
+		record: AppendRecord,
+		isSource: boolean,
+	): Promise<void> => {
+		while (true) {
+			producer ??= await openProducer(ackedNextSeqNum);
+			try {
+				const ticket = await producer.submit(record);
+				const entry: TrackedRecord = {
+					seqNum: nextSeqNum++,
+					record,
+					isSource,
+					notified: false,
+				};
+				unacked.push(entry);
+				trackTicket(ticket, entry);
+				return;
+			} catch (err) {
+				if (await recoverFromMismatch(err)) continue;
+				throw err;
+			}
+		}
+	};
+
+	try {
+		try {
+			producer = await openProducer(startSeqNum);
 		} catch (err) {
 			await appendFinalDirect(err);
 			throw err;
@@ -267,12 +392,7 @@ export async function persistToS2<T>({
 		let sourceError: unknown | undefined;
 		try {
 			for await (const value of source) {
-				const ticket = await producer.submit(toRecord(value));
-				// A failed append must stop an idle source, not wait for its next chunk.
-				ticket.ack().then(
-					(ack) => onAppended?.(ack.seqNum),
-					() => abortSource?.(),
-				);
+				await submitRecord(toRecord(value), true);
 			}
 		} catch (err) {
 			sourceError = err;
@@ -281,28 +401,28 @@ export async function persistToS2<T>({
 		let finalizationError: unknown | undefined;
 		try {
 			for (const record of finalRecords(sourceError)) {
-				await producer.submit(record);
+				await submitRecord(record, false);
 			}
 		} catch (err) {
 			finalizationError = err;
 		}
 
 		let closeError: unknown | undefined;
-		try {
-			await producer.close();
-		} catch (err) {
+		while (producer) {
+			const err = await closeProducer();
+			if (err === undefined) break;
+			try {
+				if (await recoverFromMismatch(err)) continue;
+			} catch (recoveryErr) {
+				closeError = recoveryErr;
+				break;
+			}
 			closeError = err;
+			break;
 		}
 
 		const failure = combineErrors([sourceError, finalizationError, closeError]);
 		if (failure !== undefined) {
-			// A seq-num mismatch means another writer fenced/advanced this stream;
-			// treat it as an expected, handled condition rather than an error.
-			const mismatch = findSeqNumMismatch(failure);
-			if (mismatch && onSeqNumMismatch) {
-				onSeqNumMismatch(mismatch);
-				return;
-			}
 			if (finalizationError !== undefined || closeError !== undefined) {
 				await appendFinalDirect(failure);
 			}

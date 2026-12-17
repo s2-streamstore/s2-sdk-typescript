@@ -9,6 +9,7 @@ import {
 	MAX_APPEND_BYTES,
 	ReadUnwrittenError,
 	S2,
+	SeqNumMismatchError,
 	ServerError,
 	ValidationError,
 } from "@s2-dev/streamstore";
@@ -251,6 +252,97 @@ describe("persistToS2", () => {
 		).rejects.toThrow();
 
 		expect(finalRecordsError).toBeInstanceOf(Error);
+	});
+
+	it("recovers from a retried append SeqNumMismatchError without dropping records, duplicating data, or aborting the source", async () => {
+		const committed: AppendRecordType[] = [];
+		const appendedSeqs: number[] = [];
+		const abortSource = vi.fn();
+		let nextSeq = 1;
+		let droppedMidBatch = false;
+		let droppedFinalBatch = false;
+
+		const handle = {
+			producer: openTestProducer,
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					state: testSessionState,
+					async submit(input: AppendInput) {
+						if (
+							input.matchSeqNum !== undefined &&
+							input.matchSeqNum !== nextSeq
+						) {
+							throw new SeqNumMismatchError({
+								message: "already committed",
+								assignableSeqNum: nextSeq,
+							});
+						}
+						const start = nextSeq;
+						committed.push(...input.records);
+						nextSeq += input.records.length;
+
+						// Simulate a transport drop right after S2 commits the batch,
+						// so the retry fails with SeqNumMismatchError(assignableSeqNum).
+						const firstBody = toText(input.records[0]!.body);
+						if (!droppedMidBatch && firstBody === "beta") {
+							droppedMidBatch = true;
+							throw new SeqNumMismatchError({
+								message: "retry saw already-committed batch",
+								assignableSeqNum: nextSeq,
+							});
+						}
+						if (!droppedFinalBatch && firstBody === "end-token") {
+							droppedFinalBatch = true;
+							throw new SeqNumMismatchError({
+								message: "retry saw already-committed terminal fence",
+								assignableSeqNum: nextSeq,
+							});
+						}
+
+						const ack = makeAck(start, nextSeq);
+						return {
+							ack: async () => ack,
+							bytes: 0,
+							numRecords: input.records.length,
+						};
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			async append() {
+				throw new Error("direct fallback append should not be needed");
+			},
+			async close() {},
+		};
+
+		await persistToS2({
+			s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
+			basin: "test-basin",
+			stream: "test-stream",
+			source: fromValues(["alpha", "beta", "gamma", "delta"]),
+			fencingToken: "session-1",
+			batchSize: 1,
+			lingerDuration: 0,
+			matchSeqNumStart: 1,
+			toRecord: (value) => AppendRecord.string({ body: value }),
+			finalRecords: () => [AppendRecord.fence("end-token")],
+			abortSource,
+			onAppended: (seqNum) => appendedSeqs.push(seqNum),
+		});
+
+		expect(abortSource).not.toHaveBeenCalled();
+		expect(summarizeRecords(committed)).toEqual([
+			{ body: "alpha", headers: [] },
+			{ body: "beta", headers: [] },
+			{ body: "gamma", headers: [] },
+			{ body: "delta", headers: [] },
+			{ body: "end-token", headers: [["", "fence"]] },
+		]);
+		expect(appendedSeqs).toEqual([1, 2, 3, 4]);
 	});
 });
 
