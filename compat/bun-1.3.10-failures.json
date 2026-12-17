@@ -42,5 +42,17 @@
 		"error": ", faults: ",
 		"sometimes": true,
 		"reason": "Bun below 1.3.14: fetch resends a streaming SSE GET on a reused keep-alive connection after a mid-stream socket drop, replaying or splicing records"
+	},
+	{
+		"file": "persist-lost-ack.e2e.test.ts",
+		"test": "continues after a lost mid-stream reply",
+		"error": "sequence number mismatch",
+		"reason": "Bun below 1.3.14: fetch resends a POST on a reused keep-alive connection after a socket drop, so the SDK reports a definite error instead of an indefinite append, and persistToS2 rightly does not recover"
+	},
+	{
+		"file": "persist-lost-ack.e2e.test.ts",
+		"test": "finishes when the terminal fence's reply is lost",
+		"error": "fencing token mismatch",
+		"reason": "Bun below 1.3.14: fetch resends a POST on a reused keep-alive connection after a socket drop, so the SDK reports a definite error instead of an indefinite append, and persistToS2 rightly does not recover"
 	}
 ]

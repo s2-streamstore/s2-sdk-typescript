@@ -6,10 +6,14 @@ import type {
 } from "@s2-dev/streamstore";
 import {
 	AppendRecord,
+	FencingTokenMismatchError,
+	IndefiniteAppendError,
 	MAX_APPEND_BYTES,
 	ReadUnwrittenError,
 	S2,
+	SeqNumMismatchError,
 	ServerError,
+	SessionClosedError,
 	ValidationError,
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
@@ -132,6 +136,34 @@ function toText(value: string | Uint8Array): string {
 	return typeof value === "string" ? value : new TextDecoder().decode(value);
 }
 
+function toBytes(value: string | Uint8Array): Uint8Array {
+	return typeof value === "string" ? new TextEncoder().encode(value) : value;
+}
+
+/** A `read()` over records stored from `firstSeqNum` on. */
+function readStored(stored: AppendRecordType[], firstSeqNum = 1) {
+	return async (input: {
+		start: { from: { seqNum: number } };
+		stop: { limits: { count: number } };
+	}) => {
+		const from = input.start.from.seqNum;
+		const start = from - firstSeqNum;
+		return {
+			records: stored
+				.slice(start, start + input.stop.limits.count)
+				.map((record, i) => ({
+					seqNum: from + i,
+					body: toBytes(record.body),
+					headers: (record.headers ?? []).map(([name, value]) => [
+						toBytes(name),
+						toBytes(value),
+					]),
+					timestamp: 0,
+				})),
+		};
+	};
+}
+
 function summarizeRecords(
 	records: ReadonlyArray<AppendRecordType>,
 ): Array<{ body: string; headers: string[][] }> {
@@ -251,6 +283,355 @@ describe("persistToS2", () => {
 		).rejects.toThrow();
 
 		expect(finalRecordsError).toBeInstanceOf(Error);
+	});
+
+	it("recovers from appends that landed before their retry failed, mid-stream and on the terminal fence, without dropping, duplicating or stalling records", async () => {
+		const committed: AppendRecordType[] = [];
+		const appendedSeqs: number[] = [];
+		const abortSource = vi.fn();
+		let nextSeq = 1;
+		let droppedMidBatch = false;
+		let droppedFinalBatch = false;
+		let releaseGammaAck!: () => void;
+		const gammaCommitted = new Promise<void>((resolve) => {
+			releaseGammaAck = resolve;
+		});
+		let rejectBetaAck: ((err: unknown) => void) | undefined;
+
+		const handle = {
+			producer: openTestProducer,
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					state: testSessionState,
+					async submit(input: AppendInput) {
+						if (
+							input.matchSeqNum !== undefined &&
+							input.matchSeqNum !== nextSeq
+						) {
+							throw new SeqNumMismatchError({
+								message: "already committed",
+								assignableSeqNum: nextSeq,
+							});
+						}
+						const firstBody = toText(input.records[0]!.body);
+
+						// Simulate a pipelined session where "beta" commits on S2 before
+						// a connection drop rejects its ack with SeqNumMismatchError while
+						// "gamma" is already queued behind it and the source is idle.
+						if (!droppedMidBatch && firstBody === "beta") {
+							droppedMidBatch = true;
+							committed.push(...input.records);
+							nextSeq += input.records.length;
+							const ackPromise = new Promise<AppendAck>((_, reject) => {
+								rejectBetaAck = reject;
+							});
+							return {
+								ack: () => ackPromise,
+								bytes: 0,
+								numRecords: input.records.length,
+							};
+						}
+						if (droppedMidBatch && rejectBetaAck && firstBody === "gamma") {
+							const fail = rejectBetaAck;
+							rejectBetaAck = undefined;
+							// The retry of "beta" sees its own commit, which fails the session.
+							const err = new IndefiniteAppendError(
+								new SeqNumMismatchError({
+									message: "retry saw already-committed batch",
+									assignableSeqNum: nextSeq,
+								}),
+							);
+							queueMicrotask(() => fail(err));
+							return {
+								ack: () => Promise.reject(new SessionClosedError(err)),
+								bytes: 0,
+								numRecords: input.records.length,
+							};
+						}
+
+						const start = nextSeq;
+						committed.push(...input.records);
+						nextSeq += input.records.length;
+						if (firstBody === "gamma") releaseGammaAck();
+
+						if (!droppedFinalBatch && firstBody === "end-token") {
+							droppedFinalBatch = true;
+							// The fence landed and set its token, so the retry fails the
+							// token check before the seq num check.
+							const err = new IndefiniteAppendError(
+								new FencingTokenMismatchError({
+									message: "retry saw already-committed terminal fence",
+									currentFencingToken: "end-token",
+								}),
+							);
+							return {
+								ack: () => Promise.reject(err),
+								bytes: 0,
+								numRecords: input.records.length,
+							};
+						}
+
+						const ack = makeAck(start, nextSeq);
+						return {
+							ack: async () => ack,
+							bytes: 0,
+							numRecords: input.records.length,
+						};
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			read: readStored(committed),
+			async append() {
+				throw new Error("direct fallback append should not be needed");
+			},
+			async close() {},
+		};
+
+		async function* sourceWithIdleWait() {
+			yield "alpha";
+			yield "beta";
+			yield "gamma";
+			// Pause like a model waiting on a client tool result: "gamma" must
+			// flush via background recovery before the source yields again.
+			await gammaCommitted;
+			yield "delta";
+		}
+
+		await persistToS2({
+			s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
+			basin: "test-basin",
+			stream: "test-stream",
+			source: sourceWithIdleWait(),
+			fencingToken: "session-1",
+			batchSize: 1,
+			lingerDuration: 0,
+			matchSeqNumStart: 1,
+			toRecord: (value) => AppendRecord.string({ body: value }),
+			finalRecords: () => [AppendRecord.fence("end-token")],
+			abortSource,
+			onAppended: (seqNum) => appendedSeqs.push(seqNum),
+		});
+
+		expect(abortSource).not.toHaveBeenCalled();
+		expect(summarizeRecords(committed)).toEqual([
+			{ body: "alpha", headers: [] },
+			{ body: "beta", headers: [] },
+			{ body: "gamma", headers: [] },
+			{ body: "delta", headers: [] },
+			{ body: "end-token", headers: [["", "fence"]] },
+		]);
+		expect(appendedSeqs).toEqual([1, 2, 3, 4]);
+	}, 3_000);
+
+	it("does not count a definite SeqNumMismatchError as its own landed records", async () => {
+		// Another writer's trim took seq 1 without changing the fencing token.
+		const handle = new RecordingStreamHandle();
+		let nextSeq = 2;
+		handle.session.submit = async (input: AppendInput) => {
+			if (input.matchSeqNum !== nextSeq) {
+				throw new SeqNumMismatchError({
+					message: "foreign trim",
+					assignableSeqNum: nextSeq,
+				});
+			}
+			handle.session.records.push(...input.records);
+			const ack = makeAck(nextSeq, nextSeq + input.records.length);
+			nextSeq = ack.end.seqNum;
+			return { ack: async () => ack, bytes: 0, numRecords: 1 };
+		};
+		const appendedSeqs: number[] = [];
+
+		await expect(
+			persistToS2({
+				s2: makeFakeS2(handle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: fromValues(["alpha", "beta", "gamma"]),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+				onAppended: (seqNum) => appendedSeqs.push(seqNum),
+			}),
+		).rejects.toThrow();
+
+		expect(appendedSeqs).toEqual([]);
+		expect(handle.session.records).toEqual([]);
+	});
+
+	it("fails instead of crediting records when another writer appended while an append's outcome was unknown", async () => {
+		// "alpha" lands but its reply is lost, then another writer's trim lands.
+		const stored: AppendRecordType[] = [];
+		let failAlpha: ((err: unknown) => void) | undefined;
+		const handle = {
+			producer: openTestProducer,
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					state: testSessionState,
+					async submit(input: AppendInput) {
+						const body = toText(input.records[0]!.body);
+						if (body === "alpha") {
+							stored.push(...input.records, AppendRecord.trim(0));
+							return {
+								ack: () =>
+									new Promise<AppendAck>((_, reject) => {
+										failAlpha = reject;
+									}),
+								bytes: 0,
+								numRecords: 1,
+							};
+						}
+						// The retry of "alpha" fails once "beta" is queued behind it.
+						const err = new IndefiniteAppendError(
+							new SeqNumMismatchError({
+								message: "retry",
+								assignableSeqNum: 1 + stored.length,
+							}),
+						);
+						failAlpha?.(err);
+						return {
+							ack: () => Promise.reject(new SessionClosedError(err)),
+							bytes: 0,
+							numRecords: 1,
+						};
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			read: readStored(stored),
+			async append() {
+				return makeAck(0, 1);
+			},
+			async close() {},
+		};
+		const appendedSeqs: number[] = [];
+
+		await expect(
+			persistToS2({
+				s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: fromValues(["alpha", "beta", "gamma"]),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+				onAppended: (seqNum) => appendedSeqs.push(seqNum),
+			}),
+		).rejects.toThrow(/Another writer appended/);
+		expect(appendedSeqs).not.toContain(2);
+	});
+
+	it("does not credit records before its own terminal fence that another writer displaced", async () => {
+		// "beta" never lands; another writer's trim takes its place, so the
+		// terminal fence lands at the expected position anyway.
+		const stored: AppendRecordType[] = [];
+		let failBeta: ((err: unknown) => void) | undefined;
+		const handle = {
+			producer: openTestProducer,
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					state: testSessionState,
+					async submit(input: AppendInput) {
+						const body = toText(input.records[0]!.body);
+						const start = 1 + stored.length;
+						if (body === "beta") {
+							stored.push(AppendRecord.trim(0));
+							return {
+								ack: () =>
+									new Promise<AppendAck>((_, reject) => {
+										failBeta = reject;
+									}),
+								bytes: 0,
+								numRecords: 1,
+							};
+						}
+						stored.push(...input.records);
+						if (body === "end-token") {
+							const err = new IndefiniteAppendError(
+								new FencingTokenMismatchError({
+									message: "retry",
+									currentFencingToken: "end-token",
+								}),
+							);
+							failBeta?.(err);
+							return {
+								ack: () => Promise.reject(new SessionClosedError(err)),
+								bytes: 0,
+								numRecords: 1,
+							};
+						}
+						const ack = makeAck(start, start + input.records.length);
+						return { ack: async () => ack, bytes: 0, numRecords: 1 };
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			read: readStored(stored),
+			async append() {
+				return makeAck(0, 1);
+			},
+			async close() {},
+		};
+
+		await expect(
+			persistToS2({
+				s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: fromValues(["alpha", "beta"]),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+			}),
+		).rejects.toThrow(/Another writer appended/);
+	});
+
+	it("does not count another writer's fence as its own terminal fence", async () => {
+		const handle = new RecordingStreamHandle();
+		handle.session.submit = async () => {
+			throw new IndefiniteAppendError(
+				new FencingTokenMismatchError({
+					message: "stopped",
+					currentFencingToken: "stop-1-abcd",
+				}),
+			);
+		};
+
+		await expect(
+			persistToS2({
+				s2: makeFakeS2(handle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: fromValues(["alpha"]),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+			}),
+		).rejects.toThrow();
 	});
 });
 

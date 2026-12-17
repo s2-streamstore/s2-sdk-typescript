@@ -566,9 +566,6 @@ async function createNewStream(
 				),
 			];
 		},
-		onSeqNumMismatch: () => {
-			debugLog("seqNum mismatch, skipping record");
-		},
 	}).catch((error) => {
 		reportPersistError(ctx, streamId, error);
 	});
@@ -695,9 +692,6 @@ export async function createResumableStream(
 							),
 						),
 					];
-				},
-				onSeqNumMismatch: () => {
-					debugLog("seqNum mismatch, skipping record");
 				},
 			});
 		} catch (error) {
