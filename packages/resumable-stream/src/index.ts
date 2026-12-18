@@ -863,11 +863,18 @@ async function resumeStream(
 		// Without a way to tell an empty read, wait for the first record when it
 		// has to be checked.
 		let firstRecord: ReadRecord<"string"> | undefined;
+		let caughtUpTailSeqNum: number | undefined;
 		try {
 			const caughtUp = session.caughtUp?.();
 			caughtUp?.catch(() => {});
 			let result = caughtUp
-				? await Promise.race([first, caughtUp.then(() => undefined)])
+				? await Promise.race([
+						first,
+						caughtUp.then((pos) => {
+							caughtUpTailSeqNum = pos?.seqNum;
+							return undefined;
+						}),
+					])
 				: generation !== undefined
 					? await first
 					: undefined;
@@ -882,12 +889,20 @@ async function resumeStream(
 			reader.releaseLock();
 			throw error;
 		}
+		// Fail closed if the identified generation expired/changed, OR if an
+		// unbounded resumeStream() hit an expired stream (tail > 0, no records).
+		const expiredWithoutGeneration =
+			generation === undefined &&
+			firstRecord === undefined &&
+			caughtUpTailSeqNum !== undefined &&
+			caughtUpTailSeqNum > 0;
 		if (
-			generation !== undefined &&
-			(!firstRecord ||
-				firstRecord.seqNum !== generation.seqNum ||
-				!isFenceRecord(firstRecord) ||
-				firstRecord.body !== generation.token)
+			expiredWithoutGeneration ||
+			(generation !== undefined &&
+				(!firstRecord ||
+					firstRecord.seqNum !== generation.seqNum ||
+					!isFenceRecord(firstRecord) ||
+					firstRecord.body !== generation.token))
 		) {
 			debugLog("The generation expired:", streamId);
 			await reader.cancel().catch(() => {});

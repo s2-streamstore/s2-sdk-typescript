@@ -100,9 +100,10 @@ jobs:
       S2_ACCESS_TOKEN: test
       S2_ACCOUNT_ENDPOINT: http://localhost:8080
       S2_BASIN_ENDPOINT: http://localhost:8080
-      # Pull requests run the fault test with a fixed seed, so a failure is
-      # not blamed on the change under review. Pushes to main use a new seed.
+      # Pull requests run seeded fault/model tests with a fixed seed, so a
+      # failure is not blamed on the change under review. Pushes to main use a new seed.
       S2_FAULT_SEED: ${{ github.event_name == 'pull_request' && '20261211' || '' }}
+      S2_MODEL_SEED: ${{ github.event_name == 'pull_request' && '20261218' || '' }}
       VITEST: ${{ matrix.runtime == 'bun' && 'bun --bun run vitest' || 'node node_modules/vitest/vitest.mjs' }}
     steps:
       - name: Checkout code

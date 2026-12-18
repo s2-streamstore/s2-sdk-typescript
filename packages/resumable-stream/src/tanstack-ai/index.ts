@@ -280,13 +280,18 @@ async function recordsBetween(
 ): Promise<ReadRecord<"string">[]> {
 	const records: ReadRecord<"string">[] = [];
 	for (let next = from; next < to; ) {
-		const batch = await stream.read(
-			{
-				start: { from: { seqNum: next } },
-				stop: { limits: { count: to - next }, waitSecs: 0 },
-			},
-			{ as: "string" },
-		);
+		const batch = await stream
+			.read(
+				{
+					start: { from: { seqNum: next } },
+					stop: { limits: { count: to - next }, waitSecs: 0 },
+				},
+				{ as: "string" },
+			)
+			.catch((error: unknown) => {
+				if (error instanceof ReadUnwrittenError) return { records: [] };
+				throw error;
+			});
 		const last = batch.records.at(-1);
 		if (!last) break;
 		records.push(...batch.records.filter((record) => record.seqNum < to));
@@ -516,6 +521,7 @@ export function s2Stream(
 				: await recordsBetween(state.stream, state.nextSeqNum, tail);
 		if (
 			!landed ||
+			landed.length !== tail - state.nextSeqNum ||
 			landed.some((record) => isFenceRecord(record) && isTerminalFence(record))
 		) {
 			fenceOut(state);
