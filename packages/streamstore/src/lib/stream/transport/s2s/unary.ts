@@ -1,15 +1,16 @@
 /**
- * Unary requests over the client's HTTP/2 connection pool. Node.js only.
+ * Unary requests over the client's HTTP/2 connection pool on Node.js and Bun.
  */
 
 import type { OutgoingHttpHeaders } from "node:http";
+import { ProtocolError } from "../../../../error.js";
 import type { ClientLifecycle } from "../../../lifecycle.js";
 import type { Http2Settings } from "../../types.js";
-import { http2StreamError } from "./index.js";
 import {
 	clientPool,
 	type Http2ConnectionPool,
 	Http2UnavailableError,
+	http2StreamError,
 } from "./pool.js";
 
 const NGHTTP2_CANCEL = 0x8;
@@ -43,7 +44,10 @@ export async function requestHttp2(
 		fallback: boolean;
 		onSend?: () => void;
 	},
-): Promise<Response | undefined> {
+): Promise<{ response: Response; poison: () => void } | undefined> {
+	const { signal } = request;
+	signal.throwIfAborted();
+
 	const url = new URL(request.url);
 	const headers: OutgoingHttpHeaders = {
 		":method": request.method,
@@ -65,66 +69,125 @@ export async function requestHttp2(
 	let pooled: Awaited<ReturnType<typeof pool.request>>;
 	try {
 		pooled = await pool.request(url.origin, headers, {
-			signal: request.signal,
+			signal,
 			connectionTimeoutMillis: options.connectionTimeoutMillis,
 			http2: options.http2,
 		});
 	} catch (error) {
-		if (request.signal.aborted) throw request.signal.reason;
+		if (signal.aborted) throw signal.reason;
 		if (options.fallback && error instanceof Http2UnavailableError)
 			return undefined;
 		throw error;
 	}
+
+	const { stream, poison, isUnprocessedByGoaway } = pooled;
+	const cancel = () => {
+		if (!stream.closed) stream.close(NGHTTP2_CANCEL);
+	};
+	if (signal.aborted) {
+		stream.on("error", () => {});
+		cancel();
+		throw signal.reason;
+	}
 	options.onSend?.();
 
-	const { stream, isUnprocessedByGoaway } = pooled;
-	const { signal } = request;
 	// Like fetch, fail with the abort reason once the request is aborted.
 	const fail = (cause?: unknown) =>
 		signal.aborted
 			? signal.reason
 			: http2StreamError(stream, isUnprocessedByGoaway, cause);
-	const cancel = () => stream.close(NGHTTP2_CANCEL);
 	signal.addEventListener("abort", cancel, { once: true });
-	stream.once("close", () => signal.removeEventListener("abort", cancel));
+	const detachAbort = () => signal.removeEventListener("abort", cancel);
+	stream.once("close", detachAbort);
 
-	return new Promise<Response>((resolve, reject) => {
-		let ended = false;
-		stream.once("error", (error) => reject(fail(error)));
-		stream.once("close", () => reject(fail()));
+	const response = await new Promise<Response>((resolve, reject) => {
+		let responded = false;
+		const rejectOnce = (cause?: unknown) => {
+			if (responded) return;
+			responded = true;
+			detachAbort();
+			reject(fail(cause));
+		};
+		stream.on("error", rejectOnce);
+		stream.once("close", () => rejectOnce());
 		stream.once("response", (incoming) => {
-			const status = Number(incoming[":status"]);
-			const responseHeaders = new Headers();
-			for (const [name, value] of Object.entries(incoming)) {
-				if (name.startsWith(":") || value === undefined) continue;
-				for (const item of Array.isArray(value) ? value : [value])
-					responseHeaders.append(name, String(item));
-			}
-			if (status === 204 || status === 205 || status === 304) {
-				stream.resume();
-				resolve(new Response(null, { status, headers: responseHeaders }));
-				return;
-			}
-			// Consume data as it arrives rather than through Readable.toWeb(),
-			// which intermittently failed fully received responses with AbortError.
-			const responseBody = new ReadableStream<Uint8Array>({
-				start(controller) {
-					stream.on("data", (chunk: Buffer) =>
-						controller.enqueue(new Uint8Array(chunk)),
+			try {
+				const status = Number(incoming[":status"]);
+				if (!Number.isInteger(status) || status < 200 || status > 599) {
+					throw new RangeError(`Invalid HTTP/2 status: ${incoming[":status"]}`);
+				}
+				const responseHeaders = new Headers();
+				for (const [name, value] of Object.entries(incoming)) {
+					if (name.startsWith(":") || value === undefined) continue;
+					for (const item of Array.isArray(value) ? value : [value])
+						responseHeaders.append(name, String(item));
+				}
+				if (status === 204 || status === 205 || status === 304) {
+					const res = new Response(null, { status, headers: responseHeaders });
+					responded = true;
+					stream.resume();
+					resolve(res);
+					return;
+				}
+				// Consume data as it arrives rather than through Readable.toWeb(),
+				// which intermittently failed fully received responses with AbortError.
+				let done = false;
+				const responseBody = new ReadableStream<Uint8Array>({
+					start(controller) {
+						const finishWithError = (cause?: unknown) => {
+							if (done) return;
+							done = true;
+							detachAbort();
+							controller.error(fail(cause));
+						};
+						stream.on("data", (chunk: Buffer) => {
+							if (done) return;
+							controller.enqueue(new Uint8Array(chunk));
+						});
+						stream.once("end", () => {
+							if (done) return;
+							// A TCP drop or reset can emit "end" without END_STREAM.
+							if (stream.rstCode || stream.aborted || isUnprocessedByGoaway()) {
+								finishWithError();
+								return;
+							}
+							done = true;
+							detachAbort();
+							controller.close();
+						});
+						stream.on("error", (error) => finishWithError(error));
+						stream.once("close", () => finishWithError());
+					},
+					cancel() {
+						done = true;
+						detachAbort();
+						cancel();
+					},
+				});
+				const res = new Response(responseBody, {
+					status,
+					headers: responseHeaders,
+				});
+				responded = true;
+				resolve(res);
+			} catch (error) {
+				if (!responded) {
+					responded = true;
+					detachAbort();
+					cancel();
+					reject(
+						new ProtocolError("Invalid HTTP/2 response", { cause: error }),
 					);
-					stream.once("end", () => {
-						ended = true;
-						controller.close();
-					});
-					stream.once("error", (error) => controller.error(fail(error)));
-					stream.once("close", () => {
-						if (!ended) controller.error(fail());
-					});
-				},
-				cancel,
-			});
-			resolve(new Response(responseBody, { status, headers: responseHeaders }));
+				}
+			}
 		});
-		stream.end(body);
+		try {
+			if (body !== undefined) stream.end(body);
+			else if (!stream.writableEnded) stream.end();
+		} catch (error) {
+			rejectOnce(error);
+		}
 	});
+
+	return { response, poison };
 }

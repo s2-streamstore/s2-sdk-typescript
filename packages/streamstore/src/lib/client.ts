@@ -3,6 +3,8 @@ import {
 	abortedError,
 	ConnectError,
 	decodeServerError,
+	isHotServer,
+	isServerDraining,
 	ProtocolError,
 	S2Error,
 	s2Error,
@@ -39,8 +41,8 @@ import type {
 
 // A replaced global fetch (a mock, polyfill, or instrumentation) keeps unary calls on fetch.
 const nativeFetch = globalThis.fetch;
-// Origins that did not offer HTTP/2 over TLS.
-const http1Origins = new Set<string>();
+// Origins that did not offer HTTP/2 over TLS, remembered per client.
+const http1Origins = new WeakMap<ClientLifecycle, Set<string>>();
 let unaryHttp2Module:
 	| Promise<typeof import("./stream/transport/s2s/unary.js")>
 	| undefined;
@@ -51,13 +53,19 @@ type UnaryHttp2 = {
 	force?: SessionTransports;
 };
 
-function prefersHttp2(url: string, force?: SessionTransports): boolean {
-	if (force) return force === "s2s";
+function prefersHttp2(url: string, http2: UnaryHttp2): boolean {
+	if (http2.force) return http2.force === "s2s";
 	return (
 		url.startsWith("https:") &&
 		globalThis.fetch === nativeFetch &&
-		!http1Origins.has(new URL(url).origin)
+		!http1Origins.get(http2.lifecycle)?.has(new URL(url).origin)
 	);
+}
+
+function rememberHttp1Origin(lifecycle: ClientLifecycle, origin: string): void {
+	let origins = http1Origins.get(lifecycle);
+	if (!origins) http1Origins.set(lifecycle, (origins = new Set()));
+	origins.add(origin);
 }
 
 async function compressRequest(
@@ -405,25 +413,28 @@ async function fetchReportingAborts(
 	const encoded = runtime === "node" && compression !== "none" && !streaming;
 	let raw = encoded || runtime === "bun";
 	let response: Response | undefined;
+	let poison: (() => void) | undefined;
 	try {
 		request.signal?.throwIfAborted();
-		if (http2 && !streaming && prefersHttp2(request.url, http2.force)) {
+		if (http2 && !streaming && prefersHttp2(request.url, http2)) {
 			const body = request.body
 				? new Uint8Array(await request.arrayBuffer())
 				: undefined;
 			unaryHttp2Module ??= import("./stream/transport/s2s/unary.js");
 			const { requestHttp2 } = await unaryHttp2Module;
-			response = await requestHttp2(request, body, {
+			const result = await requestHttp2(request, body, {
 				lifecycle: http2.lifecycle,
 				http2: http2.settings,
 				connectionTimeoutMillis,
 				fallback: http2.force !== "s2s",
 				onSend,
 			});
-			if (response) {
+			if (result) {
+				response = result.response;
+				poison = result.poison;
 				raw = true;
 			} else {
-				http1Origins.add(new URL(request.url).origin);
+				rememberHttp1Origin(http2.lifecycle, new URL(request.url).origin);
 				if (body) request = new Request(request, { body: body as BodyInit });
 			}
 		}
@@ -451,6 +462,12 @@ async function fetchReportingAborts(
 		}
 		return await checkResponse(response, compression, request, streaming, raw);
 	} catch (error) {
+		if (
+			error instanceof S2Error &&
+			(isServerDraining(error) || isHotServer(error))
+		) {
+			poison?.();
+		}
 		const signal = request.signal;
 		if (signal?.aborted && !(error instanceof S2Error)) {
 			throw abortErrorFromSignal(signal);
