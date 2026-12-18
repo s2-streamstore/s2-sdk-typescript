@@ -1,5 +1,7 @@
 # dependencies (bun install)
 node_modules
+# bun.lock is the only lockfile; keep npm from adding a second one
+/package-lock.json
 
 # output
 out
