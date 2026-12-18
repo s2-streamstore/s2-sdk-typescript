@@ -369,7 +369,7 @@ Returns a `ResumableChat`. `@s2-dev/resumable-stream/anthropic` accepts the same
 
 | `replay` option | Description |
 | --- | --- |
-| `fromSeqNum` | `"session"` mode only. Resume cursor from an SSE `id:` (`"<incarnation>:<seqNum>"`) or a non-negative integer sequence number. A cursor from a deleted and recreated stream restarts at `0`. |
+| `fromSeqNum` | Resume cursor from an SSE `id:` (a non-negative integer sequence number, or `"<incarnation>:<seqNum>"` in `"session"` mode). In `"single-use"` and `"shared"` modes, skips earlier chunks within the active generation; in `"session"` mode, a cursor from a deleted and recreated stream restarts at `0`. |
 | `live` | `"session"` mode only. Keeps the SSE response open at the tail to deliver future generations across tabs. |
 
 #### `readStoredChunks(stream, fromSeqNum?)`
@@ -478,7 +478,7 @@ import {
 import { openaiText } from "@tanstack/ai-openai";
 
 const durability = {
-  s2: new S2({ accessToken: process.env.S2_ACCESS_TOKEN! }),
+  s2: S2.fromEnv(),
   basin: process.env.S2_BASIN!,
 };
 
@@ -545,7 +545,7 @@ Returns a TanStack `StreamDurability<S2StreamOffset>`. Pass it as `durability.ad
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `s2` | process-wide client from env | Caller-owned `S2` client. Defaults to a shared client configured from `S2_ACCESS_TOKEN` and `S2Environment`. |
+| `s2` | process-wide client from `S2.fromEnv()` | Caller-owned `S2` client. Defaults to a shared client created with `S2.fromEnv()`. |
 | `basin` | `S2_BASIN` | Target S2 basin name. |
 | `streamPrefix` | `"tanstack-ai/runs/"` | Prefix prepended to `runId` to form the S2 stream name. |
 | `abortController` | — | Producer `AbortController` aborted with `RUN_CANCEL_REASON` on remote cancel or reader reaping. Pass the same instance to `chat()` and the response helper. |

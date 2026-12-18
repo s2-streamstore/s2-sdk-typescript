@@ -1,5 +1,4 @@
 import type {
-	ReadBatch,
 	ReadStart,
 	S2Compression,
 	S2Endpoints,
@@ -31,6 +30,7 @@ import {
 	readGenerationRecords,
 	readLastFence,
 	type TailedStringRecord,
+	toAbortableAsyncIterable,
 } from "./shared.js";
 
 interface S2Config {
@@ -196,7 +196,9 @@ export interface ResumableStreamContext {
 		skipCharacters?: number,
 	) => Promise<ReadableStream<string> | null>;
 	/**
-	 * Stops a stream by its ID.
+	 * Stops the active generation and cancels its writer's source.
+	 * No-op if no generation is active.
+	 *
 	 * @param streamId - Unique identifier for the stream to stop.
 	 */
 	stopStream: (streamId: string) => Promise<void>;
@@ -219,7 +221,6 @@ function getEnv(): Record<string, string | undefined> | undefined {
 
 function getS2Config(options?: CreateResumableStreamContextOptions): S2Config {
 	const env = getEnv();
-	const accessToken = options?.accessToken ?? env?.S2_ACCESS_TOKEN;
 	const basin = options?.basin ?? env?.S2_BASIN;
 	const batchSize =
 		options?.batchSize ?? Number.parseInt(env?.S2_BATCH_SIZE ?? "10", 10);
@@ -227,6 +228,8 @@ function getS2Config(options?: CreateResumableStreamContextOptions): S2Config {
 		options?.lingerDuration ??
 		Number.parseInt(env?.S2_LINGER_DURATION_MS ?? "50", 10);
 
+	const parsedEnv = options?.s2 ? undefined : S2Environment.parse();
+	const accessToken = options?.accessToken ?? parsedEnv?.accessToken;
 	if (!options?.s2 && !accessToken) {
 		throw new Error("S2_ACCESS_TOKEN is not set");
 	}
@@ -234,7 +237,7 @@ function getS2Config(options?: CreateResumableStreamContextOptions): S2Config {
 
 	const endpoints = options?.s2
 		? undefined
-		: (options?.endpoints ?? S2Environment.parse().endpoints);
+		: (options?.endpoints ?? parsedEnv?.endpoints);
 	return {
 		accessToken,
 		basin,
@@ -403,6 +406,10 @@ function createLazyTailStream(
 	);
 }
 
+/**
+ * Creates a context for persisting and resuming text/SSE streams on S2
+ * (compatible with Vercel's `resumable-stream` API).
+ */
 export function createResumableStreamContext(
 	options: CreateResumableStreamContextOptions,
 ): ResumableStreamContext {
@@ -496,7 +503,9 @@ async function checkExistingStream(
 			if (!fence) return null;
 			return fence.active ? true : "DONE";
 		}
-		return isStreamDone(lastBatch) ? "DONE" : true;
+		return isFenceRecord(lastRecord) && isTerminalFence(lastRecord)
+			? "DONE"
+			: true;
 	} catch (error: unknown) {
 		if (error instanceof ReadUnwrittenError || isMissingStreamError(error)) {
 			return null;
@@ -561,40 +570,19 @@ async function readGeneration(
 	}
 }
 
-async function createNewStream(
+async function startClaimedStream(
 	ctx: CreateResumableStreamContext,
-	s2: S2,
-	config: S2Config,
-	makeStream: () => ReadableStream<string>,
 	streamId: string,
+	matchSeqNumStart: number,
+	sessionFencingToken: string,
+	makeStream: () => ReadableStream<string>,
 	skipCharacters?: number,
-): Promise<ReadableStream<string> | null> {
+): Promise<ReadableStream<string>> {
+	const { s2, config } = ctx;
 	const { basin, batchSize, lingerDuration } = config;
-	const sessionFencingToken = `session-${generateFencingToken()}`;
-	let handle: S2Stream | undefined;
-	let matchSeqNumStart = 1;
-	try {
-		// Inside the try: basin() and stream() throw ValidationError synchronously.
-		handle = s2.basin(basin).stream(streamId);
-		const claim = await claimStream(handle, {
-			layout: "single",
-			token: sessionFencingToken,
-			leaseDurationMs: config.leaseDurationMs,
-		});
-		if (!claim) {
-			debugLog("Stream already exists:", streamId);
-			return null;
-		}
-		matchSeqNumStart = claim.matchSeqNumStart;
-	} catch (error: unknown) {
-		// The AI SDK calls `consumeSseStream` without awaiting it, so a rejection
-		// here would be unhandled. Report the error and return null instead.
-		reportPersistError(ctx, streamId, error);
-		return null;
-	} finally {
-		await handle?.close?.();
-	}
 
+	// Created only after the claim commits; persist directly without `.tee()`
+	// and write an error fence if makeStream() throws so readers do not hang.
 	let inputStream: ReadableStream<string>;
 	try {
 		inputStream = makeStream();
@@ -619,7 +607,7 @@ async function createNewStream(
 		basin,
 		stream: streamId,
 		source: chunkedStringRecords(
-			readableStreamToAsyncIterable(inputStream, abort.signal),
+			toAbortableAsyncIterable(inputStream, abort.signal),
 		),
 		abortSource: () => abort.abort(),
 		fencingToken: sessionFencingToken,
@@ -664,6 +652,49 @@ async function createNewStream(
 	);
 }
 
+async function createNewStream(
+	ctx: CreateResumableStreamContext,
+	s2: S2,
+	config: S2Config,
+	makeStream: () => ReadableStream<string>,
+	streamId: string,
+	skipCharacters?: number,
+): Promise<ReadableStream<string> | null> {
+	const sessionFencingToken = `session-${generateFencingToken()}`;
+	let handle: S2Stream | undefined;
+	let matchSeqNumStart = 1;
+	try {
+		// Inside the try: basin() and stream() throw ValidationError synchronously.
+		handle = s2.basin(config.basin).stream(streamId);
+		const claim = await claimStream(handle, {
+			layout: "single",
+			token: sessionFencingToken,
+			leaseDurationMs: config.leaseDurationMs,
+		});
+		if (!claim) {
+			debugLog("Stream already exists:", streamId);
+			return null;
+		}
+		matchSeqNumStart = claim.matchSeqNumStart;
+	} catch (error: unknown) {
+		// The AI SDK calls `consumeSseStream` without awaiting it, so a rejection
+		// here would be unhandled. Report the error and return null instead.
+		reportPersistError(ctx, streamId, error);
+		return null;
+	} finally {
+		await handle?.close?.();
+	}
+
+	return await startClaimedStream(
+		ctx,
+		streamId,
+		matchSeqNumStart,
+		sessionFencingToken,
+		makeStream,
+		skipCharacters,
+	);
+}
+
 async function createResumableStream(
 	ctx: CreateResumableStreamContext,
 	makeStream: () => ReadableStream<string>,
@@ -671,29 +702,8 @@ async function createResumableStream(
 	skipCharacters?: number,
 ): Promise<ReadableStream<string> | null> {
 	const { s2, config } = ctx;
-	const { basin, batchSize, lingerDuration } = config;
+	const { basin } = config;
 	const sessionFencingToken = `session-${generateFencingToken()}`;
-
-	const checkHandle = s2.basin(basin).stream(streamId);
-	try {
-		const lastRecord = await checkHandle.read({
-			start: { from: { tailOffset: 1 } },
-			stop: { limits: { count: 1 } },
-		});
-
-		if (isStreamDone(lastRecord)) {
-			debugLog("Stream already ended, not resuming:", streamId);
-			return null;
-		}
-	} catch (error: unknown) {
-		if (error instanceof ReadUnwrittenError || isMissingStreamError(error)) {
-			debugLog("Got ReadUnwrittenError:", error);
-		} else {
-			throw error;
-		}
-	} finally {
-		await checkHandle.close?.();
-	}
 
 	// Of several writers, only one claims the stream; the others resume it.
 	let matchSeqNumStart = 1;
@@ -721,81 +731,13 @@ async function createResumableStream(
 		await claimHandle.close?.();
 	}
 
-	// Created only after validation; persist directly to S2 without `.tee()`
-	// and release the fence if makeStream() throws so readers do not hang.
-	let inputStream: ReadableStream<string>;
-	try {
-		inputStream = makeStream();
-		if (!inputStream || typeof inputStream.getReader !== "function") {
-			throw new TypeError("makeStream() must return a ReadableStream");
-		}
-	} catch (error) {
-		await appendErrorFenceBestEffort(
-			s2,
-			basin,
-			streamId,
-			sessionFencingToken,
-			matchSeqNumStart - 1,
-		);
-		throw error;
-	}
-
-	let persistFailure: { value: unknown } | undefined;
-	const abort = new AbortController();
-
-	const persistStream = async () => {
-		try {
-			await persistToS2({
-				s2,
-				basin,
-				stream: streamId,
-				source: chunkedStringRecords(
-					readableStreamToAsyncIterable(inputStream, abort.signal),
-				),
-				abortSource: () => abort.abort(),
-				fencingToken: sessionFencingToken,
-				batchSize,
-				lingerDuration,
-				matchSeqNumStart,
-				leaseDurationMs: config.leaseDurationMs,
-				toRecord: (record) => record,
-				finalRecords: (sourceError) => {
-					if (sourceError !== undefined && persistFailure === undefined) {
-						persistFailure = { value: sourceError };
-					}
-					return [
-						AppendRecord.fence(
-							terminalFenceToken(
-								sourceError !== undefined ? "error" : "end",
-								matchSeqNumStart - 1,
-							),
-						),
-					];
-				},
-			});
-		} catch (error) {
-			if (isExpectedTakeover(error)) {
-				abort.abort();
-				return;
-			}
-			reportPersistError(ctx, streamId, error);
-		}
-	};
-
-	const persistPromise = persistStream();
-	ctx.waitUntil?.(persistPromise);
-
-	return createLazyTailStream(
-		s2,
-		basin,
+	return await startClaimedStream(
+		ctx,
 		streamId,
 		matchSeqNumStart,
 		sessionFencingToken,
+		makeStream,
 		skipCharacters,
-		{
-			leaseDurationMs: config.leaseDurationMs,
-			getError: () => persistFailure,
-		},
 	);
 }
 
@@ -880,45 +822,8 @@ async function stopStream(
 	}
 }
 
-function isStreamDone(readBatch: ReadBatch): boolean {
-	if (!readBatch.records || readBatch.records.length === 0) {
-		return false;
-	}
-
-	const lastRecord = readBatch.records[0];
-	if (!isFenceRecord(lastRecord)) {
-		return false;
-	}
-
-	return isTerminalFence(lastRecord);
-}
-
-async function* readableStreamToAsyncIterable(
-	stream: ReadableStream<string>,
-	signal?: AbortSignal,
-): AsyncIterable<string> {
-	const reader = stream.getReader();
-	const cancel = () => {
-		void reader.cancel(signal?.reason).catch(() => {});
-	};
-	if (signal?.aborted) cancel();
-	else signal?.addEventListener("abort", cancel, { once: true });
-	try {
-		while (!signal?.aborted) {
-			const { done, value } = await reader.read();
-			if (done) return;
-			yield value;
-		}
-	} finally {
-		signal?.removeEventListener("abort", cancel);
-		cancel();
-		reader.releaseLock();
-	}
-}
-
 function debugLog(...messages: unknown[]) {
-	const env = getEnv();
-	if (env?.DEBUG || env?.NODE_ENV === "test") {
+	if (getEnv()?.DEBUG) {
 		console.log(...messages);
 	}
 }

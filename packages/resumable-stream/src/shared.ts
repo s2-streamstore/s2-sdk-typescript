@@ -20,8 +20,9 @@ import {
 	isMissingStreamError,
 	isTerminalFence,
 	isTrimRecord,
-	sleepAbortable,
+	raceWithTimeout,
 	stoppingGenerationStart,
+	TIMED_OUT,
 	terminalFenceToken,
 	terminalGenerationStart,
 } from "./protocol.js";
@@ -62,7 +63,35 @@ export interface SseOptions {
 	sseTerminator?: string;
 }
 
-type FencePolicy = "skip" | "stop" | "stop-terminal";
+/** Converts a `ReadableStream` or `AsyncIterable` into an abort-cancellable async iterable. */
+export async function* toAbortableAsyncIterable<T>(
+	source: AsyncIterable<T> | ReadableStream<T>,
+	signal?: AbortSignal,
+): AsyncIterable<T> {
+	if (!("getReader" in source)) {
+		yield* source;
+		return;
+	}
+	// Even streams that implement AsyncIterable need an owned reader to
+	// interrupt a pending read when a remote stop arrives during an idle wait.
+	const reader = source.getReader();
+	const cancel = () => {
+		void reader.cancel(signal?.reason).catch(() => {});
+	};
+	if (signal?.aborted) cancel();
+	else signal?.addEventListener("abort", cancel, { once: true });
+	try {
+		while (!signal?.aborted) {
+			const { done, value } = await reader.read();
+			if (done) return;
+			yield value;
+		}
+	} finally {
+		signal?.removeEventListener("abort", cancel);
+		cancel();
+		reader.releaseLock();
+	}
+}
 
 /** Stable 16-hex-char incarnation identifier derived from record 0's claim token (SPEC D2). */
 export async function incarnationIdForToken(token: string): Promise<string> {
@@ -227,36 +256,6 @@ async function* readStringRecords(
 	}
 }
 
-async function* tailDataRecords(
-	stream: S2Stream,
-	fromSeqNum: number,
-	fencePolicy: FencePolicy,
-	signal?: AbortSignal,
-): AsyncIterable<TailedStringRecord> {
-	const records = readStringRecords(
-		stream,
-		{ start: { from: { seqNum: fromSeqNum } }, retryPolicy: "unbounded" },
-		signal,
-	);
-	const assembler = createPartAssembler();
-	for await (const record of records) {
-		if (isFenceRecord(record)) {
-			assembler.reset();
-			if (stoppingGenerationStart(record.body) !== undefined) continue;
-			if (
-				fencePolicy === "stop" ||
-				(fencePolicy === "stop-terminal" && isTerminalFence(record))
-			) {
-				break;
-			}
-			continue;
-		}
-		if (isTrimRecord(record) || !record.body) continue;
-		const body = assembler.push(record);
-		if (body !== undefined) yield { body, nextSeqNum: record.seqNum + 1 };
-	}
-}
-
 export async function* readAvailableDataRecords(
 	stream: S2Stream,
 	fromSeqNum: number,
@@ -307,7 +306,6 @@ export interface OpenedGenerationSession {
 	claimSeqNum: number;
 	claimToken: string;
 	claimTimestamp: number;
-	caughtUp: Promise<unknown> | undefined;
 	abort: AbortController;
 	cleanup: (reason?: unknown) => Promise<void>;
 }
@@ -435,7 +433,6 @@ export async function openGenerationSession(
 		claimSeqNum: firstRecord.seqNum,
 		claimToken: firstRecord.body,
 		claimTimestamp: Number(firstRecord.timestamp),
-		caughtUp,
 		abort,
 		cleanup,
 	};
@@ -578,29 +575,21 @@ export async function* consumeGenerationSession(
 		leaseDurationMs !== undefined && leaseDurationMs > 0
 			? Math.min(leaseDurationMs, STALE_CHECK_MAX_MS)
 			: undefined;
-	const timedOut = Symbol("timeout");
 	const assembler = createPartAssembler();
 	let next = opened.claimSeqNum + 1;
 	let activeToken = opened.claimToken;
 	let lastRecordTimestamp = opened.claimTimestamp;
 	let observedAt = now();
-	let caughtUpFired = false;
 	let checkedAfterCaughtUp = false;
-	opened.caughtUp?.then(
-		() => {
-			caughtUpFired = true;
-		},
-		() => {},
-	);
 
 	let pending: ReturnType<typeof opened.reader.read> | undefined;
 	try {
 		while (!opened.abort.signal.aborted) {
 			pending ??= opened.reader.read();
-			let result: Awaited<typeof pending> | typeof timedOut;
+			let result: Awaited<typeof pending> | typeof TIMED_OUT;
 			if (checkMs !== undefined) {
 				const alreadyStaleAtTail =
-					caughtUpFired &&
+					(opened.session.isCaughtUp?.() ?? false) &&
 					!checkedAfterCaughtUp &&
 					lastRecordTimestamp > 0 &&
 					now() - lastRecordTimestamp >= leaseDurationMs!;
@@ -608,29 +597,14 @@ export async function* consumeGenerationSession(
 				const waitMs = alreadyStaleAtTail
 					? 0
 					: Math.max(0, checkMs - (now() - observedAt));
-				const timer = new AbortController();
-				const forwardTimer = () => timer.abort();
-				opened.abort.signal.addEventListener("abort", forwardTimer, {
-					once: true,
-				});
-				try {
-					result = await Promise.race([
-						pending,
-						sleepAbortable(waitMs, timer.signal).then(
-							(): typeof timedOut => timedOut,
-						),
-					]);
-				} finally {
-					timer.abort();
-					opened.abort.signal.removeEventListener("abort", forwardTimer);
-				}
+				result = await raceWithTimeout(pending, waitMs, opened.abort.signal);
 			} else {
 				result = await pending;
 			}
 
 			if (opened.abort.signal.aborted) return;
 
-			if (result === timedOut) {
+			if (result === TIMED_OUT) {
 				const status = await reapIfStale(stream, {
 					claimSeqNum: opened.claimSeqNum,
 					activeToken,
@@ -1283,7 +1257,6 @@ export async function* tailStringRecords(
 		leaseDurationMs !== undefined && leaseDurationMs > 0
 			? Math.min(leaseDurationMs, STALE_CHECK_MAX_MS)
 			: undefined;
-	const timedOut = Symbol("timeout");
 	const assembler = createPartAssembler();
 	let delivered = false;
 	let next = startSeq;
@@ -1303,28 +1276,16 @@ export async function* tailStringRecords(
 		try {
 			while (!abort.signal.aborted) {
 				pending ??= reader.read();
-				let result: Awaited<typeof pending> | typeof timedOut;
-				if (checkMs !== undefined && activeFence !== undefined) {
-					const waitMs = Math.max(0, checkMs - (now() - observedAt));
-					const timer = new AbortController();
-					const forwardTimer = () => timer.abort();
-					abort.signal.addEventListener("abort", forwardTimer, { once: true });
-					try {
-						result = await Promise.race([
-							pending,
-							sleepAbortable(waitMs, timer.signal).then(
-								(): typeof timedOut => timedOut,
-							),
-						]);
-					} finally {
-						timer.abort();
-						abort.signal.removeEventListener("abort", forwardTimer);
-					}
-				} else {
-					result = await pending;
-				}
+				const result =
+					checkMs !== undefined && activeFence !== undefined
+						? await raceWithTimeout(
+								pending,
+								Math.max(0, checkMs - (now() - observedAt)),
+								abort.signal,
+							)
+						: await pending;
 				if (abort.signal.aborted) return;
-				if (result === timedOut) {
+				if (result === TIMED_OUT) {
 					if (activeFence) {
 						await reapIfStale(stream, {
 							claimSeqNum: activeFence.seqNum,
@@ -1448,40 +1409,22 @@ export async function* replaySessionStringRecords(
 		}
 	}
 
-	const activeFence = replayState.activeFence;
+	const activeFence =
+		replayState.activeFence ?? (await readLastFence(stream)).fence;
 	const claim = activeFence?.active
 		? await resolveOpeningClaim(stream, activeFence)
 		: null;
-	if (claim) {
-		yield* readGenerationRecords(stream, {
-			claimSeqNum: claim.seqNum,
-			claimToken: claim.token,
-			deliverFromSeqNum: Math.max(startSeq, claim.seqNum + 1),
-			onForeignClaim: "end",
-			onErrorFence: "end",
-			leaseDurationMs: options?.leaseDurationMs,
-			reapErrorRecords: options?.reapErrorRecords,
-			incarnation,
-			now: options?.now,
-			signal,
-		});
-		return;
-	}
-	// Fallback when caller supplied a synthetic SessionReplayState without activeFence.
-	for await (const record of tailDataRecords(
-		stream,
-		Math.max(startSeq, activeStart),
-		"stop-terminal",
+	if (!claim) return;
+	yield* readGenerationRecords(stream, {
+		claimSeqNum: claim.seqNum,
+		claimToken: claim.token,
+		deliverFromSeqNum: Math.max(startSeq, claim.seqNum + 1),
+		onForeignClaim: "end",
+		onErrorFence: "end",
+		leaseDurationMs: options?.leaseDurationMs,
+		reapErrorRecords: options?.reapErrorRecords,
+		incarnation,
+		now: options?.now,
 		signal,
-	)) {
-		yield withCursor(record);
-	}
-}
-
-export async function* tailGenerationStringRecords(
-	stream: S2Stream,
-	fromSeqNum: number,
-	signal?: AbortSignal,
-): AsyncIterable<TailedStringRecord> {
-	yield* tailDataRecords(stream, fromSeqNum, "stop", signal);
+	});
 }

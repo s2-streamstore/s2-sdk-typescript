@@ -19,7 +19,7 @@ import {
 } from "./model/drivers.js";
 import { startTestProxy, type TestProxy } from "./model/proxy.js";
 
-// Runs against a local plain-HTTP S2 Lite server (same guard as claims.e2e.test.ts).
+// Runs against a local plain-HTTP S2 Lite server.
 const endpoint = process.env.S2_BASIN_ENDPOINT;
 const lite =
 	!!process.env.S2_ACCESS_TOKEN &&
@@ -365,11 +365,18 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 				await started.writer.emit(0, small);
 				await bareResend.hit;
 
-				// Emit >32 KiB JSON-escaped payload and >1 MiB multi-byte UTF-8 payload (A7).
+				// Emit >32 KiB JSON-escaped payload and >1 MiB multi-byte UTF-8 payload (A7),
+				// then drop the ACK on the terminal end- fence too (I2, I7).
 				gen.emitted.push(escaped32k, multiMiB);
 				await started.writer.emit(1, escaped32k);
 				await started.writer.emit(2, multiMiB);
+				const lostEnd = proxy.dropNextAck({
+					method: "POST",
+					path: /\/records(?:\?|$)/,
+					bodyIncludes: "end-",
+				});
 				await started.writer.finish();
+				await lostEnd.hit;
 				gen.status = "ended";
 
 				// Verify via initial reader (when present) or a fresh read.
@@ -510,6 +517,20 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 				await first.writer.finish();
 
 				await expireAllRecords(basin, s2Name);
+
+				// Probes and resume/replay must fail closed on expired streams (R7, I5).
+				const expiredProbe = await driver.probe(streamId);
+				if (expiredProbe.kind === "generic") {
+					expect(expiredProbe.value).toBeNull();
+				}
+				if (driver.layout !== "run") {
+					const expiredReader = await driver.openReader(
+						streamId,
+						driver.layout === "single" ? "resume" : "replay",
+						{ includeEnded: false },
+					);
+					expect(expiredReader).toBeNull();
+				}
 
 				// Generic lazy reader pulled after expiry must error with "expired", not hang (R2).
 				if (first.initialReader && first.initialReader.kind === "lazy") {

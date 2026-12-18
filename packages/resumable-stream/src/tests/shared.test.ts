@@ -16,7 +16,6 @@ import {
 	isMissingStreamError,
 	replayActiveGenerationStringRecords,
 	replaySessionStringRecords,
-	tailGenerationStringRecords,
 	tailStringRecords,
 } from "../shared.js";
 
@@ -589,63 +588,6 @@ describe("claimStream: session", () => {
 		expect(result).toBeNull();
 		expect(handle.appends).toHaveLength(0);
 	});
-
-	it.each(["shared", "session"] as const)(
-		"%s re-observes and claims at the new tail after racing a writer on an absent stream",
-		async (layout) => {
-			let token = "";
-			const records: ReadRecord<"string">[] = [];
-			const handle = new (class extends MockStreamHandle {
-				raced = false;
-				override async append(input: AppendInput): Promise<AppendAck> {
-					if (!this.raced) {
-						this.raced = true;
-						// Another writer claims and finishes before our seq-0 append lands.
-						records.push(
-							readRecord({
-								seqNum: 0,
-								body: "other",
-								headers: [["", "fence"]],
-								timestamp: ts,
-							}),
-							readRecord({
-								seqNum: 1,
-								body: "end-0-a",
-								headers: [["", "fence"]],
-								timestamp: ts,
-							}),
-						);
-						token = "end-0-a";
-					}
-					if (input.fencingToken !== token) {
-						throw new FencingTokenMismatchError({
-							message: "token mismatch",
-							currentFencingToken: token,
-						});
-					}
-					if (input.matchSeqNum !== records.length) {
-						throw new SeqNumMismatchError({
-							message: "seq mismatch",
-							assignableSeqNum: records.length,
-						});
-					}
-					return super.append(input);
-				}
-			})(records);
-
-			const result = await claimStream(handle as any, {
-				layout,
-				token: "claim-2",
-				takeoverError,
-				leaseDurationMs: 60_000,
-			});
-
-			expect(result).toEqual({ fromSeqNum: 2, matchSeqNumStart: 3 });
-			expect(handle.appends).toHaveLength(1);
-			expect(handle.appends[0]?.fencingToken).toBe("end-0-a");
-			expect(handle.appends[0]?.matchSeqNum).toBe(2);
-		},
-	);
 });
 
 describe("replayActiveGenerationStringRecords", () => {
@@ -929,121 +871,6 @@ describe("isMissingStreamError", () => {
 	});
 });
 
-describe("tailGenerationStringRecords", () => {
-	const ts = 10_000_000;
-
-	it("yields one generation and closes at its terminal fence", async () => {
-		const handle = new MockStreamHandle([
-			readRecord({
-				seqNum: 0,
-				body: "holder-1",
-				headers: [["", "fence"]],
-				timestamp: ts,
-			}),
-			readRecord({ seqNum: 1, body: "gen-1-a", timestamp: ts }),
-			readRecord({ seqNum: 2, body: "gen-1-b", timestamp: ts }),
-			readRecord({
-				seqNum: 3,
-				body: "end-AAAA",
-				headers: [["", "fence"]],
-				timestamp: ts,
-			}),
-			readRecord({
-				seqNum: 4,
-				body: "holder-2",
-				headers: [["", "fence"]],
-				timestamp: ts,
-			}),
-			readRecord({ seqNum: 5, body: "gen-2-a", timestamp: ts }),
-		]);
-
-		const records = await drainAsyncIterable(
-			tailGenerationStringRecords(handle as any, 1),
-		);
-		expect(records).toEqual([
-			{ body: "gen-1-a", nextSeqNum: 2 },
-			{ body: "gen-1-b", nextSeqNum: 3 },
-		]);
-	});
-
-	it("includes an error chunk before the terminal error fence", async () => {
-		const handle = new MockStreamHandle([
-			readRecord({
-				seqNum: 0,
-				body: "holder",
-				headers: [["", "fence"]],
-				timestamp: ts,
-			}),
-			readRecord({ seqNum: 1, body: "partial", timestamp: ts }),
-			readRecord({ seqNum: 2, body: "error", timestamp: ts }),
-			readRecord({
-				seqNum: 3,
-				body: "error-AAAA",
-				headers: [["", "fence"]],
-				timestamp: ts,
-			}),
-		]);
-
-		const records = await drainAsyncIterable(
-			tailGenerationStringRecords(handle as any, 1),
-		);
-		expect(records.map((record) => record.body)).toEqual(["partial", "error"]);
-	});
-
-	it("stops at a takeover fence before streaming a later generation", async () => {
-		const handle = new MockStreamHandle([
-			readRecord({
-				seqNum: 0,
-				body: "holder-1",
-				headers: [["", "fence"]],
-				timestamp: ts,
-			}),
-			readRecord({ seqNum: 1, body: "gen-1-a", timestamp: ts }),
-			readRecord({
-				seqNum: 2,
-				body: "holder-2",
-				headers: [["", "fence"]],
-				timestamp: ts,
-			}),
-			readRecord({ seqNum: 3, body: "gen-2-a", timestamp: ts }),
-			readRecord({
-				seqNum: 4,
-				body: "end-BBBB",
-				headers: [["", "fence"]],
-				timestamp: ts,
-			}),
-		]);
-
-		const records = await drainAsyncIterable(
-			tailGenerationStringRecords(handle as any, 1),
-		);
-		expect(records.map((record) => record.body)).toEqual(["gen-1-a"]);
-	});
-
-	it("stops at a takeover fence even when no data was written", async () => {
-		const handle = new MockStreamHandle([
-			readRecord({
-				seqNum: 0,
-				body: "holder-1",
-				headers: [["", "fence"]],
-				timestamp: ts,
-			}),
-			readRecord({
-				seqNum: 1,
-				body: "holder-2",
-				headers: [["", "fence"]],
-				timestamp: ts,
-			}),
-			readRecord({ seqNum: 2, body: "gen-2-a", timestamp: ts }),
-		]);
-
-		const records = await drainAsyncIterable(
-			tailGenerationStringRecords(handle as any, 1),
-		);
-		expect(records).toEqual([]);
-	});
-});
-
 describe("replaySessionStringRecords", () => {
 	const ts = 10_000_000;
 
@@ -1164,6 +991,7 @@ describe("replaySessionStringRecords", () => {
 				hasActiveGeneration: true,
 				activeGenerationStartSeqNum: 1,
 				nextSeqNum: 3,
+				activeFence: { seqNum: 1, body: "holder", active: true },
 			}),
 		);
 		expect(records).toEqual([

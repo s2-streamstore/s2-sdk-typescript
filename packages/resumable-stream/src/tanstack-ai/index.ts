@@ -12,7 +12,6 @@ import {
 	ReadUnwrittenError,
 	randomToken,
 	S2,
-	S2Environment,
 	S2Error,
 	type S2Stream,
 	SeqNumMismatchError,
@@ -25,12 +24,17 @@ import {
 } from "@tanstack/ai";
 import {
 	appendExactly,
+	CANCEL_HEADER,
 	createPartAssembler,
 	dataRecords,
+	HEARTBEAT_HEADER,
 	isFenceRecord,
 	isTerminalFence,
 	isTrimRecord,
 	partOf,
+	raceWithTimeout,
+	sleepAbortable,
+	TIMED_OUT,
 	terminalFenceToken,
 } from "../protocol.js";
 import {
@@ -62,7 +66,7 @@ export interface S2StreamInit {
 export interface S2StreamOptions {
 	/**
 	 * The S2 client to use. You own its lifecycle.
-	 * @defaultValue one client for the process, from `S2_ACCESS_TOKEN` and `S2Environment`
+	 * @defaultValue one client for the process, created with `S2.fromEnv()`
 	 */
 	s2?: S2;
 	/**
@@ -100,8 +104,6 @@ const DEFAULT_FIRST_CHUNK_DEADLINE_MS = 1_000;
 const WATCH_INTERVAL_MS = 1_000;
 const JOIN_POLL_MS = 100;
 const STALE_CHECK_MS = 5_000;
-const HEARTBEAT_HEADER = "s2-heartbeat";
-const CANCEL_HEADER = "s2-cancel";
 /** Follows the chunk that ends a run for good, in the same append. */
 const FINAL_HEADER = "s2-final";
 
@@ -114,14 +116,7 @@ function getEnv(): Record<string, string | undefined> | undefined {
 /** The caller's client, or one client from the environment for the process. */
 function clientFor(options: S2StreamOptions): S2 {
 	if (options.s2) return options.s2;
-	if (!defaultClient) {
-		const accessToken = getEnv()?.S2_ACCESS_TOKEN;
-		if (!accessToken) throw new Error("S2_ACCESS_TOKEN is not set");
-		defaultClient = new S2({
-			accessToken,
-			endpoints: S2Environment.parse().endpoints,
-		});
-	}
+	defaultClient ??= S2.fromEnv();
 	return defaultClient;
 }
 
@@ -211,21 +206,6 @@ function takenOver(): Error {
 	const error = new Error("The run was ended by its readers");
 	error.name = "AbortError";
 	return error;
-}
-
-/** Resolves after `ms`, or as soon as `signal` aborts. */
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-	return new Promise((resolve) => {
-		if (signal?.aborted) return resolve();
-		const done = () => {
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", done);
-			resolve();
-		};
-		const timer = setTimeout(done, Math.max(0, ms));
-		(timer as { unref?: () => void }).unref?.();
-		signal?.addEventListener("abort", done, { once: true });
-	});
 }
 
 /** The next sequence number and the last record's S2 timestamp. */
@@ -622,7 +602,7 @@ export function s2Stream(
 	const watch = async (state: Producer) => {
 		while (!state.stopped && !state.watchAbort.signal.aborted) {
 			const remaining = Math.max(0, watchMs - (Date.now() - state.lastWriteAt));
-			await sleep(remaining || watchMs, state.watchAbort.signal);
+			await sleepAbortable(remaining || watchMs, state.watchAbort.signal);
 			if (state.stopped || state.watchAbort.signal.aborted) return;
 			if (Date.now() - state.lastWriteAt < watchMs) continue;
 			await serialized(async () => {
@@ -766,7 +746,7 @@ export function s2Stream(
 					`S2 stream run produced no data within ${firstChunkDeadlineMs}ms: ${JSON.stringify(runId)}`,
 				);
 			}
-			await sleep(JOIN_POLL_MS, signal);
+			await sleepAbortable(JOIN_POLL_MS, signal);
 		}
 	};
 
@@ -788,7 +768,6 @@ export function s2Stream(
 		signal?.addEventListener("abort", forwardAbort, { once: true });
 		if (signal?.aborted) forwardAbort();
 		const assembler = createPartAssembler();
-		const timedOut = Symbol("timeout");
 		try {
 			// A short-lived read, such as a JSON poll, must still end a dead run.
 			const run = await checkRun(stream).catch(stillOpen);
@@ -807,25 +786,13 @@ export function s2Stream(
 			try {
 				for (;;) {
 					pending ??= reader.read();
-					const timer = new AbortController();
-					const forwardTimer = () => timer.abort();
-					abort.signal.addEventListener("abort", forwardTimer, {
-						once: true,
-					});
-					let result: Awaited<typeof pending> | typeof timedOut;
-					try {
-						result = await Promise.race([
-							pending,
-							sleep(checkMs - (Date.now() - observedAt), timer.signal).then(
-								(): typeof timedOut => timedOut,
-							),
-						]);
-					} finally {
-						timer.abort();
-						abort.signal.removeEventListener("abort", forwardTimer);
-					}
+					const result = await raceWithTimeout(
+						pending,
+						checkMs - (Date.now() - observedAt),
+						abort.signal,
+					);
 					if (abort.signal.aborted) return;
-					if (result === timedOut) {
+					if (result === TIMED_OUT) {
 						// Quiet for a while: end the run if its producer is gone.
 						const run = await checkRun(stream).catch(stillOpen);
 						if (run.status === "expired" || run.status === "missing") {

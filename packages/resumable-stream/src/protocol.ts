@@ -4,6 +4,7 @@ import {
 	AppendRecord,
 	FencingTokenMismatchError,
 	IndefiniteAppendError,
+	isCommandRecord,
 	MAX_APPEND_RECORDS,
 	type Producer,
 	type ReadRecord,
@@ -15,7 +16,6 @@ import {
 	type S2Stream,
 	SeqNumMismatchError,
 	ServerError,
-	SessionClosedError,
 	utf8ByteLength,
 } from "@s2-dev/streamstore";
 
@@ -36,21 +36,13 @@ const textEncoder = new TextEncoder();
 export function isFenceRecord(
 	record: Pick<ReadRecord<"string">, "headers">,
 ): boolean {
-	return (
-		record.headers?.length === 1 &&
-		record.headers[0]![0] === "" &&
-		record.headers[0]![1] === "fence"
-	);
+	return isCommandRecord(record) && record.headers[0]![1] === "fence";
 }
 
 export function isTrimRecord(
 	record: Pick<ReadRecord<"string">, "headers">,
 ): boolean {
-	return (
-		record.headers?.length === 1 &&
-		record.headers[0]![0] === "" &&
-		record.headers[0]![1] === "trim"
-	);
+	return isCommandRecord(record) && record.headers[0]![1] === "trim";
 }
 
 export function isTerminalFence(
@@ -236,11 +228,9 @@ type TrackedRecord = {
 
 /** The token a fence record sets, or `undefined` for any other record. */
 export function fenceTokenOf(record: AppendRecord): string | undefined {
-	const header = record.headers?.[0];
 	return typeof record.body === "string" &&
-		record.headers?.length === 1 &&
-		header?.[0] === "" &&
-		header[1] === "fence"
+		isCommandRecord(record) &&
+		record.headers?.[0]?.[1] === "fence"
 		? record.body
 		: undefined;
 }
@@ -260,7 +250,9 @@ function isForeignBytesRecord(record: ReadRecord<"bytes">): boolean {
 	if (record.headers.length !== 1) return false;
 	const [name, value] = record.headers[0]!;
 	// Trim command: ["", "trim"].
-	if (name.length === 0 && equalBytes(value, TRIM_HEADER_VALUE)) return true;
+	if (isCommandRecord(record) && equalBytes(value, TRIM_HEADER_VALUE)) {
+		return true;
+	}
 	// Empty-body cancel request: ["s2-cancel", ""].
 	if (
 		record.body.length === 0 &&
@@ -323,6 +315,31 @@ export function sleepAbortable(
 	});
 }
 
+export const TIMED_OUT: unique symbol = Symbol("timeout");
+
+/** Races `pending` against a `waitMs` timer that cancels cleanly on settle or `signal` abort. */
+export async function raceWithTimeout<T>(
+	pending: Promise<T>,
+	waitMs: number,
+	signal?: AbortSignal,
+): Promise<T | typeof TIMED_OUT> {
+	const timer = new AbortController();
+	const forward = () => timer.abort();
+	signal?.addEventListener("abort", forward, { once: true });
+	if (signal?.aborted) forward();
+	try {
+		return await Promise.race([
+			pending,
+			sleepAbortable(waitMs, timer.signal).then(
+				(): typeof TIMED_OUT => TIMED_OUT,
+			),
+		]);
+	} finally {
+		timer.abort();
+		signal?.removeEventListener("abort", forward);
+	}
+}
+
 function isSameRecord(
 	stored: ReadRecord<"bytes">,
 	sent: AppendRecord,
@@ -365,32 +382,10 @@ function appendConflict(
 		}
 		return undefined;
 	}
-	let error = failure;
-	while (error instanceof SessionClosedError && error.failure) {
-		error = error.failure;
-	}
-	if (error instanceof IndefiniteAppendError) error = error.finalAttemptError;
-	return error instanceof SeqNumMismatchError ||
-		error instanceof FencingTokenMismatchError
-		? error
-		: undefined;
-}
-
-/** The final attempt's error, if a failed append may have landed earlier. */
-function indefiniteFinalError(failure: unknown): S2Error | undefined {
-	if (failure instanceof AggregateError) {
-		for (const error of failure.errors) {
-			const found = indefiniteFinalError(error);
-			if (found) return found;
-		}
-		return undefined;
-	}
-	let error = failure;
-	while (error instanceof SessionClosedError && error.failure) {
-		error = error.failure;
-	}
-	return error instanceof IndefiniteAppendError
-		? error.finalAttemptError
+	const root = failure instanceof S2Error ? failure.rootCause() : undefined;
+	return root instanceof SeqNumMismatchError ||
+		root instanceof FencingTokenMismatchError
+		? root
 		: undefined;
 }
 
@@ -446,7 +441,10 @@ export async function appendExactly(
 		const ack = await stream.append(AppendInput.create([...records], options));
 		return ack.end.seqNum;
 	} catch (error) {
-		const indefinite = indefiniteFinalError(error);
+		const indefinite =
+			error instanceof IndefiniteAppendError
+				? error.finalAttemptError
+				: undefined;
 		// A conflict that matches what this append would have left can be its
 		// own earlier attempt, re-sent by the SDK or below it: Bun's fetch
 		// re-sends a POST whose keep-alive connection reset, and the SDK never

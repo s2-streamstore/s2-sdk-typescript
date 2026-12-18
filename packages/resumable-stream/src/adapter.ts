@@ -31,6 +31,7 @@ import {
 	type TailedStringRecord,
 	tailAsSse,
 	tailStringRecords,
+	toAbortableAsyncIterable,
 } from "./shared.js";
 
 export type { SseFrame } from "./shared.js";
@@ -67,8 +68,9 @@ interface ResumableChatBaseConfig {
 	 */
 	mode?: ResumableChatMode;
 	/**
-	 * Applies to `shared` and `session`. If an active generation hasn't written
-	 * a record for this many milliseconds, the next claim takes it over.
+	 * Idle duration (ms) before readers reap an abandoned generation and, in
+	 * `shared` / `session` (or expired streams), claims can take over. Active
+	 * writers heartbeat every `leaseDurationMs / 3` while idle.
 	 * Defaults to 60000.
 	 */
 	leaseDurationMs?: number;
@@ -132,9 +134,11 @@ export interface MakeResumableOptions {
 /** Options for `replay`. */
 export interface ReplayOptions {
 	/**
-	 * Resume cursor for `mode: "session"` (an opaque `<incarnation>:<seqNum>`
-	 * string from an SSE `id:`, or a non-negative integer sequence number).
-	 * A cursor from a deleted and recreated stream restarts from the beginning.
+	 * Resume cursor from an SSE `id:` (a non-negative integer sequence number,
+	 * or an opaque `<incarnation>:<seqNum>` string in `mode: "session"`).
+	 * In `single-use` / `shared` modes, skips chunks before this position within
+	 * the active generation; in `session` mode, a cursor from a deleted and
+	 * recreated stream restarts from `0`.
 	 */
 	fromSeqNum?: number | string;
 	/**
@@ -247,35 +251,6 @@ async function replayResponse(
 			]);
 		},
 	);
-}
-
-async function* sourceChunks<T>(
-	source: AsyncIterable<T> | ReadableStream<T>,
-	signal: AbortSignal,
-): AsyncIterable<T> {
-	if (!("getReader" in source)) {
-		yield* source;
-		return;
-	}
-	// Even streams that implement AsyncIterable need an owned reader to
-	// interrupt a pending read when a remote stop arrives during a tool call.
-	const reader = source.getReader();
-	const cancel = () => {
-		void reader.cancel(signal.reason).catch(() => {});
-	};
-	if (signal.aborted) cancel();
-	else signal.addEventListener("abort", cancel, { once: true });
-	try {
-		while (!signal.aborted) {
-			const { done, value } = await reader.read();
-			if (done) return;
-			yield value;
-		}
-	} finally {
-		signal.removeEventListener("abort", cancel);
-		cancel();
-		reader.releaseLock();
-	}
 }
 
 export function createChat<T>(
@@ -418,7 +393,10 @@ export function createChat<T>(
 			async function* sourceRecords(): AsyncIterable<AppendRecord> {
 				const chunks =
 					typeof source === "function" ? await source(abort.signal) : source;
-				for await (const chunk of sourceChunks(chunks, abort.signal)) {
+				for await (const chunk of toAbortableAsyncIterable(
+					chunks,
+					abort.signal,
+				)) {
 					yield* dataRecords(toBody(chunk));
 				}
 			}

@@ -225,7 +225,7 @@ How each caller identifies its generation:
 `@s2-dev/streamstore` `^0.36.0` is a required peer dependency.
 
 Connection settings and environment defaults:
-- **Client configuration:** Generic and chat entry points accept either a caller-owned `S2` client (`s2`) or credentials/transport options (`accessToken`, `endpoints`, `compression`) to construct an internal client. TanStack AI accepts `s2` or falls back to a process-wide client created from environment variables.
+- **Client configuration:** Generic and chat entry points accept either a caller-owned `S2` client (`s2`) or credentials/transport options (`accessToken`, `endpoints`, `compression`) to construct an internal client. TanStack AI accepts `s2` or falls back to a process-wide client created with `S2.fromEnv()`.
 - **Environment defaults:**
   - Generic resumer: `S2_ACCESS_TOKEN`, `S2_ACCOUNT_ENDPOINT`, `S2_BASIN_ENDPOINT`, `S2_BASIN`, `S2_BATCH_SIZE`, and `S2_LINGER_DURATION_MS`.
   - Chat adapters (`./aisdk`, `./anthropic`): `basin` and either `s2` or `accessToken` must be passed explicitly.
@@ -249,10 +249,10 @@ Connection settings and environment defaults:
 
 | Method | Behavior | Result |
 | --- | --- | --- |
-| `resumableStream(id, makeStream, skip?)` | Returns `null` if the generation has ended. Otherwise attempts to claim (6.1). If claimed, persists `makeStream()` (6.2) and returns a lazy reader. If in use, resumes the active generation (or returns `null` if it ended). | `ReadableStream<string> \| null` |
+| `resumableStream(id, makeStream, skip?)` | Attempts to claim (6.1). If claimed, persists `makeStream()` (6.2) and returns a lazy reader. If in use, resumes the active generation (or returns `null` if it has ended). | `ReadableStream<string> \| null` |
 | `createNewResumableStream(id, makeStream, skip?)` | Attempts to claim. If claimed, persists `makeStream()` and returns a lazy reader. Otherwise returns `null`. | `ReadableStream<string> \| null` |
 | `resumeExistingStream(id, skip?)` | Identifies the stream's generation. Returns `null` if missing or ended; otherwise reads it (6.5). | `ReadableStream<string> \| null` |
-| `hasExistingStream(id)` | Checks the stream's last record alone. | `null \| true \| "DONE"` |
+| `hasExistingStream(id)` | Checks the stream's tail (skipping trailing trims) without reading payload records. | `null \| true \| "DONE"` |
 | `resumeStream(id, skip?)` | Reads the stream's generation from its start, including after completion. | `ReadableStream<string> \| null` |
 | `stopStream(id)` | Stops the active generation (6.4). | `void` |
 | `close()` | Closes the internally created `S2` client, if any. | `void` |
@@ -344,7 +344,7 @@ Behavior:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `s2` | Process-wide client from env | Caller-owned `S2` client (see 7.1). |
+| `s2` | Process-wide client from `S2.fromEnv()` | Caller-owned `S2` client (see 7.1). |
 | `basin` | `S2_BASIN` | Target S2 basin name. |
 | `streamPrefix` | `"tanstack-ai/runs/"` | Prefix prepended to `runId` to form the stream name. |
 | `abortController` | — | On producers: aborted with `RUN_CANCEL_REASON` on remote cancel (6.4) or reader reaping (6.6). Pass the same controller to `chat()` and the response helper. |
