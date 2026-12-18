@@ -345,11 +345,70 @@ function isFinalTerminal(chunk: StreamChunk): boolean {
 	return (finished.finishReason ?? tanstack?.finishReason) !== "tool_calls";
 }
 
-/** Whether a record holds a whole chunk that ends the run for good. */
-function isFinalChunkRecord(record: ReadRecord<"string">): boolean {
-	if (record.headers?.length || !record.body) return false;
+/**
+ * Records others append to a run without its fencing token, so anywhere in
+ * it, even after its end: trims, and cancel requests.
+ */
+function isForeign(record: ReadRecord<"string">): boolean {
+	return isTrimRecord(record) || isCancelRequest(record);
+}
+
+/** More foreign records in a row than a real run has: treat the run as gone. */
+const MAX_FOREIGN_RECORDS = 32;
+
+/**
+ * The run's own record at or before `record`, past any foreign records.
+ * `undefined` if it is gone.
+ */
+async function ownRecordFrom(
+	stream: S2Stream,
+	record: ReadRecord<"string"> | undefined,
+): Promise<ReadRecord<"string"> | undefined> {
+	let at = record;
+	for (let steps = 0; at && isForeign(at); steps++) {
+		if (steps === MAX_FOREIGN_RECORDS) return undefined;
+		at = at.seqNum > 0 ? await recordAt(stream, at.seqNum - 1) : undefined;
+	}
+	return at;
+}
+
+/** The run's own record before `record`. */
+async function previousOwnRecord(
+	stream: S2Stream,
+	record: ReadRecord<"string">,
+): Promise<ReadRecord<"string"> | undefined> {
+	if (record.seqNum === 0) return undefined;
+	return await ownRecordFrom(stream, await recordAt(stream, record.seqNum - 1));
+}
+
+/**
+ * Whether the run's own last record completes a chunk that ends the run for
+ * good. A multipart chunk is read back whole to tell.
+ */
+async function endsRun(
+	stream: S2Stream,
+	own: ReadRecord<"string"> | undefined,
+): Promise<boolean> {
+	if (!own || isFenceRecord(own) || !own.body) return false;
+	let body = own.body;
+	const part = partOf(own);
+	if (part !== undefined) {
+		if (part !== "last") return false;
+		const parts = [own.body];
+		for (let at = own; ; ) {
+			const previous = await previousOwnRecord(stream, at);
+			const kind = previous && partOf(previous);
+			if (!previous || (kind !== "more" && kind !== "first")) return false;
+			parts.push(previous.body);
+			if (kind === "first") break;
+			at = previous;
+		}
+		body = parts.reverse().join("");
+	} else if (own.headers?.length) {
+		return false;
+	}
 	try {
-		return isFinalTerminal(JSON.parse(record.body) as StreamChunk);
+		return isFinalTerminal(JSON.parse(body) as StreamChunk);
 	} catch {
 		return false;
 	}
@@ -363,56 +422,42 @@ interface RunState {
 	tail: number;
 	/** When the last record was stored, by S2's clock. */
 	lastWriteAt: number;
-	/** The run's last chunk ends it; only the close is missing. */
-	finished: boolean;
 	/** The last record, if it is still stored. */
 	last: ReadRecord<"string"> | undefined;
+	/** The run's own last record, past foreign ones, if it is still stored. */
+	own: ReadRecord<"string"> | undefined;
 	/**
-	 * The claim or the last record is gone: retention or a trim removed the
-	 * run's records.
+	 * The claim or the run's own records are gone: retention or a trim removed
+	 * them.
 	 */
 	headless: boolean;
 }
 
 /**
  * A run's state from a few small reads, however large its records: the tail
- * gives the last write's time, a terminal fence is always the last record,
- * and the claim is record 0. `null` if the run does not exist or holds
+ * gives the last write's time, the run's own last record says whether it
+ * ended, and the claim is record 0. `null` if the run does not exist or holds
  * nothing.
  */
 async function runState(stream: S2Stream): Promise<RunState | null> {
 	const { seqNum: tail, timestamp: lastWriteAt } = await tailPosition(stream);
 	if (tail === 0) return null;
+	const last = await recordAt(stream, tail - 1);
+	const own = await ownRecordFrom(stream, last);
 	const state: RunState = {
 		token: undefined,
 		open: false,
 		tail,
 		lastWriteAt,
-		finished: false,
-		last: undefined,
+		last,
+		own,
 		headless: false,
 	};
-	const last = await recordAt(stream, tail - 1);
-	if (!last) return { ...state, headless: true };
-	state.last = last;
-	if (isFenceRecord(last) && isTerminalFence(last)) {
-		return { ...state, finished: true };
-	}
-	const claim = tail === 1 ? last : await recordAt(stream, 0);
+	if (!own) return { ...state, headless: true };
+	if (isFenceRecord(own) && isTerminalFence(own)) return state;
+	const claim = own.seqNum === 0 ? own : await recordAt(stream, 0);
 	if (!claim || !isFenceRecord(claim)) return { ...state, headless: true };
-	// The producer stops heartbeating once its last chunk ends the run, so
-	// only cancel requests can follow that chunk.
-	let chunk: ReadRecord<"string"> | undefined = last;
-	for (let steps = 0; chunk && isCancelRequest(chunk) && steps < 16; steps++) {
-		chunk =
-			chunk.seqNum > 0 ? await recordAt(stream, chunk.seqNum - 1) : undefined;
-	}
-	return {
-		...state,
-		token: claim.body,
-		open: true,
-		finished: chunk !== undefined && isFinalChunkRecord(chunk),
-	};
+	return { ...state, token: claim.body, open: true };
 }
 
 function assertDuration(value: number, name: string): number {
@@ -673,7 +718,7 @@ export function s2Stream(
 	 */
 	const reap = async (stream: S2Stream, state: RunState) => {
 		if (!state.open || state.token === undefined) return;
-		const records = state.finished
+		const records = (await endsRun(stream, state.own))
 			? [AppendRecord.fence(terminalFenceToken("end"))]
 			: runErrorRecords("Run producer stopped responding", "producer_lost");
 		try {
@@ -863,17 +908,16 @@ export function s2Stream(
 		stream: S2Stream,
 		current: number,
 	): Promise<number | undefined> => {
-		const last = await recordAt(stream, current - 1);
-		if (last && isFenceRecord(last) && isTerminalFence(last)) return undefined;
-		let start = current;
-		for (let at = last; at; ) {
-			const part = partOf(at);
-			if (part === "first") start = at.seqNum;
-			// Cancel requests can land between the appends of one chunk.
-			if ((part !== "more" && !isCancelRequest(at)) || at.seqNum === 0) break;
-			at = await recordAt(stream, at.seqNum - 1);
-		}
-		return start;
+		const own = await ownRecordFrom(
+			stream,
+			await recordAt(stream, current - 1),
+		);
+		if (own && isFenceRecord(own) && isTerminalFence(own)) return undefined;
+		// Trims and cancel requests can land between the parts of one chunk.
+		let at = own;
+		while (at && partOf(at) === "more")
+			at = await previousOwnRecord(stream, at);
+		return at && partOf(at) === "first" ? at.seqNum : current;
 	};
 
 	return {
@@ -1020,19 +1064,11 @@ export async function cancelRun(
 				if (run.headless) {
 					// Its claim is gone, as when retention is shorter than the run, so
 					// there is no token to write under. If it still writes (its own
-					// last record, past any trims, is not an end), append right after
-					// the tail: the request cannot follow an end.
-					let own = run.last;
-					for (let steps = 0; own && isTrimRecord(own) && steps < 16; steps++) {
-						own =
-							own.seqNum > 0
-								? await recordAt(stream, own.seqNum - 1)
-								: undefined;
-					}
+					// last record is not an end), append right after the tail: the
+					// request cannot follow an end.
 					const writing =
-						own !== undefined &&
-						!isFenceRecord(own) &&
-						!isTrimRecord(own) &&
+						run.own !== undefined &&
+						!isFenceRecord(run.own) &&
 						Date.now() - run.lastWriteAt <
 							(options.leaseMs ?? DEFAULT_LEASE_MS);
 					if (!writing) return false;
@@ -1044,7 +1080,8 @@ export async function cancelRun(
 					);
 					return true;
 				}
-				if (!run.open || run.token === undefined || run.finished) return false;
+				if (!run.open || run.token === undefined) return false;
+				if (await endsRun(stream, run.own)) return false;
 				if (pending) return true;
 				// Under the producer's token, so it lands only while the run is open.
 				await stream.append(
