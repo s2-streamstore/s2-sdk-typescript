@@ -9,11 +9,9 @@ import type { SubscribeConnectionAdapter } from "@tanstack/ai-client";
 import {
 	fetchOk,
 	type HeadersOption,
-	isPermanentError,
-	pipeSseFrames,
-	resolveCursorUrl,
 	resolveHeaders,
 	resolveUrl,
+	subscribeSse,
 } from "../client-utils.js";
 
 export type { ConnectionAdapter } from "@tanstack/ai-client";
@@ -51,11 +49,12 @@ export interface ConnectionOptions {
 }
 
 /**
- * Terminal chunk yielded when a replay response has no body (HTTP 204).
+ * Terminal chunk yielded when a subscription ends without one, for example on
+ * HTTP 204 (nothing active to replay).
  *
- * TanStack waits for a terminal chunk after `send()`; a 204 means there is
- * nothing active to replay, so without this the subscription ends empty and
- * `streamResponse()` hangs on `await processingComplete`.
+ * TanStack waits for a terminal chunk after `send()`; without this the
+ * subscription ends empty and `streamResponse()` hangs on
+ * `await processingComplete`.
  */
 function makeSyntheticRunFinished(): StreamChunk {
 	return {
@@ -67,124 +66,36 @@ function makeSyntheticRunFinished(): StreamChunk {
 	} as StreamChunk;
 }
 
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-	if (ms <= 0 || signal.aborted) return Promise.resolve();
-	return new Promise<void>((resolve) => {
-		const finish = () => {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", finish);
-			resolve();
-		};
-		const timer = setTimeout(finish, ms);
-		signal.addEventListener("abort", finish, { once: true });
-	});
-}
-
-function advanceCursor(
-	state: { cursor: number | undefined },
-	id: string | undefined,
-): void {
-	if (!id) return;
-	const parsed = Number.parseInt(id, 10);
-	// Not only forward: the server restarts a stale cursor from 0.
-	if (Number.isSafeInteger(parsed) && parsed >= 0) state.cursor = parsed;
-}
-
 async function* subscribeChunks(
 	options: ConnectionOptions,
 	state: { cursor: number | undefined },
 	signal: AbortSignal,
 ): AsyncIterable<StreamChunk> {
-	const doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
-	const credentials = options.credentials ?? "same-origin";
-	const backoffMs = options.reconnectBackoffMs ?? [];
-	let attempt = 0;
-	let needsReconnect = false;
+	// Tracked across reconnects: one after RUN_FINISHED can get a 204, which
+	// must not add a second terminal chunk.
 	let sawTerminal = false;
-
-	while (!signal.aborted) {
-		if (needsReconnect) {
-			const wait = backoffMs[Math.min(attempt, backoffMs.length - 1)] ?? 0;
-			attempt += 1;
-			await sleepAbortable(wait, signal);
-			if (signal.aborted) return;
+	for await (const chunk of subscribeSse<StreamChunk>(
+		{
+			url: options.subscribeUrl,
+			signal,
+			fetch: options.fetch,
+			headers: options.headers,
+			credentials: options.credentials,
+			reconnectBackoffMs: options.reconnectBackoffMs ?? [],
+		},
+		state,
+	)) {
+		if (chunk.type === "RUN_STARTED") {
+			sawTerminal = false;
+		} else if (chunk.type === "RUN_FINISHED" || chunk.type === "RUN_ERROR") {
+			sawTerminal = true;
 		}
-
-		// Resolve user-supplied url/headers outside the fetch retry block so a
-		// broken factory throws instead of silently spinning in the reconnect loop.
-		let url: string;
-		let headers: Record<string, string>;
-		try {
-			url = resolveCursorUrl(options.subscribeUrl, state.cursor);
-			headers = await resolveHeaders(options.headers);
-		} catch (err) {
-			if (signal.aborted) return;
-			throw err;
-		}
-		if (signal.aborted) return;
-
-		let response: Response;
-		try {
-			response = await fetchOk(doFetch, url, {
-				method: "GET",
-				headers,
-				credentials,
-				signal,
-			});
-		} catch (err) {
-			if (signal.aborted) return;
-			// Permanent failures (e.g. 401/403/404) can't be fixed by reconnecting,
-			// so surface them instead of retrying forever.
-			if (backoffMs.length === 0 || isPermanentError(err)) throw err;
-			needsReconnect = true;
-			continue;
-		}
-
-		if (response.status === 204 || !response.body) {
-			// A 204 means there is nothing (more) to replay, so it is terminal
-			// even when `reconnectBackoffMs` is set: retrying would busy-loop on
-			// a genuinely idle replay. Yield a synthetic terminal chunk only if
-			// no terminal chunk was already emitted in this subscription.
-			if (!sawTerminal) yield makeSyntheticRunFinished();
-			return;
-		}
-
-		try {
-			for await (const frame of pipeSseFrames(response.body, signal)) {
-				advanceCursor(state, frame.id);
-				if (!frame.data) continue;
-				attempt = 0;
-				let chunk: StreamChunk;
-				try {
-					chunk = JSON.parse(frame.data) as StreamChunk;
-				} catch {
-					continue;
-				}
-				if (chunk.type === "RUN_STARTED") {
-					sawTerminal = false;
-				} else if (
-					chunk.type === "RUN_FINISHED" ||
-					chunk.type === "RUN_ERROR"
-				) {
-					sawTerminal = true;
-				}
-				yield chunk;
-			}
-		} catch (err) {
-			if (signal.aborted) return;
-			if (backoffMs.length === 0) throw err;
-		}
-
-		if (signal.aborted) return;
-		if (backoffMs.length === 0) {
-			// A 200 SSE body that ends cleanly without a terminal chunk (for
-			// example, an empty live replay before the first write creates the
-			// stream) would otherwise leave TanStack waiting on processingComplete.
-			if (!sawTerminal) yield makeSyntheticRunFinished();
-			return;
-		}
-		needsReconnect = true;
+		yield chunk;
 	}
+	// A 204, or a body that ends without a terminal chunk (such as an empty
+	// live replay before the first write), would otherwise leave TanStack
+	// waiting on processingComplete.
+	if (!signal.aborted && !sawTerminal) yield makeSyntheticRunFinished();
 }
 
 /** Builds a TanStack `SubscribeConnectionAdapter` backed by an S2 replay. */
