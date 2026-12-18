@@ -257,26 +257,52 @@ describe("s2s append session", () => {
 			stream.on("end", () => stream.end());
 		});
 		cleanup(server.close);
+		const timeoutMs = 10_000;
 		const transport = new S2STransport({
 			baseUrl: `${server.origin}/v1`,
 			accessToken: Redacted.make("token"),
-			retry: { maxAttempts: 1, requestTimeoutMillis: 500 },
+			retry: { maxAttempts: 1, requestTimeoutMillis: timeoutMs },
 		});
 		cleanup(() => withinDeadline(transport.close()));
 		const session = await transport.makeAppendSession("events");
-		const first = await session.submit(batch("a"));
-		const second = await session.submit(batch("b"));
-		await waitFor(() => received === 2);
 
-		// Each step fits the timeout, but two consecutive steps exceed it.
-		await sleep(325);
-		request.respond({ ":status": 200 });
-		await sleep(325);
-		request.write(s2sAckFrame(0, 1));
-		expect((await withinDeadline(first.ack())).end.seqNum).toBe(1);
-		await sleep(325);
-		request.write(s2sAckFrame(1, 2));
-		expect((await withinDeadline(second.ack())).end.seqNum).toBe(2);
+		const realSetTimeout = globalThis.setTimeout;
+		const waitReal = async (condition: () => boolean, limitMs = 2_000) => {
+			const deadline = Date.now() + limitMs;
+			while (!condition()) {
+				if (Date.now() > deadline) {
+					throw new Error("condition not met in time");
+				}
+				await new Promise<void>((resolve) => realSetTimeout(resolve, 5));
+			}
+		};
+
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const timerSpy = vi.spyOn(globalThis, "setTimeout");
+		const timeoutTimers = () =>
+			timerSpy.mock.calls.filter(([, ms]) => ms === timeoutMs).length;
+		try {
+			const first = await session.submit(batch("a"));
+			const second = await session.submit(batch("b"));
+			await waitReal(() => received === 2 && timeoutTimers() >= 1);
+
+			// Each step gets a full timeout, while consecutive steps exceed it.
+			await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+			request.respond({ ":status": 200 });
+			await waitReal(() => timeoutTimers() >= 2);
+
+			await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+			request.write(s2sAckFrame(0, 1));
+			expect((await first.ack()).end.seqNum).toBe(1);
+			await waitReal(() => timeoutTimers() >= 3);
+
+			await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+			request.write(s2sAckFrame(1, 2));
+			expect((await second.ack()).end.seqNum).toBe(2);
+		} finally {
+			timerSpy.mockRestore();
+			vi.useRealTimers();
+		}
 	});
 
 	// Issue #364: timing out while opening the stream could send a batch twice.
