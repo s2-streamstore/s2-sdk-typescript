@@ -66,14 +66,21 @@ function makeSyntheticRunFinished(): StreamChunk {
 	} as StreamChunk;
 }
 
+interface ConnectionState {
+	cursor: number | undefined;
+	/**
+	 * Whether TanStack still waits for a terminal chunk. One subscription can
+	 * span several sends, so `send()` sets this too.
+	 */
+	awaitingTerminal: boolean;
+}
+
 async function* subscribeChunks(
 	options: ConnectionOptions,
-	state: { cursor: number | undefined },
+	state: ConnectionState,
 	signal: AbortSignal,
 ): AsyncIterable<StreamChunk> {
-	// Tracked across reconnects: one after RUN_FINISHED can get a 204, which
-	// must not add a second terminal chunk.
-	let sawTerminal = false;
+	state.awaitingTerminal = true;
 	for await (const chunk of subscribeSse<StreamChunk>(
 		{
 			url: options.subscribeUrl,
@@ -86,16 +93,20 @@ async function* subscribeChunks(
 		state,
 	)) {
 		if (chunk.type === "RUN_STARTED") {
-			sawTerminal = false;
+			state.awaitingTerminal = true;
 		} else if (chunk.type === "RUN_FINISHED" || chunk.type === "RUN_ERROR") {
-			sawTerminal = true;
+			state.awaitingTerminal = false;
 		}
 		yield chunk;
 	}
 	// A 204, or a body that ends without a terminal chunk (such as an empty
 	// live replay before the first write), would otherwise leave TanStack
-	// waiting on processingComplete.
-	if (!signal.aborted && !sawTerminal) yield makeSyntheticRunFinished();
+	// waiting on processingComplete. A reconnect that gets a 204 after the
+	// turn's terminal chunk owes nothing more.
+	if (!signal.aborted && state.awaitingTerminal) {
+		state.awaitingTerminal = false;
+		yield makeSyntheticRunFinished();
+	}
 }
 
 /** Builds a TanStack `SubscribeConnectionAdapter` backed by an S2 replay. */
@@ -104,8 +115,9 @@ export function createConnection(
 ): SubscribeConnectionAdapter {
 	const doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
 	const credentials = options.credentials ?? "same-origin";
-	const subscriptionState: { cursor: number | undefined } = {
+	const subscriptionState: ConnectionState = {
 		cursor: undefined,
+		awaitingTerminal: false,
 	};
 
 	return {
@@ -121,16 +133,25 @@ export function createConnection(
 				typeof options.body === "function"
 					? options.body(messages, data)
 					: (options.body ?? {});
-			await fetchOk(doFetch, resolveUrl(options.sendUrl), {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					...(await resolveHeaders(options.headers)),
-				},
-				body: JSON.stringify({ messages, data, ...extra }),
-				credentials,
-				signal,
-			});
+			// Set before the POST: the turn's chunks can arrive before it returns.
+			const awaitingTerminal = subscriptionState.awaitingTerminal;
+			subscriptionState.awaitingTerminal = true;
+			try {
+				await fetchOk(doFetch, resolveUrl(options.sendUrl), {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						...(await resolveHeaders(options.headers)),
+					},
+					body: JSON.stringify({ messages, data, ...extra }),
+					credentials,
+					signal,
+				});
+			} catch (err) {
+				// No turn started, so TanStack waits for no terminal chunk from it.
+				subscriptionState.awaitingTerminal = awaitingTerminal;
+				throw err;
+			}
 		},
 	};
 }

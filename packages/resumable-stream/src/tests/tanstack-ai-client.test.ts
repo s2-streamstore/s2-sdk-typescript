@@ -23,6 +23,27 @@ function chunkFrame(chunk: StreamChunk, id?: number): string {
 	return `${lines.join("\n")}\n\n`;
 }
 
+/** An SSE response whose body stays open until `close()`. */
+function openSseResponse(frames: string[]): {
+	response: Response;
+	close: () => void;
+} {
+	const encoder = new TextEncoder();
+	let close!: () => void;
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const frame of frames) controller.enqueue(encoder.encode(frame));
+			close = () => controller.close();
+		},
+	});
+	return {
+		response: new Response(body, {
+			headers: { "Content-Type": "text/event-stream" },
+		}),
+		close,
+	};
+}
+
 interface CapturedRequest {
 	url: string;
 	init: RequestInit;
@@ -245,6 +266,92 @@ describe("createConnection", () => {
 		expect(collected).toEqual([started, finished]);
 		expect(calls).toHaveLength(2);
 		expect(calls[1]!.url).toBe("/api/chat/stream?from=3");
+	});
+
+	it("ends a later turn that finished during reconnect backoff with a synthetic RUN_FINISHED", async () => {
+		const started: StreamChunk = {
+			type: "RUN_STARTED",
+			runId: "r1",
+			timestamp: 1,
+		};
+		const finished = {
+			type: "RUN_FINISHED",
+			runId: "r1",
+			timestamp: 2,
+		} as StreamChunk;
+		const first = openSseResponse([
+			chunkFrame(started, 2),
+			chunkFrame(finished, 3),
+		]);
+		const { fetch, calls } = recordingFetch([
+			first.response,
+			new Response(null, { status: 200 }),
+			// The second turn finished before the reconnect, so nothing is active.
+			new Response(null, { status: 204 }),
+		]);
+		const connection = createConnection({
+			sendUrl: "/api/chat",
+			subscribeUrl: "/api/chat/stream",
+			reconnectBackoffMs: [0],
+			fetch,
+		});
+
+		const collected: StreamChunk[] = [];
+		for await (const chunk of connection.subscribe()) {
+			collected.push(chunk);
+			if (chunk === collected[1]) {
+				await connection.send([], undefined);
+				first.close();
+			}
+		}
+
+		expect(collected.slice(0, 2)).toEqual([started, finished]);
+		expect(collected).toHaveLength(3);
+		expect(collected[2]!.type).toBe("RUN_FINISHED");
+		expect(calls.map((call) => call.init.method ?? "GET")).toEqual([
+			"GET",
+			"POST",
+			"GET",
+		]);
+	});
+
+	it("owes no terminal chunk for a send that failed", async () => {
+		const started: StreamChunk = {
+			type: "RUN_STARTED",
+			runId: "r1",
+			timestamp: 1,
+		};
+		const finished = {
+			type: "RUN_FINISHED",
+			runId: "r1",
+			timestamp: 2,
+		} as StreamChunk;
+		const first = openSseResponse([
+			chunkFrame(started, 2),
+			chunkFrame(finished, 3),
+		]);
+		const { fetch } = recordingFetch([
+			first.response,
+			new Response("nope", { status: 500 }),
+			new Response(null, { status: 204 }),
+		]);
+		const connection = createConnection({
+			sendUrl: "/api/chat",
+			subscribeUrl: "/api/chat/stream",
+			reconnectBackoffMs: [0],
+			fetch,
+		});
+
+		const collected: StreamChunk[] = [];
+		for await (const chunk of connection.subscribe()) {
+			collected.push(chunk);
+			if (chunk === collected[1]) {
+				await expect(connection.send([], undefined)).rejects.toThrow();
+				first.close();
+			}
+		}
+
+		expect(collected).toEqual([started, finished]);
 	});
 
 	it("surfaces errors thrown by lazy headers or subscribeUrl factories instead of retrying forever", async () => {
