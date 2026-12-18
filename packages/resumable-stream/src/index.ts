@@ -287,6 +287,7 @@ function createLazyTailStream(
 ): ReadableStream<string> {
 	let remainingSkip =
 		skipCharacters !== undefined && skipCharacters > 0 ? skipCharacters : 0;
+	let next = fromSeqNum;
 	let handle: S2Stream | undefined;
 	let reader: ReadableStreamDefaultReader<ReadRecord<"string">> | undefined;
 	let sessionDone = false;
@@ -338,25 +339,34 @@ function createLazyTailStream(
 							if (!cancelled) controller.close();
 							return;
 						}
-						if (isFenceRecord(record)) {
-							assembler.reset();
-							if (isTerminalFence(record)) {
-								await cleanup();
-								if (!cancelled) {
-									if (record.body.startsWith("error-")) {
-										const failure = options?.getError?.();
-										controller.error(
-											failure
-												? failure.value
-												: new Error("Stream ended with an error"),
-										);
-									} else {
-										controller.close();
-									}
-								}
-								return;
+						// A gap means this generation's records expired, and a fence that
+						// does not end it opens a later one, after the ID was reused.
+						if (
+							record.seqNum !== next ||
+							(isFenceRecord(record) && !isTerminalFence(record))
+						) {
+							await cleanup();
+							if (!cancelled) {
+								controller.error(new Error(`Stream ${streamId} expired`));
 							}
-							continue;
+							return;
+						}
+						next = record.seqNum + 1;
+						if (isFenceRecord(record)) {
+							await cleanup();
+							if (!cancelled) {
+								if (record.body.startsWith("error-")) {
+									const failure = options?.getError?.();
+									controller.error(
+										failure
+											? failure.value
+											: new Error("Stream ended with an error"),
+									);
+								} else {
+									controller.close();
+								}
+							}
+							return;
 						}
 						if (isTrimRecord(record) || !record.body) continue;
 						let body = assembler.push(record);

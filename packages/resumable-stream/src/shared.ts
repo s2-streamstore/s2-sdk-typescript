@@ -262,16 +262,21 @@ function parseFenceRecord(
 
 /**
  * Appends a claim: records whose last fence sets a token unique to this
- * claim. A retry after the claim landed fails on that token, which proves the
- * whole claim landed at `matchSeqNum`, so it counts as made. Returns where the
- * claim ends.
+ * claim, pinned at `matchSeqNum`. The claim counts as made if a retry fails on
+ * that token, or if, after a failure that leaves the outcome open, that fence
+ * is stored where it would be. Returns where the claim ends.
  */
 export async function appendClaim(
 	stream: S2Stream,
 	records: AppendRecord[],
 	options: { fencingToken: string | undefined; matchSeqNum: number },
 ): Promise<number> {
-	const token = records.map(fenceTokenOf).filter(Boolean).at(-1);
+	let fenceAt = records.length - 1;
+	while (fenceAt > 0 && fenceTokenOf(records[fenceAt]!) === undefined) {
+		fenceAt -= 1;
+	}
+	const token = fenceTokenOf(records[fenceAt]!);
+	const end = options.matchSeqNum + records.length;
 	try {
 		const ack = await stream.append(AppendInput.create(records, options));
 		return ack.end.seqNum;
@@ -281,7 +286,34 @@ export async function appendClaim(
 			root instanceof FencingTokenMismatchError &&
 			root.currentFencingToken === token
 		) {
-			return options.matchSeqNum + records.length;
+			return end;
+		}
+		if (
+			error instanceof S2Error &&
+			!error.hasNoSideEffects() &&
+			!isFencingOrSeqConflict(error)
+		) {
+			const seqNum = options.matchSeqNum + fenceAt;
+			const stored = await stream
+				.read(
+					{
+						start: { from: { seqNum } },
+						stop: { limits: { count: 1 }, waitSecs: 0 },
+					},
+					{ as: "string" },
+				)
+				.then(
+					(batch) => batch.records[0],
+					() => undefined,
+				);
+			if (
+				stored !== undefined &&
+				stored.seqNum === seqNum &&
+				isFenceRecord(stored) &&
+				stored.body === token
+			) {
+				return end;
+			}
 		}
 		throw error;
 	}
@@ -289,13 +321,15 @@ export async function appendClaim(
 
 /**
  * Claims a stream that no generation holds: one never written, or one whose
- * records are gone, as after retention, and whose last generation ended. S2
- * keeps a stream's fencing token after its records go, so such a claim is made
- * over that final token. Returns `null` if the stream is in use.
+ * records are gone, as after retention, and whose last generation ended or,
+ * with `leaseDurationMs`, wrote nothing for a whole lease. S2 keeps a stream's
+ * fencing token after its records go, so such a claim is made over that token.
+ * Returns `null` if the stream is in use.
  */
 export async function claimUnusedStream(
 	stream: S2Stream,
 	fencingToken: string,
+	leaseDurationMs?: number,
 ): Promise<{ fromSeqNum: number; matchSeqNumStart: number } | null> {
 	const claim = [AppendRecord.fence(fencingToken)];
 	let current = "";
@@ -313,10 +347,15 @@ export async function claimUnusedStream(
 		}
 	}
 	// Written before: free only once its records are gone and no generation
-	// holds it.
-	if (current !== "" && !isTerminalFence({ body: current })) return null;
-	if (await readTailRecord(stream)) return null;
+	// holds it. The claim is pinned at this tail, so nothing can land between
+	// these checks and the claim.
 	const { tail } = await stream.checkTail();
+	const held = current !== "" && !isTerminalFence({ body: current });
+	const stale =
+		leaseDurationMs !== undefined &&
+		Date.now() - tail.timestamp >= leaseDurationMs;
+	if (held && !stale) return null;
+	if (await readTailRecord(stream)) return null;
 	try {
 		const end = await appendClaim(stream, claim, {
 			fencingToken: current,
@@ -354,7 +393,9 @@ export async function claimSharedGeneration({
 	matchSeqNumStart: number;
 } | null> {
 	const lastRecord = await readTailRecord(stream);
-	if (!lastRecord) return await claimUnusedStream(stream, fencingToken);
+	if (!lastRecord) {
+		return await claimUnusedStream(stream, fencingToken, leaseDurationMs);
+	}
 
 	let currentToken: string | null = null;
 	let trimBeforeSeqNum: number | undefined;
@@ -408,7 +449,9 @@ export async function claimSessionGeneration({
 	matchSeqNumStart: number;
 } | null> {
 	const lastRecord = await readTailRecord(stream);
-	if (!lastRecord) return await claimUnusedStream(stream, fencingToken);
+	if (!lastRecord) {
+		return await claimUnusedStream(stream, fencingToken, leaseDurationMs);
+	}
 
 	if (!isFenceRecord(lastRecord) || !isTerminalFence(lastRecord)) {
 		if (
