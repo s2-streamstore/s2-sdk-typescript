@@ -559,11 +559,13 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 	it("cancels a run while it streams, without losing or repeating a chunk", async () => {
 		const runId = newRunId();
 		const abortController = new AbortController();
+		let streamed = 0;
 		async function* steady(): AsyncIterable<StreamChunk> {
 			const [started, textStart] = turn(runId, "");
 			yield started!;
 			yield textStart!;
 			for (let i = 0; !abortController.signal.aborted; i += 1) {
+				streamed = i;
 				yield {
 					type: "TEXT_MESSAGE_CONTENT",
 					messageId: "m1",
@@ -582,7 +584,8 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 				},
 			}),
 		);
-		await sleep(300);
+		// Cancel mid-stream, however fast S2 is.
+		await waitFor(() => streamed >= 20, 10_000);
 		expect(await cancelRun(runId, options)).toBe(true);
 		const live = await producing;
 		expect(abortController.signal.reason).toBe(RUN_CANCEL_REASON);
@@ -591,7 +594,6 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 				adapter: s2Stream(get(runId, "-1"), options),
 			}),
 		);
-		expect(live.length).toBeGreaterThan(10);
 		expect(joined.slice(0, -1)).toEqual(live);
 		expect(joined.at(-1)!.chunk).toMatchObject({
 			type: "RUN_ERROR",
@@ -868,33 +870,42 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		});
 	});
 
-	it("fails a read of a run whose records expired, instead of waiting", async () => {
-		const runId = newRunId();
-		await readEvents(
-			toServerSentEventsResponse(fromChunks(turn(runId, "gone")), {
-				durability: { adapter: s2Stream(post(runId), options) },
-			}),
-		);
-		const stream = s2.basin(basin).stream(`tanstack-ai/runs/${runId}`);
-		try {
-			const { tail } = await stream.checkTail();
-			await stream.append(AppendInput.create([AppendRecord.trim(tail.seqNum)]));
-		} finally {
-			await stream.close();
-		}
-		await sleep(1_100);
-		for (const offset of ["-1", "2"]) {
-			const events = await readEvents(
-				resumeServerSentEventsResponse({
-					adapter: s2Stream(get(runId, offset), { ...options, leaseMs: 1_000 }),
+	// S2 Lite applies a trim at once; S2 applies it lazily.
+	it.skipIf(!process.env.S2_LITE)(
+		"fails a read of a run whose records expired, instead of waiting",
+		async () => {
+			const runId = newRunId();
+			await readEvents(
+				toServerSentEventsResponse(fromChunks(turn(runId, "gone")), {
+					durability: { adapter: s2Stream(post(runId), options) },
 				}),
 			);
-			expect(events.at(-1)!.chunk).toMatchObject({
-				type: "RUN_ERROR",
-				message: expect.stringMatching(/Unknown or expired/),
-			});
-		}
-	});
+			const stream = s2.basin(basin).stream(`tanstack-ai/runs/${runId}`);
+			try {
+				const { tail } = await stream.checkTail();
+				await stream.append(
+					AppendInput.create([AppendRecord.trim(tail.seqNum)]),
+				);
+			} finally {
+				await stream.close();
+			}
+			await sleep(1_100);
+			for (const offset of ["-1", "2"]) {
+				const events = await readEvents(
+					resumeServerSentEventsResponse({
+						adapter: s2Stream(get(runId, offset), {
+							...options,
+							leaseMs: 1_000,
+						}),
+					}),
+				);
+				expect(events.at(-1)!.chunk).toMatchObject({
+					type: "RUN_ERROR",
+					message: expect.stringMatching(/Unknown or expired/),
+				});
+			}
+		},
+	);
 
 	it("keeps a quiet run alive with heartbeats, after however large a chunk", async () => {
 		const runId = newRunId();
