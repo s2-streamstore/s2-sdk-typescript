@@ -30,7 +30,34 @@ import {
 	decodingSteps,
 	decompressFrameBody,
 } from "./stream/transport/s2s/compression.js";
-import type { TransportConfig } from "./stream/types.js";
+import type {
+	Http2Settings,
+	SessionTransports,
+	TransportConfig,
+} from "./stream/types.js";
+
+// A replaced global fetch (a mock, polyfill, or instrumentation) keeps unary calls on fetch.
+const nativeFetch = globalThis.fetch;
+// Origins that did not offer HTTP/2 over TLS.
+const http1Origins = new Set<string>();
+let unaryHttp2Module:
+	| Promise<typeof import("./stream/transport/s2s/unary.js")>
+	| undefined;
+
+type UnaryHttp2 = {
+	lifecycle: ClientLifecycle;
+	settings?: Http2Settings;
+	force?: SessionTransports;
+};
+
+function prefersHttp2(url: string, force?: SessionTransports): boolean {
+	if (force) return force === "s2s";
+	return (
+		url.startsWith("https:") &&
+		globalThis.fetch === nativeFetch &&
+		!http1Origins.has(new URL(url).origin)
+	);
+}
 
 async function compressRequest(
 	request: Request,
@@ -368,41 +395,60 @@ async function fetchReportingAborts(
 	compression: S2Compression,
 	connectionTimeoutMillis: number,
 	onSend?: () => void,
+	http2?: UnaryHttp2,
 ): Promise<Response> {
 	if (compression !== "none" && request.body)
 		request = await compressRequest(request, compression);
 	const streaming = request.headers.get("accept") === "text/event-stream";
 	const runtime = detectRuntime();
 	const encoded = runtime === "node" && compression !== "none" && !streaming;
-	let response: Response;
+	let raw = encoded || runtime === "bun";
+	let response: Response | undefined;
 	try {
 		request.signal?.throwIfAborted();
-		// Following a redirect could forward the encryption key to another host.
-		if (encoded) {
-			response = await requestEncoded(request, connectionTimeoutMillis, onSend);
-		} else if (runtime === "bun") {
-			const init = { redirect: "manual" as const, decompress: false };
-			response = await fetch(request, init);
-		} else if (streaming) {
-			// An explicit signal stops Next.js from sharing the response across reads.
-			response = await fetch(request.url, {
-				headers: request.headers,
-				signal: request.signal,
-				redirect: "manual",
+		if (http2 && !streaming && prefersHttp2(request.url, http2.force)) {
+			const body = request.body
+				? new Uint8Array(await request.arrayBuffer())
+				: undefined;
+			unaryHttp2Module ??= import("./stream/transport/s2s/unary.js");
+			const { requestHttp2 } = await unaryHttp2Module;
+			response = await requestHttp2(request, body, {
+				lifecycle: http2.lifecycle,
+				http2: http2.settings,
+				connectionTimeoutMillis,
+				fallback: http2.force !== "s2s",
+				onSend,
 			});
-		} else {
-			// Next.js Edge drops the method, headers and body if fetch gets a second argument.
-			if (request.redirect !== "manual")
-				request = new Request(request, { redirect: "manual" });
-			response = await fetch(request);
+			if (response) {
+				raw = true;
+			} else {
+				http1Origins.add(new URL(request.url).origin);
+				if (body) request = new Request(request, { body: body as BodyInit });
+			}
 		}
-		return await checkResponse(
-			response,
-			compression,
-			request,
-			streaming,
-			encoded || runtime === "bun",
-		);
+		// Following a redirect could forward the encryption key to another host.
+		if (!response && encoded) {
+			response = await requestEncoded(request, connectionTimeoutMillis, onSend);
+		} else if (!response) {
+			onSend?.();
+			if (runtime === "bun") {
+				const init = { redirect: "manual" as const, decompress: false };
+				response = await fetch(request, init);
+			} else if (streaming) {
+				// An explicit signal stops Next.js from sharing the response across reads.
+				response = await fetch(request.url, {
+					headers: request.headers,
+					signal: request.signal,
+					redirect: "manual",
+				});
+			} else {
+				// Next.js Edge drops the method, headers and body if fetch gets a second argument.
+				if (request.redirect !== "manual")
+					request = new Request(request, { redirect: "manual" });
+				response = await fetch(request);
+			}
+		}
+		return await checkResponse(response, compression, request, streaming, raw);
 	} catch (error) {
 		const signal = request.signal;
 		if (signal?.aborted && !(error instanceof S2Error)) {
@@ -427,13 +473,25 @@ export function createApiClient(
 		compression = "none",
 		connectionTimeoutMillis = DEFAULT_RETRY_CONFIG.connectionTimeoutMillis,
 		lifecycle,
+		http2,
+		forceTransport,
 	}: Pick<
 		TransportConfig,
-		"compression" | "connectionTimeoutMillis" | "lifecycle"
+		| "compression"
+		| "connectionTimeoutMillis"
+		| "lifecycle"
+		| "http2"
+		| "forceTransport"
 	>,
 ): ApiClient {
+	const node = detectRuntime() === "node";
+	// Node.js sends unary calls over the client's HTTP/2 pool when it can.
+	const unaryHttp2: UnaryHttp2 | undefined =
+		node && lifecycle && forceTransport !== "fetch"
+			? { lifecycle, settings: http2, force: forceTransport }
+			: undefined;
 	const onSend =
-		compression !== "none" && detectRuntime() === "node"
+		node && (compression !== "none" || unaryHttp2)
 			? new WeakMap<AbortSignal, () => void>()
 			: undefined;
 	const client = createClient(
@@ -455,6 +513,7 @@ export function createApiClient(
 					compression,
 					connectionTimeoutMillis,
 					onSend?.get(request.signal),
+					unaryHttp2,
 				)) as typeof fetch,
 		}),
 	);

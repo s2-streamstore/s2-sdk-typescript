@@ -18,6 +18,7 @@ import {
 	ProtocolError,
 } from "../../../../error.js";
 import { scheduleTimeout } from "../../../../internal/timer.js";
+import type { ClientLifecycle } from "../../../lifecycle.js";
 import {
 	DEFAULT_CONCURRENT_STREAMS,
 	type ResolvedHttp2Settings,
@@ -26,6 +27,23 @@ import {
 import type { Http2Settings } from "../../types.js";
 
 const debug = createDebug("s2:s2s:pool");
+
+/** The server did not negotiate HTTP/2 over TLS. */
+export class Http2UnavailableError extends ConnectError {}
+
+const pools = new WeakMap<ClientLifecycle, Http2ConnectionPool>();
+
+/** The connection pool owned by a client, destroyed when the client closes. */
+export function clientPool(owner?: ClientLifecycle): Http2ConnectionPool {
+	if (!owner) return new Http2ConnectionPool();
+	const existing = pools.get(owner);
+	if (existing) return existing;
+
+	const pool = new Http2ConnectionPool();
+	owner.register(() => pool.destroy());
+	pools.set(owner, pool);
+	return pool;
+}
 
 const DEFAULT_CONNECTION_TIMEOUT_MS = 3000;
 // Matches the Rust SDK's `http2_keep_alive_interval` / `_timeout`.
@@ -387,6 +405,12 @@ export class Http2ConnectionPool {
 			session.once("remoteSettings", () => resolve(connection));
 			session.once("connect", () => {
 				if (session.destroyed) return;
+				// Without ALPN `h2`, the server would only fail later with a protocol error.
+				if (origin.startsWith("https:") && session.alpnProtocol !== "h2") {
+					reject(new Http2UnavailableError(`${origin} does not offer HTTP/2`));
+					session.destroy();
+					return;
+				}
 				try {
 					session.setLocalWindowSize(windowSize);
 				} catch {
@@ -397,8 +421,13 @@ export class Http2ConnectionPool {
 				this.startKeepAlive(connection);
 			});
 			session.once("error", (err) => {
+				const ErrorType =
+					(err as NodeJS.ErrnoException).code ===
+					"ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL"
+						? Http2UnavailableError
+						: ConnectError;
 				reject(
-					new ConnectError(
+					new ErrorType(
 						`Failed to connect to ${origin}: ${err instanceof Error ? err.message : String(err)}`,
 						err instanceof Error ? { cause: err } : undefined,
 					),

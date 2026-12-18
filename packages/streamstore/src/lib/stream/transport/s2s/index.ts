@@ -38,7 +38,6 @@ import * as Proto from "../../../../generated/proto/s2.js";
 import { MAX_APPEND_BYTES, MAX_APPEND_RECORDS } from "../../../../limits.js";
 import type * as Types from "../../../../types.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
-import type { ClientLifecycle } from "../../../lifecycle.js";
 import { FifoQueue } from "../../../queue.js";
 import { AdvisedReconnects } from "../../../reconnect.js";
 import * as Redacted from "../../../redacted.js";
@@ -90,22 +89,13 @@ import {
 	MAX_FRAME_PAYLOAD_BYTES,
 	S2SFrameParser,
 } from "./framing.js";
-import { Http2ConnectionPool, type PooledStream } from "./pool.js";
+import {
+	clientPool,
+	type Http2ConnectionPool,
+	type PooledStream,
+} from "./pool.js";
 
 const debug = createDebug("s2:s2s");
-
-const pools = new WeakMap<ClientLifecycle, Http2ConnectionPool>();
-
-function clientPool(owner?: ClientLifecycle): Http2ConnectionPool {
-	if (!owner) return new Http2ConnectionPool();
-	const existing = pools.get(owner);
-	if (existing) return existing;
-
-	const pool = new Http2ConnectionPool();
-	owner.register(() => pool.destroy());
-	pools.set(owner, pool);
-	return pool;
-}
 
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
@@ -248,7 +238,7 @@ function createErrorBuffer(compression: CompressionType) {
  * RFC 9113 definite no-side-effects guarantees (`NGHTTP2_REFUSED_STREAM` and
  * streams above a peer `GOAWAY` `lastStreamID`).
  */
-function http2StreamError(
+export function http2StreamError(
 	stream: ClientHttp2Stream,
 	isUnprocessedByGoaway: () => boolean,
 	cause?: unknown,
