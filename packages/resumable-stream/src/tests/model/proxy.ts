@@ -1,5 +1,10 @@
 import http from "node:http";
-import type { AddressInfo, Socket } from "node:net";
+import {
+	type AddressInfo,
+	connect,
+	createServer as createNetServer,
+	type Socket,
+} from "node:net";
 import { S2 } from "@s2-dev/streamstore";
 
 export interface CapturedRequest {
@@ -128,9 +133,11 @@ export async function startTestProxy(
 	const rules: Rule[] = [];
 	const requests: CapturedRequest[] = [];
 	const openSockets = new Set<Socket>();
+	const relayClients = new Set<Socket>();
 	const activeReads = new Set<{
 		client: Socket;
 		upstream: http.ClientRequest;
+		relayPort: number | undefined;
 	}>();
 	const clients: S2[] = [];
 	const heldReleasers = new Set<() => void>();
@@ -161,7 +168,13 @@ export async function startTestProxy(
 		req: http.IncomingMessage,
 		res: http.ServerResponse,
 	) => {
-		let entry: { client: Socket; upstream: http.ClientRequest } | undefined;
+		let entry:
+			| {
+					client: Socket;
+					upstream: http.ClientRequest;
+					relayPort: number | undefined;
+			  }
+			| undefined;
 		const cleanup = () => {
 			if (entry) activeReads.delete(entry);
 		};
@@ -183,7 +196,11 @@ export async function startTestProxy(
 			},
 		);
 		if (captured.isSse) {
-			entry = { client: req.socket, upstream: out };
+			entry = {
+				client: req.socket,
+				upstream: out,
+				relayPort: req.socket.remotePort,
+			};
 			activeReads.add(entry);
 			res.on("close", () => {
 				cleanup();
@@ -291,7 +308,39 @@ export async function startTestProxy(
 	});
 
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-	const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+	const serverPort = (server.address() as AddressInfo).port;
+
+	// Connect clients through a TCP relay so `activeReads` notices client
+	// disconnects on Bun < 1.4.0, where `node:http` never emits `"close"` on a
+	// response whose client disconnected.
+	const relay = createNetServer((client) => {
+		const peer = connect(serverPort, "127.0.0.1");
+		relayClients.add(client);
+		// Capture while connected: Bun drops `localPort` once the socket closes.
+		let relayPort: number | undefined;
+		peer.on("connect", () => {
+			relayPort = peer.localPort;
+		});
+		client.on("error", () => {});
+		peer.on("error", () => {});
+		client.on("close", () => {
+			relayClients.delete(client);
+			if (relayPort !== undefined) {
+				for (const entry of [...activeReads]) {
+					if (entry.relayPort === relayPort) {
+						activeReads.delete(entry);
+						entry.upstream.destroy();
+					}
+				}
+			}
+			peer.destroy();
+		});
+		peer.on("close", () => client.destroy());
+		client.pipe(peer);
+		peer.pipe(client);
+	});
+	await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+	const origin = `http://127.0.0.1:${(relay.address() as AddressInfo).port}`;
 
 	const addSimpleRule = (
 		ruleFactory: (resolve: (req: CapturedRequest) => void) => Rule,
@@ -439,10 +488,15 @@ export async function startTestProxy(
 			for (const client of clients) {
 				await Promise.resolve(client.close()).catch(() => {});
 			}
+			for (const socket of relayClients) {
+				socket.destroy();
+			}
 			for (const socket of openSockets) {
 				socket.destroy();
 			}
-			await new Promise<void>((resolve) => server.close(() => resolve()));
+			await new Promise<void>((resolve) =>
+				relay.close(() => server.close(() => resolve())),
+			);
 		},
 	};
 }
