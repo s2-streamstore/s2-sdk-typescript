@@ -60,11 +60,49 @@ Every record stored in a stream has one of the following types:
 | **Cancel request** | empty | `["s2-cancel", ""]` | `cancelRun`, conditional on the run's claim token (or pinned to `matchSeqNum` if the claim record expired while the run is still within its lease). |
 | **Trim** | 8-byte big-endian unsigned integer sequence number | `["", "trim"]` | `shared`-mode claims, or any external caller. |
 
-Encoding rules:
-- **Single-record payloads:** Payloads up to 32 KiB UTF-8 are stored as string records (preventing worst-case JSON escaping over `fetch` from exceeding S2's HTTP body limit). Larger payloads that fit within S2's 1 MiB metered-record ceiling—minus 8 bytes of record overhead, and minus `s2-final`'s metered size when paired with TanStack's terminal chunk—are stored as binary (`bytes`) records.
-- **Multipart payloads:** Payloads above the single-record limit are split on UTF-8 code-point boundaries into `part` records (`first`, zero or more `more`, `last`), all within a single generation. Readers reassemble them in order and discard any incomplete sequence (for example, one interrupted by a fence or a plain data record).
-- **Empty-body control records:** Heartbeats, final markers, and cancel requests have empty bodies. Readers skip trim commands and empty-body records before part reassembly, so control records may appear between parts of a multipart chunk without corrupting it.
 - **Server-assigned timestamps:** Writers never set record timestamps (A4).
+- **Empty-body control records:** Heartbeats, final markers, and cancel requests have empty bodies and carry their meaning solely in their header.
+
+### 3.1 Chunking and reassembly
+
+Payloads larger than a single S2 record are split on write and reassembled on read using the `part` header (`["part", "first" | "more" | "last"]`).
+
+**Sizing and encoding (writer):**
+
+Let `B` be the payload's UTF-8 byte length, `M_plain = 1 MiB - 8 = 1,048,568` (maximum body of a headerless record under A7), `M_part = 1 MiB - (8 + 2 + 4 + 5) = 1,048,557` (reserving the metered overhead of `["part", "first"]`, the longest part header), and `s >= 0` be any `spareBytes` reserved for a companion record in the same append batch (`s = 18` for TanStack AI's `s2-final` record on a run's final terminal chunk; `s = 0` otherwise).
+
+| Payload size | Record format | Headers | Count |
+| --- | --- | --- | --- |
+| `B <= 32 KiB` | `string` | none | `1` |
+| `32 KiB < B <= M_plain - s` | `bytes` (UTF-8) | none | `1` |
+| `B > M_plain - s` | `bytes` (UTF-8) | `["part", "first" \| "more" \| "last"]` | `>= 2` |
+
+- **Why 32 KiB:** Over `fetch`, string-only batches are serialized as JSON, where escapes (`\"`, `\\`, `\uXXXX`) can expand payloads up to 6× and exceed S2's HTTP request-body limit. Encoding records above 32 KiB—and all multipart parts—as `bytes` causes the SDK to send `application/protobuf` instead.
+- **UTF-8 boundaries:** Multipart payloads are split sequentially into parts of at most `M_part - s` UTF-8 bytes without ever splitting a multi-byte UTF-8 sequence or UTF-16 surrogate pair. The first part carries `["part", "first"]`, zero or more intermediate parts carry `["part", "more"]`, and the final part carries `["part", "last"]`.
+- **Non-atomicity across parts:** Because each part can fill a 1 MiB append batch (A7), a multipart payload may span multiple append batches. A writer crash or takeover mid-payload can leave a dangling `first` / `more` prefix on the stream.
+
+**Reassembly state machine (reader):**
+
+Readers decode records as UTF-8 strings and maintain a single `pending` buffer (`string[] | null`, initially `null`):
+
+1. **Before reassembly:**
+   - Any **fence** record resets `pending = null` before generation-boundary handling (R5–R6).
+   - Any **trim** command (`["", "trim"]`) or **empty-body** record (including `s2-heartbeat`, `s2-final`, and `s2-cancel`) is skipped without modifying `pending`, so control and foreign records may interleave between parts without corrupting the chunk.
+2. **Remaining records** (non-command, non-empty body):
+
+| Record header | `pending` before | Action | Emits |
+| --- | --- | --- | --- |
+| Plain (not single `part` header) | any | `pending = null` | `record.body` |
+| `["part", "first"]` | any | `pending = [record.body]` (replaces any prior incomplete buffer) | nothing |
+| `["part", "more"]` | active | append `record.body` to `pending` | nothing |
+| `["part", "more"]` | `null` | ignore (orphaned fragment) | nothing |
+| `["part", "last"]` | active | append `record.body`, emit `pending.join("")`, set `pending = null` | joined payload |
+| `["part", "last"]` | `null` | ignore (orphaned fragment) | nothing |
+| `["part", <other>]` | any | `pending = null` | nothing |
+
+**Cursors and mid-chunk joins:**
+- Every emitted payload's cursor/offset is taken from its completing record (`last` part for multipart payloads, or the plain record itself): chat SSE `id:` carries `seqNum + 1`, and TanStack AI offsets carry `String(seqNum)` (resuming at `offset + 1`). Intermediate parts never emit data or advance a client cursor, so resuming from any delivered cursor always lands on a payload boundary.
+- A TanStack AI join at `"now"` inspects the stream's own last record (skipping foreign trims and `s2-cancel` records). If that record is `["part", "first"]` or `["part", "more"]`, the reader walks backward past foreign records to the `["part", "first"]` record so the in-progress chunk is delivered whole.
 
 ## 4. Stream layouts
 
@@ -189,7 +227,7 @@ A single reader state machine serves every single-generation read. It reads **on
 | R1 | Start at sequence number *c*. The first delivered record must be the claim fence at *c* carrying token *T*; otherwise the generation has expired or been replaced—fail with **expired**. |
 | R2 | If the read session catches up to the tail before delivering record *c*, the generation's records are gone—fail with **expired**. Catch-up detection must not depend on promise-settlement ordering. |
 | R3 | Sequence numbers must be contiguous (`next = prev + 1`). Any gap indicates mid-read retention expiry—fail with **expired**. |
-| R4 | Skip trim commands and empty-body control records before part reassembly. Reassemble multipart data records (`first`/`more`/`last`) and drop incomplete sequences on fences or plain records. |
+| R4 | Skip trim commands and empty-body control records before part reassembly, and reassemble multipart data records per [3.1](#31-chunking-and-reassembly). |
 | R5 | A terminal fence ends the read: `end-` completes cleanly; `error-` fails with the writer's error when known in-process, or a generic error otherwise (for chat adapters, the preceding stored error chunk is delivered first). |
 | R6 | Any non-terminal fence after *c* other than a `stop-` fence for generation *c* means the generation has ended and another generation has begun: chat replays complete cleanly at that boundary; generic reads fail with **expired**. |
 | R7 | If token *T* cannot be established because the claim record itself expired, **fail closed**: report **expired** rather than guessing ([D1](#10-design-decisions)). |
