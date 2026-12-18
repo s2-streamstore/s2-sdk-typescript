@@ -3,21 +3,29 @@ import type {
 	AppendInput,
 	AppendRecord as AppendRecordType,
 	ReadRecord,
-	S2,
+	S2Stream,
 } from "@s2-dev/streamstore";
 import {
 	AppendRecord,
+	FencingTokenMismatchError,
+	IndefiniteAppendError,
 	MAX_APPEND_BYTES,
 	ReadUnwrittenError,
-	S2 as S2Client,
+	S2,
+	SeqNumMismatchError,
+	ServerError,
+	SessionClosedError,
+	ValidationError,
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
 import { openTestProducer, testSessionState } from "../../test-helpers.js";
+import { createResumableStreamContext } from "../index.js";
 import {
-	createResumableStream,
-	createResumableStreamContext,
-} from "../index.js";
-import { createPartAssembler, dataRecords, persistToS2 } from "../protocol.js";
+	appendExactly,
+	createPartAssembler,
+	dataRecords,
+	persistToS2,
+} from "../protocol.js";
 
 interface SubmitTicket {
 	ack(): Promise<AppendAck>;
@@ -132,6 +140,34 @@ async function* fromValuesThenThrow(
 
 function toText(value: string | Uint8Array): string {
 	return typeof value === "string" ? value : new TextDecoder().decode(value);
+}
+
+function toBytes(value: string | Uint8Array): Uint8Array {
+	return typeof value === "string" ? new TextEncoder().encode(value) : value;
+}
+
+/** A `read()` over records stored from `firstSeqNum` on. */
+function readStored(stored: AppendRecordType[], firstSeqNum = 1) {
+	return async (input: {
+		start: { from: { seqNum: number } };
+		stop: { limits: { count: number } };
+	}) => {
+		const from = input.start.from.seqNum;
+		const start = from - firstSeqNum;
+		return {
+			records: stored
+				.slice(start, start + input.stop.limits.count)
+				.map((record, i) => ({
+					seqNum: from + i,
+					body: toBytes(record.body),
+					headers: (record.headers ?? []).map(([name, value]) => [
+						toBytes(name),
+						toBytes(value),
+					]),
+					timestamp: 0,
+				})),
+		};
+	};
 }
 
 function summarizeRecords(
@@ -254,9 +290,461 @@ describe("persistToS2", () => {
 
 		expect(finalRecordsError).toBeInstanceOf(Error);
 	});
+
+	it("recovers from appends that landed before their retry failed, mid-stream and on the terminal fence, without dropping, duplicating or stalling records", async () => {
+		const committed: AppendRecordType[] = [];
+		const appendedSeqs: number[] = [];
+		const abortSource = vi.fn();
+		let nextSeq = 1;
+		let droppedMidBatch = false;
+		let droppedFinalBatch = false;
+		let releaseGammaAck!: () => void;
+		const gammaCommitted = new Promise<void>((resolve) => {
+			releaseGammaAck = resolve;
+		});
+		let rejectBetaAck: ((err: unknown) => void) | undefined;
+
+		const handle = {
+			producer: openTestProducer,
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					state: testSessionState,
+					async submit(input: AppendInput) {
+						if (
+							input.matchSeqNum !== undefined &&
+							input.matchSeqNum !== nextSeq
+						) {
+							throw new SeqNumMismatchError({
+								message: "already committed",
+								assignableSeqNum: nextSeq,
+							});
+						}
+						const firstBody = toText(input.records[0]!.body);
+
+						// Simulate a pipelined session where "beta" commits on S2 before
+						// a connection drop rejects its ack with SeqNumMismatchError while
+						// "gamma" is already queued behind it and the source is idle.
+						if (!droppedMidBatch && firstBody === "beta") {
+							droppedMidBatch = true;
+							committed.push(...input.records);
+							nextSeq += input.records.length;
+							const ackPromise = new Promise<AppendAck>((_, reject) => {
+								rejectBetaAck = reject;
+							});
+							return {
+								ack: () => ackPromise,
+								bytes: 0,
+								numRecords: input.records.length,
+							};
+						}
+						if (droppedMidBatch && rejectBetaAck && firstBody === "gamma") {
+							const fail = rejectBetaAck;
+							rejectBetaAck = undefined;
+							// The retry of "beta" sees its own commit, which fails the session.
+							const err = new IndefiniteAppendError(
+								new SeqNumMismatchError({
+									message: "retry saw already-committed batch",
+									assignableSeqNum: nextSeq,
+								}),
+							);
+							queueMicrotask(() => fail(err));
+							return {
+								ack: () => Promise.reject(new SessionClosedError(err)),
+								bytes: 0,
+								numRecords: input.records.length,
+							};
+						}
+
+						const start = nextSeq;
+						committed.push(...input.records);
+						nextSeq += input.records.length;
+						if (firstBody === "gamma") releaseGammaAck();
+
+						if (!droppedFinalBatch && firstBody === "end-token") {
+							droppedFinalBatch = true;
+							// The fence landed and set its token, so the retry fails the
+							// token check before the seq num check.
+							const err = new IndefiniteAppendError(
+								new FencingTokenMismatchError({
+									message: "retry saw already-committed terminal fence",
+									currentFencingToken: "end-token",
+								}),
+							);
+							return {
+								ack: () => Promise.reject(err),
+								bytes: 0,
+								numRecords: input.records.length,
+							};
+						}
+
+						const ack = makeAck(start, nextSeq);
+						return {
+							ack: async () => ack,
+							bytes: 0,
+							numRecords: input.records.length,
+						};
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			read: readStored(committed),
+			async append() {
+				throw new Error("direct fallback append should not be needed");
+			},
+			async close() {},
+		};
+
+		async function* sourceWithIdleWait() {
+			yield "alpha";
+			yield "beta";
+			yield "gamma";
+			// Pause like a model waiting on a client tool result: "gamma" must
+			// flush via background recovery before the source yields again.
+			await gammaCommitted;
+			yield "delta";
+		}
+
+		await persistToS2({
+			s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
+			basin: "test-basin",
+			stream: "test-stream",
+			source: sourceWithIdleWait(),
+			fencingToken: "session-1",
+			batchSize: 1,
+			lingerDuration: 0,
+			matchSeqNumStart: 1,
+			toRecord: (value) => AppendRecord.string({ body: value }),
+			finalRecords: () => [AppendRecord.fence("end-token")],
+			abortSource,
+			onAppended: (seqNum) => appendedSeqs.push(seqNum),
+		});
+
+		expect(abortSource).not.toHaveBeenCalled();
+		expect(summarizeRecords(committed)).toEqual([
+			{ body: "alpha", headers: [] },
+			{ body: "beta", headers: [] },
+			{ body: "gamma", headers: [] },
+			{ body: "delta", headers: [] },
+			{ body: "end-token", headers: [["", "fence"]] },
+		]);
+		expect(appendedSeqs).toEqual([1, 2, 3, 4]);
+	}, 3_000);
+
+	it("does not count a definite SeqNumMismatchError as its own landed records", async () => {
+		// Another writer's trim took seq 1 without changing the fencing token.
+		const handle = new RecordingStreamHandle();
+		let nextSeq = 2;
+		handle.session.submit = async (input: AppendInput) => {
+			if (input.matchSeqNum !== nextSeq) {
+				throw new SeqNumMismatchError({
+					message: "foreign trim",
+					assignableSeqNum: nextSeq,
+				});
+			}
+			handle.session.records.push(...input.records);
+			const ack = makeAck(nextSeq, nextSeq + input.records.length);
+			nextSeq = ack.end.seqNum;
+			return { ack: async () => ack, bytes: 0, numRecords: 1 };
+		};
+		const appendedSeqs: number[] = [];
+
+		await expect(
+			persistToS2({
+				s2: makeFakeS2(handle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: fromValues(["alpha", "beta", "gamma"]),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+				onAppended: (seqNum) => appendedSeqs.push(seqNum),
+			}),
+		).rejects.toThrow();
+
+		expect(appendedSeqs).toEqual([]);
+		expect(handle.session.records).toEqual([]);
+	});
+
+	it("fails instead of crediting records when another writer appended while an append's outcome was unknown", async () => {
+		// "alpha" lands but its reply is lost, then another writer's trim lands.
+		const stored: AppendRecordType[] = [];
+		let failAlpha: ((err: unknown) => void) | undefined;
+		const handle = {
+			producer: openTestProducer,
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					state: testSessionState,
+					async submit(input: AppendInput) {
+						const body = toText(input.records[0]!.body);
+						if (body === "alpha") {
+							stored.push(...input.records, AppendRecord.trim(0));
+							return {
+								ack: () =>
+									new Promise<AppendAck>((_, reject) => {
+										failAlpha = reject;
+									}),
+								bytes: 0,
+								numRecords: 1,
+							};
+						}
+						// The retry of "alpha" fails once "beta" is queued behind it.
+						const err = new IndefiniteAppendError(
+							new SeqNumMismatchError({
+								message: "retry",
+								assignableSeqNum: 1 + stored.length,
+							}),
+						);
+						failAlpha?.(err);
+						return {
+							ack: () => Promise.reject(new SessionClosedError(err)),
+							bytes: 0,
+							numRecords: 1,
+						};
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			read: readStored(stored),
+			async append() {
+				return makeAck(0, 1);
+			},
+			async close() {},
+		};
+		const appendedSeqs: number[] = [];
+
+		await expect(
+			persistToS2({
+				s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: fromValues(["alpha", "beta", "gamma"]),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+				onAppended: (seqNum) => appendedSeqs.push(seqNum),
+			}),
+		).rejects.toThrow(/Another writer appended/);
+		expect(appendedSeqs).not.toContain(2);
+	});
+
+	it("does not credit records before its own terminal fence that another writer displaced", async () => {
+		// "beta" never lands; another writer's trim takes its place, so the
+		// terminal fence lands at the expected position anyway.
+		const stored: AppendRecordType[] = [];
+		let failBeta: ((err: unknown) => void) | undefined;
+		const handle = {
+			producer: openTestProducer,
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					state: testSessionState,
+					async submit(input: AppendInput) {
+						const body = toText(input.records[0]!.body);
+						const start = 1 + stored.length;
+						if (body === "beta") {
+							stored.push(AppendRecord.trim(0));
+							return {
+								ack: () =>
+									new Promise<AppendAck>((_, reject) => {
+										failBeta = reject;
+									}),
+								bytes: 0,
+								numRecords: 1,
+							};
+						}
+						stored.push(...input.records);
+						if (body === "end-token") {
+							const err = new IndefiniteAppendError(
+								new FencingTokenMismatchError({
+									message: "retry",
+									currentFencingToken: "end-token",
+								}),
+							);
+							failBeta?.(err);
+							return {
+								ack: () => Promise.reject(new SessionClosedError(err)),
+								bytes: 0,
+								numRecords: 1,
+							};
+						}
+						const ack = makeAck(start, start + input.records.length);
+						return { ack: async () => ack, bytes: 0, numRecords: 1 };
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			read: readStored(stored),
+			async append() {
+				return makeAck(0, 1);
+			},
+			async close() {},
+		};
+
+		await expect(
+			persistToS2({
+				s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: fromValues(["alpha", "beta"]),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+			}),
+		).rejects.toThrow(/Another writer appended/);
+	});
+
+	it("does not count another writer's fence as its own terminal fence", async () => {
+		const handle = new RecordingStreamHandle();
+		handle.session.submit = async () => {
+			throw new IndefiniteAppendError(
+				new FencingTokenMismatchError({
+					message: "stopped",
+					currentFencingToken: "stop-1-abcd",
+				}),
+			);
+		};
+
+		await expect(
+			persistToS2({
+				s2: makeFakeS2(handle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: fromValues(["alpha"]),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+			}),
+		).rejects.toThrow();
+	});
+});
+
+describe("appendExactly", () => {
+	const records = [
+		AppendRecord.string({ body: "alpha" }),
+		AppendRecord.string({ body: "beta" }),
+	];
+	const lostReply = (stored: AppendRecordType[], error: unknown) =>
+		({
+			async append() {
+				throw error;
+			},
+			read: readStored(stored, 5),
+		}) as unknown as S2Stream;
+	const options = { fencingToken: "run-1", matchSeqNum: 5 };
+
+	it("returns the next sequence number", async () => {
+		const stream = {
+			async append() {
+				return makeAck(5, 7);
+			},
+		} as unknown as S2Stream;
+		expect(await appendExactly(stream, records, options)).toBe(7);
+	});
+
+	it("succeeds when a lost reply's records are stored exactly", async () => {
+		const error = new IndefiniteAppendError(
+			new SeqNumMismatchError({ message: "retry", assignableSeqNum: 7 }),
+		);
+		expect(
+			await appendExactly(lostReply([...records], error), records, options),
+		).toBe(7);
+	});
+
+	it("succeeds when a lost reply's own fence set the current token", async () => {
+		const withFence = [...records, AppendRecord.fence("end-x")];
+		const error = new IndefiniteAppendError(
+			new FencingTokenMismatchError({
+				message: "retry",
+				currentFencingToken: "end-x",
+			}),
+		);
+		expect(
+			await appendExactly(lostReply([...withFence], error), withFence, options),
+		).toBe(8);
+	});
+
+	it("fails when other records sit where the lost reply's would be", async () => {
+		const error = new IndefiniteAppendError(
+			new SeqNumMismatchError({ message: "retry", assignableSeqNum: 7 }),
+		);
+		const stored = [records[0]!, AppendRecord.trim(0)];
+		await expect(
+			appendExactly(lostReply(stored, error), records, options),
+		).rejects.toBe(error);
+	});
+
+	it("succeeds when a re-send it never saw stored the records", async () => {
+		// Bun's fetch re-sends a POST whose keep-alive connection reset, so the
+		// SDK sees only the re-send's conflict, with no indefinite wrapper.
+		const error = new SeqNumMismatchError({
+			message: "retry",
+			assignableSeqNum: 7,
+		});
+		expect(
+			await appendExactly(lostReply([...records], error), records, options),
+		).toBe(7);
+	});
+
+	it("fails without reading on a mismatch its records cannot explain", async () => {
+		const error = new SeqNumMismatchError({
+			message: "moved",
+			assignableSeqNum: 6,
+		});
+		const stream = {
+			async append() {
+				throw error;
+			},
+			async read() {
+				throw new Error("should not read");
+			},
+		} as unknown as S2Stream;
+		await expect(appendExactly(stream, records, options)).rejects.toBe(error);
+	});
 });
 
 describe("multipart chunking and reassembly", () => {
+	it("leaves room for a small record beside the last record, when asked", () => {
+		const extra = AppendRecord.string({
+			body: "",
+			headers: [["s2-final", ""]],
+		});
+		// Payloads whose last record would otherwise fill a whole append: the
+		// largest plain record, and three full parts.
+		for (const size of [
+			AppendRecord.maxBodyBytes(),
+			3 * AppendRecord.maxBodyBytes([["part", "first"]]),
+		]) {
+			const records = dataRecords("a".repeat(size), extra.meteredBytes);
+			const last = records.at(-1)!;
+			expect(last.meteredBytes + extra.meteredBytes).toBeLessThanOrEqual(
+				MAX_APPEND_BYTES,
+			);
+		}
+	});
+
 	it("splits 10 MiB ASCII and multi-byte UTF-8 payloads within S2 limits and drops interrupted fragments", () => {
 		const tenMiB = "A".repeat(10 * 1024 * 1024);
 		const asciiParts = dataRecords(tenMiB);
@@ -697,183 +1185,97 @@ describe("Vercel resumable-stream drop-in context", () => {
 		}
 	}, 3_000);
 
-	it("manages owned S2 client lifecycles in createResumableStream across discard, read-after-persist, and mid-read cancel", async () => {
-		const makeStore = () => {
-			const stored: ReadRecord<"string">[] = [];
-			const push = (records: ReadonlyArray<AppendRecordType>) => {
-				const start = stored.length;
-				for (const record of records) {
-					stored.push({
-						seqNum: stored.length,
-						body: toText(record.body),
-						headers: (record.headers ?? []).map(([k, v]) => [
-							toText(k),
-							toText(v),
-						]),
-						timestamp: Date.now(),
-					});
-				}
-				return makeAck(start, stored.length);
-			};
-			return {
-				stored,
-				handle: {
-					async read() {
-						if (stored.length === 0) {
-							throw new ReadUnwrittenError({
-								tail: { seqNum: 0, timestamp: 0 },
-							});
-						}
-						return { records: stored.slice(-1) };
-					},
-					async append(input: AppendInput) {
-						return push(input.records);
-					},
-					producer: openTestProducer,
-					async appendSession() {
-						return {
-							readable: new ReadableStream<AppendAck>(),
-							writable: new WritableStream<AppendInput>(),
-							acks: () => new ReadableStream<AppendAck>(),
-							state: testSessionState,
-							async submit(input: AppendInput) {
-								const ack = push(input.records);
-								return {
-									ack: async () => ack,
-									bytes: 0,
-									numRecords: input.records.length,
-								};
-							},
-							async close() {},
-							async [Symbol.asyncDispose]() {},
-						};
-					},
-					async readSession(input?: {
-						start?: { from?: { seqNum?: number } };
-					}) {
-						const from = input?.start?.from?.seqNum ?? 0;
-						let idx = from;
-						return new ReadableStream<ReadRecord<"string">>(
-							{
-								async pull(controller) {
-									while (idx >= stored.length) {
-										await new Promise((r) => setTimeout(r, 5));
-									}
-									controller.enqueue(stored[idx++]!);
-								},
-							},
-							{ highWaterMark: 0 },
-						);
-					},
-					async close() {},
-				},
-			};
-		};
-
-		const stores = new Map<string, ReturnType<typeof makeStore>>();
-		const basinSpy = vi.spyOn(S2Client.prototype, "basin").mockReturnValue({
-			stream: (name: string) => {
-				let store = stores.get(name);
-				if (!store) {
-					store = makeStore();
-					stores.set(name, store);
-				}
-				return store.handle;
+	it("propagates non-conflict/non-missing S2 errors instead of returning null, except from createNewResumableStream", async () => {
+		const authErr = new ServerError({
+			message: "unauthorized",
+			status: 401,
+			code: "permission_denied",
+		});
+		const fakeHandle = {
+			async read() {
+				throw authErr;
 			},
-		} as any);
-		const closeSpy = vi
-			.spyOn(S2Client.prototype, "close")
-			.mockResolvedValue(undefined);
-		const config = {
-			accessToken: "test-token",
-			basin: "test-basin",
-			batchSize: 1,
-			lingerDuration: 0,
+			async append() {
+				throw authErr;
+			},
+			async readSession() {
+				throw authErr;
+			},
+			async close() {},
 		};
+		const onPersistError = vi.fn();
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2: { basin: () => ({ stream: () => fakeHandle }) } as unknown as S2,
+			basin: "test-basin",
+			onPersistError,
+		});
+
+		// The AI SDK does not await consumeSseStream, so this must not reject.
+		const makeStream = vi.fn(() => new ReadableStream<string>());
+		await expect(
+			ctx.createNewResumableStream("s1", makeStream),
+		).resolves.toBeNull();
+		expect(onPersistError).toHaveBeenCalledTimes(1);
+		expect(onPersistError).toHaveBeenCalledWith(authErr);
+		expect(makeStream).not.toHaveBeenCalled();
+
+		await expect(
+			ctx.resumableStream("s1", () => new ReadableStream()),
+		).rejects.toBe(authErr);
+		await expect(ctx.resumeStream("s1")).rejects.toBe(authErr);
+		await expect(ctx.hasExistingStream("s1")).rejects.toBe(authErr);
+
+		// Also cover the claim append error branch of resumableStream when the
+		// initial tail check indicates an unwritten stream.
+		const claimFailHandle = {
+			async read() {
+				throw new ReadUnwrittenError({ tail: { seqNum: 0, timestamp: 0 } });
+			},
+			async append() {
+				throw authErr;
+			},
+			async close() {},
+		};
+		const claimCtx = createResumableStreamContext({
+			waitUntil: null,
+			s2: {
+				basin: () => ({ stream: () => claimFailHandle }),
+			} as unknown as S2,
+			basin: "test-basin",
+		});
+		await expect(
+			claimCtx.resumableStream("s1", () => new ReadableStream()),
+		).rejects.toBe(authErr);
+	}, 3_000);
+
+	it("reports SDK validation errors from createNewResumableStream instead of rejecting", async () => {
+		// A real client: basin() and stream() validate names before any request.
+		const s2 = new S2({ accessToken: "test-token" });
 		try {
-			// 1. Discarding the lazy reader closes the persist client once done.
-			let bg1!: Promise<unknown>;
-			const discarded = await createResumableStream(
-				{
-					waitUntil: (p) => {
-						bg1 = p;
-					},
-					config,
-				},
-				() =>
-					new ReadableStream<string>({
-						start(c) {
-							c.enqueue("hello");
-							c.close();
-						},
-					}),
-				"discarded-stream",
-			);
-			expect(discarded).not.toBeNull();
-			await bg1;
-			expect(closeSpy).toHaveBeenCalledTimes(1);
-
-			// 2. Consuming the lazy reader after persistence finishes creates and closes its own client.
-			closeSpy.mockClear();
-			let bg2!: Promise<unknown>;
-			const afterPersist = await createResumableStream(
-				{
-					waitUntil: (p) => {
-						bg2 = p;
-					},
-					config,
-				},
-				() =>
-					new ReadableStream<string>({
-						start(c) {
-							c.enqueue("after");
-							c.close();
-						},
-					}),
-				"read-after-persist",
-			);
-			await bg2;
-			expect(closeSpy).toHaveBeenCalledTimes(1);
-			const r2 = afterPersist!.getReader();
-			expect(await r2.read()).toEqual({ done: false, value: "after" });
-			expect(await r2.read()).toEqual({ done: true, value: undefined });
-			expect(closeSpy).toHaveBeenCalledTimes(2);
-
-			// 3. Reading before persistence finishes and cancelling closes both clients.
-			closeSpy.mockClear();
-			let bg3!: Promise<unknown>;
-			let release!: () => void;
-			const gate = new Promise<void>((r) => {
-				release = r;
-			});
-			const midCancel = await createResumableStream(
-				{
-					waitUntil: (p) => {
-						bg3 = p;
-					},
-					config,
-				},
-				() =>
-					new ReadableStream<string>({
-						async start(c) {
-							c.enqueue("part-1");
-							await gate;
-							c.enqueue("part-2");
-							c.close();
-						},
-					}),
-				"read-mid-cancel",
-			);
-			const r3 = midCancel!.getReader();
-			expect(await r3.read()).toEqual({ done: false, value: "part-1" });
-			await r3.cancel("disconnect");
-			expect(closeSpy).toHaveBeenCalledTimes(1);
-			release();
-			await bg3;
-			expect(closeSpy).toHaveBeenCalledTimes(2);
+			for (const [basin, streamId] of [
+				["Invalid_Basin!", "s1"],
+				["valid-basin", ""],
+			] as const) {
+				const onPersistError = vi.fn();
+				const ctx = createResumableStreamContext({
+					waitUntil: null,
+					s2,
+					basin,
+					onPersistError,
+				});
+				const makeStream = vi.fn(() => new ReadableStream<string>());
+				await expect(
+					ctx.createNewResumableStream(streamId, makeStream),
+				).resolves.toBeNull();
+				expect(onPersistError).toHaveBeenCalledTimes(1);
+				expect(onPersistError.mock.calls[0]![0]).toBeInstanceOf(
+					ValidationError,
+				);
+				expect(makeStream).not.toHaveBeenCalled();
+			}
 		} finally {
-			basinSpy.mockRestore();
-			closeSpy.mockRestore();
+			await s2.close();
 		}
 	}, 3_000);
 });

@@ -10,9 +10,11 @@ import {
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
 import { createChat } from "../adapter.js";
+import { createResumableStreamContext } from "../index.js";
 import {
 	claimSessionGeneration,
 	claimSharedGeneration,
+	isMissingStreamError,
 	replayActiveGenerationStringRecords,
 	replaySessionStringRecords,
 	tailGenerationStringRecords,
@@ -64,6 +66,42 @@ it("PR #398: cancellation releases a reader while its transport is still opening
 		finishOpening();
 	}
 }, 3000);
+
+it("replay returns 200 headers immediately for an active generation before the first chunk arrives", async () => {
+	const openingFence = readRecord({
+		seqNum: 0,
+		body: "session-active",
+		headers: [["", "fence"]],
+		timestamp: Date.now(),
+	});
+	const cancel = vi.fn();
+	const handle = {
+		async read() {
+			return { records: [openingFence] };
+		},
+		async readSession() {
+			return new ReadableStream<ReadRecord<"string">>({
+				start() {},
+				cancel,
+			});
+		},
+		close: vi.fn(),
+	};
+	const chat = createChat(
+		{ waitUntil: null, accessToken: "t", basin: "b", mode: "shared" },
+		{ makeErrorChunk: () => ({}), responseHeaders: {} },
+		{ basin: () => ({ stream: () => handle }) } as unknown as S2,
+	);
+
+	// Must resolve 200 immediately without waiting for any data record.
+	const response = await chat.replay("s");
+	expect(response.status).toBe(200);
+	expect(handle.close).not.toHaveBeenCalled();
+
+	// Cancelling the response closes the handle cleanly.
+	await response.body!.cancel();
+	expect(handle.close).toHaveBeenCalled();
+}, 1000);
 
 function readRecord(partial: {
 	seqNum: number;
@@ -232,10 +270,41 @@ describe("claimSharedGeneration lease takeover", () => {
 			now: () => now,
 		});
 
-		expect(result).not.toBeNull();
-		expect(handle.appends).toHaveLength(2);
+		expect(result).toEqual({ fromSeqNum: 5, matchSeqNumStart: 7 });
+		expect(handle.appends).toHaveLength(1);
 		expect(handle.appends[0]?.fencingToken).toBe("holder-2");
-		expect(handle.appends[1]?.records[0]).toEqual(AppendRecord.trim(3));
+		expect(handle.appends[0]?.records).toHaveLength(2);
+		expect(handle.appends[0]?.records[1]).toEqual(AppendRecord.trim(3));
+	});
+
+	it("claims a fully trimmed stream whose sequence numbers did not restart", async () => {
+		// Nothing is readable, but S2 kept the next sequence number at 5.
+		const handle = new (class extends MockStreamHandle {
+			override async append(input: AppendInput): Promise<AppendAck> {
+				if (input.matchSeqNum !== undefined && input.matchSeqNum !== 5) {
+					throw new SeqNumMismatchError({
+						message: "tail is 5",
+						assignableSeqNum: 5,
+					});
+				}
+				this.appends.push(input);
+				const end = 5 + input.records.length;
+				return {
+					start: { seqNum: 5, timestamp: 0 },
+					end: { seqNum: end, timestamp: 0 },
+					tail: { seqNum: end, timestamp: 0 },
+				};
+			}
+		})([]);
+
+		const result = await claimSharedGeneration({
+			stream: handle as any,
+			fencingToken: "holder-2",
+			leaseDurationMs: 60_000,
+		});
+
+		expect(result).toEqual({ fromSeqNum: 5, matchSeqNumStart: 6 });
+		expect(handle.appends).toHaveLength(1);
 	});
 
 	it("takes over a fence-only stream (no data records) once its fence is stale", async () => {
@@ -320,10 +389,11 @@ describe("claimSharedGeneration lease takeover", () => {
 			now: () => now,
 		});
 
-		expect(result).not.toBeNull();
+		expect(result).toEqual({ fromSeqNum: 6, matchSeqNumStart: 8 });
 		expect(handle.readSessionCalls).toBe(0);
+		expect(handle.appends).toHaveLength(1);
 		expect(handle.appends[0]?.fencingToken).toBe("end-3-BBBB");
-		expect(handle.appends[1]?.records[0]).toEqual(AppendRecord.trim(3));
+		expect(handle.appends[0]?.records[1]).toEqual(AppendRecord.trim(3));
 	});
 
 	it("readLastFence expands its window past 64 records without rescanning checked records", async () => {
@@ -697,6 +767,90 @@ describe("tailStringRecords", () => {
 			{ body: "first", nextSeqNum: 2 },
 			{ body: "second", nextSeqNum: 3 },
 		]);
+	});
+});
+
+describe("isMissingStreamError", () => {
+	const serverError = (status: number, code?: string) =>
+		new ServerError({ message: "error", status, code });
+
+	it("matches stream_not_found, unstructured 404s and stream_deletion_pending only", () => {
+		expect(isMissingStreamError(serverError(404, "stream_not_found"))).toBe(
+			true,
+		);
+		expect(isMissingStreamError(serverError(404))).toBe(true);
+		expect(
+			isMissingStreamError(serverError(409, "stream_deletion_pending")),
+		).toBe(true);
+
+		expect(isMissingStreamError(serverError(404, "basin_not_found"))).toBe(
+			false,
+		);
+		expect(
+			isMissingStreamError(serverError(409, "basin_deletion_pending")),
+		).toBe(false);
+		expect(isMissingStreamError(serverError(409, "transaction_conflict"))).toBe(
+			false,
+		);
+		expect(isMissingStreamError(serverError(409))).toBe(false);
+		expect(
+			isMissingStreamError(serverError(500, "stream_deletion_pending")),
+		).toBe(false);
+		expect(isMissingStreamError(new Error("stream_not_found"))).toBe(false);
+	});
+
+	it("treats a stream pending deletion as missing in read probes and replay", async () => {
+		const reject = async () => {
+			throw serverError(409, "stream_deletion_pending");
+		};
+		const handle = {
+			read: reject,
+			readSession: reject,
+			checkTail: reject,
+			close: async () => {},
+		};
+		const s2 = {
+			basin: () => ({ stream: () => handle }),
+			close: async () => {},
+		} as unknown as S2;
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2,
+			basin: "b",
+		});
+		const chat = createChat(
+			{ waitUntil: null, s2, basin: "b", mode: "shared" },
+			{ makeErrorChunk: () => ({}), responseHeaders: {} },
+		);
+
+		expect(await ctx.hasExistingStream("deleted")).toBeNull();
+		expect(await ctx.resumeExistingStream("deleted")).toBeNull();
+		expect((await chat.replay("deleted")).status).toBe(204);
+		expect(
+			await drainAsyncIterable(tailStringRecords(handle as any, 5)),
+		).toEqual([]);
+	});
+
+	it("still throws when the basin is pending deletion", async () => {
+		const error = serverError(409, "basin_deletion_pending");
+		const s2 = {
+			basin: () => ({
+				stream: () => ({
+					read: async () => {
+						throw error;
+					},
+					close: async () => {},
+				}),
+			}),
+			close: async () => {},
+		} as unknown as S2;
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2,
+			basin: "b",
+		});
+
+		await expect(ctx.hasExistingStream("deleted")).rejects.toBe(error);
 	});
 });
 

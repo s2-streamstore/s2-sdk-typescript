@@ -1,131 +1,87 @@
+// Records a TanStack AI run on S2 with `s2Stream`, then replays it from the
+// start, as a second tab or a reload would.
+import { s2Stream } from "@s2-dev/resumable-stream/tanstack-ai";
 import {
-	type Chunk,
-	createResumableChat,
-} from "@s2-dev/resumable-stream/tanstack-ai";
-import { S2Environment } from "@s2-dev/streamstore";
+	chat,
+	resumeServerSentEventsResponse,
+	type StreamChunk,
+	toServerSentEventsResponse,
+} from "@tanstack/ai";
 
-type Importer = (specifier: string) => Promise<any>;
-const importOptional: Importer = (specifier) => import(specifier);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function* fallbackStream(prompt: string): AsyncIterable<Chunk> {
-	const ts = Date.now();
-	yield { type: "RUN_STARTED", timestamp: ts };
-	await sleep(25);
-	yield {
+// A stand-in for a model, so the example runs without an API key. TanStack
+// types chunk `type`s with an enum it does not re-export, hence the casts.
+async function* echo(
+	prompt: string,
+	runId: string,
+): AsyncIterable<StreamChunk> {
+	const chunk = (value: object) => value as StreamChunk;
+	yield chunk({ type: "RUN_STARTED", runId, threadId: "demo" });
+	yield chunk({
 		type: "TEXT_MESSAGE_START",
-		timestamp: ts + 1,
-		messageId: "msg-1",
+		messageId: "m1",
 		role: "assistant",
-	};
-	await sleep(25);
-	yield {
-		type: "TEXT_MESSAGE_CONTENT",
-		timestamp: ts + 2,
-		messageId: "msg-1",
-		delta: `Echo: ${prompt}`,
-	};
-	await sleep(25);
-	yield {
-		type: "TEXT_MESSAGE_END",
-		timestamp: ts + 3,
-		messageId: "msg-1",
-	};
-	yield { type: "RUN_FINISHED", timestamp: ts + 4 };
+	});
+	for (const word of `Echo: ${prompt}`.split(" ")) {
+		await sleep(25);
+		yield chunk({
+			type: "TEXT_MESSAGE_CONTENT",
+			messageId: "m1",
+			delta: `${word} `,
+		});
+	}
+	yield chunk({ type: "TEXT_MESSAGE_END", messageId: "m1" });
+	yield chunk({
+		type: "RUN_FINISHED",
+		runId,
+		threadId: "demo",
+		finishReason: "stop",
+	});
 }
 
-async function createSource(prompt: string): Promise<AsyncIterable<Chunk>> {
-	if (!process.env.OPENAI_API_KEY) return fallbackStream(prompt);
-
-	const [{ chat }, { openaiText }] = await Promise.all([
-		importOptional("@tanstack/ai"),
-		importOptional("@tanstack/ai-openai"),
-	]).catch(() => {
-		throw new Error(
-			"Install @tanstack/ai and @tanstack/ai-openai to run with a real model, or unset OPENAI_API_KEY.",
-		);
-	});
-
+async function source(prompt: string, runId: string) {
+	if (!process.env.OPENAI_API_KEY) return echo(prompt, runId);
+	const { openaiText } = await import("@tanstack/ai-openai");
 	return chat({
-		adapter: openaiText(process.env.OPENAI_MODEL ?? "gpt-4o-mini"),
+		adapter: openaiText(
+			(process.env.OPENAI_MODEL ?? "gpt-4o-mini") as "gpt-4o-mini",
+		),
 		messages: [{ role: "user", content: prompt }],
-	}) as AsyncIterable<Chunk>;
-}
-
-function requireEnv(name: string): string {
-	const value = process.env[name];
-	if (!value) throw new Error(`Set ${name} before running this example.`);
-	return value;
-}
-
-async function* readSse(response: Response): AsyncIterable<Chunk> {
-	const reader = response.body!.getReader();
-	const decoder = new TextDecoder();
-	let buffer = "";
-	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			buffer += decoder.decode(value, { stream: !done });
-			const frames = buffer.split(/\r?\n\r?\n/);
-			buffer = frames.pop() ?? "";
-			for (const frame of frames) {
-				const data = frame
-					.split(/\r?\n/)
-					.filter((line) => line.startsWith("data:"))
-					.map((line) => line.slice(5).trimStart())
-					.join("\n");
-				if (!data || data === "[DONE]") continue;
-				yield JSON.parse(data) as Chunk;
-			}
-			if (done) break;
-		}
-	} finally {
-		reader.releaseLock();
-	}
-}
-
-async function main() {
-	const accessToken = requireEnv("S2_ACCESS_TOKEN");
-	const basin = requireEnv("S2_BASIN");
-	const prompt =
-		process.argv.slice(2).join(" ") ||
-		"Why are S2 streams useful for AI sessions?";
-	const streamName =
-		process.env.S2_STREAM ??
-		`tanstack-ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-	const pending = new Set<Promise<unknown>>();
-	const trackPromise = (p: Promise<unknown>) => {
-		const tracked = p.finally(() => pending.delete(tracked));
-		pending.add(tracked);
-	};
-	const chat = createResumableChat({
-		// Lets the script wait for persistence before exiting.
-		waitUntil: trackPromise,
-		accessToken,
-		basin,
-		endpoints: S2Environment.parse().endpoints,
-		mode: "single-use",
+		threadId: "demo",
+		runId,
 	});
-
-	const source = await createSource(prompt);
-
-	console.log("S2 stream:", streamName);
-	console.log("Prompt:", prompt);
-
-	const response = await chat.makeResumable(streamName, source);
-	if (!response.ok) {
-		throw new Error(`makeResumable failed: ${response.status}`);
-	}
-
-	const chunks: Chunk[] = [];
-	for await (const chunk of readSse(response)) {
-		chunks.push(chunk);
-		console.log("chunk:", chunk);
-	}
-
-	await Promise.all(pending);
-	console.log("\nLive chunk count:", chunks.length);
 }
 
-await main();
+async function printSse(label: string, response: Response) {
+	const text = await response.text();
+	for (const event of text.split("\n\n").filter(Boolean)) {
+		const id = /^id: (.*)$/m.exec(event)?.[1];
+		const data = /^data: (.*)$/m.exec(event)?.[1];
+		if (data) console.log(label, id ?? "-", JSON.parse(data).type);
+	}
+}
+
+// Reads S2_ACCESS_TOKEN and S2_BASIN (plus S2_*_ENDPOINT for S2 Lite).
+const prompt =
+	process.argv.slice(2).join(" ") || "Why are S2 streams useful for AI?";
+const runId = `run-${Date.now()}`;
+
+// The POST handler: TanStack's client sends the run id as X-Run-Id.
+const post = new Request("http://localhost/api/chat", {
+	method: "POST",
+	headers: { "X-Run-Id": runId },
+});
+await printSse(
+	"live  ",
+	toServerSentEventsResponse(await source(prompt, runId), {
+		durability: { adapter: s2Stream(post) },
+	}),
+);
+
+// The GET handler: a join from the start, with no model call.
+const join = new Request(`http://localhost/api/chat?runId=${runId}&offset=-1`);
+await printSse(
+	"replay",
+	resumeServerSentEventsResponse({ adapter: s2Stream(join) }),
+);

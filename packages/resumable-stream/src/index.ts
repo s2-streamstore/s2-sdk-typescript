@@ -26,7 +26,11 @@ import {
 	persistToS2,
 	terminalFenceToken,
 } from "./protocol.js";
-import { isMissingStreamError } from "./shared.js";
+import {
+	isExpectedTakeover,
+	isFencingOrSeqConflict,
+	isMissingStreamError,
+} from "./shared.js";
 
 interface S2Config {
 	/**
@@ -71,7 +75,10 @@ interface CreateResumableStreamContextBaseOptions {
 	batchSize?: number;
 	/** Maximum time to wait before flushing a batch (ms). Defaults to `S2_LINGER_DURATION_MS` or 50. */
 	lingerDuration?: number;
-	/** Called when background persistence fails. */
+	/**
+	 * Called when background persistence fails, or when
+	 * `createNewResumableStream` cannot claim its stream. Defaults to `console.error`.
+	 */
 	onPersistError?: (error: unknown) => void;
 }
 
@@ -103,6 +110,12 @@ interface CreateResumableStreamContext {
 	config?: S2Config;
 }
 
+/**
+ * A `null` result describes only stream state. S2 errors, such as
+ * authentication, missing basin, network, or 5xx errors, reject. The exception
+ * is `createNewResumableStream`, which reports them to `onPersistError` and
+ * returns `null`.
+ */
 export interface ResumableStreamContext {
 	/**
 	 * Creates a resumable stream from the provided input stream, or resumes it
@@ -125,6 +138,10 @@ export interface ResumableStreamContext {
 	 * Persists directly from `makeStream()` without buffering an unread tee
 	 * branch in memory; the returned `ReadableStream` reads from S2 lazily only
 	 * if consumed.
+	 *
+	 * Returns `null` if the stream already exists. S2 errors are reported to
+	 * `onPersistError` and also return `null`, because the AI SDK does not await
+	 * `consumeSseStream`.
 	 *
 	 * @param streamId - Unique identifier for the new stream.
 	 * @param makeStream - Factory function that creates the ReadableStream to persist.
@@ -211,28 +228,6 @@ function getS2Config(options?: CreateResumableStreamContextOptions): S2Config {
 		endpoints,
 		compression: options?.compression,
 	};
-}
-
-function isFencingTakeover(error: unknown): boolean {
-	return (
-		error instanceof S2Error &&
-		error.rootCause() instanceof FencingTokenMismatchError
-	);
-}
-
-function isExpectedTakeover(error: unknown): boolean {
-	return (
-		isFencingTakeover(error) ||
-		(error instanceof AggregateError && error.errors.some(isFencingTakeover))
-	);
-}
-
-function isFencingOrSeqConflict(error: unknown): boolean {
-	const root = error instanceof S2Error ? error.rootCause() : error;
-	return (
-		root instanceof FencingTokenMismatchError ||
-		root instanceof SeqNumMismatchError
-	);
 }
 
 function reportPersistError(
@@ -503,9 +498,11 @@ async function createNewStream(
 ): Promise<ReadableStream<string> | null> {
 	const { basin, batchSize, lingerDuration } = config;
 	const sessionFencingToken = `session-${generateFencingToken()}`;
-	const handle = s2.basin(basin).stream(streamId);
+	let handle: S2Stream | undefined;
 	let matchSeqNumStart = 1;
 	try {
+		// Inside the try: basin() and stream() throw ValidationError synchronously.
+		handle = s2.basin(basin).stream(streamId);
 		const ack = await appendFenceCommand(handle, "", sessionFencingToken, {
 			matchSeqNum: 0,
 		});
@@ -515,14 +512,12 @@ async function createNewStream(
 			debugLog("Stream already exists:", streamId, error);
 			return null;
 		}
-		console.error(
-			"[resumable-stream] Error initializing stream:",
-			streamId,
-			error,
-		);
+		// The AI SDK calls `consumeSseStream` without awaiting it, so a rejection
+		// here would be unhandled. Report the error and return null instead.
+		reportPersistError(ctx, streamId, error);
 		return null;
 	} finally {
-		await handle.close?.();
+		await handle?.close?.();
 	}
 
 	let inputStream: ReadableStream<string>;
@@ -556,9 +551,6 @@ async function createNewStream(
 					terminalFenceToken(sourceError !== undefined ? "error" : "end", 0),
 				),
 			];
-		},
-		onSeqNumMismatch: () => {
-			debugLog("seqNum mismatch, skipping record");
 		},
 	}).catch((error) => {
 		reportPersistError(ctx, streamId, error);
@@ -609,13 +601,8 @@ export async function createResumableStream(
 		if (error instanceof ReadUnwrittenError || isMissingStreamError(error)) {
 			debugLog("Got ReadUnwrittenError:", error);
 		} else {
-			console.error(
-				"[resumable-stream] Error checking stream status:",
-				streamId,
-				error,
-			);
 			await ownedS2?.close();
-			return null;
+			throw error;
 		}
 	} finally {
 		await checkHandle.close?.();
@@ -636,13 +623,8 @@ export async function createResumableStream(
 			);
 			return await resumeStream(streamId, skipCharacters, s2, config, ownedS2);
 		}
-		console.error(
-			"[resumable-stream] Error initializing stream:",
-			streamId,
-			error,
-		);
 		await ownedS2?.close();
-		return null;
+		throw error;
 	} finally {
 		await claimHandle.close?.();
 	}
@@ -689,9 +671,6 @@ export async function createResumableStream(
 							),
 						),
 					];
-				},
-				onSeqNumMismatch: () => {
-					debugLog("seqNum mismatch, skipping record");
 				},
 			});
 		} catch (error) {
@@ -853,18 +832,13 @@ async function resumeStream(
 			},
 		});
 	} catch (error: unknown) {
-		if (isMissingStreamError(error)) {
-			debugLog("Stream not found:", streamId);
-		} else {
-			console.error(
-				"[resumable-stream] Error reading stream:",
-				streamId,
-				error,
-			);
-		}
 		await handle.close?.();
 		await ownedS2?.close();
-		return null;
+		if (isMissingStreamError(error)) {
+			debugLog("Stream not found:", streamId);
+			return null;
+		}
+		throw error;
 	}
 }
 

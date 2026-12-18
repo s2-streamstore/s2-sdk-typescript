@@ -5,8 +5,7 @@
     "./src/aisdk/index.ts",
     "./src/anthropic/index.ts",
     "./src/anthropic/client.ts",
-    "./src/tanstack-ai/index.ts",
-    "./src/tanstack-ai/client.ts"
+    "./src/tanstack-ai/index.ts"
   ],
   "tsconfig": "./tsconfig.json"
 }

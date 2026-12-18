@@ -2,13 +2,18 @@ import {
 	type AppendAck,
 	AppendInput,
 	AppendRecord,
+	FencingTokenMismatchError,
+	IndefiniteAppendError,
 	type Producer,
 	type ReadRecord,
+	ReadUnwrittenError,
+	type RecordSubmitTicket,
 	randomToken,
 	S2,
 	S2Error,
 	type S2Stream,
 	SeqNumMismatchError,
+	SessionClosedError,
 	utf8ByteLength,
 } from "@s2-dev/streamstore";
 
@@ -94,19 +99,11 @@ export async function appendFenceCommand(
 	);
 }
 
-export async function appendTrimCommand(
-	stream: S2Stream,
-	currentToken: string | null | undefined,
-	trimBeforeSeqNum: number,
-): Promise<AppendAck> {
-	return await stream.append(
-		AppendInput.create([AppendRecord.trim(trimBeforeSeqNum)], {
-			fencingToken: currentToken ?? undefined,
-		}),
-	);
-}
-
-export function dataRecords(body: string): AppendRecord[] {
+/**
+ * Splits a payload into records within S2's limits. `spareBytes` leaves room
+ * for a record of that metered size in the same append as the last one.
+ */
+export function dataRecords(body: string, spareBytes = 0): AppendRecord[] {
 	// Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs
 	// take 2 code units for 4 bytes), so small strings never need a full scan.
 	if (body.length * 3 <= BINARY_RECORD_BYTES) {
@@ -116,12 +113,12 @@ export function dataRecords(body: string): AppendRecord[] {
 	if (byteLength <= BINARY_RECORD_BYTES) {
 		return [AppendRecord.string({ body })];
 	}
-	if (byteLength <= MAX_PLAIN_BODY_BYTES) {
+	if (byteLength <= MAX_PLAIN_BODY_BYTES - spareBytes) {
 		return [AppendRecord.bytes({ body: textEncoder.encode(body) })];
 	}
 	// TextEncoder.encodeInto never splits a UTF-8 code point or surrogate pair;
 	// AppendRecord.bytes copies each subarray before the next iteration reuses partBuf.
-	const partBuf = new Uint8Array(MAX_PART_BODY_BYTES);
+	const partBuf = new Uint8Array(MAX_PART_BODY_BYTES - spareBytes);
 	const records: AppendRecord[] = [];
 	for (let offset = 0; offset < body.length; ) {
 		const { read, written } = textEncoder.encodeInto(
@@ -150,6 +147,20 @@ export interface PartAssembler {
 	): string | undefined;
 	/** Drop any incomplete multipart payload (for example at a generation fence). */
 	reset(): void;
+}
+
+/** Which part of a multipart payload a record is, if it is one. */
+export function partOf(
+	record: Pick<ReadRecord<"string">, "headers">,
+): "first" | "more" | "last" | undefined {
+	const header = record.headers?.[0];
+	if (record.headers?.length !== 1 || header?.[0] !== PART_HEADER) {
+		return undefined;
+	}
+	const part = header[1];
+	return part === "first" || part === "more" || part === "last"
+		? part
+		: undefined;
 }
 
 export function createPartAssembler(): PartAssembler {
@@ -196,11 +207,53 @@ export interface PersistToS2Options<T> {
 	toRecord: (value: T) => AppendRecord;
 	finalRecords: (sourceError: unknown) => ReadonlyArray<AppendRecord>;
 	matchSeqNumStart?: number;
-	onSeqNumMismatch?: (error: SeqNumMismatchError) => void;
 	/** Called when an append fails while the source is still running. */
 	abortSource?: () => void;
 	/** Called with a source record's sequence number once it is durable. */
 	onAppended?: (seqNum: number) => void;
+}
+
+type TrackedRecord = {
+	seqNum: number;
+	record: AppendRecord;
+	isSource: boolean;
+	notified: boolean;
+	/** The token this record sets, if it is a fence command. */
+	fenceToken: string | undefined;
+};
+
+function fenceTokenOf(record: AppendRecord): string | undefined {
+	const header = record.headers?.[0];
+	return typeof record.body === "string" &&
+		record.headers?.length === 1 &&
+		header?.[0] === "" &&
+		header[1] === "fence"
+		? record.body
+		: undefined;
+}
+
+function bytesOf(value: string | Uint8Array): Uint8Array {
+	return typeof value === "string" ? textEncoder.encode(value) : value;
+}
+
+function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+function isSameRecord(
+	stored: ReadRecord<"bytes">,
+	sent: AppendRecord,
+): boolean {
+	const sentHeaders = sent.headers ?? [];
+	return (
+		equalBytes(stored.body, bytesOf(sent.body)) &&
+		stored.headers.length === sentHeaders.length &&
+		sentHeaders.every(
+			([name, value], i) =>
+				equalBytes(stored.headers[i]![0], bytesOf(name)) &&
+				equalBytes(stored.headers[i]![1], bytesOf(value)),
+		)
+	);
 }
 
 function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
@@ -215,25 +268,112 @@ function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
 }
 
 /**
- * Locate a {@link SeqNumMismatchError} in a persist failure. A mismatch is a
- * terminal pump error, so it surfaces from `producer.close()` and may be
- * combined with distinct errors from other phases (e.g. a source failure) —
- * hence the `AggregateError` case.
+ * The final attempt's error when a failed append may still have landed in an
+ * earlier attempt. A definite error, such as a bare {@link SeqNumMismatchError},
+ * means nothing landed and another writer moved the stream.
  */
-function findSeqNumMismatch(failure: unknown): SeqNumMismatchError | undefined {
-	if (failure instanceof S2Error) {
-		const root = failure.rootCause();
-		if (root instanceof SeqNumMismatchError) return root;
-	}
+function indefiniteFinalError(failure: unknown): S2Error | undefined {
 	if (failure instanceof AggregateError) {
 		for (const error of failure.errors) {
-			if (error instanceof S2Error) {
-				const root = error.rootCause();
-				if (root instanceof SeqNumMismatchError) return root;
+			const found = indefiniteFinalError(error);
+			if (found) return found;
+		}
+		return undefined;
+	}
+	let error = failure;
+	while (error instanceof SessionClosedError && error.failure) {
+		error = error.failure;
+	}
+	return error instanceof IndefiniteAppendError
+		? error.finalAttemptError
+		: undefined;
+}
+
+/** Whether the records stored from `firstSeqNum` on are exactly `records`. */
+export async function storedRecordsMatch(
+	stream: S2Stream,
+	firstSeqNum: number,
+	records: ReadonlyArray<AppendRecord>,
+): Promise<boolean> {
+	let i = 0;
+	while (i < records.length) {
+		let stored: ReadonlyArray<ReadRecord<"bytes">>;
+		try {
+			({ records: stored } = await stream.read(
+				{
+					start: { from: { seqNum: firstSeqNum + i } },
+					stop: { limits: { count: records.length - i }, waitSecs: 0 },
+				},
+				{ as: "bytes" },
+			));
+		} catch (err) {
+			if (err instanceof ReadUnwrittenError) return false;
+			throw err;
+		}
+		if (stored.length === 0) return false;
+		for (const record of stored) {
+			const sent = records[i];
+			if (
+				!sent ||
+				record.seqNum !== firstSeqNum + i ||
+				!isSameRecord(record, sent)
+			) {
+				return false;
 			}
+			i += 1;
 		}
 	}
-	return undefined;
+	return true;
+}
+
+/**
+ * Appends `records` at `matchSeqNum` under `fencingToken` and returns the next
+ * sequence number. If a lost reply leaves the outcome unknown, it reads the
+ * records back and succeeds only when they are exactly the ones sent.
+ */
+export async function appendExactly(
+	stream: S2Stream,
+	records: ReadonlyArray<AppendRecord>,
+	options: { fencingToken: string; matchSeqNum: number },
+): Promise<number> {
+	const end = options.matchSeqNum + records.length;
+	try {
+		const ack = await stream.append(AppendInput.create([...records], options));
+		return ack.end.seqNum;
+	} catch (error) {
+		const indefinite = indefiniteFinalError(error);
+		// A conflict that matches what this append would have left can be its
+		// own earlier attempt, re-sent by the SDK or below it: Bun's fetch
+		// re-sends a POST whose keep-alive connection reset, and the SDK never
+		// sees the first one. Reading back tells the two apart.
+		const final = indefinite ?? error;
+		let mayHaveLanded =
+			(final instanceof SeqNumMismatchError && final.assignableSeqNum >= end) ||
+			(final instanceof FencingTokenMismatchError &&
+				records.some(
+					(record) => fenceTokenOf(record) === final.currentFencingToken,
+				));
+		// Any other error that may have had side effects, such as a connection
+		// lost after the SDK's last retry, leaves the outcome unknown: look.
+		const unknown =
+			indefinite !== undefined ||
+			(error instanceof S2Error && !error.hasNoSideEffects());
+		try {
+			if (!mayHaveLanded && unknown) {
+				const { tail } = await stream.checkTail();
+				mayHaveLanded = tail.seqNum >= end;
+			}
+			if (
+				mayHaveLanded &&
+				(await storedRecordsMatch(stream, options.matchSeqNum, records))
+			) {
+				return end;
+			}
+		} catch {
+			// S2 cannot be read either: the outcome stays unknown.
+		}
+		throw error;
+	}
 }
 
 export async function persistToS2<T>({
@@ -247,7 +387,6 @@ export async function persistToS2<T>({
 	toRecord,
 	finalRecords,
 	matchSeqNumStart,
-	onSeqNumMismatch,
 	abortSource,
 	onAppended,
 }: PersistToS2Options<T>): Promise<void> {
@@ -262,15 +401,213 @@ export async function persistToS2<T>({
 			.catch(() => appendDirect(records.slice(-1)))
 			.catch(() => {});
 	};
-	try {
-		let producer: Producer;
+
+	const startSeqNum = matchSeqNumStart ?? 1;
+	let ackedNextSeqNum = startSeqNum;
+	let nextSeqNum = startSeqNum;
+	const unacked: TrackedRecord[] = [];
+	let producer: Producer | undefined;
+	let finished = false;
+	let backgroundRecoveryError: unknown | undefined;
+	let opChain: Promise<void> = Promise.resolve();
+
+	const serialized = <R>(fn: () => Promise<R>): Promise<R> => {
+		const next = opChain.then(fn, fn);
+		opChain = next.then(
+			() => {},
+			() => {},
+		);
+		return next;
+	};
+
+	const advanceAcked = (upToSeqNum: number, notify: boolean) => {
+		if (upToSeqNum <= ackedNextSeqNum) return;
+		ackedNextSeqNum = upToSeqNum;
+		while (unacked.length > 0 && unacked[0]!.seqNum < ackedNextSeqNum) {
+			const entry = unacked.shift()!;
+			if (notify && entry.isSource && !entry.notified) {
+				entry.notified = true;
+				onAppended?.(entry.seqNum);
+			}
+		}
+	};
+
+	/**
+	 * Where our records would end if an append that may have landed did, or
+	 * undefined when the failure rules that out. Another writer can also move
+	 * the stream, so recovery checks the stored records before trusting this.
+	 */
+	const landedUpTo = (error: unknown): number | undefined => {
+		const final = indefiniteFinalError(error);
+		if (final instanceof SeqNumMismatchError) {
+			const assignable = final.assignableSeqNum;
+			return assignable > ackedNextSeqNum && assignable <= nextSeqNum
+				? assignable
+				: undefined;
+		}
+		// A retry after our own fence landed fails on the token that fence set.
+		if (final instanceof FencingTokenMismatchError) {
+			const fence = unacked.find(
+				(entry) => entry.fenceToken === final.currentFencingToken,
+			);
+			return fence ? fence.seqNum + 1 : undefined;
+		}
+		return undefined;
+	};
+
+	const openProducer = (matchSeqNum: number): Promise<Producer> =>
+		handle.producer({
+			lingerMillis: lingerDuration,
+			maxBatchRecords: batchSize,
+			fencingToken,
+			matchSeqNum,
+		});
+
+	const closeProducer = async (): Promise<unknown> => {
+		const current = producer;
+		producer = undefined;
+		if (!current) return undefined;
 		try {
-			producer = await handle.producer({
-				lingerMillis: lingerDuration,
-				maxBatchRecords: batchSize,
-				fencingToken,
-				matchSeqNum: matchSeqNumStart ?? 1,
-			});
+			await current.close();
+			return undefined;
+		} catch (err) {
+			return err;
+		}
+	};
+
+	// The producer whose failure is already being recovered.
+	let recovering: Producer | undefined;
+
+	const trackTicket = (
+		ticket: RecordSubmitTicket,
+		entry: TrackedRecord,
+		owner: Producer,
+	) => {
+		ticket.ack().then(
+			(ack) => {
+				if (entry.isSource && !entry.notified) {
+					entry.notified = true;
+					onAppended?.(ack.seqNum);
+				}
+				advanceAcked(ack.seqNum + 1, false);
+			},
+			(err) => {
+				// A replaced producer's records were already recovered or resent.
+				if (owner !== producer || recovering === owner) return;
+				if (landedUpTo(err) === undefined) {
+					// A failed append must stop an idle source, not wait for its next chunk.
+					abortSource?.();
+					return;
+				}
+				// Recover once per producer, right away, so queued records flush
+				// even while the source is idle.
+				recovering = owner;
+				void serialized(async () => {
+					if (
+						finished ||
+						backgroundRecoveryError !== undefined ||
+						producer !== owner
+					) {
+						return;
+					}
+					await recoverFromAmbiguousAppend(err);
+				}).catch((recoveryErr) => {
+					backgroundRecoveryError ??= recoveryErr;
+					abortSource?.();
+				});
+			},
+		);
+	};
+
+	/** Whether every record before `upTo` that S2 has not confirmed is ours. */
+	const storedAsSent = async (upTo: number): Promise<boolean> => {
+		const expected = unacked.filter((entry) => entry.seqNum < upTo);
+		if (expected.length === 0) return true;
+		return await storedRecordsMatch(
+			handle,
+			expected[0]!.seqNum,
+			expected.map((entry) => entry.record),
+		);
+	};
+
+	const recoverFromAmbiguousAppend = async (
+		error: unknown,
+	): Promise<boolean> => {
+		let cause = error;
+		let landed = landedUpTo(cause);
+		if (landed === undefined) return false;
+
+		await closeProducer();
+		while (true) {
+			if (!(await storedAsSent(landed))) {
+				// Not an S2Error, so callers never mistake it for a takeover.
+				throw new Error(
+					"[resumable-stream] Another writer appended to the stream while an append's outcome was unknown.",
+					{ cause },
+				);
+			}
+			advanceAcked(landed, true);
+			if (unacked.length === 0) return true;
+
+			const nextProducer = await openProducer(ackedNextSeqNum);
+			producer = nextProducer;
+			let replayErr: unknown;
+			for (const entry of [...unacked]) {
+				if (entry.seqNum < ackedNextSeqNum) continue;
+				try {
+					trackTicket(
+						await nextProducer.submit(entry.record),
+						entry,
+						nextProducer,
+					);
+				} catch (err) {
+					replayErr = err;
+					break;
+				}
+			}
+			if (replayErr === undefined) return true;
+
+			const replayCloseErr = await closeProducer();
+			const nextLanded = landedUpTo(replayErr) ?? landedUpTo(replayCloseErr);
+			cause = combineErrors([replayErr, replayCloseErr]);
+			if (nextLanded === undefined) throw cause;
+			landed = nextLanded;
+		}
+	};
+
+	const submitRecord = (
+		record: AppendRecord,
+		isSource: boolean,
+	): Promise<void> =>
+		serialized(async () => {
+			if (backgroundRecoveryError !== undefined) {
+				throw backgroundRecoveryError;
+			}
+			while (true) {
+				producer ??= await openProducer(ackedNextSeqNum);
+				const current = producer;
+				try {
+					const ticket = await current.submit(record);
+					const entry: TrackedRecord = {
+						seqNum: nextSeqNum++,
+						record,
+						isSource,
+						notified: false,
+						fenceToken: fenceTokenOf(record),
+					};
+					unacked.push(entry);
+					trackTicket(ticket, entry, current);
+					return;
+				} catch (err) {
+					if (await recoverFromAmbiguousAppend(err)) continue;
+					throw err;
+				}
+			}
+		});
+
+	try {
+		try {
+			producer = await openProducer(startSeqNum);
 		} catch (err) {
 			await appendFinalDirect(err);
 			throw err;
@@ -279,12 +616,7 @@ export async function persistToS2<T>({
 		let sourceError: unknown | undefined;
 		try {
 			for await (const value of source) {
-				const ticket = await producer.submit(toRecord(value));
-				// A failed append must stop an idle source, not wait for its next chunk.
-				ticket.ack().then(
-					(ack) => onAppended?.(ack.seqNum),
-					() => abortSource?.(),
-				);
+				await submitRecord(toRecord(value), true);
 			}
 		} catch (err) {
 			sourceError = err;
@@ -293,34 +625,43 @@ export async function persistToS2<T>({
 		let finalizationError: unknown | undefined;
 		try {
 			for (const record of finalRecords(sourceError)) {
-				await producer.submit(record);
+				await submitRecord(record, false);
 			}
 		} catch (err) {
 			finalizationError = err;
 		}
 
 		let closeError: unknown | undefined;
-		try {
-			await producer.close();
-		} catch (err) {
-			closeError = err;
-		}
+		await serialized(async () => {
+			if (backgroundRecoveryError !== undefined) {
+				closeError = backgroundRecoveryError;
+				await closeProducer();
+				return;
+			}
+			while (producer) {
+				const err = await closeProducer();
+				if (err === undefined) break;
+				try {
+					if (await recoverFromAmbiguousAppend(err)) continue;
+				} catch (recoveryErr) {
+					closeError = recoveryErr;
+					break;
+				}
+				closeError = err;
+				break;
+			}
+		});
 
 		const failure = combineErrors([sourceError, finalizationError, closeError]);
 		if (failure !== undefined) {
-			// A seq-num mismatch means another writer fenced/advanced this stream;
-			// treat it as an expected, handled condition rather than an error.
-			const mismatch = findSeqNumMismatch(failure);
-			if (mismatch && onSeqNumMismatch) {
-				onSeqNumMismatch(mismatch);
-				return;
-			}
 			if (finalizationError !== undefined || closeError !== undefined) {
 				await appendFinalDirect(failure);
 			}
 			throw failure;
 		}
 	} finally {
+		finished = true;
+		await opChain;
 		await handle.close();
 	}
 }

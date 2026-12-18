@@ -1,15 +1,17 @@
 import {
 	AppendInput,
 	AppendRecord,
+	FencingTokenMismatchError,
 	type ReadInput,
 	type ReadRecord,
 	ReadUnwrittenError,
+	S2Error,
 	type S2Stream,
+	SeqNumMismatchError,
 	ServerError,
 } from "@s2-dev/streamstore";
 import {
 	appendFenceCommand,
-	appendTrimCommand,
 	createPartAssembler,
 	isFenceRecord,
 	isTerminalFence,
@@ -191,11 +193,37 @@ export interface SessionReplayState {
 	nextSeqNum: number;
 }
 
-export function isMissingStreamError(error: unknown): boolean {
+/** A write failed because another writer fenced the stream: a stop or a takeover. */
+export function isFencingTakeover(error: unknown): boolean {
 	return (
-		error instanceof ServerError &&
-		error.status === 404 &&
-		(error.code === "stream_not_found" || error.code === undefined)
+		error instanceof S2Error &&
+		error.rootCause() instanceof FencingTokenMismatchError
+	);
+}
+
+/** A fencing takeover, alone or among the failures of a batch. */
+export function isExpectedTakeover(error: unknown): boolean {
+	return (
+		isFencingTakeover(error) ||
+		(error instanceof AggregateError && error.errors.some(isFencingTakeover))
+	);
+}
+
+/** A conditional write lost a race: its fencing token or sequence number moved. */
+export function isFencingOrSeqConflict(error: unknown): boolean {
+	const root = error instanceof S2Error ? error.rootCause() : error;
+	return (
+		root instanceof FencingTokenMismatchError ||
+		root instanceof SeqNumMismatchError
+	);
+}
+
+export function isMissingStreamError(error: unknown): boolean {
+	if (!(error instanceof ServerError)) return false;
+	return (
+		error.hasErrorCode("stream_not_found") ||
+		error.hasErrorCode("stream_deletion_pending") ||
+		(error.status === 404 && error.code === undefined)
 	);
 }
 
@@ -258,6 +286,8 @@ export async function claimSharedGeneration({
 } | null> {
 	const lastRecord = await readTailRecord(stream);
 	if (!lastRecord) {
+		// No readable records does not mean an empty log: S2 keeps sequence
+		// numbers after a trim, so matchSeqNum: 0 would fail forever there.
 		const fenceAck = await appendFenceCommand(stream, "", fencingToken);
 		return {
 			fromSeqNum: fenceAck.start.seqNum,
@@ -284,29 +314,25 @@ export async function claimSharedGeneration({
 		trimBeforeSeqNum = fence.seqNum;
 	}
 
-	// The writer may have resumed or changed during a large fence lookup.
-	const fenceAck = await appendFenceCommand(
-		stream,
-		currentToken,
-		fencingToken,
-		{
-			matchSeqNum: lastRecord.seqNum + 1,
-		},
-	);
-	let matchSeqNumStart = fenceAck.end.seqNum;
+	const records =
+		trim && trimBeforeSeqNum && trimBeforeSeqNum > 0
+			? [
+					AppendRecord.fence(fencingToken, now()),
+					AppendRecord.trim(trimBeforeSeqNum),
+				]
+			: [AppendRecord.fence(fencingToken, now())];
 
-	if (trim && trimBeforeSeqNum && trimBeforeSeqNum > 0) {
-		const trimAck = await appendTrimCommand(
-			stream,
-			fencingToken,
-			trimBeforeSeqNum,
-		);
-		matchSeqNumStart = trimAck.end.seqNum;
-	}
+	// The writer may have resumed or changed during a large fence lookup.
+	const claimAck = await stream.append(
+		AppendInput.create(records, {
+			fencingToken: currentToken ?? undefined,
+			matchSeqNum: lastRecord.seqNum + 1,
+		}),
+	);
 
 	return {
-		fromSeqNum: fenceAck.start.seqNum,
-		matchSeqNumStart,
+		fromSeqNum: claimAck.start.seqNum,
+		matchSeqNumStart: claimAck.end.seqNum,
 	};
 }
 
@@ -469,8 +495,9 @@ export async function* replayActiveGenerationStringRecords(
 	stream: S2Stream,
 	fromSeqNum = 0,
 	signal?: AbortSignal,
+	state?: { fence: LastFence | null; nextSeqNum: number },
 ): AsyncIterable<TailedStringRecord> {
-	const { fence, nextSeqNum } = await readLastFence(stream);
+	const { fence, nextSeqNum } = state ?? (await readLastFence(stream));
 	if (!fence?.active) return;
 
 	// Like the POST, stop at a takeover even if the old writer never finished.
