@@ -689,19 +689,22 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 
 	it("closes a finished run whose close never landed, without adding an error", async () => {
 		const reaped = newRunId();
-		// A large answer and a large final chunk, then a trim from someone else:
-		// the run's state must depend on neither.
+		// A large answer and a large final chunk, then a trim that removes the
+		// claim, as retention shorter than the run would: the run's state must
+		// depend on none of them.
 		const chunks = turn(reaped, LARGE_TEXT);
 		chunks[4] = { ...chunks[4]!, result: LARGE_TEXT } as StreamChunk;
 		await writeAbandonedRun(s2, basin, reaped, chunks);
 		const stream = s2.basin(basin).stream(`tanstack-ai/runs/${reaped}`);
 		try {
-			await stream.append(AppendInput.create([AppendRecord.trim(0)]));
+			await stream.append(AppendInput.create([AppendRecord.trim(1)]));
+			// Too late to cancel: the run already finished. Nothing is written.
+			const before = await stream.checkTail();
+			expect(await cancelRun(reaped, options)).toBe(false);
+			expect((await stream.checkTail()).tail.seqNum).toBe(before.tail.seqNum);
 		} finally {
 			await stream.close();
 		}
-		// Too late to cancel: the run already finished.
-		expect(await cancelRun(reaped, options)).toBe(false);
 		const joined = await readEvents(
 			resumeServerSentEventsResponse({
 				adapter: s2Stream(get(reaped, "-1"), { ...options, leaseMs: 1_000 }),
@@ -1167,8 +1170,12 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 			);
 			for (const part of parts.slice(0, 2)) {
 				await stream.append(AppendInput.create([part], as));
-				// Anyone can append a trim, even between the parts of a chunk.
-				await stream.append(AppendInput.create([AppendRecord.trim(0)]));
+				// Anyone can append trims, any number, even between a chunk's parts.
+				await stream.append(
+					AppendInput.create(
+						Array.from({ length: 40 }, () => AppendRecord.trim(0)),
+					),
+				);
 			}
 			const joining = readEvents(
 				resumeServerSentEventsResponse({

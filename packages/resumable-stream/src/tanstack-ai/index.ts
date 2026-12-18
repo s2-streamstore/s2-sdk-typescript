@@ -353,20 +353,17 @@ function isForeign(record: ReadRecord<"string">): boolean {
 	return isTrimRecord(record) || isCancelRequest(record);
 }
 
-/** More foreign records in a row than a real run has: treat the run as gone. */
-const MAX_FOREIGN_RECORDS = 32;
-
 /**
- * The run's own record at or before `record`, past any foreign records.
- * `undefined` if it is gone.
+ * The run's own record at or before `record`, past any foreign records,
+ * however many. `undefined` if it is gone. Each step is one small read, and a
+ * run rarely has more than one foreign record in a row.
  */
 async function ownRecordFrom(
 	stream: S2Stream,
 	record: ReadRecord<"string"> | undefined,
 ): Promise<ReadRecord<"string"> | undefined> {
 	let at = record;
-	for (let steps = 0; at && isForeign(at); steps++) {
-		if (steps === MAX_FOREIGN_RECORDS) return undefined;
+	while (at && isForeign(at)) {
 		at = at.seqNum > 0 ? await recordAt(stream, at.seqNum - 1) : undefined;
 	}
 	return at;
@@ -549,7 +546,8 @@ export function s2Stream(
 	 * run's `RUN_ERROR` and closes it through this adapter.
 	 */
 	const requestCancel = (state: Producer) => {
-		if (state.cancelRequested || state.stopped) return;
+		// Once the run's final chunk is written, a cancel cannot change it.
+		if (state.cancelRequested || state.stopped || state.finalWritten) return;
 		state.cancelRequested = true;
 		options.abortController?.abort(RUN_CANCEL_REASON);
 	};
@@ -717,11 +715,13 @@ export function s2Stream(
 	 * if its last chunk already ended it, with just the close it never wrote.
 	 */
 	const reap = async (stream: S2Stream, state: RunState) => {
-		if (!state.open || state.token === undefined) return;
+		if (!state.own || (!state.open && !state.headless)) return;
 		const records = (await endsRun(stream, state.own))
 			? [AppendRecord.fence(terminalFenceToken("end"))]
 			: runErrorRecords("Run producer stopped responding", "producer_lost");
 		try {
+			// The sequence-number check is the guard: nothing was written since
+			// the run went quiet. A run whose claim is gone has no token to add.
 			await stream.append(
 				AppendInput.create(records, {
 					fencingToken: state.token,
@@ -747,10 +747,9 @@ export function s2Stream(
 		const state = await runState(stream);
 		if (state === null) return "missing";
 		const stale = Date.now() - state.lastWriteAt >= leaseMs;
-		// Without its fences a run cannot be ended here; once nothing has been
-		// written for a lease, nothing will end it.
-		if (state.headless) return stale ? "expired" : "open";
-		if (!state.open) return "closed";
+		// Its own records are gone: nothing is left to read or to end.
+		if (state.own === undefined) return stale ? "expired" : "open";
+		if (!state.open && !state.headless) return "closed";
 		if (!stale) return "open";
 		await reap(stream, state);
 		return "closed";
@@ -1060,6 +1059,8 @@ export async function cancelRun(
 					);
 					return true;
 				}
+				// Its last chunk already ended it: too late, whatever its claim.
+				if (await endsRun(stream, run.own)) return false;
 				const pending = run.last !== undefined && isCancelRequest(run.last);
 				if (run.headless) {
 					// Its claim is gone, as when retention is shorter than the run, so
@@ -1081,7 +1082,6 @@ export async function cancelRun(
 					return true;
 				}
 				if (!run.open || run.token === undefined) return false;
-				if (await endsRun(stream, run.own)) return false;
 				if (pending) return true;
 				// Under the producer's token, so it lands only while the run is open.
 				await stream.append(
