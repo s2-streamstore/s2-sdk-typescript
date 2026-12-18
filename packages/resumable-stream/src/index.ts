@@ -275,11 +275,17 @@ async function* chunkedStringRecords(
 	}
 }
 
+/**
+ * Reads one generation, from the claim at `fromSeqNum - 1` that carries
+ * `claimToken`. Anything else there, a gap, or a later generation's fence
+ * means its records expired, and the read fails with "expired".
+ */
 function createLazyTailStream(
 	s2: S2,
 	basin: string,
 	streamId: string,
 	fromSeqNum: number,
+	claimToken: string,
 	skipCharacters?: number,
 	options?: {
 		getError?: () => { value: unknown } | undefined;
@@ -287,7 +293,7 @@ function createLazyTailStream(
 ): ReadableStream<string> {
 	let remainingSkip =
 		skipCharacters !== undefined && skipCharacters > 0 ? skipCharacters : 0;
-	let next = fromSeqNum;
+	let next = fromSeqNum - 1;
 	let handle: S2Stream | undefined;
 	let reader: ReadableStreamDefaultReader<ReadRecord<"string">> | undefined;
 	let sessionDone = false;
@@ -318,7 +324,7 @@ function createLazyTailStream(
 					if (!reader) {
 						handle = s2.basin(basin).stream(streamId);
 						const session = await handle.readSession(
-							{ start: { from: { seqNum: fromSeqNum } } },
+							{ start: { from: { seqNum: fromSeqNum - 1 } } },
 							{ as: "string" },
 						);
 						if (cancelled) {
@@ -341,9 +347,14 @@ function createLazyTailStream(
 						}
 						// A gap means this generation's records expired, and a fence that
 						// does not end it opens a later one, after the ID was reused.
+						const isOwnClaim =
+							record.seqNum === fromSeqNum - 1 &&
+							isFenceRecord(record) &&
+							record.body === claimToken;
 						if (
 							record.seqNum !== next ||
-							(isFenceRecord(record) && !isTerminalFence(record))
+							(record.seqNum === fromSeqNum - 1 && !isOwnClaim) ||
+							(isFenceRecord(record) && !isTerminalFence(record) && !isOwnClaim)
 						) {
 							await cleanup();
 							if (!cancelled) {
@@ -352,6 +363,7 @@ function createLazyTailStream(
 							return;
 						}
 						next = record.seqNum + 1;
+						if (isOwnClaim) continue;
 						if (isFenceRecord(record)) {
 							await cleanup();
 							if (!cancelled) {
@@ -447,9 +459,19 @@ export function createResumableStreamContext(
 			);
 		},
 		resumeExistingStream: async (streamId: string, skipCharacters?: number) => {
-			const state = await checkExistingStream(s2, config.basin, streamId);
+			const { state, lastSeqNum } = await readStreamState(
+				s2,
+				config.basin,
+				streamId,
+			);
 			if (state !== true) return null;
-			return await resumeStream(streamId, skipCharacters, s2, config);
+			return await resumeStream(
+				streamId,
+				skipCharacters,
+				s2,
+				config,
+				lastSeqNum,
+			);
 		},
 		hasExistingStream: async (streamId: string) => {
 			return await checkExistingStream(s2, config.basin, streamId);
@@ -471,6 +493,15 @@ async function checkExistingStream(
 	basin: string,
 	streamId: string,
 ): Promise<null | true | "DONE"> {
+	return (await readStreamState(s2, basin, streamId)).state;
+}
+
+/** The stream's state, and the last record it was judged by. */
+async function readStreamState(
+	s2: S2,
+	basin: string,
+	streamId: string,
+): Promise<{ state: null | true | "DONE"; lastSeqNum?: number }> {
 	const handle = s2.basin(basin).stream(streamId);
 	try {
 		const lastBatch = await handle.read(
@@ -480,13 +511,15 @@ async function checkExistingStream(
 			},
 			{ as: "string" },
 		);
-		if (!lastBatch.records || lastBatch.records.length === 0) {
-			return null;
-		}
-		return isStreamDone(lastBatch) ? "DONE" : true;
+		const last = lastBatch.records?.[0];
+		if (!last) return { state: null };
+		return {
+			state: isStreamDone(lastBatch) ? "DONE" : true,
+			lastSeqNum: last.seqNum,
+		};
 	} catch (error: unknown) {
 		if (error instanceof ReadUnwrittenError || isMissingStreamError(error)) {
-			return null;
+			return { state: null };
 		}
 		throw error;
 	} finally {
@@ -566,6 +599,7 @@ async function createNewStream(
 		basin,
 		streamId,
 		matchSeqNumStart,
+		sessionFencingToken,
 		skipCharacters,
 		{ getError: () => persistFailure },
 	);
@@ -672,16 +706,24 @@ async function createResumableStream(
 		basin,
 		streamId,
 		matchSeqNumStart,
+		sessionFencingToken,
 		skipCharacters,
 		{ getError: () => persistFailure },
 	);
 }
 
+/**
+ * Reads the stream from its start. With `checkedSeqNum`, the record a check
+ * found the generation active at: if the read starts after it, or finds
+ * nothing, that generation's records expired, so it returns `null` rather
+ * than read a generation that reused the ID.
+ */
 async function resumeStream(
 	streamId: string,
 	skipCharacters: number | undefined,
 	s2: S2,
 	config: S2Config,
+	checkedSeqNum?: number,
 ): Promise<ReadableStream<string> | null> {
 	debugLog("Resuming stream:", streamId);
 	const handle = s2.basin(config.basin).stream(streamId);
@@ -697,16 +739,32 @@ async function resumeStream(
 		// A missing stream must resolve to null before we return a response.
 		const first = reader.read();
 		first.catch(() => {});
-		if (session.caughtUp) {
-			const caughtUp = session.caughtUp();
-			caughtUp.catch(() => {});
-			try {
-				await Promise.race([first, caughtUp]);
-			} catch (error) {
-				await reader.cancel().catch(() => {});
-				reader.releaseLock();
-				throw error;
-			}
+		// Without a way to tell an empty read, wait for the first record when it
+		// has to be checked.
+		let firstSeqNum: number | undefined;
+		try {
+			const caughtUp = session.caughtUp?.();
+			caughtUp?.catch(() => {});
+			const result = caughtUp
+				? await Promise.race([first, caughtUp.then(() => undefined)])
+				: checkedSeqNum !== undefined
+					? await first
+					: undefined;
+			firstSeqNum = result?.done ? undefined : result?.value.seqNum;
+		} catch (error) {
+			await reader.cancel().catch(() => {});
+			reader.releaseLock();
+			throw error;
+		}
+		if (
+			checkedSeqNum !== undefined &&
+			(firstSeqNum === undefined || firstSeqNum > checkedSeqNum)
+		) {
+			debugLog("The checked generation expired:", streamId);
+			await reader.cancel().catch(() => {});
+			reader.releaseLock();
+			await handle.close?.();
+			return null;
 		}
 		let cancelled = false;
 		let sessionDone = false;
