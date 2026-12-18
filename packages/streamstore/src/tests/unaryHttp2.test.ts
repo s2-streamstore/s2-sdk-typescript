@@ -2,7 +2,7 @@ import { constants as h2Constants } from "node:http2";
 import { describe, expect, it } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
-import { detectRuntime } from "../lib/stream/runtime.js";
+import { detectRuntime, supportsHttp2 } from "../lib/stream/runtime.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import { cleanupAfterEach, serveHttp2, withinDeadline } from "./helpers.js";
 
@@ -32,8 +32,8 @@ function client(origin: string) {
 	return s2.basin("test-basin").stream("events");
 }
 
-// Other runtimes send unary calls with fetch.
-describe.skipIf(detectRuntime() !== "node")("unary calls over HTTP/2", () => {
+// Runtimes without usable HTTP/2 send unary calls with fetch.
+describe.skipIf(!supportsHttp2())("unary calls over HTTP/2", () => {
 	// spec: r1 C13
 	it("share the client's HTTP/2 connection", async () => {
 		const server = await serveHttp2((stream) => {
@@ -52,49 +52,54 @@ describe.skipIf(detectRuntime() !== "node")("unary calls over HTTP/2", () => {
 	});
 
 	// spec: r1 T9
-	it("retry a refused append under noSideEffects but not an ambiguous reset", async () => {
-		const outcomes: Array<"refuse" | "reset" | "ack"> = [];
-		let attempts = 0;
-		const server = await serveHttp2((stream) => {
-			attempts++;
-			const outcome = outcomes.shift() ?? "ack";
-			if (outcome === "refuse") {
-				stream.close(h2Constants.NGHTTP2_REFUSED_STREAM);
-			} else if (outcome === "reset") {
-				stream.on("data", () =>
-					stream.close(h2Constants.NGHTTP2_INTERNAL_ERROR),
-				);
-			} else {
-				stream.resume();
-				stream.on("end", () => {
-					stream.respond({
-						":status": 200,
-						"content-type": "application/protobuf",
+	// Bun reports a peer's RST_STREAM as a clean close (rstCode 0, no error), so
+	// a refused stream cannot be told apart from an ambiguous reset there.
+	it.skipIf(detectRuntime() === "bun")(
+		"retry a refused append under noSideEffects but not an ambiguous reset",
+		async () => {
+			const outcomes: Array<"refuse" | "reset" | "ack"> = [];
+			let attempts = 0;
+			const server = await serveHttp2((stream) => {
+				attempts++;
+				const outcome = outcomes.shift() ?? "ack";
+				if (outcome === "refuse") {
+					stream.close(h2Constants.NGHTTP2_REFUSED_STREAM);
+				} else if (outcome === "reset") {
+					stream.on("data", () =>
+						stream.close(h2Constants.NGHTTP2_INTERNAL_ERROR),
+					);
+				} else {
+					stream.resume();
+					stream.on("end", () => {
+						stream.respond({
+							":status": 200,
+							"content-type": "application/protobuf",
+						});
+						stream.end(appendAck);
 					});
-					stream.end(appendAck);
-				});
-			}
-		});
-		cleanup(server.close);
-		const stream = client(server.origin);
-		const append = () =>
-			withinDeadline(
-				stream.append(
-					AppendInput.create([
-						AppendRecord.bytes({ body: new Uint8Array([1]) }),
-					]),
-				),
-			);
+				}
+			});
+			cleanup(server.close);
+			const stream = client(server.origin);
+			const append = () =>
+				withinDeadline(
+					stream.append(
+						AppendInput.create([
+							AppendRecord.bytes({ body: new Uint8Array([1]) }),
+						]),
+					),
+				);
 
-		outcomes.push("refuse", "ack");
-		await expect(append()).resolves.toMatchObject({ end: { seqNum: 1 } });
-		expect(attempts).toBe(2);
+			outcomes.push("refuse", "ack");
+			await expect(append()).resolves.toMatchObject({ end: { seqNum: 1 } });
+			expect(attempts).toBe(2);
 
-		attempts = 0;
-		outcomes.push("reset", "ack");
-		await expect(append()).rejects.toMatchObject({
-			name: "ConnectionLostError",
-		});
-		expect(attempts).toBe(1);
-	});
+			attempts = 0;
+			outcomes.push("reset", "ack");
+			await expect(append()).rejects.toMatchObject({
+				name: "ConnectionLostError",
+			});
+			expect(attempts).toBe(1);
+		},
+	);
 });

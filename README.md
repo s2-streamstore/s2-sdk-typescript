@@ -406,7 +406,7 @@ Browsers manage response compression themselves. Leave `compression` unset in br
 
 ### Transports
 
-On Node.js, unary calls to HTTPS endpoints share the client's HTTP/2 connections with sessions. The SDK uses `fetch` instead when a server does not offer HTTP/2 or `globalThis.fetch` has been replaced, such as by a mock or instrumentation. Other runtimes send unary calls with `fetch`.
+On Node.js and Bun 1.3.11+, unary calls to HTTPS endpoints share the client's HTTP/2 connections with sessions. The SDK uses `fetch` instead when a server does not offer HTTP/2 or `globalThis.fetch` has been replaced, such as by a mock or instrumentation. Other runtimes send unary calls with `fetch`.
 
 Sessions can use either:
 - `fetch` (HTTP/1.1)

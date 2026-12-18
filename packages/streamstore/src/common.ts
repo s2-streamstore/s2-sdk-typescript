@@ -175,12 +175,14 @@ export type S2ClientOptions = {
 	 */
 	http2?: Http2Settings;
 	/**
-	 * Transport for unary calls and sessions: `"s2s"` for HTTP/2 (Node.js) or
-	 * `"fetch"`. A stream's own `forceTransport` overrides this for its sessions.
+	 * Transport for unary calls and sessions: `"s2s"` for HTTP/2 (Node.js and
+	 * Bun) or `"fetch"`. A stream's own `forceTransport` overrides this for its
+	 * sessions.
 	 *
-	 * By default, Node.js sends unary calls to HTTPS endpoints over the
-	 * client's HTTP/2 connections, and uses fetch when the server does not offer
-	 * HTTP/2 or `globalThis.fetch` has been replaced. Other runtimes use fetch.
+	 * By default, Node.js and Bun 1.3.11+ send unary calls to HTTPS endpoints
+	 * over the client's HTTP/2 connections, and use fetch when the server does
+	 * not offer HTTP/2 or `globalThis.fetch` has been replaced. Other runtimes
+	 * use fetch.
 	 */
 	forceTransport?: SessionTransports;
 };

@@ -22,6 +22,7 @@ import {
 	canSetUserAgentHeader,
 	DEFAULT_USER_AGENT,
 	detectRuntime,
+	supportsHttp2,
 } from "./stream/runtime.js";
 import {
 	acceptEncodingHeader,
@@ -484,14 +485,13 @@ export function createApiClient(
 		| "forceTransport"
 	>,
 ): ApiClient {
-	const node = detectRuntime() === "node";
-	// Node.js sends unary calls over the client's HTTP/2 pool when it can.
+	// Runtimes with usable HTTP/2 send unary calls over the client's pool when they can.
 	const unaryHttp2: UnaryHttp2 | undefined =
-		node && lifecycle && forceTransport !== "fetch"
+		supportsHttp2() && lifecycle && forceTransport !== "fetch"
 			? { lifecycle, settings: http2, force: forceTransport }
 			: undefined;
 	const onSend =
-		node && (compression !== "none" || unaryHttp2)
+		(compression !== "none" && detectRuntime() === "node") || unaryHttp2
 			? new WeakMap<AbortSignal, () => void>()
 			: undefined;
 	const client = createClient(

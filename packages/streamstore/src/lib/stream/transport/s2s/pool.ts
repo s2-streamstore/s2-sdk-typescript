@@ -406,7 +406,12 @@ export class Http2ConnectionPool {
 			session.once("connect", () => {
 				if (session.destroyed) return;
 				// Without ALPN `h2`, the server would only fail later with a protocol error.
-				if (origin.startsWith("https:") && session.alpnProtocol !== "h2") {
+				const alpn = session.alpnProtocol;
+				if (
+					origin.startsWith("https:") &&
+					alpn !== undefined &&
+					alpn !== "h2"
+				) {
 					reject(new Http2UnavailableError(`${origin} does not offer HTTP/2`));
 					session.destroy();
 					return;
@@ -421,9 +426,11 @@ export class Http2ConnectionPool {
 				this.startKeepAlive(connection);
 			});
 			session.once("error", (err) => {
+				const { code, message } = err as NodeJS.ErrnoException;
+				// Node fails the TLS handshake; Bun connects, then reports this.
 				const ErrorType =
-					(err as NodeJS.ErrnoException).code ===
-					"ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL"
+					code === "ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL" ||
+					(code === "ERR_HTTP2_ERROR" && message === "h2 is not supported")
 						? Http2UnavailableError
 						: ConnectError;
 				reject(
