@@ -1,5 +1,5 @@
 import { loadEnv } from 'vite'
-import { defineConfig } from 'vitest/config'
+import { configDefaults, defineConfig } from 'vitest/config'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 
@@ -33,12 +33,25 @@ export default defineConfig(({ mode }) => ({
   test: {
     env: loadEnv(mode, process.cwd(), ''),
     setupFiles: [resolve(__dirname, 'packages/streamstore/src/tests/setup.ts')],
-    // Run e2e tests in a separate pool with limited concurrency
-    poolMatchGlobs: [['**/*.e2e.test.ts', 'forks']],
-    poolOptions: {
-      forks: {
-        maxForks: 1,
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'unit',
+          exclude: [...configDefaults.exclude, '**/*.e2e.test.ts'],
+        },
       },
-    },
+      {
+        extends: true,
+        test: {
+          name: 'e2e',
+          include: ['**/*.e2e.test.ts'],
+          // The e2e files share one S2 account and its rate limits, and some
+          // assert on timing, so they run one at a time after the unit tests.
+          fileParallelism: false,
+          sequence: { groupOrder: 1 },
+        },
+      },
+    ],
   },
 }))
