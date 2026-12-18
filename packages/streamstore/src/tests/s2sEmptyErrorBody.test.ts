@@ -30,6 +30,7 @@ import {
 	serveHttp1,
 	serveHttp2,
 	sleep,
+	waitFor,
 	withinDeadline,
 } from "./helpers.js";
 
@@ -146,6 +147,37 @@ function makeS2STransport(
 	});
 	cleanup(() => withinDeadline(transport.close()));
 	return transport;
+}
+
+/**
+ * Watches the next HTTP/2 stream `transport` opens: `firstChunk` is set once
+ * the session has received the first response body chunk, `closed` once the
+ * stream has closed.
+ */
+function watchNextStream(transport: S2STransport) {
+	const t = transport as unknown as {
+		openH2Stream: (
+			...args: unknown[]
+		) => Promise<{ stream: NodeJS.EventEmitter }>;
+	};
+	const orig = t.openH2Stream.bind(transport);
+	const watched = { firstChunk: false, closed: false };
+	t.openH2Stream = async (...args) => {
+		t.openH2Stream = orig;
+		const pooled = await orig(...args);
+		// Hook after `"response"` so we never switch the stream to flowing mode
+		// before the session registers its own `"data"` listener.
+		pooled.stream.once("response", () => {
+			pooled.stream.once("data", () => {
+				watched.firstChunk = true;
+			});
+		});
+		pooled.stream.once("close", () => {
+			watched.closed = true;
+		});
+		return pooled;
+	};
+	return watched;
 }
 
 describe("empty-body and split HTTP error responses", () => {
@@ -299,33 +331,15 @@ describe("empty-body and split HTTP error responses", () => {
 			mode = nextMode;
 			attempts = 0;
 			releaseSecond = gate();
-			const firstChunk = gate();
-			const t = transport as unknown as {
-				openH2Stream: (h: unknown) => Promise<{ stream: NodeJS.EventEmitter }>;
-			};
-			const orig = t.openH2Stream.bind(transport);
-			t.openH2Stream = async (h) => {
-				t.openH2Stream = orig;
-				const pooled = await orig(h);
-				// Hook after `"response"` so we never switch the stream to flowing mode
-				// before the session registers its own `"data"` listener.
-				pooled.stream.once("response", () => {
-					pooled.stream.once("data", () => firstChunk.open());
-				});
-				return pooled;
-			};
-			try {
-				let settled = false;
-				const pending = start().finally(() => (settled = true));
-				await withinDeadline(firstChunk.promise, 2_000);
-				await sleep(20);
-				expect(settled).toBe(false);
-				expect(attempts).toBe(1);
-				releaseSecond.open();
-				return await withinDeadline(pending, 2_000);
-			} finally {
-				t.openH2Stream = orig;
-			}
+			const watched = watchNextStream(transport);
+			let settled = false;
+			const pending = start().finally(() => (settled = true));
+			await waitFor(() => watched.firstChunk, 2_000);
+			await sleep(20);
+			expect(settled).toBe(false);
+			expect(attempts).toBe(1);
+			releaseSecond.open();
+			return await withinDeadline(pending, 2_000);
 		};
 
 		const err412 = await runSplit("412", async () =>
@@ -645,7 +659,6 @@ describe("empty-body and split HTTP error responses", () => {
 		let mode: "429" | "401" = "429";
 		let attempts = 0;
 		let releaseSecond = gate();
-		let receivedFirstBatch = gate();
 		let attempt1Frames = 0;
 
 		const server = await serveHttp2((stream) => {
@@ -658,7 +671,6 @@ describe("empty-body and split HTTP error responses", () => {
 					while (parser.parseFrame()) {
 						attempt1Frames++;
 						if (attempt1Frames === 1) {
-							receivedFirstBatch.open();
 							if (mode === "429") {
 								stream.respond({ ":status": 429 });
 								stream.write('{"code":"rate_');
@@ -692,11 +704,12 @@ describe("empty-body and split HTTP error responses", () => {
 
 		// Sub-case 1: split retryable 429 rate_limited under noSideEffects retries BOTH batches
 		const t429 = makeS2STransport(server.origin, "noSideEffects");
+		const split429 = watchNextStream(t429);
 		const s429 = await t429.makeAppendSession("events");
 		const b1 = await s429.submit(batch("first"));
-		await withinDeadline(receivedFirstBatch.promise, 2_000);
-		await sleep(20);
+		await waitFor(() => split429.firstChunk, 2_000);
 		const b2 = await s429.submit(batch("second"));
+		// b2 must stay unsent while the error body is incomplete.
 		await sleep(20);
 		releaseSecond.open();
 		const [ack1, ack2] = await withinDeadline(
@@ -713,12 +726,11 @@ describe("empty-body and split HTTP error responses", () => {
 		attempts = 0;
 		attempt1Frames = 0;
 		releaseSecond = gate();
-		receivedFirstBatch = gate();
 		const t401 = makeS2STransport(server.origin, "noSideEffects");
+		const split401 = watchNextStream(t401);
 		const s401 = await t401.makeAppendSession("events");
 		const c1 = await s401.submit(batch("first"));
-		await withinDeadline(receivedFirstBatch.promise, 2_000);
-		await sleep(20);
+		await waitFor(() => split401.firstChunk, 2_000);
 		const c2 = await s401.submit(batch("second"));
 		await sleep(20);
 		releaseSecond.open();
@@ -829,12 +841,8 @@ describe("empty-body and split HTTP error responses", () => {
 			| "cancel-draining"
 			| "ok" = "stalled-400";
 		let attempts = 0;
-		let drainingStarted: (() => void) | undefined;
-		const drainingReady = new Promise<void>((r) => {
-			drainingStarted = r;
-		});
 		let releaseDraining: (() => void) | undefined;
-		let relay!: Awaited<ReturnType<typeof startFaultRelay>>;
+		let truncatedStreamId: number | undefined;
 
 		const server = await serveHttp2((stream, headers) => {
 			if (stream.session) sessions.add(stream.session);
@@ -863,22 +871,9 @@ describe("empty-body and split HTTP error responses", () => {
 					return;
 				}
 				if (mode === "truncated-rst" || mode === "truncated-drop") {
-					const sid = stream.id!;
-					const currentMode = mode;
+					truncatedStreamId = stream.id;
 					stream.respond({ ":status": 503 });
-					stream.write(
-						'{"code":"server_draining","message":"draining"}',
-						() => {
-							// Inject an authentic wire RST_STREAM or TCP drop without END_STREAM.
-							setTimeout(() => {
-								if (currentMode === "truncated-rst") {
-									relay.sendRstStream(sid, h2Constants.NGHTTP2_INTERNAL_ERROR);
-								} else {
-									relay.dropConnections();
-								}
-							}, 15);
-						},
-					);
+					stream.write('{"code":"server_draining","message":"draining"}');
 					return;
 				}
 				if (mode === "cancel-draining") {
@@ -886,7 +881,6 @@ describe("empty-body and split HTTP error responses", () => {
 					stream.write('{"code":"server_');
 					new Promise<void>((r) => {
 						releaseDraining = r;
-						drainingStarted?.();
 					}).then(() => {
 						if (!stream.closed) {
 							stream.end('draining","message":"draining"}');
@@ -902,7 +896,7 @@ describe("empty-body and split HTTP error responses", () => {
 			}
 		});
 		cleanup(server.close);
-		relay = await startFaultRelay(server.origin);
+		const relay = await startFaultRelay(server.origin);
 		cleanup(relay.close);
 
 		// 1. Stalled 400 body times out at requestTimeoutMillis as plain 400 (not 408) and retires connection
@@ -963,11 +957,22 @@ describe("empty-body and split HTTP error responses", () => {
 			mode = truncMode;
 			attempts = 0;
 			const truncTransport = makeS2STransport(relay.origin, "noSideEffects");
+			const truncated = watchNextStream(truncTransport);
 			const truncSession = await truncTransport.makeAppendSession("e");
-			const truncErr = await withinDeadline(
-				(await truncSession.submit(batch("a"))).ack(),
-				2_000,
-			).catch((e) => e);
+			const truncAck = (await truncSession.submit(batch("a")))
+				.ack()
+				.catch((e) => e);
+			await waitFor(() => truncated.firstChunk, 2_000);
+			// Inject an authentic wire RST_STREAM or TCP drop without END_STREAM.
+			if (truncMode === "truncated-rst") {
+				relay.sendRstStream(
+					truncatedStreamId!,
+					h2Constants.NGHTTP2_INTERNAL_ERROR,
+				);
+			} else {
+				relay.dropConnections();
+			}
+			const truncErr = await withinDeadline(truncAck, 2_000);
 			expect(truncErr).toBeInstanceOf(ServerError);
 			expect(truncErr).toMatchObject({
 				status: 503,
@@ -981,18 +986,18 @@ describe("empty-body and split HTTP error responses", () => {
 		mode = "cancel-draining";
 		sessions.clear();
 		const cancelTransport = makeS2STransport(server.origin, "all");
+		const draining = watchNextStream(cancelTransport);
 		const rsCancel = await cancelTransport.makeReadSession("e", {
 			seq_num: 0,
 			count: 1,
 		});
 		const reader = rsCancel.getReader();
 		const pending = reader.read();
-		await withinDeadline(drainingReady, 2_000);
-		await sleep(20);
+		await waitFor(() => draining.firstChunk, 2_000);
 		await reader.cancel();
 		await pending;
 		releaseDraining?.();
-		await sleep(20);
+		await waitFor(() => draining.closed, 2_000);
 		expect(sessions.size).toBe(1);
 
 		mode = "ok";

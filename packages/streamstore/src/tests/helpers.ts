@@ -84,11 +84,11 @@ export function withinDeadline<T>(promise: Promise<T>, ms = 2_000): Promise<T> {
 
 /** Waits until `condition` holds, failing after `timeoutMs`. */
 export async function waitFor(
-	condition: () => boolean,
+	condition: () => boolean | Promise<boolean>,
 	timeoutMs = 5_000,
 ): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
-	while (!condition()) {
+	while (!(await condition())) {
 		if (Date.now() > deadline) {
 			throw new Error("condition not met in time");
 		}

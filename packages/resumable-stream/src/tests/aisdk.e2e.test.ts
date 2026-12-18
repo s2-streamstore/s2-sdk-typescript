@@ -13,6 +13,7 @@ import {
 } from "ai";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createResumableChat, readStoredChunks } from "../aisdk/index.js";
+import { waitFor } from "./helpers.js";
 
 const TEST_TIMEOUT_MS = 120_000;
 
@@ -72,18 +73,6 @@ const waitForBasinReady = async (s2: S2, basin: string): Promise<void> => {
 async function* arrayToAsyncIterable<T>(items: T[]): AsyncIterable<T> {
 	for (const item of items) {
 		yield item;
-	}
-}
-
-async function* delayedAsyncIterable<T>(
-	items: T[],
-	delayMs = 25,
-): AsyncIterable<T> {
-	for (let index = 0; index < items.length; index += 1) {
-		yield items[index]!;
-		if (index < items.length - 1) {
-			await sleep(delayMs);
-		}
 	}
 }
 
@@ -439,7 +428,7 @@ describeIf("resumable-stream/aisdk", () => {
 				}
 
 				const res = await chat.makeResumable(streamName, endless());
-				await sleep(300);
+				await waitFor(() => pulled >= 3);
 				expect(await chat.stop(streamName)).toBe(true);
 
 				const chunks = await readSseResponse(res);

@@ -5,7 +5,6 @@ import {
 	isFreeTierLimitation,
 	makeBasinName,
 	makeStreamName,
-	sleep,
 	TEST_TIMEOUT_MS,
 	waitForBasinReady,
 } from "./helpers.js";
@@ -419,7 +418,8 @@ describeIf("Streams spec parity", () => {
 			async () => {
 				const streamName = await createStream("ts-del-list");
 				await basin.streams.delete({ stream: streamName });
-				await sleep(500);
+				// Delete sets deletedAt before it returns. Removal follows later,
+				// so the stream may already be unlisted.
 				const resp = await basin.streams.list({ prefix: streamName });
 				const info = resp.streams.find((s) => s.name === streamName);
 				if (info) {

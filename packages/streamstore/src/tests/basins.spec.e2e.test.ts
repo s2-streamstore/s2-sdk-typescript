@@ -5,7 +5,6 @@ import {
 	isFreeTierLimitation,
 	makeBasinName,
 	makeStreamName,
-	sleep,
 	TEST_TIMEOUT_MS,
 	waitForBasinReady,
 } from "./helpers.js";
@@ -544,7 +543,8 @@ describeIf("Basins spec parity", () => {
 				await s2.basins.create({ basin });
 				await waitForBasinReady(s2, basin);
 				await s2.basins.delete({ basin });
-				await sleep(500);
+				// Delete sets deletedAt before it returns. Removal follows later,
+				// so the basin may already be unlisted.
 				const resp = await s2.basins.list({ prefix: basin });
 				const info = resp.basins.find((b) => b.name === basin);
 				if (info) {

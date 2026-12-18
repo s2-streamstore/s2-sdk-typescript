@@ -46,8 +46,6 @@ export default defineConfig(({ mode }) => ({
         test: {
           name: 'e2e',
           include: ['**/*.e2e.test.ts'],
-          // The e2e files share one S2 account and its rate limits, and some
-          // assert on timing, so they run one at a time after the unit tests.
           fileParallelism: false,
           sequence: { groupOrder: 1 },
         },

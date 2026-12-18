@@ -23,7 +23,12 @@ import {
 } from "../error.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
 import { FetchReadSession } from "../lib/stream/transport/fetch/index.js";
-import { cleanupAfterEach, serveHttp1, withinDeadline } from "./helpers.js";
+import {
+	cleanupAfterEach,
+	serveHttp1,
+	waitFor,
+	withinDeadline,
+} from "./helpers.js";
 
 const cleanup = cleanupAfterEach();
 
@@ -685,7 +690,9 @@ describe("Error messages (E7) and AbortedError cause semantics", () => {
 	);
 
 	it("keeps sent appends indefinite when aborted with a read-side AbortedError", async () => {
+		let appends = 0;
 		const server = await serveHttp1((req) => {
+			if (req.method === "POST") appends++;
 			req.resume();
 		});
 		cleanup(server.close);
@@ -716,7 +723,7 @@ describe("Error messages (E7) and AbortedError cause semantics", () => {
 		const ticket = await session.submit(
 			AppendInput.create([AppendRecord.string({ body: "x" })]),
 		);
-		await new Promise((r) => setTimeout(r, 20));
+		await waitFor(() => appends === 1);
 		await session.writable.abort(readAbortedErr);
 
 		const appendErr = await withinDeadline(ticket.ack(), 2_000).catch(
