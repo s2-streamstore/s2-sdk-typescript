@@ -194,6 +194,9 @@ async function cuttableProxy() {
 /** A chunk body larger than S2's 1 MiB per read, so it spans records. */
 const LARGE_TEXT = "x".repeat(3 * 1024 * 1024);
 
+/** The header of the record that follows a run's final chunk. */
+const FINAL_MARKER = "s2-final";
+
 /** The header every heartbeat record carries. */
 const HEARTBEAT_MARKER = "s2-heartbeat";
 
@@ -229,16 +232,24 @@ async function writeAbandonedRun(
 
 /**
  * A proxy to a plain-HTTP S2 that passes requests containing `marker` on, then
- * drops their replies, `times` times.
+ * drops their replies, `times` times. After each drop it also fails the next
+ * `failedReads` reads, so the writer cannot learn what landed either.
  */
 async function proxyDroppingReplyTo(
 	marker: string,
 	times: number,
 	retry?: { maxAttempts: number },
+	failedReads = 0,
 ) {
 	const upstream = new URL(process.env.S2_BASIN_ENDPOINT!);
 	let dropped = 0;
+	let readsToFail = 0;
 	const server = http.createServer((req, res) => {
+		if (req.method === "GET" && readsToFail > 0) {
+			readsToFail -= 1;
+			req.socket.destroy();
+			return;
+		}
 		const parts: Buffer[] = [];
 		req.on("data", (part) => parts.push(part));
 		req.on("end", () => {
@@ -257,6 +268,7 @@ async function proxyDroppingReplyTo(
 					upstreamRes.on("end", () => {
 						if (dropped < times && body.toString("latin1").includes(marker)) {
 							dropped += 1;
+							readsToFail += failedReads;
 							req.socket.destroy();
 							return;
 						}
@@ -762,6 +774,47 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 			}
 		},
 		30_000,
+	);
+
+	it.skipIf(plainHttp)(
+		"ends a run once when its final append's reply and read-back are both lost",
+		async () => {
+			// The final chunk lands, but neither its reply nor the read that
+			// would confirm it gets through: TanStack then tries a RUN_ERROR.
+			const proxy = await proxyDroppingReplyTo(
+				FINAL_MARKER,
+				1,
+				{ maxAttempts: 1 },
+				1,
+			);
+			try {
+				const runId = newRunId();
+				await readEvents(
+					toServerSentEventsResponse(fromChunks(turn(runId, "done")), {
+						durability: {
+							adapter: s2Stream(post(runId), { s2: proxy.s2, basin }),
+							batchWaitMs: 0,
+						},
+					}),
+				);
+				expect(proxy.dropped()).toBe(1);
+				const joined = await readEvents(
+					resumeServerSentEventsResponse({
+						adapter: s2Stream(get(runId, "-1"), options),
+					}),
+				);
+				expect(types(joined)).toEqual([
+					"CUSTOM",
+					"RUN_STARTED",
+					"TEXT_MESSAGE_START",
+					"TEXT_MESSAGE_CONTENT",
+					"TEXT_MESSAGE_END",
+					"RUN_FINISHED",
+				]);
+			} finally {
+				await proxy.close();
+			}
+		},
 	);
 
 	it.skipIf(plainHttp)(

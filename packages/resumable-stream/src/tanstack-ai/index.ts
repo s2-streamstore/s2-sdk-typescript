@@ -405,7 +405,7 @@ interface Producer {
 	stopped: boolean;
 	fencedOut: boolean;
 	cancelRequested: boolean;
-	/** The last chunk written ends the run for good: only the close is left. */
+	/** The run's final chunk is stored: only the close is left. */
 	finalWritten: boolean;
 }
 
@@ -499,6 +499,8 @@ export function s2Stream(
 			fenceOut(state);
 			throw takenOver();
 		}
+		// Its final chunk landed although the append reported a failure.
+		if (landed.some(isFinalMarker)) state.finalWritten = true;
 		if (landed.some(isCancelRequest)) requestCancel(state);
 		state.nextSeqNum = tail;
 		state.resync = false;
@@ -541,14 +543,24 @@ export function s2Stream(
 		return true;
 	};
 
-	/** Appends records in order. Returns the sequence number each landed at. */
+	/**
+	 * Appends records in order. Returns the sequence number each landed at.
+	 * With `pairLast`, the last two records always land in the same append.
+	 */
 	const write = async (
 		state: Producer,
 		records: ReadonlyArray<AppendRecord>,
+		pairLast = false,
 	): Promise<number[]> => {
 		if (state.resync) await catchUp(state);
+		const split = (part: ReadonlyArray<AppendRecord>) =>
+			[...batchRecords(part)].map((input) => input.records);
+		let batches = split(records);
+		if (pairLast && batches.at(-1)!.length < 2) {
+			batches = [...split(records.slice(0, -2)), records.slice(-2)];
+		}
 		const seqNums: number[] = [];
-		for (const { records: batch } of batchRecords(records)) {
+		for (const batch of batches) {
 			for (;;) {
 				const start = state.nextSeqNum;
 				try {
@@ -823,6 +835,12 @@ export function s2Stream(
 			serialized(async () => {
 				const state = await ensureProducer();
 				if (state.fencedOut) throw takenOver();
+				if (state.resync) await catchUp(state);
+				// A run ends once: nothing follows its final chunk, not even a
+				// RUN_ERROR for an append that failed after that chunk landed.
+				if (state.finalWritten) {
+					throw new Error(`Run ${JSON.stringify(runId)} already ended`);
+				}
 				const lastChunk = chunks.at(-1);
 				const final = lastChunk !== undefined && isFinalTerminal(lastChunk);
 				const marker = controlRecord(FINAL_HEADER);
@@ -836,12 +854,9 @@ export function s2Stream(
 				}
 				// The marker lands in the same append as the record that completes
 				// the final chunk, so a finished run is told by its last record.
-				const tail = final ? [records.pop()!, marker] : [];
-				const seqNums = [
-					...(records.length > 0 ? await write(state, records) : []),
-					...(tail.length > 0 ? await write(state, tail) : []),
-				];
-				if (lastChunk) state.finalWritten = final;
+				if (final) records.push(marker);
+				const seqNums = await write(state, records, final);
+				if (final) state.finalWritten = true;
 				return lastRecordIndex.map((index) => String(seqNums[index]));
 			}),
 

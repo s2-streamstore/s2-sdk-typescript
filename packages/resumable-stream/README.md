@@ -545,8 +545,9 @@ How it works:
 - A read retries a failed S2 read from where it stopped, and a run that has
   expired fails with "Unknown or expired" instead of waiting.
 - A join waits up to `firstChunkDeadlineMs` (default 1 s) for a run to appear.
-- Each batch of chunks reaches the client after one S2 append. Use a basin on
-  the Express storage class for the lowest latency.
+- Each batch of chunks reaches the client after one S2 append, or a few for a
+  batch at or over S2's 1 MiB append limit. Use a basin on the Express
+  storage class for the lowest latency.
 
 To keep the conversation across reloads, add TanStack's client persistence,
 such as `localStoragePersistence()`: a reload then rejoins a run in progress
