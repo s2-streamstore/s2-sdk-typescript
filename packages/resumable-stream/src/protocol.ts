@@ -222,7 +222,8 @@ type TrackedRecord = {
 	fenceToken: string | undefined;
 };
 
-function fenceTokenOf(record: AppendRecord): string | undefined {
+/** The token a fence record sets, or `undefined` for any other record. */
+export function fenceTokenOf(record: AppendRecord): string | undefined {
 	const header = record.headers?.[0];
 	return typeof record.body === "string" &&
 		record.headers?.length === 1 &&
@@ -272,6 +273,32 @@ function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
  * earlier attempt. A definite error, such as a bare {@link SeqNumMismatchError},
  * means nothing landed and another writer moved the stream.
  */
+/**
+ * The conflict an append failed on, if any: the final attempt of an indefinite
+ * append, or a bare one, which a re-send the SDK never saw leaves, as with
+ * Bun's fetch. Either can follow an earlier attempt that landed.
+ */
+function appendConflict(
+	failure: unknown,
+): SeqNumMismatchError | FencingTokenMismatchError | undefined {
+	if (failure instanceof AggregateError) {
+		for (const error of failure.errors) {
+			const found = appendConflict(error);
+			if (found) return found;
+		}
+		return undefined;
+	}
+	let error = failure;
+	while (error instanceof SessionClosedError && error.failure) {
+		error = error.failure;
+	}
+	if (error instanceof IndefiniteAppendError) error = error.finalAttemptError;
+	return error instanceof SeqNumMismatchError ||
+		error instanceof FencingTokenMismatchError
+		? error
+		: undefined;
+}
+
 function indefiniteFinalError(failure: unknown): S2Error | undefined {
 	if (failure instanceof AggregateError) {
 		for (const error of failure.errors) {
@@ -438,7 +465,7 @@ export async function persistToS2<T>({
 	 * the stream, so recovery checks the stored records before trusting this.
 	 */
 	const landedUpTo = (error: unknown): number | undefined => {
-		const final = indefiniteFinalError(error);
+		const final = appendConflict(error);
 		if (final instanceof SeqNumMismatchError) {
 			const assignable = final.assignableSeqNum;
 			return assignable > ackedNextSeqNum && assignable <= nextSeqNum

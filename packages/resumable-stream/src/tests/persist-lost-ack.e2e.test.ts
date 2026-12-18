@@ -6,7 +6,6 @@ import {
 	S2,
 	S2Environment,
 	type S2Stream,
-	SeqNumMismatchError,
 } from "@s2-dev/streamstore";
 import { afterAll, describe, expect, it } from "vitest";
 import { persistToS2 } from "../protocol.js";
@@ -196,7 +195,8 @@ describeIf("persistToS2 when an append's reply is lost", () => {
 		);
 		const { done, appended } = persist(s2, basin, ["alpha", "beta", "gamma"]);
 
-		await expect(done).rejects.toBeInstanceOf(SeqNumMismatchError);
+		// The read-back finds another writer's record where ours would be.
+		await expect(done).rejects.toThrow(/Another writer appended/);
 		expect(appended).toEqual([]);
 	}, 30_000);
 

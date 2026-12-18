@@ -11,8 +11,8 @@ import {
 	ServerError,
 } from "@s2-dev/streamstore";
 import {
-	appendFenceCommand,
 	createPartAssembler,
+	fenceTokenOf,
 	isFenceRecord,
 	isTerminalFence,
 	isTrimRecord,
@@ -260,6 +260,75 @@ function parseFenceRecord(
 	};
 }
 
+/**
+ * Appends a claim: records whose last fence sets a token unique to this
+ * claim. A retry after the claim landed fails on that token, which proves the
+ * whole claim landed at `matchSeqNum`, so it counts as made. Returns where the
+ * claim ends.
+ */
+export async function appendClaim(
+	stream: S2Stream,
+	records: AppendRecord[],
+	options: { fencingToken: string | undefined; matchSeqNum: number },
+): Promise<number> {
+	const token = records.map(fenceTokenOf).filter(Boolean).at(-1);
+	try {
+		const ack = await stream.append(AppendInput.create(records, options));
+		return ack.end.seqNum;
+	} catch (error) {
+		const root = error instanceof S2Error ? error.rootCause() : error;
+		if (
+			root instanceof FencingTokenMismatchError &&
+			root.currentFencingToken === token
+		) {
+			return options.matchSeqNum + records.length;
+		}
+		throw error;
+	}
+}
+
+/**
+ * Claims a stream that no generation holds: one never written, or one whose
+ * records are gone, as after retention, and whose last generation ended. S2
+ * keeps a stream's fencing token after its records go, so such a claim is made
+ * over that final token. Returns `null` if the stream is in use.
+ */
+export async function claimUnusedStream(
+	stream: S2Stream,
+	fencingToken: string,
+): Promise<{ fromSeqNum: number; matchSeqNumStart: number } | null> {
+	const claim = [AppendRecord.fence(fencingToken)];
+	let current = "";
+	try {
+		const end = await appendClaim(stream, claim, {
+			fencingToken: "",
+			matchSeqNum: 0,
+		});
+		return { fromSeqNum: end - 1, matchSeqNumStart: end };
+	} catch (error) {
+		if (!isFencingOrSeqConflict(error)) throw error;
+		const root = error instanceof S2Error ? error.rootCause() : error;
+		if (root instanceof FencingTokenMismatchError) {
+			current = root.currentFencingToken;
+		}
+	}
+	// Written before: free only once its records are gone and no generation
+	// holds it.
+	if (current !== "" && !isTerminalFence({ body: current })) return null;
+	if (await readTailRecord(stream)) return null;
+	const { tail } = await stream.checkTail();
+	try {
+		const end = await appendClaim(stream, claim, {
+			fencingToken: current,
+			matchSeqNum: tail.seqNum,
+		});
+		return { fromSeqNum: end - 1, matchSeqNumStart: end };
+	} catch (error) {
+		if (isFencingOrSeqConflict(error)) return null;
+		throw error;
+	}
+}
+
 export async function claimSharedGeneration({
 	stream,
 	fencingToken,
@@ -285,15 +354,7 @@ export async function claimSharedGeneration({
 	matchSeqNumStart: number;
 } | null> {
 	const lastRecord = await readTailRecord(stream);
-	if (!lastRecord) {
-		// No readable records does not mean an empty log: S2 keeps sequence
-		// numbers after a trim, so matchSeqNum: 0 would fail forever there.
-		const fenceAck = await appendFenceCommand(stream, "", fencingToken);
-		return {
-			fromSeqNum: fenceAck.start.seqNum,
-			matchSeqNumStart: fenceAck.end.seqNum,
-		};
-	}
+	if (!lastRecord) return await claimUnusedStream(stream, fencingToken);
 
 	let currentToken: string | null = null;
 	let trimBeforeSeqNum: number | undefined;
@@ -323,17 +384,11 @@ export async function claimSharedGeneration({
 			: [AppendRecord.fence(fencingToken, now())];
 
 	// The writer may have resumed or changed during a large fence lookup.
-	const claimAck = await stream.append(
-		AppendInput.create(records, {
-			fencingToken: currentToken ?? undefined,
-			matchSeqNum: lastRecord.seqNum + 1,
-		}),
-	);
-
-	return {
-		fromSeqNum: claimAck.start.seqNum,
-		matchSeqNumStart: claimAck.end.seqNum,
-	};
+	const end = await appendClaim(stream, records, {
+		fencingToken: currentToken ?? undefined,
+		matchSeqNum: lastRecord.seqNum + 1,
+	});
+	return { fromSeqNum: lastRecord.seqNum + 1, matchSeqNumStart: end };
 }
 
 export async function claimSessionGeneration({
@@ -353,16 +408,7 @@ export async function claimSessionGeneration({
 	matchSeqNumStart: number;
 } | null> {
 	const lastRecord = await readTailRecord(stream);
-
-	if (!lastRecord) {
-		const fenceAck = await appendFenceCommand(stream, "", fencingToken, {
-			matchSeqNum: 0,
-		});
-		return {
-			fromSeqNum: fenceAck.start.seqNum,
-			matchSeqNumStart: fenceAck.end.seqNum,
-		};
-	}
+	if (!lastRecord) return await claimUnusedStream(stream, fencingToken);
 
 	if (!isFenceRecord(lastRecord) || !isTerminalFence(lastRecord)) {
 		if (
@@ -376,35 +422,27 @@ export async function claimSessionGeneration({
 			? parseFenceRecord(lastRecord)
 			: (await readLastFence(stream)).fence;
 		if (!fence?.active) return null;
-		const ack = await stream.append(
-			AppendInput.create(
-				[
-					takeoverError(),
-					AppendRecord.fence(terminalFenceToken("error", fence.seqNum)),
-					AppendRecord.fence(fencingToken),
-				],
-				{
-					fencingToken: fence.body,
-					// The fence lookup may observe a writer newer than our stale tail.
-					matchSeqNum: lastRecord.seqNum + 1,
-				},
-			),
+		const end = await appendClaim(
+			stream,
+			[
+				takeoverError(),
+				AppendRecord.fence(terminalFenceToken("error", fence.seqNum)),
+				AppendRecord.fence(fencingToken),
+			],
+			{
+				fencingToken: fence.body,
+				// The fence lookup may observe a writer newer than our stale tail.
+				matchSeqNum: lastRecord.seqNum + 1,
+			},
 		);
-		return {
-			fromSeqNum: ack.end.seqNum - 1,
-			matchSeqNumStart: ack.end.seqNum,
-		};
+		return { fromSeqNum: end - 1, matchSeqNumStart: end };
 	}
 
-	const fenceAck = await appendFenceCommand(
-		stream,
-		lastRecord.body,
-		fencingToken,
-	);
-	return {
-		fromSeqNum: fenceAck.start.seqNum,
-		matchSeqNumStart: fenceAck.end.seqNum,
-	};
+	const end = await appendClaim(stream, [AppendRecord.fence(fencingToken)], {
+		fencingToken: lastRecord.body,
+		matchSeqNum: lastRecord.seqNum + 1,
+	});
+	return { fromSeqNum: end - 1, matchSeqNumStart: end };
 }
 
 export interface LastFence {

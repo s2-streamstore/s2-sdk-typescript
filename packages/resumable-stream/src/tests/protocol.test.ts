@@ -291,148 +291,156 @@ describe("persistToS2", () => {
 		expect(finalRecordsError).toBeInstanceOf(Error);
 	});
 
-	it("recovers from appends that landed before their retry failed, mid-stream and on the terminal fence, without dropping, duplicating or stalling records", async () => {
-		const committed: AppendRecordType[] = [];
-		const appendedSeqs: number[] = [];
-		const abortSource = vi.fn();
-		let nextSeq = 1;
-		let droppedMidBatch = false;
-		let droppedFinalBatch = false;
-		let releaseGammaAck!: () => void;
-		const gammaCommitted = new Promise<void>((resolve) => {
-			releaseGammaAck = resolve;
-		});
-		let rejectBetaAck: ((err: unknown) => void) | undefined;
+	it.each([
+		["the SDK's retry", (error: Error) => new IndefiniteAppendError(error)],
+		// Bun's fetch can re-send a request without the SDK seeing it.
+		["a re-send the SDK never saw", (error: Error) => error],
+	])(
+		"recovers from appends that landed before %s failed, mid-stream and on the terminal fence, without dropping, duplicating or stalling records",
+		async (_, wrap) => {
+			const committed: AppendRecordType[] = [];
+			const appendedSeqs: number[] = [];
+			const abortSource = vi.fn();
+			let nextSeq = 1;
+			let droppedMidBatch = false;
+			let droppedFinalBatch = false;
+			let releaseGammaAck!: () => void;
+			const gammaCommitted = new Promise<void>((resolve) => {
+				releaseGammaAck = resolve;
+			});
+			let rejectBetaAck: ((err: unknown) => void) | undefined;
 
-		const handle = {
-			producer: openTestProducer,
-			async appendSession() {
-				return {
-					readable: new ReadableStream<AppendAck>(),
-					writable: new WritableStream<AppendInput>(),
-					acks: () => new ReadableStream<AppendAck>(),
-					state: testSessionState,
-					async submit(input: AppendInput) {
-						if (
-							input.matchSeqNum !== undefined &&
-							input.matchSeqNum !== nextSeq
-						) {
-							throw new SeqNumMismatchError({
-								message: "already committed",
-								assignableSeqNum: nextSeq,
-							});
-						}
-						const firstBody = toText(input.records[0]!.body);
+			const handle = {
+				producer: openTestProducer,
+				async appendSession() {
+					return {
+						readable: new ReadableStream<AppendAck>(),
+						writable: new WritableStream<AppendInput>(),
+						acks: () => new ReadableStream<AppendAck>(),
+						state: testSessionState,
+						async submit(input: AppendInput) {
+							if (
+								input.matchSeqNum !== undefined &&
+								input.matchSeqNum !== nextSeq
+							) {
+								throw new SeqNumMismatchError({
+									message: "already committed",
+									assignableSeqNum: nextSeq,
+								});
+							}
+							const firstBody = toText(input.records[0]!.body);
 
-						// Simulate a pipelined session where "beta" commits on S2 before
-						// a connection drop rejects its ack with SeqNumMismatchError while
-						// "gamma" is already queued behind it and the source is idle.
-						if (!droppedMidBatch && firstBody === "beta") {
-							droppedMidBatch = true;
+							// Simulate a pipelined session where "beta" commits on S2 before
+							// a connection drop rejects its ack with SeqNumMismatchError while
+							// "gamma" is already queued behind it and the source is idle.
+							if (!droppedMidBatch && firstBody === "beta") {
+								droppedMidBatch = true;
+								committed.push(...input.records);
+								nextSeq += input.records.length;
+								const ackPromise = new Promise<AppendAck>((_, reject) => {
+									rejectBetaAck = reject;
+								});
+								return {
+									ack: () => ackPromise,
+									bytes: 0,
+									numRecords: input.records.length,
+								};
+							}
+							if (droppedMidBatch && rejectBetaAck && firstBody === "gamma") {
+								const fail = rejectBetaAck;
+								rejectBetaAck = undefined;
+								// The retry of "beta" sees its own commit, which fails the session.
+								const err = wrap(
+									new SeqNumMismatchError({
+										message: "retry saw already-committed batch",
+										assignableSeqNum: nextSeq,
+									}),
+								);
+								queueMicrotask(() => fail(err));
+								return {
+									ack: () => Promise.reject(new SessionClosedError(err)),
+									bytes: 0,
+									numRecords: input.records.length,
+								};
+							}
+
+							const start = nextSeq;
 							committed.push(...input.records);
 							nextSeq += input.records.length;
-							const ackPromise = new Promise<AppendAck>((_, reject) => {
-								rejectBetaAck = reject;
-							});
+							if (firstBody === "gamma") releaseGammaAck();
+
+							if (!droppedFinalBatch && firstBody === "end-token") {
+								droppedFinalBatch = true;
+								// The fence landed and set its token, so the retry fails the
+								// token check before the seq num check.
+								const err = wrap(
+									new FencingTokenMismatchError({
+										message: "retry saw already-committed terminal fence",
+										currentFencingToken: "end-token",
+									}),
+								);
+								return {
+									ack: () => Promise.reject(err),
+									bytes: 0,
+									numRecords: input.records.length,
+								};
+							}
+
+							const ack = makeAck(start, nextSeq);
 							return {
-								ack: () => ackPromise,
+								ack: async () => ack,
 								bytes: 0,
 								numRecords: input.records.length,
 							};
-						}
-						if (droppedMidBatch && rejectBetaAck && firstBody === "gamma") {
-							const fail = rejectBetaAck;
-							rejectBetaAck = undefined;
-							// The retry of "beta" sees its own commit, which fails the session.
-							const err = new IndefiniteAppendError(
-								new SeqNumMismatchError({
-									message: "retry saw already-committed batch",
-									assignableSeqNum: nextSeq,
-								}),
-							);
-							queueMicrotask(() => fail(err));
-							return {
-								ack: () => Promise.reject(new SessionClosedError(err)),
-								bytes: 0,
-								numRecords: input.records.length,
-							};
-						}
+						},
+						async close() {},
+						async [Symbol.asyncDispose]() {},
+					};
+				},
+				read: readStored(committed),
+				async append() {
+					throw new Error("direct fallback append should not be needed");
+				},
+				async close() {},
+			};
 
-						const start = nextSeq;
-						committed.push(...input.records);
-						nextSeq += input.records.length;
-						if (firstBody === "gamma") releaseGammaAck();
+			async function* sourceWithIdleWait() {
+				yield "alpha";
+				yield "beta";
+				yield "gamma";
+				// Pause like a model waiting on a client tool result: "gamma" must
+				// flush via background recovery before the source yields again.
+				await gammaCommitted;
+				yield "delta";
+			}
 
-						if (!droppedFinalBatch && firstBody === "end-token") {
-							droppedFinalBatch = true;
-							// The fence landed and set its token, so the retry fails the
-							// token check before the seq num check.
-							const err = new IndefiniteAppendError(
-								new FencingTokenMismatchError({
-									message: "retry saw already-committed terminal fence",
-									currentFencingToken: "end-token",
-								}),
-							);
-							return {
-								ack: () => Promise.reject(err),
-								bytes: 0,
-								numRecords: input.records.length,
-							};
-						}
+			await persistToS2({
+				s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: sourceWithIdleWait(),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+				abortSource,
+				onAppended: (seqNum) => appendedSeqs.push(seqNum),
+			});
 
-						const ack = makeAck(start, nextSeq);
-						return {
-							ack: async () => ack,
-							bytes: 0,
-							numRecords: input.records.length,
-						};
-					},
-					async close() {},
-					async [Symbol.asyncDispose]() {},
-				};
-			},
-			read: readStored(committed),
-			async append() {
-				throw new Error("direct fallback append should not be needed");
-			},
-			async close() {},
-		};
-
-		async function* sourceWithIdleWait() {
-			yield "alpha";
-			yield "beta";
-			yield "gamma";
-			// Pause like a model waiting on a client tool result: "gamma" must
-			// flush via background recovery before the source yields again.
-			await gammaCommitted;
-			yield "delta";
-		}
-
-		await persistToS2({
-			s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
-			basin: "test-basin",
-			stream: "test-stream",
-			source: sourceWithIdleWait(),
-			fencingToken: "session-1",
-			batchSize: 1,
-			lingerDuration: 0,
-			matchSeqNumStart: 1,
-			toRecord: (value) => AppendRecord.string({ body: value }),
-			finalRecords: () => [AppendRecord.fence("end-token")],
-			abortSource,
-			onAppended: (seqNum) => appendedSeqs.push(seqNum),
-		});
-
-		expect(abortSource).not.toHaveBeenCalled();
-		expect(summarizeRecords(committed)).toEqual([
-			{ body: "alpha", headers: [] },
-			{ body: "beta", headers: [] },
-			{ body: "gamma", headers: [] },
-			{ body: "delta", headers: [] },
-			{ body: "end-token", headers: [["", "fence"]] },
-		]);
-		expect(appendedSeqs).toEqual([1, 2, 3, 4]);
-	}, 3_000);
+			expect(abortSource).not.toHaveBeenCalled();
+			expect(summarizeRecords(committed)).toEqual([
+				{ body: "alpha", headers: [] },
+				{ body: "beta", headers: [] },
+				{ body: "gamma", headers: [] },
+				{ body: "delta", headers: [] },
+				{ body: "end-token", headers: [["", "fence"]] },
+			]);
+			expect(appendedSeqs).toEqual([1, 2, 3, 4]);
+		},
+		3_000,
+	);
 
 	it("does not count a definite SeqNumMismatchError as its own landed records", async () => {
 		// Another writer's trim took seq 1 without changing the fencing token.

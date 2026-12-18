@@ -22,6 +22,7 @@ import {
 import {
 	claimSessionGeneration,
 	claimSharedGeneration,
+	claimUnusedStream,
 	isExpectedTakeover,
 	isFencingOrSeqConflict,
 	isFencingTakeover,
@@ -416,12 +417,11 @@ export function createChat<T>(
 					generationStartSeqNum = claim.fromSeqNum;
 					matchSeqNumStart = claim.matchSeqNumStart;
 				} else {
-					// Single-use: matchSeqNum=0 only succeeds against an empty stream.
-					const ack = await appendFenceCommand(handle, "", fencingToken, {
-						matchSeqNum: 0,
-					});
-					generationStartSeqNum = ack.start.seqNum;
-					matchSeqNumStart = ack.end.seqNum;
+					// Single-use: only a stream no generation holds can be claimed.
+					const claim = await claimUnusedStream(handle, fencingToken);
+					if (!claim) return inUse();
+					generationStartSeqNum = claim.fromSeqNum;
+					matchSeqNumStart = claim.matchSeqNumStart;
 				}
 				claimed = true;
 			} catch (err) {

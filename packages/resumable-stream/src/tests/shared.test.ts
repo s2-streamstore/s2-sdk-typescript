@@ -277,10 +277,20 @@ describe("claimSharedGeneration lease takeover", () => {
 		expect(handle.appends[0]?.records[1]).toEqual(AppendRecord.trim(3));
 	});
 
-	it("claims a fully trimmed stream whose sequence numbers did not restart", async () => {
-		// Nothing is readable, but S2 kept the next sequence number at 5.
+	it("claims a fully trimmed stream over its last generation's final token", async () => {
+		// Nothing is readable, but S2 kept the next sequence number (5) and the
+		// final fencing token of the last generation.
 		const handle = new (class extends MockStreamHandle {
+			override async checkTail() {
+				return { tail: { seqNum: 5 } };
+			}
 			override async append(input: AppendInput): Promise<AppendAck> {
+				if (input.fencingToken !== "end-0-x") {
+					throw new FencingTokenMismatchError({
+						message: "token is end-0-x",
+						currentFencingToken: "end-0-x",
+					});
+				}
 				if (input.matchSeqNum !== undefined && input.matchSeqNum !== 5) {
 					throw new SeqNumMismatchError({
 						message: "tail is 5",
