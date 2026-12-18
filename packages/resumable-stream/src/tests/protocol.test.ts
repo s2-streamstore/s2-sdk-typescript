@@ -1286,4 +1286,205 @@ describe("Vercel resumable-stream drop-in context", () => {
 			await s2.close();
 		}
 	}, 3_000);
+
+	it("fails lazy readers with expired when caughtUp resolves with no claim, and survives same-turn caughtUp on a 1-record stream", async () => {
+		// Case 1: records expired before the lazy reader was pulled; caughtUp resolves
+		// with no records while reader.read() would otherwise hang forever.
+		const expiredStored: ReadRecord<"string">[] = [];
+		const expiredHandle = {
+			async append(input: AppendInput): Promise<AppendAck> {
+				const start = expiredStored.length;
+				for (const record of input.records) {
+					expiredStored.push({
+						seqNum: expiredStored.length,
+						body: toText(record.body),
+						headers: (record.headers ?? []).map(([k, v]) => [
+							toText(k),
+							toText(v),
+						]),
+						timestamp: Date.now(),
+					});
+				}
+				return makeAck(start, expiredStored.length);
+			},
+			producer: openTestProducer,
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					state: testSessionState,
+					async submit(input: AppendInput) {
+						const ack = makeAck(
+							expiredStored.length,
+							expiredStored.length + input.records.length,
+						);
+						return {
+							ack: async () => ack,
+							bytes: 0,
+							numRecords: input.records.length,
+						};
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			async readSession() {
+				const stream = new ReadableStream<ReadRecord<"string">>({
+					// Never enqueues or closes: simulates an empty stream parked at tail.
+					start() {},
+				});
+				return Object.assign(stream, {
+					caughtUp: () => Promise.resolve({ seqNum: 5, timestamp: 1 }),
+				});
+			},
+			async close() {},
+		};
+		let bg!: Promise<unknown>;
+		const expiredCtx = createResumableStreamContext({
+			s2: {
+				basin: () => ({ stream: () => expiredHandle }),
+			} as unknown as S2,
+			basin: "test-basin",
+			waitUntil: (p) => {
+				bg = p;
+			},
+		});
+		const lazy = await expiredCtx.createNewResumableStream(
+			"expired-lazy",
+			() =>
+				new ReadableStream<string>({
+					start(c) {
+						c.enqueue("data");
+						c.close();
+					},
+				}),
+		);
+		await bg;
+		await expect(lazy!.getReader().read()).rejects.toThrow(/expired/i);
+
+		// Case 2: active 1-record [claim] stream where caughtUp settles synchronously
+		// BEFORE the record is enqueued in the same turn (matching BaseRetryReadSession).
+		const claimRecord: ReadRecord<"string"> = {
+			seqNum: 0,
+			body: "session-live",
+			headers: [["", "fence"]],
+			timestamp: Date.now(),
+		};
+		const dataRecord: ReadRecord<"string"> = {
+			seqNum: 1,
+			body: "hello",
+			headers: [],
+			timestamp: Date.now(),
+		};
+		const endRecord: ReadRecord<"string"> = {
+			seqNum: 2,
+			body: "end-0-a",
+			headers: [["", "fence"]],
+			timestamp: Date.now(),
+		};
+		const singleRecordHandle = {
+			async read(input?: { start?: { from?: { tailOffset?: number } } }) {
+				return {
+					records: [claimRecord],
+				};
+			},
+			async readSession() {
+				let resolveCaughtUp!: (pos: {
+					seqNum: number;
+					timestamp: number;
+				}) => void;
+				const caughtUpPromise = new Promise<{
+					seqNum: number;
+					timestamp: number;
+				}>((resolve) => {
+					resolveCaughtUp = resolve;
+				});
+				let step = 0;
+				const stream = new ReadableStream<ReadRecord<"string">>({
+					pull(controller) {
+						if (step === 0) {
+							step += 1;
+							// Settle caughtUp BEFORE enqueueing the claim record.
+							resolveCaughtUp({ seqNum: 1, timestamp: claimRecord.timestamp });
+							controller.enqueue(claimRecord);
+						} else if (step === 1) {
+							step += 1;
+							controller.enqueue(dataRecord);
+						} else {
+							controller.enqueue(endRecord);
+							controller.close();
+						}
+					},
+				});
+				return Object.assign(stream, { caughtUp: () => caughtUpPromise });
+			},
+			async close() {},
+		};
+		const resumeCtx = createResumableStreamContext({
+			s2: {
+				basin: () => ({ stream: () => singleRecordHandle }),
+			} as unknown as S2,
+			basin: "test-basin",
+			waitUntil: null,
+		});
+		const resumed = await resumeCtx.resumeExistingStream("live-ttft");
+		expect(resumed).not.toBeNull();
+		const reader = resumed!.getReader();
+		expect(await reader.read()).toEqual({ done: false, value: "hello" });
+		expect(await reader.read()).toEqual({ done: true, value: undefined });
+	}, 3_000);
+
+	it("fails closed in hasExistingStream and resumeExistingStream when only trims remain or the claim expired", async () => {
+		const trimOnly: ReadRecord<"string">[] = [
+			{
+				seqNum: 4,
+				body: "",
+				headers: [["", "trim"]],
+				timestamp: Date.now(),
+			},
+		];
+		const headless: ReadRecord<"string">[] = [
+			{
+				seqNum: 2,
+				body: "orphaned-data",
+				headers: [],
+				timestamp: Date.now(),
+			},
+		];
+		const makeCtx = (records: ReadRecord<"string">[]) => {
+			const handle = {
+				async read(input?: {
+					start?: { from?: { tailOffset?: number } };
+					stop?: { limits?: { count?: number } };
+				}) {
+					const tailOffset = input?.start?.from?.tailOffset ?? records.length;
+					const start = Math.max(0, records.length - tailOffset);
+					const count = input?.stop?.limits?.count ?? records.length;
+					return { records: records.slice(start, start + count) };
+				},
+				async readSession() {
+					return new ReadableStream<ReadRecord<"string">>({
+						start(controller) {
+							for (const record of records) controller.enqueue(record);
+							controller.close();
+						},
+					});
+				},
+				async close() {},
+			};
+			return createResumableStreamContext({
+				s2: { basin: () => ({ stream: () => handle }) } as unknown as S2,
+				basin: "test-basin",
+				waitUntil: null,
+			});
+		};
+
+		const trimCtx = makeCtx(trimOnly);
+		expect(await trimCtx.hasExistingStream("s1")).toBeNull();
+		expect(await trimCtx.resumeExistingStream("s1")).toBeNull();
+
+		const headlessCtx = makeCtx(headless);
+		expect(await headlessCtx.resumeExistingStream("s2")).toBeNull();
+	}, 3_000);
 });

@@ -346,14 +346,21 @@ export async function claimStream(
 				return { fromSeqNum: outcome.at, matchSeqNumStart: outcome.end };
 			}
 			known = outcome.token ?? known;
-			// If nothing was readable, the token was all the claim lacked.
-			const keep = !assumed && !view.last && outcome.token !== undefined;
+			// If nothing was readable on a non-empty stream, the token was all the
+			// claim lacked; an absent stream (seq 0) or recreated stream (token "")
+			// moved on and must be observed again.
+			const keep =
+				!assumed &&
+				!view.last &&
+				view.tail.seqNum > 0 &&
+				Boolean(outcome.token);
 			if (!keep) view = undefined;
 			deleted = undefined;
 		} catch (error) {
 			if (!isMissingStreamError(error)) throw error;
 			// Deleted along the way: start over.
 			deleted = error;
+			known = undefined;
 			view = undefined;
 		}
 		assumed = false;
@@ -471,12 +478,6 @@ export type ClaimOutcome =
 	| { claimed: true; at: number; end: number }
 	| { claimed: false; token?: string; conflict: S2Error };
 
-/**
- * Appends a claim: records whose last fence sets a token unique to it,
- * conditional on the token and position it expects. The answer is certain:
- * the claim is stored, at `at`, or the stream moved on, to the token S2
- * reports if it reported one. Throws if S2 can't say.
- */
 /** Whether the fence with `token` is stored at `seqNum`. */
 async function isStoredAt(
 	stream: S2Stream,
@@ -503,6 +504,12 @@ async function isStoredAt(
 	);
 }
 
+/**
+ * Appends a claim: records whose last fence sets a token unique to it,
+ * conditional on the token and position it expects. Resolves to `claimed: true`
+ * when durable at `at`, or `claimed: false` with the current token S2 reported
+ * if another mutation won. Throws if the outcome remains unknown.
+ */
 export async function appendClaim(
 	stream: S2Stream,
 	records: AppendRecord[],

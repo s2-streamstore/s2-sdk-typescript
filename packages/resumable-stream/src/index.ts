@@ -31,6 +31,7 @@ import {
 	claimStream,
 	isExpectedTakeover,
 	isMissingStreamError,
+	readLastFence,
 } from "./shared.js";
 
 interface S2Config {
@@ -312,6 +313,7 @@ function createLazyTailStream(
 	let next = fromSeqNum - 1;
 	let handle: S2Stream | undefined;
 	let reader: ReadableStreamDefaultReader<ReadRecord<"string">> | undefined;
+	let caughtUp: Promise<unknown> | undefined;
 	let sessionDone = false;
 	let cancelled = false;
 	let cleanupPromise: Promise<void> | undefined;
@@ -331,6 +333,17 @@ function createLazyTailStream(
 		return cleanupPromise;
 	};
 
+	const readRecord = async () => {
+		const read = reader!.read();
+		if (next !== fromSeqNum - 1 || !caughtUp) return await read;
+		read.catch(() => {});
+		const raced = await Promise.race([read, caughtUp.then(() => undefined)]);
+		if (raced !== undefined) return raced;
+		// A single-record [claim] batch settles caughtUp before enqueueing the
+		// record in the same turn; re-check so settled records always win.
+		return await Promise.race([read, Promise.resolve(undefined)]);
+	};
+
 	// highWaterMark: 0 ensures pull() is never triggered if the caller discards
 	// the returned stream (as Vercel AI SDK's consumeSseStream does).
 	return new ReadableStream<string>(
@@ -348,17 +361,33 @@ function createLazyTailStream(
 							await cleanup();
 							return;
 						}
+						caughtUp = session.caughtUp?.();
+						caughtUp?.catch(() => {});
 						reader = session.getReader();
 					}
 
 					while (true) {
 						if (cancelled) return;
-						const { done, value: record } = await reader.read();
+						const result = await readRecord();
 						if (cancelled) return;
+						if (result === undefined) {
+							await cleanup();
+							if (!cancelled) {
+								controller.error(new Error(`Stream ${streamId} expired`));
+							}
+							return;
+						}
+						const { done, value: record } = result;
 						if (done) {
 							sessionDone = true;
 							await cleanup();
-							if (!cancelled) controller.close();
+							if (!cancelled) {
+								if (next === fromSeqNum - 1) {
+									controller.error(new Error(`Stream ${streamId} expired`));
+								} else {
+									controller.close();
+								}
+							}
 							return;
 						}
 						// A gap means this generation's records expired, and a fence that
@@ -379,6 +408,7 @@ function createLazyTailStream(
 							return;
 						}
 						next = record.seqNum + 1;
+						caughtUp = undefined;
 						if (isOwnClaim) continue;
 						if (isFenceRecord(record)) {
 							await cleanup();
@@ -515,6 +545,12 @@ async function checkExistingStream(
 			{ as: "string" },
 		);
 		if (!lastBatch.records || lastBatch.records.length === 0) return null;
+		const lastRecord = lastBatch.records[0]!;
+		if (isTrimRecord(lastRecord)) {
+			const { fence } = await readLastFence(handle);
+			if (!fence) return null;
+			return fence.active ? true : "DONE";
+		}
 		return isStreamDone(lastBatch) ? "DONE" : true;
 	} catch (error: unknown) {
 		if (error instanceof ReadUnwrittenError || isMissingStreamError(error)) {
@@ -529,12 +565,11 @@ async function checkExistingStream(
 /** A generic stream's generation: where its claim is, the claim's token, and whether it ended. */
 interface Generation {
 	seqNum: number;
-	/** `undefined` if the claim itself is gone, as after a long generation's head expired. */
-	token: string | undefined;
+	token: string;
 	done: boolean;
 }
 
-/** Reads the generation a generic stream holds, or `null` if it holds no records. */
+/** Reads the generation a generic stream holds, or `null` if missing or its claim expired. */
 async function readGeneration(
 	s2: S2,
 	basin: string,
@@ -563,13 +598,18 @@ async function readGeneration(
 		const first = await readOne({ from: { seqNum: 0 }, clamp: true });
 		const last = first && (await readOne({ from: { tailOffset: 1 } }));
 		if (!first || !last) return null;
+		// Fail closed if the claim fence itself expired or only trims remain (R7).
+		if (!isFenceRecord(first) || isTerminalFence(first)) return null;
+		let done = isFenceRecord(last) && isTerminalFence(last);
+		if (isTrimRecord(last)) {
+			const { fence } = await readLastFence(handle);
+			if (!fence) return null;
+			done = !fence.active;
+		}
 		return {
 			seqNum: first.seqNum,
-			token:
-				isFenceRecord(first) && !isTerminalFence(first)
-					? first.body
-					: undefined,
-			done: isFenceRecord(last) && isTerminalFence(last),
+			token: first.body,
+			done,
 		};
 	} finally {
 		await handle.close?.();
@@ -826,11 +866,16 @@ async function resumeStream(
 		try {
 			const caughtUp = session.caughtUp?.();
 			caughtUp?.catch(() => {});
-			const result = caughtUp
+			let result = caughtUp
 				? await Promise.race([first, caughtUp.then(() => undefined)])
 				: generation !== undefined
 					? await first
 					: undefined;
+			// A single-record [claim] batch settles caughtUp before enqueueing the
+			// record in the same turn; re-check so a settled read always wins.
+			if (result === undefined && caughtUp !== undefined) {
+				result = await Promise.race([first, Promise.resolve(undefined)]);
+			}
 			firstRecord = result?.done ? undefined : result?.value;
 		} catch (error) {
 			await reader.cancel().catch(() => {});
@@ -839,9 +884,10 @@ async function resumeStream(
 		}
 		if (
 			generation !== undefined &&
-			(firstRecord?.seqNum !== generation.seqNum ||
-				(generation.token !== undefined &&
-					firstRecord.body !== generation.token))
+			(!firstRecord ||
+				firstRecord.seqNum !== generation.seqNum ||
+				!isFenceRecord(firstRecord) ||
+				firstRecord.body !== generation.token)
 		) {
 			debugLog("The generation expired:", streamId);
 			await reader.cancel().catch(() => {});
@@ -852,6 +898,7 @@ async function resumeStream(
 		let cancelled = false;
 		let sessionDone = false;
 		let openingSeqNum: number | undefined;
+		let expectedNext: number | undefined;
 		let cleanupPromise: Promise<void> | undefined;
 		let remainingSkip =
 			skipCharacters !== undefined && skipCharacters > 0 ? skipCharacters : 0;
@@ -878,6 +925,10 @@ async function resumeStream(
 							break;
 						}
 						if (cancelled) break;
+						if (expectedNext !== undefined && record.seqNum !== expectedNext) {
+							throw new Error(`Stream ${streamId} expired`);
+						}
+						expectedNext = record.seqNum + 1;
 						openingSeqNum ??= record.seqNum;
 						if (isFenceRecord(record)) {
 							assembler.reset();

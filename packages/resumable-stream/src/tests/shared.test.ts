@@ -589,6 +589,63 @@ describe("claimStream: session", () => {
 		expect(result).toBeNull();
 		expect(handle.appends).toHaveLength(0);
 	});
+
+	it.each(["shared", "session"] as const)(
+		"%s re-observes and claims at the new tail after racing a writer on an absent stream",
+		async (layout) => {
+			let token = "";
+			const records: ReadRecord<"string">[] = [];
+			const handle = new (class extends MockStreamHandle {
+				raced = false;
+				override async append(input: AppendInput): Promise<AppendAck> {
+					if (!this.raced) {
+						this.raced = true;
+						// Another writer claims and finishes before our seq-0 append lands.
+						records.push(
+							readRecord({
+								seqNum: 0,
+								body: "other",
+								headers: [["", "fence"]],
+								timestamp: ts,
+							}),
+							readRecord({
+								seqNum: 1,
+								body: "end-0-a",
+								headers: [["", "fence"]],
+								timestamp: ts,
+							}),
+						);
+						token = "end-0-a";
+					}
+					if (input.fencingToken !== token) {
+						throw new FencingTokenMismatchError({
+							message: "token mismatch",
+							currentFencingToken: token,
+						});
+					}
+					if (input.matchSeqNum !== records.length) {
+						throw new SeqNumMismatchError({
+							message: "seq mismatch",
+							assignableSeqNum: records.length,
+						});
+					}
+					return super.append(input);
+				}
+			})(records);
+
+			const result = await claimStream(handle as any, {
+				layout,
+				token: "claim-2",
+				takeoverError,
+				leaseDurationMs: 60_000,
+			});
+
+			expect(result).toEqual({ fromSeqNum: 2, matchSeqNumStart: 3 });
+			expect(handle.appends).toHaveLength(1);
+			expect(handle.appends[0]?.fencingToken).toBe("end-0-a");
+			expect(handle.appends[0]?.matchSeqNum).toBe(2);
+		},
+	);
 });
 
 describe("replayActiveGenerationStringRecords", () => {
