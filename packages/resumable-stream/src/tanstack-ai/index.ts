@@ -684,16 +684,36 @@ export function s2Stream(
 	 */
 	const checkRun = async (
 		stream: S2Stream,
-	): Promise<"open" | "closed" | "expired" | "missing"> => {
+	): Promise<{
+		status: "open" | "closed" | "expired" | "missing";
+		/** Where a run that was already closed ends. */
+		end?: number;
+	}> => {
 		const state = await runState(stream);
-		if (state === null) return "missing";
+		if (state === null) return { status: "missing" };
 		const stale = Date.now() - state.lastWriteAt >= leaseMs;
 		// Its own records are gone: nothing is left to read or to end.
-		if (state.own === undefined) return stale ? "expired" : "open";
-		if (!state.open && !state.headless) return "closed";
-		if (!stale) return "open";
+		if (state.own === undefined) {
+			return { status: stale ? "expired" : "open" };
+		}
+		if (!state.open && !state.headless) {
+			return { status: "closed", end: state.own.seqNum };
+		}
+		if (!stale) return { status: "open" };
 		await reap(stream, state);
-		return "closed";
+		return { status: "closed" };
+	};
+
+	/**
+	 * A check that S2 could not answer for now leaves the run open: the next
+	 * one decides. Any other failure, such as a missing permission, ends the
+	 * read with it rather than leaving the reader waiting.
+	 */
+	const stillOpen = (error: unknown) => {
+		if (error instanceof S2Error && error.isRetryable()) {
+			return { status: "open" as const, end: undefined };
+		}
+		throw error;
 	};
 
 	/** Waits for a joined run to exist. Returns its tail, or undefined if aborted. */
@@ -736,8 +756,11 @@ export function s2Stream(
 		const timedOut = Symbol("timeout");
 		try {
 			// A short-lived read, such as a JSON poll, must still end a dead run.
-			const status = await checkRun(stream).catch(() => "open" as const);
-			if (status === "expired") throw unknownRun();
+			const run = await checkRun(stream).catch(stillOpen);
+			if (run.status === "expired") throw unknownRun();
+			// Already past the end of a closed run: nothing follows.
+			if (run.end !== undefined && fromSeqNum > run.end) return;
+			let next = fromSeqNum;
 			if (abort.signal.aborted) return;
 			const session = await stream.readSession(
 				{ start: { from: { seqNum: fromSeqNum } }, retryPolicy: "unbounded" },
@@ -769,14 +792,18 @@ export function s2Stream(
 					if (abort.signal.aborted) return;
 					if (result === timedOut) {
 						// Quiet for a while: end the run if its producer is gone.
-						const run = await checkRun(stream).catch(() => "open" as const);
-						if (run === "expired" || run === "missing") throw unknownRun();
+						const run = await checkRun(stream).catch(stillOpen);
+						if (run.status === "expired" || run.status === "missing") {
+							throw unknownRun();
+						}
+						if (run.end !== undefined && next > run.end) return;
 						observedAt = Date.now();
 						continue;
 					}
 					pending = undefined;
 					if (result.done) return;
 					const record = result.value;
+					next = record.seqNum + 1;
 					observedAt = Date.now();
 					if (isFenceRecord(record)) {
 						assembler.reset();

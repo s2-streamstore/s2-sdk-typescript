@@ -5,6 +5,7 @@ import {
 	AppendRecord,
 	S2,
 	S2Environment,
+	ServerError,
 } from "@s2-dev/streamstore";
 import {
 	chat,
@@ -974,6 +975,71 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 			}
 		},
 	);
+
+	it("ends a reader that may not end a dead run with its error, not a wait", async () => {
+		const runId = newRunId();
+		await writeAbandonedRun(
+			s2,
+			basin,
+			runId,
+			turn(runId, "partial").slice(0, 3),
+		);
+		// A reader whose token may read the run but not append to it.
+		const readOnly = {
+			basin: (name: string) => ({
+				stream: (stream: string) =>
+					new Proxy(s2.basin(name).stream(stream), {
+						get(target, property) {
+							if (property === "append") {
+								return async () => {
+									throw new ServerError({
+										status: 403,
+										code: "permission_denied",
+										message: "append is not allowed",
+									});
+								};
+							}
+							const value = Reflect.get(target, property, target);
+							return typeof value === "function" ? value.bind(target) : value;
+						},
+					}),
+			}),
+		} as unknown as S2;
+		const events = await readEvents(
+			resumeServerSentEventsResponse({
+				adapter: s2Stream(get(runId, "-1"), {
+					s2: readOnly,
+					basin,
+					leaseMs: 1_000,
+				}),
+			}),
+		);
+		expect(events.at(-1)!.chunk).toMatchObject({
+			type: "RUN_ERROR",
+			message: expect.stringMatching(/append is not allowed/),
+		});
+	});
+
+	it("returns at once for a closed run read from its closing record", async () => {
+		const runId = newRunId();
+		await readEvents(
+			toServerSentEventsResponse(fromChunks(turn(runId, "done")), {
+				durability: { adapter: s2Stream(post(runId), options) },
+			}),
+		);
+		const stream = s2.basin(basin).stream(`tanstack-ai/runs/${runId}`);
+		try {
+			const { tail } = await stream.checkTail();
+			const after = await readEvents(
+				resumeServerSentEventsResponse({
+					adapter: s2Stream(get(runId, String(tail.seqNum - 1)), options),
+				}),
+			);
+			expect(after).toEqual([]);
+		} finally {
+			await stream.close();
+		}
+	});
 
 	it("keeps a quiet run alive with heartbeats, after however large a chunk", async () => {
 		const runId = newRunId();

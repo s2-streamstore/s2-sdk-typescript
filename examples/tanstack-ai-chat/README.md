@@ -15,13 +15,15 @@ reload restores the chat and any reply still streaming.
 
 ## Run
 
-With S2 Lite:
+With S2 Lite, started with `s2 lite --port 8080`, create a basin that makes
+each run's stream on its first append, then start the app:
 
 ```bash
 export S2_ACCOUNT_ENDPOINT=http://localhost:8080
 export S2_BASIN_ENDPOINT=http://localhost:8080
 export S2_ACCESS_TOKEN=ignored
 export S2_BASIN=my-basin
+s2 create-basin "$S2_BASIN" --create-stream-on-append
 
 bun run example:tanstack-ai-chat
 ```
