@@ -1020,6 +1020,92 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		});
 	});
 
+	it.skipIf(plainHttp)(
+		"snapshots a run as it stood when asked, even if its read is retried",
+		async () => {
+			const runId = newRunId();
+			const text = (delta: string) =>
+				({
+					type: "TEXT_MESSAGE_CONTENT",
+					messageId: "m1",
+					delta,
+					timestamp: Date.now(),
+				}) as StreamChunk;
+			const producer = s2Stream({ runId }, options);
+			await producer.append([text("old")]);
+			// Ends the snapshot's read just before its end marker, once a new
+			// chunk has landed, so the SDK's retry would read that chunk too.
+			const upstream = new URL(process.env.S2_BASIN_ENDPOINT!);
+			let cut = false;
+			const server = http.createServer((req, res) => {
+				const forward = http.request(
+					{
+						host: upstream.hostname,
+						port: upstream.port,
+						method: req.method,
+						path: req.url,
+						headers: req.headers,
+					},
+					(reply) => {
+						let body = "";
+						reply.setEncoding("utf8");
+						reply.on("data", (part) => {
+							body += part;
+						});
+						reply.on("end", async () => {
+							const end = body.indexOf("[DONE]");
+							if (cut || end < 0) {
+								// The body is re-sent whole: drop the framing headers.
+								const {
+									"content-length": _length,
+									"transfer-encoding": _encoding,
+									connection: _connection,
+									...headers
+								} = reply.headers;
+								res.writeHead(reply.statusCode ?? 502, headers);
+								res.end(body);
+								return;
+							}
+							cut = true;
+							res.writeHead(reply.statusCode ?? 502, {
+								"content-type": "text/event-stream",
+							});
+							await producer.append([text("new")]);
+							res.end(body.slice(0, body.lastIndexOf("\n\n", end) + 2));
+						});
+					},
+				);
+				req.pipe(forward);
+			});
+			await new Promise<void>((resolve) => server.listen(0, resolve));
+			const url = `http://localhost:${(server.address() as AddressInfo).port}`;
+			const client = new S2({
+				accessToken: process.env.S2_ACCESS_TOKEN!,
+				endpoints: { account: url, basin: url },
+			});
+			const viaProxy = {
+				basin: (name: string) => ({
+					stream: (stream: string) =>
+						client.basin(name).stream(stream, { forceTransport: "fetch" }),
+				}),
+			} as unknown as S2;
+			try {
+				const snapshot = await s2Stream(
+					{ runId },
+					{ s2: viaProxy, basin },
+				).snapshot();
+				expect(cut).toBe(true);
+				expect(
+					snapshot.map(({ chunk }) => (chunk as { delta: string }).delta),
+				).toEqual(["old"]);
+			} finally {
+				server.close();
+				await client.close();
+				await producer.close();
+			}
+		},
+	);
+
 	it("returns at once for a closed run read from its closing record", async () => {
 		const runId = newRunId();
 		await readEvents(

@@ -955,11 +955,16 @@ export function s2Stream(
 		snapshot: async () => {
 			const stream = streamFor(runId, options);
 			try {
+				// The run as it stands now: a retried read must not add chunks
+				// appended after this point.
+				const { seqNum: until } = await tailPosition(stream);
 				const entries: Array<{ offset: S2StreamOffset; chunk: StreamChunk }> =
 					[];
+				if (until === 0) return entries;
 				for await (const { body, nextSeqNum } of readAvailableDataRecords(
 					stream,
 					0,
+					until,
 				)) {
 					entries.push({
 						offset: String(nextSeqNum - 1),
