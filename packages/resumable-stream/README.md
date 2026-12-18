@@ -16,7 +16,7 @@
 npm install @s2-dev/resumable-stream @s2-dev/streamstore
 ```
 
-Requires `@s2-dev/streamstore ^0.36.0`. Framework adapters use optional peer dependencies (`ai >= 5.0.0`, `@anthropic-ai/sdk`, `@tanstack/ai`, `@tanstack/ai-client`).
+Requires `@s2-dev/streamstore ^0.36.0`. Framework adapters use optional peer dependencies (`ai >= 5.0.0`, `@anthropic-ai/sdk`, `@tanstack/ai ^1.15.0`).
 
 ## Usage
 
@@ -43,8 +43,7 @@ The package exposes these entry points:
 - **`@s2-dev/resumable-stream/aisdk`**: a higher-level helper over `UIMessageChunk` streams for the AI SDK's `useChat`, with shared/session stream modes, server-side `stop`, `requestId` retry rejoin, and `readStoredChunks`. See the [AI SDK section](#ai-sdk) below.
 - **`@s2-dev/resumable-stream/anthropic`**: persists and replays raw `client.messages.stream(...)` events. See the [Anthropic section](#anthropic) below.
 - **`@s2-dev/resumable-stream/anthropic/client`**: browser helpers for subscribing to and reconnecting against the replay.
-- **`@s2-dev/resumable-stream/tanstack-ai`**: a thin helper over TanStack AI stream chunks. See the [TanStack AI section](#tanstack-ai) below.
-- **`@s2-dev/resumable-stream/tanstack-ai/client`**: a TanStack AI `useChat` connection helper.
+- **`@s2-dev/resumable-stream/tanstack-ai`**: `s2Stream`, an S2 durability adapter for TanStack AI's built-in resumable streams, and `cancelRun`. See the [TanStack AI section](#tanstack-ai) below.
 
 All entry points automatically split payloads larger than S2's 1 MiB per-record limit (for example, 10 MiB+ files or tool outputs) across multiple S2 records and transparently reassemble them on read.
 
@@ -451,77 +450,96 @@ Server fields:
 
 ## TanStack AI
 
-The `./tanstack-ai` subpath persists TanStack AI stream chunks to S2 and replays
-them as SSE.
+TanStack AI 1.x has resumable streams built in: the server records each run
+through a durability adapter, and its stock clients reconnect on their own.
+`s2Stream` is that adapter for S2. Use it wherever TanStack takes one, in place
+of `memoryStream`.
 
 ```ts
-import { chat as tanstackChat, convertMessagesToModelMessages } from "@tanstack/ai";
+import { cancelRun, s2Stream } from "@s2-dev/resumable-stream/tanstack-ai";
+import { S2 } from "@s2-dev/streamstore";
+import {
+  chat,
+  chatParamsFromRequest,
+  resumeServerSentEventsResponse,
+  toServerSentEventsResponse,
+} from "@tanstack/ai";
 import { openaiText } from "@tanstack/ai-openai";
-import { createResumableChat } from "@s2-dev/resumable-stream/tanstack-ai";
 
-const chat = createResumableChat({
-  waitUntil: null, // long-running server; pass `after` or `waitUntil` on serverless
-  accessToken: process.env.S2_ACCESS_TOKEN!,
+const durability = {
+  s2: new S2({ accessToken: process.env.S2_ACCESS_TOKEN! }),
   basin: process.env.S2_BASIN!,
-  mode: "session",
-});
+};
 
-export async function POST(req: Request) {
-  const { id, messages } = await req.json();
-  const source = (signal: AbortSignal) => {
-    const abortController = new AbortController();
-    const abort = () => abortController.abort(signal.reason);
-    if (signal.aborted) abort();
-    else signal.addEventListener("abort", abort, { once: true });
-    return tanstackChat({
-      adapter: openaiText("gpt-4o-mini"),
-      messages: convertMessagesToModelMessages(messages),
-      threadId: id,
-      abortController,
-    });
-  };
-  return chat.makeResumable(`chat-${id}`, source, { delivery: "replay" });
-}
-
-export async function GET(req: Request) {
-  const url = new URL(req.url);
-  return chat.replay(`chat-${url.searchParams.get("id")}`, {
-    fromSeqNum: url.searchParams.has("from")
-      ? Number(url.searchParams.get("from"))
-      : undefined,
-    // Pass `live` through so the client's `&live=1` keeps the SSE open at the
-    // tail; without it an idle replay returns 204.
-    live: url.searchParams.get("live") === "1",
+// POST /api/chat: runs the model and records the run. On a reconnect it
+// replays the run instead, and the model is not called again.
+export async function POST(request: Request) {
+  const abortController = new AbortController();
+  const adapter = s2Stream(request, { ...durability, abortController });
+  const { messages, threadId, runId } = await chatParamsFromRequest(request);
+  const stream = chat({
+    adapter: openaiText("gpt-4o-mini"),
+    messages,
+    threadId,
+    runId,
+    abortController,
+  });
+  return toServerSentEventsResponse(stream, {
+    abortController,
+    durability: { adapter },
   });
 }
+
+// GET /api/chat: joins a run, for example from a second tab or after a reload.
+export function GET(request: Request) {
+  return resumeServerSentEventsResponse({
+    adapter: s2Stream(request, durability),
+  });
+}
+
+// POST /api/chat/cancel: ends the run, whichever server is producing it.
+export async function cancel(request: Request) {
+  const { runId } = await request.json();
+  await cancelRun(runId, durability);
+  return new Response(null, { status: 204 });
+}
 ```
 
-For history loading, `readStoredChunks(stream)` from `./tanstack-ai` reads the
-currently stored chunks without waiting. It reassembles large chunks and yields
-`{ chunk, nextSeqNum }`; use `nextSeqNum` to resume replay, and close the S2 stream
-handle when finished.
-
-The `./tanstack-ai/client` subpath builds a `SubscribeConnectionAdapter` for
-TanStack `useChat`. It tracks the last seen SSE `id:` internally, so repeated
-`subscribe()` calls resume from the previous chunk without exposing cursor
-state to app code.
+On the client, use TanStack's own connection. It sends the run id, reconnects
+with `Last-Event-ID` after a drop, and calls `cancelUrl` on `stop()`:
 
 ```tsx
-import { createConnection } from "@s2-dev/resumable-stream/tanstack-ai/client";
-import { useChat } from "@tanstack/ai-react";
+import { fetchServerSentEvents, useChat } from "@tanstack/ai-react";
 
-const connection = createConnection({
-  sendUrl: "/api/chat",
-  subscribeUrl: `/api/chat/replay?id=${encodeURIComponent(chatId)}&live=1`,
-  body: { id: chatId },
+const { messages, sendMessage, stop } = useChat({
+  connection: fetchServerSentEvents("/api/chat", {
+    cancelUrl: "/api/chat/cancel",
+  }),
+  threadId,
 });
-
-const chat = useChat({ connection, live: true });
 ```
 
-Stop a generation from a server route with `await chat.stop(streamName)`.
-The stop is stored in S2, so it works even when another server owns the
-generation; the source's signal then aborts the upstream model call. Retry a
-failed stop request to finish closing the generation. See
-[`examples/tanstack-ai-chat`](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/tanstack-ai-chat) for a complete
-TanStack `useChat` setup.
+How it works:
+
+- Each run is one S2 stream, `tanstack-ai/runs/<runId>` by default
+  (`streamPrefix` changes the prefix). Offsets are S2 sequence numbers.
+- The producer claims the run with a fencing token, so a second producer for
+  the same run fails instead of writing over it. If a reply to an append is
+  lost, it checks what S2 stored before going on, so nothing is lost or
+  written twice.
+- `cancelRun` writes a terminal `RUN_ERROR` and fences the producer out, from
+  any server. The producer notices within about a second and aborts
+  `abortController` with TanStack's `RUN_CANCEL_REASON`, which stops the model.
+  A cancel that arrives before the run starts ends it in advance, so the model
+  never runs.
+- A live producer heartbeats while the model is quiet. If it dies without
+  closing the run, the first reader to see no record for `leaseMs` (default
+  30 s) ends the run with a `RUN_ERROR`, exactly once, so no reader waits
+  forever.
+- A join waits up to `firstChunkDeadlineMs` (default 5 s) for a run to appear.
+
+`s2Stream` is delivery only: it replays runs. To keep the conversation itself
+across reloads or devices, add TanStack's persistence, such as
+`localStoragePersistence()` on the client. See
+[`examples/tanstack-ai-chat`](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/tanstack-ai-chat)
+for a complete app.

@@ -189,16 +189,16 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
  * cursor from each frame's `id:`, and reconnects with `?from=<cursor>` on
  * body drop or transient fetch failure. Ends on HTTP 204, aborted signal, or
  * empty `reconnectBackoffMs`. Throws on a permanent HTTP error (4xx other than
- * 408/429) instead of retrying. Pass `state` to keep the cursor across calls.
+ * 408/429) instead of retrying.
  */
 export async function* subscribeSse<T>(
 	options: SubscribeOptions,
-	state: { cursor: number | undefined } = { cursor: undefined },
 ): AsyncIterable<T> {
 	const doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
 	const credentials = options.credentials ?? "same-origin";
 	const backoffMs = options.reconnectBackoffMs ?? DEFAULT_BACKOFF_MS;
 	const signal = options.signal ?? new AbortController().signal;
+	let cursor: number | undefined;
 
 	let attempt = 0;
 	let needsReconnect = false;
@@ -216,7 +216,7 @@ export async function* subscribeSse<T>(
 		let url: string;
 		let headers: Record<string, string>;
 		try {
-			url = resolveCursorUrl(options.url, state.cursor);
+			url = resolveCursorUrl(options.url, cursor);
 			headers = await resolveHeaders(options.headers);
 		} catch (err) {
 			if (signal.aborted) return;
@@ -251,9 +251,7 @@ export async function* subscribeSse<T>(
 				if (frame.id) {
 					const parsed = Number.parseInt(frame.id, 10);
 					// Not only forward: the server restarts a stale cursor from 0.
-					if (Number.isSafeInteger(parsed) && parsed >= 0) {
-						state.cursor = parsed;
-					}
+					if (Number.isSafeInteger(parsed) && parsed >= 0) cursor = parsed;
 				}
 				if (!frame.data) continue;
 				attempt = 0;

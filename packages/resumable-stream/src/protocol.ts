@@ -271,6 +271,75 @@ function indefiniteFinalError(failure: unknown): S2Error | undefined {
 		: undefined;
 }
 
+/** Whether the records stored from `firstSeqNum` on are exactly `records`. */
+export async function storedRecordsMatch(
+	stream: S2Stream,
+	firstSeqNum: number,
+	records: ReadonlyArray<AppendRecord>,
+): Promise<boolean> {
+	let i = 0;
+	while (i < records.length) {
+		let stored: ReadonlyArray<ReadRecord<"bytes">>;
+		try {
+			({ records: stored } = await stream.read(
+				{
+					start: { from: { seqNum: firstSeqNum + i } },
+					stop: { limits: { count: records.length - i }, waitSecs: 0 },
+				},
+				{ as: "bytes" },
+			));
+		} catch (err) {
+			if (err instanceof ReadUnwrittenError) return false;
+			throw err;
+		}
+		if (stored.length === 0) return false;
+		for (const record of stored) {
+			const sent = records[i];
+			if (
+				!sent ||
+				record.seqNum !== firstSeqNum + i ||
+				!isSameRecord(record, sent)
+			) {
+				return false;
+			}
+			i += 1;
+		}
+	}
+	return true;
+}
+
+/**
+ * Appends `records` at `matchSeqNum` under `fencingToken` and returns the next
+ * sequence number. If a lost reply leaves the outcome unknown, it reads the
+ * records back and succeeds only when they are exactly the ones sent.
+ */
+export async function appendExactly(
+	stream: S2Stream,
+	records: ReadonlyArray<AppendRecord>,
+	options: { fencingToken: string; matchSeqNum: number },
+): Promise<number> {
+	const end = options.matchSeqNum + records.length;
+	try {
+		const ack = await stream.append(AppendInput.create([...records], options));
+		return ack.end.seqNum;
+	} catch (error) {
+		const final = indefiniteFinalError(error);
+		const mayHaveLanded =
+			(final instanceof SeqNumMismatchError && final.assignableSeqNum >= end) ||
+			(final instanceof FencingTokenMismatchError &&
+				records.some(
+					(record) => fenceTokenOf(record) === final.currentFencingToken,
+				));
+		if (
+			mayHaveLanded &&
+			(await storedRecordsMatch(stream, options.matchSeqNum, records))
+		) {
+			return end;
+		}
+		throw error;
+	}
+}
+
 export async function persistToS2<T>({
 	s2,
 	basin,
@@ -417,35 +486,12 @@ export async function persistToS2<T>({
 	/** Whether every record before `upTo` that S2 has not confirmed is ours. */
 	const storedAsSent = async (upTo: number): Promise<boolean> => {
 		const expected = unacked.filter((entry) => entry.seqNum < upTo);
-		let i = 0;
-		while (i < expected.length) {
-			let records: ReadonlyArray<ReadRecord<"bytes">>;
-			try {
-				({ records } = await handle.read(
-					{
-						start: { from: { seqNum: expected[i]!.seqNum } },
-						stop: { limits: { count: expected.length - i }, waitSecs: 0 },
-					},
-					{ as: "bytes" },
-				));
-			} catch (err) {
-				if (err instanceof ReadUnwrittenError) return false;
-				throw err;
-			}
-			if (records.length === 0) return false;
-			for (const record of records) {
-				const entry = expected[i];
-				if (
-					!entry ||
-					record.seqNum !== entry.seqNum ||
-					!isSameRecord(record, entry.record)
-				) {
-					return false;
-				}
-				i += 1;
-			}
-		}
-		return true;
+		if (expected.length === 0) return true;
+		return await storedRecordsMatch(
+			handle,
+			expected[0]!.seqNum,
+			expected.map((entry) => entry.record),
+		);
 	};
 
 	const recoverFromAmbiguousAppend = async (

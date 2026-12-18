@@ -3,6 +3,7 @@ import type {
 	AppendInput,
 	AppendRecord as AppendRecordType,
 	ReadRecord,
+	S2Stream,
 } from "@s2-dev/streamstore";
 import {
 	AppendRecord,
@@ -19,7 +20,12 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { openTestProducer, testSessionState } from "../../test-helpers.js";
 import { createResumableStreamContext } from "../index.js";
-import { createPartAssembler, dataRecords, persistToS2 } from "../protocol.js";
+import {
+	appendExactly,
+	createPartAssembler,
+	dataRecords,
+	persistToS2,
+} from "../protocol.js";
 
 interface SubmitTicket {
 	ack(): Promise<AppendAck>;
@@ -632,6 +638,78 @@ describe("persistToS2", () => {
 				finalRecords: () => [AppendRecord.fence("end-token")],
 			}),
 		).rejects.toThrow();
+	});
+});
+
+describe("appendExactly", () => {
+	const records = [
+		AppendRecord.string({ body: "alpha" }),
+		AppendRecord.string({ body: "beta" }),
+	];
+	const lostReply = (stored: AppendRecordType[], error: unknown) =>
+		({
+			async append() {
+				throw error;
+			},
+			read: readStored(stored, 5),
+		}) as unknown as S2Stream;
+	const options = { fencingToken: "run-1", matchSeqNum: 5 };
+
+	it("returns the next sequence number", async () => {
+		const stream = {
+			async append() {
+				return makeAck(5, 7);
+			},
+		} as unknown as S2Stream;
+		expect(await appendExactly(stream, records, options)).toBe(7);
+	});
+
+	it("succeeds when a lost reply's records are stored exactly", async () => {
+		const error = new IndefiniteAppendError(
+			new SeqNumMismatchError({ message: "retry", assignableSeqNum: 7 }),
+		);
+		expect(
+			await appendExactly(lostReply([...records], error), records, options),
+		).toBe(7);
+	});
+
+	it("succeeds when a lost reply's own fence set the current token", async () => {
+		const withFence = [...records, AppendRecord.fence("end-x")];
+		const error = new IndefiniteAppendError(
+			new FencingTokenMismatchError({
+				message: "retry",
+				currentFencingToken: "end-x",
+			}),
+		);
+		expect(
+			await appendExactly(lostReply([...withFence], error), withFence, options),
+		).toBe(8);
+	});
+
+	it("fails when other records sit where the lost reply's would be", async () => {
+		const error = new IndefiniteAppendError(
+			new SeqNumMismatchError({ message: "retry", assignableSeqNum: 7 }),
+		);
+		const stored = [records[0]!, AppendRecord.trim(0)];
+		await expect(
+			appendExactly(lostReply(stored, error), records, options),
+		).rejects.toBe(error);
+	});
+
+	it("fails on a definite mismatch without reading", async () => {
+		const error = new SeqNumMismatchError({
+			message: "moved",
+			assignableSeqNum: 7,
+		});
+		const stream = {
+			async append() {
+				throw error;
+			},
+			async read() {
+				throw new Error("should not read");
+			},
+		} as unknown as S2Stream;
+		await expect(appendExactly(stream, records, options)).rejects.toBe(error);
 	});
 });
 
