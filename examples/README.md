@@ -42,7 +42,7 @@ Set `S2_STORAGE_CLASS` to a class available in your location when running
 
 ### TanStack AI
 
-A TanStack Start chat app with one S2 transcript stream per chat and a resumable live stream per active turn. Uses a local fallback stream by default. Set `OPENAI_API_KEY` to use a real model.
+A TanStack Start chat on TanStack AI's built-in resumable streams, with `s2Stream` as the durability adapter: one S2 stream per run, resumed after a drop or a reload, and cancellable from any server. Uses a local echo by default. Set `OPENAI_API_KEY` to use a real model.
 
 ```bash
 bun run example:tanstack-ai-chat

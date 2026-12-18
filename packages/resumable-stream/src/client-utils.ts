@@ -243,6 +243,9 @@ export async function* subscribeSse<T>(
 
 		if (response.status === 204 || !response.body) return;
 
+		// Set while suspended at `yield`: an error thrown in by the consumer is
+		// theirs to handle, not a dropped body to reconnect from.
+		let atYield = false;
 		try {
 			for await (const frame of pipeSseFrames(response.body, signal)) {
 				if (frame.id) {
@@ -252,11 +255,18 @@ export async function* subscribeSse<T>(
 				}
 				if (!frame.data) continue;
 				attempt = 0;
+				let parsed: T;
 				try {
-					yield JSON.parse(frame.data) as T;
-				} catch {}
+					parsed = JSON.parse(frame.data) as T;
+				} catch {
+					continue;
+				}
+				atYield = true;
+				yield parsed;
+				atYield = false;
 			}
 		} catch (err) {
+			if (atYield) throw err;
 			// A mid-stream error (e.g. the body drops) is recoverable: fall
 			// through to reconnect from the last cursor unless aborted, or
 			// rethrow when reconnect is disabled.

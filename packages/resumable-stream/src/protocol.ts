@@ -99,7 +99,11 @@ export async function appendFenceCommand(
 	);
 }
 
-export function dataRecords(body: string): AppendRecord[] {
+/**
+ * Splits a payload into records within S2's limits. `spareBytes` leaves room
+ * for a record of that metered size in the same append as the last one.
+ */
+export function dataRecords(body: string, spareBytes = 0): AppendRecord[] {
 	// Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs
 	// take 2 code units for 4 bytes), so small strings never need a full scan.
 	if (body.length * 3 <= BINARY_RECORD_BYTES) {
@@ -109,12 +113,12 @@ export function dataRecords(body: string): AppendRecord[] {
 	if (byteLength <= BINARY_RECORD_BYTES) {
 		return [AppendRecord.string({ body })];
 	}
-	if (byteLength <= MAX_PLAIN_BODY_BYTES) {
+	if (byteLength <= MAX_PLAIN_BODY_BYTES - spareBytes) {
 		return [AppendRecord.bytes({ body: textEncoder.encode(body) })];
 	}
 	// TextEncoder.encodeInto never splits a UTF-8 code point or surrogate pair;
 	// AppendRecord.bytes copies each subarray before the next iteration reuses partBuf.
-	const partBuf = new Uint8Array(MAX_PART_BODY_BYTES);
+	const partBuf = new Uint8Array(MAX_PART_BODY_BYTES - spareBytes);
 	const records: AppendRecord[] = [];
 	for (let offset = 0; offset < body.length; ) {
 		const { read, written } = textEncoder.encodeInto(
@@ -143,6 +147,20 @@ export interface PartAssembler {
 	): string | undefined;
 	/** Drop any incomplete multipart payload (for example at a generation fence). */
 	reset(): void;
+}
+
+/** Which part of a multipart payload a record is, if it is one. */
+export function partOf(
+	record: Pick<ReadRecord<"string">, "headers">,
+): "first" | "more" | "last" | undefined {
+	const header = record.headers?.[0];
+	if (record.headers?.length !== 1 || header?.[0] !== PART_HEADER) {
+		return undefined;
+	}
+	const part = header[1];
+	return part === "first" || part === "more" || part === "last"
+		? part
+		: undefined;
 }
 
 export function createPartAssembler(): PartAssembler {
@@ -269,6 +287,93 @@ function indefiniteFinalError(failure: unknown): S2Error | undefined {
 	return error instanceof IndefiniteAppendError
 		? error.finalAttemptError
 		: undefined;
+}
+
+/** Whether the records stored from `firstSeqNum` on are exactly `records`. */
+export async function storedRecordsMatch(
+	stream: S2Stream,
+	firstSeqNum: number,
+	records: ReadonlyArray<AppendRecord>,
+): Promise<boolean> {
+	let i = 0;
+	while (i < records.length) {
+		let stored: ReadonlyArray<ReadRecord<"bytes">>;
+		try {
+			({ records: stored } = await stream.read(
+				{
+					start: { from: { seqNum: firstSeqNum + i } },
+					stop: { limits: { count: records.length - i }, waitSecs: 0 },
+				},
+				{ as: "bytes" },
+			));
+		} catch (err) {
+			if (err instanceof ReadUnwrittenError) return false;
+			throw err;
+		}
+		if (stored.length === 0) return false;
+		for (const record of stored) {
+			const sent = records[i];
+			if (
+				!sent ||
+				record.seqNum !== firstSeqNum + i ||
+				!isSameRecord(record, sent)
+			) {
+				return false;
+			}
+			i += 1;
+		}
+	}
+	return true;
+}
+
+/**
+ * Appends `records` at `matchSeqNum` under `fencingToken` and returns the next
+ * sequence number. If a lost reply leaves the outcome unknown, it reads the
+ * records back and succeeds only when they are exactly the ones sent.
+ */
+export async function appendExactly(
+	stream: S2Stream,
+	records: ReadonlyArray<AppendRecord>,
+	options: { fencingToken: string; matchSeqNum: number },
+): Promise<number> {
+	const end = options.matchSeqNum + records.length;
+	try {
+		const ack = await stream.append(AppendInput.create([...records], options));
+		return ack.end.seqNum;
+	} catch (error) {
+		const indefinite = indefiniteFinalError(error);
+		// A conflict that matches what this append would have left can be its
+		// own earlier attempt, re-sent by the SDK or below it: Bun's fetch
+		// re-sends a POST whose keep-alive connection reset, and the SDK never
+		// sees the first one. Reading back tells the two apart.
+		const final = indefinite ?? error;
+		let mayHaveLanded =
+			(final instanceof SeqNumMismatchError && final.assignableSeqNum >= end) ||
+			(final instanceof FencingTokenMismatchError &&
+				records.some(
+					(record) => fenceTokenOf(record) === final.currentFencingToken,
+				));
+		// Any other error that may have had side effects, such as a connection
+		// lost after the SDK's last retry, leaves the outcome unknown: look.
+		const unknown =
+			indefinite !== undefined ||
+			(error instanceof S2Error && !error.hasNoSideEffects());
+		try {
+			if (!mayHaveLanded && unknown) {
+				const { tail } = await stream.checkTail();
+				mayHaveLanded = tail.seqNum >= end;
+			}
+			if (
+				mayHaveLanded &&
+				(await storedRecordsMatch(stream, options.matchSeqNum, records))
+			) {
+				return end;
+			}
+		} catch {
+			// S2 cannot be read either: the outcome stays unknown.
+		}
+		throw error;
+	}
 }
 
 export async function persistToS2<T>({
@@ -417,35 +522,12 @@ export async function persistToS2<T>({
 	/** Whether every record before `upTo` that S2 has not confirmed is ours. */
 	const storedAsSent = async (upTo: number): Promise<boolean> => {
 		const expected = unacked.filter((entry) => entry.seqNum < upTo);
-		let i = 0;
-		while (i < expected.length) {
-			let records: ReadonlyArray<ReadRecord<"bytes">>;
-			try {
-				({ records } = await handle.read(
-					{
-						start: { from: { seqNum: expected[i]!.seqNum } },
-						stop: { limits: { count: expected.length - i }, waitSecs: 0 },
-					},
-					{ as: "bytes" },
-				));
-			} catch (err) {
-				if (err instanceof ReadUnwrittenError) return false;
-				throw err;
-			}
-			if (records.length === 0) return false;
-			for (const record of records) {
-				const entry = expected[i];
-				if (
-					!entry ||
-					record.seqNum !== entry.seqNum ||
-					!isSameRecord(record, entry.record)
-				) {
-					return false;
-				}
-				i += 1;
-			}
-		}
-		return true;
+		if (expected.length === 0) return true;
+		return await storedRecordsMatch(
+			handle,
+			expected[0]!.seqNum,
+			expected.map((entry) => entry.record),
+		);
 	};
 
 	const recoverFromAmbiguousAppend = async (

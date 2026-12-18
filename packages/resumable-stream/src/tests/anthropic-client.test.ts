@@ -112,6 +112,20 @@ function truncatedSseResponse(
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("subscribe", () => {
+	it("rethrows an error thrown into the iterator instead of reconnecting", async () => {
+		const { fetch, calls } = recordingFetch([
+			sseResponse(textTurnEvents("msg_1", "hi")),
+		]);
+		const iterator = subscribe({ url: "/stream", fetch })[
+			Symbol.asyncIterator
+		]();
+		await iterator.next();
+
+		const error = new Error("consumer failed");
+		await expect(iterator.throw!(error)).rejects.toBe(error);
+		expect(calls).toHaveLength(1);
+	});
+
 	it("yields parsed events from an SSE response", async () => {
 		const events = textTurnEvents("msg_1", "hi");
 		const { fetch, calls } = recordingFetch([sseResponse(events)]);

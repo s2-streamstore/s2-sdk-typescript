@@ -26,7 +26,11 @@ import {
 	persistToS2,
 	terminalFenceToken,
 } from "./protocol.js";
-import { isMissingStreamError } from "./shared.js";
+import {
+	isExpectedTakeover,
+	isFencingOrSeqConflict,
+	isMissingStreamError,
+} from "./shared.js";
 
 interface S2Config {
 	/**
@@ -224,28 +228,6 @@ function getS2Config(options?: CreateResumableStreamContextOptions): S2Config {
 		endpoints,
 		compression: options?.compression,
 	};
-}
-
-function isFencingTakeover(error: unknown): boolean {
-	return (
-		error instanceof S2Error &&
-		error.rootCause() instanceof FencingTokenMismatchError
-	);
-}
-
-function isExpectedTakeover(error: unknown): boolean {
-	return (
-		isFencingTakeover(error) ||
-		(error instanceof AggregateError && error.errors.some(isFencingTakeover))
-	);
-}
-
-function isFencingOrSeqConflict(error: unknown): boolean {
-	const root = error instanceof S2Error ? error.rootCause() : error;
-	return (
-		root instanceof FencingTokenMismatchError ||
-		root instanceof SeqNumMismatchError
-	);
 }
 
 function reportPersistError(

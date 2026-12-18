@@ -22,6 +22,9 @@ import {
 import {
 	claimSessionGeneration,
 	claimSharedGeneration,
+	isExpectedTakeover,
+	isFencingOrSeqConflict,
+	isFencingTakeover,
 	readAvailableDataRecords,
 	readLastFence,
 	readSessionReplayState,
@@ -319,20 +322,6 @@ export function createChat<T>(
 
 	const isShared = mode === "shared" || mode === "session";
 	const isSession = mode === "session";
-	// Once fenced by a stop or takeover, other failures are consequences of it.
-	const isFencingTakeover = (err: unknown): boolean =>
-		err instanceof S2Error &&
-		err.rootCause() instanceof FencingTokenMismatchError;
-	const isClaimConflict = (err: unknown): boolean => {
-		const root = err instanceof S2Error ? err.rootCause() : err;
-		return (
-			root instanceof FencingTokenMismatchError ||
-			root instanceof SeqNumMismatchError
-		);
-	};
-	const isExpectedTakeover = (err: unknown): boolean =>
-		isFencingTakeover(err) ||
-		(err instanceof AggregateError && err.errors.some(isFencingTakeover));
 	const toBody = (chunk: T): string =>
 		JSON.stringify(
 			adapter.prepareForStorage ? adapter.prepareForStorage(chunk) : chunk,
@@ -436,7 +425,7 @@ export function createChat<T>(
 				}
 				claimed = true;
 			} catch (err) {
-				if (isClaimConflict(err)) {
+				if (isFencingOrSeqConflict(err)) {
 					return inUse();
 				}
 				throw err;

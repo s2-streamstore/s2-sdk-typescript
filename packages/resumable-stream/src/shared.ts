@@ -1,10 +1,13 @@
 import {
 	AppendInput,
 	AppendRecord,
+	FencingTokenMismatchError,
 	type ReadInput,
 	type ReadRecord,
 	ReadUnwrittenError,
+	S2Error,
 	type S2Stream,
+	SeqNumMismatchError,
 	ServerError,
 } from "@s2-dev/streamstore";
 import {
@@ -188,6 +191,31 @@ export interface SessionReplayState {
 	hasActiveGeneration: boolean;
 	activeGenerationStartSeqNum: number | null;
 	nextSeqNum: number;
+}
+
+/** A write failed because another writer fenced the stream: a stop or a takeover. */
+export function isFencingTakeover(error: unknown): boolean {
+	return (
+		error instanceof S2Error &&
+		error.rootCause() instanceof FencingTokenMismatchError
+	);
+}
+
+/** A fencing takeover, alone or among the failures of a batch. */
+export function isExpectedTakeover(error: unknown): boolean {
+	return (
+		isFencingTakeover(error) ||
+		(error instanceof AggregateError && error.errors.some(isFencingTakeover))
+	);
+}
+
+/** A conditional write lost a race: its fencing token or sequence number moved. */
+export function isFencingOrSeqConflict(error: unknown): boolean {
+	const root = error instanceof S2Error ? error.rootCause() : error;
+	return (
+		root instanceof FencingTokenMismatchError ||
+		root instanceof SeqNumMismatchError
+	);
 }
 
 export function isMissingStreamError(error: unknown): boolean {

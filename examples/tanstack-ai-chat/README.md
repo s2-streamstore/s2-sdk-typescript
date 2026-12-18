@@ -1,25 +1,26 @@
-# TanStack AI Chat With S2 Replay
+# TanStack AI chat on S2
 
-TanStack AI keeps chat state; S2 is the durable replay layer.
-
-- `POST /api/chat` runs the model and persists stream chunks to S2.
-- `GET /api/chat/replay?id=...&from=N` tails the same session stream as SSE for `useChat`.
-- `DELETE /api/chat` stops the active generation through S2 and aborts the upstream model call.
+A TanStack Start chat whose replies survive a dropped connection, a reload,
+and a Stop from any server. It runs on TanStack AI's built-in resumable
+streams, with `s2Stream` from `@s2-dev/resumable-stream/tanstack-ai` as the
+durability adapter.
 
 ## Run
 
-With S2 Lite:
+With S2 Lite, started with `s2 lite --port 8080`:
 
 ```bash
 export S2_ACCOUNT_ENDPOINT=http://localhost:8080
 export S2_BASIN_ENDPOINT=http://localhost:8080
 export S2_ACCESS_TOKEN=ignored
 export S2_BASIN=my-basin
+s2 create-basin "$S2_BASIN" --create-stream-on-append
 
 bun run example:tanstack-ai-chat
 ```
 
-Without `OPENAI_API_KEY`, a local echo stream is used so refresh/replay can be tested without a model provider.
+Open [http://127.0.0.1:3458](http://127.0.0.1:3458). Without
+`OPENAI_API_KEY`, a slow local echo stands in for the model. To use a model:
 
 ```bash
 export OPENAI_API_KEY=sk-...
@@ -28,109 +29,19 @@ export OPENAI_MODEL=gpt-4o-mini
 bun run example:tanstack-ai-chat
 ```
 
-## Server
+## Try it
 
-```ts
-import { createResumableChat } from "@s2-dev/resumable-stream/tanstack-ai";
+While a reply streams:
 
-const chat = createResumableChat({
-  waitUntil: null, // long-running server; pass `after` or `waitUntil` on serverless
-  accessToken: process.env.S2_ACCESS_TOKEN!,
-  basin: process.env.S2_BASIN!,
-  mode: "session",
-});
-```
-
-Start a turn:
-
-```ts
-import { chat as tanstackChat, convertMessagesToModelMessages } from "@tanstack/ai";
-import { openaiText } from "@tanstack/ai-openai";
-
-export async function POST(request: Request) {
-  const body = await request.json();
-  const name = `tanstack-ai-chat-${body.id}`;
-  const source = (signal: AbortSignal) => {
-    const abortController = new AbortController();
-    const abort = () => abortController.abort(signal.reason);
-    if (signal.aborted) abort();
-    else signal.addEventListener("abort", abort, { once: true });
-    return tanstackChat({
-      adapter: openaiText(process.env.OPENAI_MODEL ?? "gpt-4o-mini"),
-      messages: convertMessagesToModelMessages(body.messages),
-      threadId: body.id,
-      abortController,
-    });
-  };
-
-  return chat.makeResumable(name, source, { delivery: "replay" });
-}
-```
-
-Replay:
-
-```ts
-export async function GET(request: Request) {
-  const url = new URL(request.url);
-  return chat.replay(`tanstack-ai-chat-${url.searchParams.get("id")}`);
-}
-```
-
-Stop the active generation:
-
-```ts
-export async function DELETE(request: Request) {
-  const { id } = await request.json();
-  await chat.stop(`tanstack-ai-chat-${id}`);
-  return new Response(null, { status: 202 });
-}
-```
-
-## Client
-
-```tsx
-import { createConnection } from "@s2-dev/resumable-stream/tanstack-ai/client";
-import { useChat } from "@tanstack/ai-react";
-import { useMemo } from "react";
-
-function Chat({ chatId }: { chatId: string }) {
-  const connection = useMemo(
-    () =>
-      createConnection({
-        sendUrl: "/api/chat",
-        subscribeUrl: `/api/chat/replay?id=${encodeURIComponent(chatId)}&live=1`,
-        body: { id: chatId },
-      }),
-    [chatId],
-  );
-
-  const chat = useChat({ connection, live: true });
-
-  return (
-    <form
-      onSubmit={(event) => {
-        event.preventDefault();
-        const form = event.currentTarget;
-        const input = new FormData(form).get("message");
-        if (typeof input === "string" && input.trim()) {
-          chat.sendMessage(input.trim());
-          form.reset();
-        }
-      }}
-    >
-      {chat.messages.map((message) => (
-        <article key={message.id}>{message.role}</article>
-      ))}
-      <input name="message" />
-      <button disabled={chat.isLoading}>Send</button>
-    </form>
-  );
-}
-```
+- Turn the network off in the browser's dev tools, then on again. The reply
+  resumes where it stopped.
+- Reload the page. The chat and the reply in progress come back.
+- Press Stop. The model stops, on whichever server runs it.
 
 ## Files
 
-- `src/routes/index.tsx`: React chat UI and TanStack `useChat`.
-- `src/routes/api.chat.ts`: starts and stops generations.
-- `src/routes/api.chat.replay.ts`: replays/tails the durable session stream.
-- `src/server/chat.ts`: S2 setup, stream naming, and TanStack model wiring.
+| File | What it does |
+| --- | --- |
+| [`src/server/chat.ts`](src/server/chat.ts) | The handlers. `POST /api/chat` runs the model and records the run; a reconnect replays it instead. `GET /api/chat` joins a run. `POST /api/chat/cancel` stops one. |
+| [`src/routes/api.chat.ts`](src/routes/api.chat.ts), [`src/routes/api.chat.cancel.ts`](src/routes/api.chat.cancel.ts) | The routes. |
+| [`src/routes/index.tsx`](src/routes/index.tsx) | `useChat` with TanStack's stock `fetchServerSentEvents` and `localStoragePersistence`. |

@@ -23,9 +23,6 @@
 			"@s2-dev/resumable-stream/tanstack-ai": [
 				"packages/resumable-stream/src/tanstack-ai/index.ts"
 			],
-			"@s2-dev/resumable-stream/tanstack-ai/client": [
-				"packages/resumable-stream/src/tanstack-ai/client.ts"
-			],
 			"@s2-dev/resumable-stream/anthropic": [
 				"packages/resumable-stream/src/anthropic/index.ts"
 			],

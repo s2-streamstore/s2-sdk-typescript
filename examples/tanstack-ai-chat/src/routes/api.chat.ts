@@ -1,11 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { postChat, stopChat } from "../server/chat";
+import { joinChat, postChat } from "../server/chat";
 
 export const Route = createFileRoute("/api/chat")({
 	server: {
 		handlers: {
 			POST: ({ request }) => postChat(request),
-			DELETE: ({ request }) => stopChat(request),
+			GET: ({ request }) => joinChat(request),
 		},
 	},
 });

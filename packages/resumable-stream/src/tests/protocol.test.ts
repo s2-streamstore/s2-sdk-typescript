@@ -3,6 +3,7 @@ import type {
 	AppendInput,
 	AppendRecord as AppendRecordType,
 	ReadRecord,
+	S2Stream,
 } from "@s2-dev/streamstore";
 import {
 	AppendRecord,
@@ -19,7 +20,12 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { openTestProducer, testSessionState } from "../../test-helpers.js";
 import { createResumableStreamContext } from "../index.js";
-import { createPartAssembler, dataRecords, persistToS2 } from "../protocol.js";
+import {
+	appendExactly,
+	createPartAssembler,
+	dataRecords,
+	persistToS2,
+} from "../protocol.js";
 
 interface SubmitTicket {
 	ack(): Promise<AppendAck>;
@@ -635,7 +641,110 @@ describe("persistToS2", () => {
 	});
 });
 
+describe("appendExactly", () => {
+	const records = [
+		AppendRecord.string({ body: "alpha" }),
+		AppendRecord.string({ body: "beta" }),
+	];
+	const lostReply = (stored: AppendRecordType[], error: unknown) =>
+		({
+			async append() {
+				throw error;
+			},
+			read: readStored(stored, 5),
+		}) as unknown as S2Stream;
+	const options = { fencingToken: "run-1", matchSeqNum: 5 };
+
+	it("returns the next sequence number", async () => {
+		const stream = {
+			async append() {
+				return makeAck(5, 7);
+			},
+		} as unknown as S2Stream;
+		expect(await appendExactly(stream, records, options)).toBe(7);
+	});
+
+	it("succeeds when a lost reply's records are stored exactly", async () => {
+		const error = new IndefiniteAppendError(
+			new SeqNumMismatchError({ message: "retry", assignableSeqNum: 7 }),
+		);
+		expect(
+			await appendExactly(lostReply([...records], error), records, options),
+		).toBe(7);
+	});
+
+	it("succeeds when a lost reply's own fence set the current token", async () => {
+		const withFence = [...records, AppendRecord.fence("end-x")];
+		const error = new IndefiniteAppendError(
+			new FencingTokenMismatchError({
+				message: "retry",
+				currentFencingToken: "end-x",
+			}),
+		);
+		expect(
+			await appendExactly(lostReply([...withFence], error), withFence, options),
+		).toBe(8);
+	});
+
+	it("fails when other records sit where the lost reply's would be", async () => {
+		const error = new IndefiniteAppendError(
+			new SeqNumMismatchError({ message: "retry", assignableSeqNum: 7 }),
+		);
+		const stored = [records[0]!, AppendRecord.trim(0)];
+		await expect(
+			appendExactly(lostReply(stored, error), records, options),
+		).rejects.toBe(error);
+	});
+
+	it("succeeds when a re-send it never saw stored the records", async () => {
+		// Bun's fetch re-sends a POST whose keep-alive connection reset, so the
+		// SDK sees only the re-send's conflict, with no indefinite wrapper.
+		const error = new SeqNumMismatchError({
+			message: "retry",
+			assignableSeqNum: 7,
+		});
+		expect(
+			await appendExactly(lostReply([...records], error), records, options),
+		).toBe(7);
+	});
+
+	it("fails without reading on a mismatch its records cannot explain", async () => {
+		const error = new SeqNumMismatchError({
+			message: "moved",
+			assignableSeqNum: 6,
+		});
+		const stream = {
+			async append() {
+				throw error;
+			},
+			async read() {
+				throw new Error("should not read");
+			},
+		} as unknown as S2Stream;
+		await expect(appendExactly(stream, records, options)).rejects.toBe(error);
+	});
+});
+
 describe("multipart chunking and reassembly", () => {
+	it("leaves room for a small record beside the last record, when asked", () => {
+		const extra = AppendRecord.string({
+			body: "",
+			headers: [["s2-final", ""]],
+		});
+		// Payloads whose last record would otherwise fill a whole append: the
+		// largest plain record, and three full parts.
+		for (const size of [
+			AppendRecord.maxBodyBytes(),
+			3 * AppendRecord.maxBodyBytes([["part", "first"]]),
+		]) {
+			const records = dataRecords("a".repeat(size), extra.meteredBytes);
+			const last = records.at(-1)!;
+			expect(last.meteredBytes + extra.meteredBytes).toBeLessThanOrEqual(
+				MAX_APPEND_BYTES,
+			);
+		}
+	});
+
 	it("splits 10 MiB ASCII and multi-byte UTF-8 payloads within S2 limits and drops interrupted fragments", () => {
 		const tenMiB = "A".repeat(10 * 1024 * 1024);
 		const asciiParts = dataRecords(tenMiB);
