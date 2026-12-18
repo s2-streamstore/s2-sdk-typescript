@@ -27,7 +27,11 @@ const lite =
 	process.env.S2_ACCOUNT_ENDPOINT === endpoint;
 const describeIf = lite ? describe : describe.skip;
 
-const SEED = Number(process.env.S2_MODEL_SEED || Date.now() % 2 ** 31);
+const SEED = Number(
+	process.env.S2_MODEL_SEED ||
+		process.env.S2_FAULT_SEED ||
+		Date.now() % 2 ** 31,
+);
 // Pinned regression seeds:
 // - 1: generic resumeStream() on an expired stream (tail > 0, no records) must fail closed, not leak a later generation (I5).
 // - 2: TanStack catchUp() must fail closed when records in [nextSeqNum, tail) were trimmed, not miss s2-cancel and heartbeat forever (I6, I12).
