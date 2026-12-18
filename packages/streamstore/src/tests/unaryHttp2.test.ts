@@ -2,6 +2,7 @@ import { constants as h2Constants } from "node:http2";
 import { describe, expect, it } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
+import { detectRuntime } from "../lib/stream/runtime.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import { cleanupAfterEach, serveHttp2, withinDeadline } from "./helpers.js";
 
@@ -31,7 +32,8 @@ function client(origin: string) {
 	return s2.basin("test-basin").stream("events");
 }
 
-describe("unary calls over HTTP/2", () => {
+// Other runtimes send unary calls with fetch.
+describe.skipIf(detectRuntime() !== "node")("unary calls over HTTP/2", () => {
 	// spec: r1 C13
 	it("share the client's HTTP/2 connection", async () => {
 		const server = await serveHttp2((stream) => {
