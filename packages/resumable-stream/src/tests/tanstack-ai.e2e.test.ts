@@ -27,7 +27,6 @@ import {
 	fetchServerSentEvents,
 } from "@tanstack/ai-client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-const dbg = (...a: unknown[]) => console.log("[DBG]", Date.now(), ...a);
 import { dataRecords, terminalFenceToken } from "../protocol.js";
 import {
 	cancelRun,
@@ -695,25 +694,6 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		});
 		await poll.text();
 		const stored = await s2Stream({ runId }, options).snapshot();
-		dbg("A stored", JSON.stringify(stored.map((c: any) => c.chunk.type)));
-		if ((stored.at(-1)!.chunk as any).type !== "RUN_ERROR") {
-			const st = s2.basin(basin).stream(`tanstack-ai/runs/${runId}`);
-			dbg(
-				"A tail",
-				JSON.stringify(await st.checkTail().catch(String)),
-				"now",
-				Date.now(),
-			);
-			await sleep(1_500);
-			dbg(
-				"A stored after 1.5s",
-				JSON.stringify(
-					(await s2Stream({ runId }, options).snapshot()).map(
-						(c: any) => c.chunk.type,
-					),
-				),
-			);
-		}
 		expect(stored.at(-1)!.chunk).toMatchObject({
 			type: "RUN_ERROR",
 			code: "producer_lost",
@@ -1377,8 +1357,6 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 	it("gives a join at 'now' the chunk being written, whole", async () => {
 		const runId = newRunId();
 		const stream = s2.basin(basin).stream(`tanstack-ai/runs/${runId}`);
-		const tB = Date.now();
-		const lap = (m: string) => dbg("B", m, Date.now() - tB);
 		const as = { fencingToken: "run-x" };
 		const parts = dataRecords(
 			JSON.stringify({
@@ -1407,15 +1385,10 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 					),
 				);
 			}
-			lap("parts 0-1 written");
 			const joining = readEvents(
 				resumeServerSentEventsResponse({
 					adapter: s2Stream(get(runId, "now"), options),
 				}),
-			);
-			void joining.then(
-				(e) => lap(`joined ${JSON.stringify(types(e))}`),
-				(e) => lap(`join failed ${e}`),
 			);
 			await sleep(300);
 			for (const part of parts.slice(2)) {
@@ -1430,7 +1403,6 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 					as,
 				),
 			);
-			lap("all appended");
 			const joined = await joining;
 			expect(types(joined)).toEqual(["TEXT_MESSAGE_CONTENT", "RUN_FINISHED"]);
 			expect((joined[0]!.chunk as { delta: string }).delta).toBe(LARGE_TEXT);
