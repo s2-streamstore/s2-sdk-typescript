@@ -694,7 +694,10 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		// depend on none of them.
 		const chunks = turn(reaped, LARGE_TEXT);
 		chunks[4] = { ...chunks[4]!, result: LARGE_TEXT } as StreamChunk;
-		await writeAbandonedRun(s2, basin, reaped, chunks);
+		// The real producer writes the run, then dies before its close.
+		const producer = s2Stream(post(reaped), { ...options, leaseMs: 1_000 });
+		await producer.append(chunks.slice(0, 4));
+		await producer.append(chunks.slice(4));
 		const stream = s2.basin(basin).stream(`tanstack-ai/runs/${reaped}`);
 		try {
 			await stream.append(AppendInput.create([AppendRecord.trim(1)]));

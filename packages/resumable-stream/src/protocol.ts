@@ -99,7 +99,11 @@ export async function appendFenceCommand(
 	);
 }
 
-export function dataRecords(body: string): AppendRecord[] {
+/**
+ * Splits a payload into records within S2's limits. `spareBytes` leaves room
+ * for a record of that metered size in the same append as the last one.
+ */
+export function dataRecords(body: string, spareBytes = 0): AppendRecord[] {
 	// Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs
 	// take 2 code units for 4 bytes), so small strings never need a full scan.
 	if (body.length * 3 <= BINARY_RECORD_BYTES) {
@@ -109,12 +113,12 @@ export function dataRecords(body: string): AppendRecord[] {
 	if (byteLength <= BINARY_RECORD_BYTES) {
 		return [AppendRecord.string({ body })];
 	}
-	if (byteLength <= MAX_PLAIN_BODY_BYTES) {
+	if (byteLength <= MAX_PLAIN_BODY_BYTES - spareBytes) {
 		return [AppendRecord.bytes({ body: textEncoder.encode(body) })];
 	}
 	// TextEncoder.encodeInto never splits a UTF-8 code point or surrogate pair;
 	// AppendRecord.bytes copies each subarray before the next iteration reuses partBuf.
-	const partBuf = new Uint8Array(MAX_PART_BODY_BYTES);
+	const partBuf = new Uint8Array(MAX_PART_BODY_BYTES - spareBytes);
 	const records: AppendRecord[] = [];
 	for (let offset = 0; offset < body.length; ) {
 		const { read, written } = textEncoder.encodeInto(

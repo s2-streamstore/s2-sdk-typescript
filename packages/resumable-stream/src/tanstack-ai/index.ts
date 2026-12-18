@@ -9,16 +9,13 @@
 import {
 	AppendInput,
 	AppendRecord,
+	batchRecords,
 	FencingTokenMismatchError,
-	MAX_APPEND_BYTES,
 	MAX_APPEND_RECORDS,
 	type ReadRecord,
 	ReadUnwrittenError,
 	randomToken,
 	S2,
-	type S2Compression,
-	type S2Endpoints,
-	type S2EndpointsInit,
 	S2Environment,
 	S2Error,
 	type S2Stream,
@@ -40,7 +37,12 @@ import {
 	partOf,
 	terminalFenceToken,
 } from "../protocol.js";
-import { isMissingStreamError, readAvailableDataRecords } from "../shared.js";
+import {
+	isFencingOrSeqConflict,
+	isFencingTakeover,
+	isMissingStreamError,
+	readAvailableDataRecords,
+} from "../shared.js";
 
 /**
  * A position in a run: the S2 sequence number of a chunk's last record, or
@@ -56,18 +58,11 @@ export interface S2StreamInit {
 }
 
 export interface S2StreamOptions {
-	/** Existing S2 client. The caller owns its lifecycle. */
-	s2?: S2;
 	/**
-	 * Used when `s2` is not given. Defaults to `process.env.S2_ACCESS_TOKEN`.
-	 * One client is kept per token, endpoints and compression for the life of
-	 * the process; with a token per tenant, pass `s2` instead.
+	 * The S2 client to use; the caller owns it. Defaults to one client for the
+	 * process, made from `S2_ACCESS_TOKEN` and `S2Environment`.
 	 */
-	accessToken?: string;
-	/** Used when `s2` is not given. Defaults to `S2Environment.parse().endpoints`. */
-	endpoints?: S2Endpoints | S2EndpointsInit;
-	/** Used when `s2` is not given. */
-	compression?: S2Compression;
+	s2?: S2;
 	/** Basin that holds the runs. Defaults to `process.env.S2_BASIN`. */
 	basin?: string;
 	/** Prefix for each run's stream name. Defaults to `tanstack-ai/runs/`. */
@@ -99,37 +94,29 @@ const DEFAULT_FIRST_CHUNK_DEADLINE_MS = 1_000;
 const WATCH_INTERVAL_MS = 1_000;
 const JOIN_POLL_MS = 100;
 const STALE_CHECK_MS = 5_000;
-const RETRY_BACKOFF_MS = [250, 500, 1_000, 2_000, 5_000] as const;
 const HEARTBEAT_HEADER = "s2-heartbeat";
 const CANCEL_HEADER = "s2-cancel";
+/** Follows the chunk that ends a run for good, in the same append. */
+const FINAL_HEADER = "s2-final";
 
-const clients = new Map<string, S2>();
+let defaultClient: S2 | undefined;
 
 function getEnv(): Record<string, string | undefined> | undefined {
 	return typeof process !== "undefined" ? process.env : undefined;
 }
 
-/** One client per configuration, reused across requests. */
+/** The caller's client, or one client from the environment for the process. */
 function clientFor(options: S2StreamOptions): S2 {
 	if (options.s2) return options.s2;
-	const accessToken = options.accessToken ?? getEnv()?.S2_ACCESS_TOKEN;
-	if (!accessToken) throw new Error("S2_ACCESS_TOKEN is not set");
-	const endpoints = options.endpoints ?? S2Environment.parse().endpoints;
-	const key = JSON.stringify([
-		accessToken,
-		endpoints ?? null,
-		options.compression ?? null,
-	]);
-	let client = clients.get(key);
-	if (!client) {
-		client = new S2({
+	if (!defaultClient) {
+		const accessToken = getEnv()?.S2_ACCESS_TOKEN;
+		if (!accessToken) throw new Error("S2_ACCESS_TOKEN is not set");
+		defaultClient = new S2({
 			accessToken,
-			endpoints,
-			compression: options.compression,
+			endpoints: S2Environment.parse().endpoints,
 		});
-		clients.set(key, client);
 	}
-	return client;
+	return defaultClient;
 }
 
 function basinFor(options: S2StreamOptions) {
@@ -190,12 +177,24 @@ function controlRecord(header: string): AppendRecord {
 	return AppendRecord.string({ body: "", headers: [[header, ""]] });
 }
 
+function isControl(
+	record: Pick<ReadRecord<"string">, "headers">,
+	header: string,
+): boolean {
+	return record.headers?.length === 1 && record.headers[0]![0] === header;
+}
+
 function isCancelRequest(
 	record: Pick<ReadRecord<"string">, "headers">,
 ): boolean {
-	return (
-		record.headers?.length === 1 && record.headers[0]![0] === CANCEL_HEADER
-	);
+	return isControl(record, CANCEL_HEADER);
+}
+
+/** The run's last chunk ended it; only the close may be missing. */
+function isFinalMarker(
+	record: Pick<ReadRecord<"string">, "headers"> | undefined,
+): boolean {
+	return record !== undefined && isControl(record, FINAL_HEADER);
 }
 
 /**
@@ -206,21 +205,6 @@ function takenOver(): Error {
 	const error = new Error("The run was ended by its readers");
 	error.name = "AbortError";
 	return error;
-}
-
-function isFencedOut(error: unknown): boolean {
-	return (
-		error instanceof S2Error &&
-		error.rootCause() instanceof FencingTokenMismatchError
-	);
-}
-
-function isConflict(error: unknown): boolean {
-	const root = error instanceof S2Error ? error.rootCause() : error;
-	return (
-		root instanceof FencingTokenMismatchError ||
-		root instanceof SeqNumMismatchError
-	);
 }
 
 /** Resolves after `ms`, or as soon as `signal` aborts. */
@@ -236,28 +220,6 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 		(timer as { unref?: () => void }).unref?.();
 		signal?.addEventListener("abort", done, { once: true });
 	});
-}
-
-/** Splits records into appends within S2's per-append limits. */
-function appendBatches(records: ReadonlyArray<AppendRecord>): AppendRecord[][] {
-	const batches: AppendRecord[][] = [];
-	let batch: AppendRecord[] = [];
-	let bytes = 0;
-	for (const record of records) {
-		if (
-			batch.length > 0 &&
-			(batch.length === MAX_APPEND_RECORDS ||
-				bytes + record.meteredBytes > MAX_APPEND_BYTES)
-		) {
-			batches.push(batch);
-			batch = [];
-			bytes = 0;
-		}
-		batch.push(record);
-		bytes += record.meteredBytes;
-	}
-	if (batch.length > 0) batches.push(batch);
-	return batches;
 }
 
 /** The next sequence number and the last record's S2 timestamp. */
@@ -376,39 +338,6 @@ async function previousOwnRecord(
 ): Promise<ReadRecord<"string"> | undefined> {
 	if (record.seqNum === 0) return undefined;
 	return await ownRecordFrom(stream, await recordAt(stream, record.seqNum - 1));
-}
-
-/**
- * Whether the run's own last record completes a chunk that ends the run for
- * good. A multipart chunk is read back whole to tell.
- */
-async function endsRun(
-	stream: S2Stream,
-	own: ReadRecord<"string"> | undefined,
-): Promise<boolean> {
-	if (!own || isFenceRecord(own) || !own.body) return false;
-	let body = own.body;
-	const part = partOf(own);
-	if (part !== undefined) {
-		if (part !== "last") return false;
-		const parts = [own.body];
-		for (let at = own; ; ) {
-			const previous = await previousOwnRecord(stream, at);
-			const kind = previous && partOf(previous);
-			if (!previous || (kind !== "more" && kind !== "first")) return false;
-			parts.push(previous.body);
-			if (kind === "first") break;
-			at = previous;
-		}
-		body = parts.reverse().join("");
-	} else if (own.headers?.length) {
-		return false;
-	}
-	try {
-		return isFinalTerminal(JSON.parse(body) as StreamChunk);
-	} catch {
-		return false;
-	}
 }
 
 interface RunState {
@@ -619,7 +548,7 @@ export function s2Stream(
 	): Promise<number[]> => {
 		if (state.resync) await catchUp(state);
 		const seqNums: number[] = [];
-		for (const batch of appendBatches(records)) {
+		for (const { records: batch } of batchRecords(records)) {
 			for (;;) {
 				const start = state.nextSeqNum;
 				try {
@@ -630,7 +559,7 @@ export function s2Stream(
 					for (let i = 0; i < batch.length; i += 1) seqNums.push(start + i);
 					break;
 				} catch (error) {
-					if (isFencedOut(error)) {
+					if (isFencingTakeover(error)) {
 						fenceOut(state);
 						throw takenOver();
 					}
@@ -677,7 +606,7 @@ export function s2Stream(
 			});
 		} catch (error) {
 			try {
-				if (isConflict(error)) {
+				if (isFencingOrSeqConflict(error)) {
 					const run = await runState(stream);
 					throw new Error(
 						run?.open === false
@@ -716,7 +645,7 @@ export function s2Stream(
 	 */
 	const reap = async (stream: S2Stream, state: RunState) => {
 		if (!state.own || (!state.open && !state.headless)) return;
-		const records = (await endsRun(stream, state.own))
+		const records = isFinalMarker(state.own)
 			? [AppendRecord.fence(terminalFenceToken("end"))]
 			: runErrorRecords("Run producer stopped responding", "producer_lost");
 		try {
@@ -730,7 +659,7 @@ export function s2Stream(
 			);
 		} catch (error) {
 			// Someone else wrote first: the producer, or another reader.
-			if (!isConflict(error)) throw error;
+			if (!isFencingOrSeqConflict(error)) throw error;
 		}
 	};
 
@@ -763,12 +692,8 @@ export function s2Stream(
 		const deadline = Date.now() + firstChunkDeadlineMs;
 		for (;;) {
 			if (signal?.aborted) return undefined;
-			try {
-				const { tail } = await stream.checkTail();
-				if (tail.seqNum > 0) return tail.seqNum;
-			} catch (error) {
-				if (!isMissingStreamError(error)) throw error;
-			}
+			const { seqNum } = await tailPosition(stream);
+			if (seqNum > 0) return seqNum;
 			if (Date.now() >= deadline) {
 				throw new Error(
 					`S2 stream run produced no data within ${firstChunkDeadlineMs}ms: ${JSON.stringify(runId)}`,
@@ -797,101 +722,73 @@ export function s2Stream(
 		if (signal?.aborted) forwardAbort();
 		const assembler = createPartAssembler();
 		const timedOut = Symbol("timeout");
-		let next = fromSeqNum;
-		let failures = 0;
 		try {
 			// A short-lived read, such as a JSON poll, must still end a dead run.
 			const status = await checkRun(stream).catch(() => "open" as const);
 			if (status === "expired") throw unknownRun();
-			for (;;) {
-				if (abort.signal.aborted) return;
-				const opened = await stream
-					.readSession(
-						{ start: { from: { seqNum: next } } },
-						{ as: "string", signal: abort.signal },
-					)
-					.then(
-						(session) => ({ session }),
-						(error: unknown) => ({ error }),
-					);
-				let failure: unknown;
-				if ("error" in opened) {
-					failure = opened.error;
-				} else {
-					const { session } = opened;
-					const reader = session.getReader();
-					let observedAt = Date.now();
-					let pending: ReturnType<typeof reader.read> | undefined;
+			if (abort.signal.aborted) return;
+			const session = await stream.readSession(
+				{ start: { from: { seqNum: fromSeqNum } }, retryPolicy: "unbounded" },
+				{ as: "string", signal: abort.signal },
+			);
+			const reader = session.getReader();
+			let observedAt = Date.now();
+			let pending: ReturnType<typeof reader.read> | undefined;
+			try {
+				for (;;) {
+					pending ??= reader.read();
+					const timer = new AbortController();
+					const forwardTimer = () => timer.abort();
+					abort.signal.addEventListener("abort", forwardTimer, {
+						once: true,
+					});
+					let result: Awaited<typeof pending> | typeof timedOut;
 					try {
-						for (;;) {
-							pending ??= reader.read();
-							const timer = new AbortController();
-							const forwardTimer = () => timer.abort();
-							abort.signal.addEventListener("abort", forwardTimer, {
-								once: true,
-							});
-							let result: Awaited<typeof pending> | typeof timedOut;
-							try {
-								result = await Promise.race([
-									pending,
-									sleep(checkMs - (Date.now() - observedAt), timer.signal).then(
-										(): typeof timedOut => timedOut,
-									),
-								]);
-							} finally {
-								timer.abort();
-								abort.signal.removeEventListener("abort", forwardTimer);
-							}
-							if (abort.signal.aborted) return;
-							if (result === timedOut) {
-								// Quiet for a while: end the run if its producer is gone.
-								const run = await checkRun(stream).catch(() => "open" as const);
-								if (run === "expired" || run === "missing") throw unknownRun();
-								observedAt = Date.now();
-								continue;
-							}
-							pending = undefined;
-							if (result.done) return;
-							const record = result.value;
-							failures = 0;
-							next = record.seqNum + 1;
-							observedAt = Date.now();
-							if (isFenceRecord(record)) {
-								assembler.reset();
-								if (isTerminalFence(record)) return;
-								continue;
-							}
-							// Heartbeats and cancel requests have no body.
-							if (isTrimRecord(record) || !record.body) continue;
-							const body = assembler.push(record);
-							if (body === undefined) continue;
-							yield {
-								offset: String(record.seqNum),
-								chunk: JSON.parse(body) as StreamChunk,
-							};
-						}
-					} catch (error) {
-						failure = error;
+						result = await Promise.race([
+							pending,
+							sleep(checkMs - (Date.now() - observedAt), timer.signal).then(
+								(): typeof timedOut => timedOut,
+							),
+						]);
 					} finally {
-						await reader.cancel().catch(() => {});
-						reader.releaseLock();
-						await Promise.resolve(session[Symbol.asyncDispose]?.()).catch(
-							() => {},
-						);
+						timer.abort();
+						abort.signal.removeEventListener("abort", forwardTimer);
 					}
+					if (abort.signal.aborted) return;
+					if (result === timedOut) {
+						// Quiet for a while: end the run if its producer is gone.
+						const run = await checkRun(stream).catch(() => "open" as const);
+						if (run === "expired" || run === "missing") throw unknownRun();
+						observedAt = Date.now();
+						continue;
+					}
+					pending = undefined;
+					if (result.done) return;
+					const record = result.value;
+					observedAt = Date.now();
+					if (isFenceRecord(record)) {
+						assembler.reset();
+						if (isTerminalFence(record)) return;
+						continue;
+					}
+					// Heartbeats and cancel requests have no body.
+					if (isTrimRecord(record) || !record.body) continue;
+					const body = assembler.push(record);
+					if (body === undefined) continue;
+					yield {
+						offset: String(record.seqNum),
+						chunk: JSON.parse(body) as StreamChunk,
+					};
 				}
-				if (abort.signal.aborted) return;
-				// The session reports a missing stream on open or on its first read.
-				if (isMissingStreamError(failure)) throw unknownRun();
-				const retryable = failure instanceof S2Error && failure.isRetryable();
-				if (!retryable) throw failure;
-				// A transient S2 failure: reopen after the last record delivered.
-				failures += 1;
-				await sleep(
-					RETRY_BACKOFF_MS[Math.min(failures, RETRY_BACKOFF_MS.length) - 1]!,
-					abort.signal,
-				);
+			} finally {
+				await reader.cancel().catch(() => {});
+				reader.releaseLock();
+				await Promise.resolve(session[Symbol.asyncDispose]?.()).catch(() => {});
 			}
+		} catch (error) {
+			if (abort.signal.aborted) return;
+			if (isMissingStreamError(error)) throw unknownRun();
+			throw error;
 		} finally {
 			signal?.removeEventListener("abort", forwardAbort);
 			abort.abort();
@@ -926,15 +823,25 @@ export function s2Stream(
 			serialized(async () => {
 				const state = await ensureProducer();
 				if (state.fencedOut) throw takenOver();
+				const lastChunk = chunks.at(-1);
+				const final = lastChunk !== undefined && isFinalTerminal(lastChunk);
+				const marker = controlRecord(FINAL_HEADER);
 				const records: AppendRecord[] = [];
 				const lastRecordIndex: number[] = [];
 				for (const chunk of chunks) {
-					records.push(...dataRecords(JSON.stringify(chunk)));
+					// The final chunk's last record leaves room for the marker.
+					const spare = final && chunk === lastChunk ? marker.meteredBytes : 0;
+					records.push(...dataRecords(JSON.stringify(chunk), spare));
 					lastRecordIndex.push(records.length - 1);
 				}
-				const seqNums = await write(state, records);
-				const lastChunk = chunks.at(-1);
-				if (lastChunk) state.finalWritten = isFinalTerminal(lastChunk);
+				// The marker lands in the same append as the record that completes
+				// the final chunk, so a finished run is told by its last record.
+				const tail = final ? [records.pop()!, marker] : [];
+				const seqNums = [
+					...(records.length > 0 ? await write(state, records) : []),
+					...(tail.length > 0 ? await write(state, tail) : []),
+				];
+				if (lastChunk) state.finalWritten = final;
 				return lastRecordIndex.map((index) => String(seqNums[index]));
 			}),
 
@@ -983,13 +890,7 @@ export function s2Stream(
 				if (position === "now") {
 					// "now" is the tail when the read starts. A run that has not
 					// started yet is read from its start, as memoryStream does.
-					const current = await stream.checkTail().then(
-						({ tail }) => tail.seqNum,
-						(error: unknown) => {
-							if (isMissingStreamError(error)) return 0;
-							throw error;
-						},
-					);
+					const { seqNum: current } = await tailPosition(stream);
 					if (current > 0) {
 						const start = await joinPoint(stream, current);
 						// Already closed at "now": nothing follows.
@@ -1060,7 +961,7 @@ export async function cancelRun(
 					return true;
 				}
 				// Its last chunk already ended it: too late, whatever its claim.
-				if (await endsRun(stream, run.own)) return false;
+				if (isFinalMarker(run.own)) return false;
 				const pending = run.last !== undefined && isCancelRequest(run.last);
 				if (run.headless) {
 					// Its claim is gone, as when retention is shorter than the run, so
@@ -1092,7 +993,7 @@ export async function cancelRun(
 				return true;
 			} catch (error) {
 				// The run started or ended meanwhile: look again.
-				if (!isConflict(error)) throw error;
+				if (!isFencingOrSeqConflict(error)) throw error;
 			}
 		}
 		throw new Error(

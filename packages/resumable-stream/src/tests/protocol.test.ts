@@ -726,6 +726,25 @@ describe("appendExactly", () => {
 });
 
 describe("multipart chunking and reassembly", () => {
+	it("leaves room for a small record beside the last record, when asked", () => {
+		const extra = AppendRecord.string({
+			body: "",
+			headers: [["s2-final", ""]],
+		});
+		// Payloads whose last record would otherwise fill a whole append: the
+		// largest plain record, and three full parts.
+		for (const size of [
+			AppendRecord.maxBodyBytes(),
+			3 * AppendRecord.maxBodyBytes([["part", "first"]]),
+		]) {
+			const records = dataRecords("a".repeat(size), extra.meteredBytes);
+			const last = records.at(-1)!;
+			expect(last.meteredBytes + extra.meteredBytes).toBeLessThanOrEqual(
+				MAX_APPEND_BYTES,
+			);
+		}
+	});
+
 	it("splits 10 MiB ASCII and multi-byte UTF-8 payloads within S2 limits and drops interrupted fragments", () => {
 		const tenMiB = "A".repeat(10 * 1024 * 1024);
 		const asciiParts = dataRecords(tenMiB);
