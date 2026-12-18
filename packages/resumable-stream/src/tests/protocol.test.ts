@@ -696,10 +696,22 @@ describe("appendExactly", () => {
 		).rejects.toBe(error);
 	});
 
-	it("fails on a definite mismatch without reading", async () => {
+	it("succeeds when a re-send it never saw stored the records", async () => {
+		// Bun's fetch re-sends a POST whose keep-alive connection reset, so the
+		// SDK sees only the re-send's conflict, with no indefinite wrapper.
+		const error = new SeqNumMismatchError({
+			message: "retry",
+			assignableSeqNum: 7,
+		});
+		expect(
+			await appendExactly(lostReply([...records], error), records, options),
+		).toBe(7);
+	});
+
+	it("fails without reading on a mismatch its records cannot explain", async () => {
 		const error = new SeqNumMismatchError({
 			message: "moved",
-			assignableSeqNum: 7,
+			assignableSeqNum: 6,
 		});
 		const stream = {
 			async append() {

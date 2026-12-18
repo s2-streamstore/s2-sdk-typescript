@@ -1,8 +1,19 @@
-import { threadConnection } from "@s2-dev/resumable-stream/tanstack-ai/client";
 import type { UIMessage } from "@tanstack/ai-react";
-import { useChat } from "@tanstack/ai-react";
+import {
+	fetchServerSentEvents,
+	localStoragePersistence,
+	useChat,
+} from "@tanstack/ai-react";
 import { createFileRoute } from "@tanstack/react-router";
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
+
+// TanStack's stock connection: it reconnects with `Last-Event-ID` after a
+// drop, joins a run after a reload, and calls `cancelUrl` on Stop.
+const connection = fetchServerSentEvents("/api/chat", {
+	cancelUrl: "/api/chat/cancel",
+});
+// Keeps the transcript and any run in progress across reloads.
+const persistence = localStoragePersistence({ keyPrefix: "s2-tanstack-chat:" });
 
 export const Route = createFileRoute("/")({
 	component: ChatRoute,
@@ -35,25 +46,11 @@ function ChatRoute() {
 }
 
 function Chat({ threadId }: { threadId: string }) {
-	// Follows the thread in S2: the whole conversation on open, then every run
-	// from any tab, live. Sending and Stop go through TanStack's own routes.
-	const connection = useMemo(
-		() =>
-			threadConnection("/api/chat", {
-				threadId,
-				threadUrl: "/api/chat/thread",
-				cancelUrl: "/api/chat/cancel",
-				fromStart: true,
-			}),
-		[threadId],
-	);
-	const { messages, sendMessage, isLoading, stop, connectionStatus } = useChat({
+	const { messages, sendMessage, isLoading, stop } = useChat({
 		connection,
 		threadId,
-		live: true,
+		persistence,
 	});
-	// Send once the transcript has arrived, so the request carries the history.
-	const busy = isLoading || connectionStatus !== "connected";
 	const [input, setInput] = useState("");
 	const end = useRef<HTMLDivElement | null>(null);
 
@@ -64,7 +61,7 @@ function Chat({ threadId }: { threadId: string }) {
 	function onSubmit(event: FormEvent<HTMLFormElement>) {
 		event.preventDefault();
 		const content = input.trim();
-		if (!content || busy) return;
+		if (!content || isLoading) return;
 		setInput("");
 		void sendMessage(content);
 	}
@@ -115,12 +112,12 @@ function Chat({ threadId }: { threadId: string }) {
 				<input
 					aria-label="Message"
 					autoComplete="off"
-					disabled={busy}
+					disabled={isLoading}
 					onChange={(event) => setInput(event.target.value)}
 					placeholder="Message"
 					value={input}
 				/>
-				<button type="submit" disabled={busy || !input.trim()}>
+				<button type="submit" disabled={isLoading || !input.trim()}>
 					Send
 				</button>
 			</form>

@@ -145,6 +145,20 @@ export interface PartAssembler {
 	reset(): void;
 }
 
+/** Which part of a multipart payload a record is, if it is one. */
+export function partOf(
+	record: Pick<ReadRecord<"string">, "headers">,
+): "first" | "more" | "last" | undefined {
+	const header = record.headers?.[0];
+	if (record.headers?.length !== 1 || header?.[0] !== PART_HEADER) {
+		return undefined;
+	}
+	const part = header[1];
+	return part === "first" || part === "more" || part === "last"
+		? part
+		: undefined;
+}
+
 export function createPartAssembler(): PartAssembler {
 	let pending: string[] | null = null;
 	return {
@@ -323,18 +337,36 @@ export async function appendExactly(
 		const ack = await stream.append(AppendInput.create([...records], options));
 		return ack.end.seqNum;
 	} catch (error) {
-		const final = indefiniteFinalError(error);
-		const mayHaveLanded =
+		const indefinite = indefiniteFinalError(error);
+		// A conflict that matches what this append would have left can be its
+		// own earlier attempt, re-sent by the SDK or below it: Bun's fetch
+		// re-sends a POST whose keep-alive connection reset, and the SDK never
+		// sees the first one. Reading back tells the two apart.
+		const final = indefinite ?? error;
+		let mayHaveLanded =
 			(final instanceof SeqNumMismatchError && final.assignableSeqNum >= end) ||
 			(final instanceof FencingTokenMismatchError &&
 				records.some(
 					(record) => fenceTokenOf(record) === final.currentFencingToken,
 				));
-		if (
-			mayHaveLanded &&
-			(await storedRecordsMatch(stream, options.matchSeqNum, records))
-		) {
-			return end;
+		// Any other error that may have had side effects, such as a connection
+		// lost after the SDK's last retry, leaves the outcome unknown: look.
+		const unknown =
+			indefinite !== undefined ||
+			(error instanceof S2Error && !error.hasNoSideEffects());
+		try {
+			if (!mayHaveLanded && unknown) {
+				const { tail } = await stream.checkTail();
+				mayHaveLanded = tail.seqNum >= end;
+			}
+			if (
+				mayHaveLanded &&
+				(await storedRecordsMatch(stream, options.matchSeqNum, records))
+			) {
+				return end;
+			}
+		} catch {
+			// S2 cannot be read either: the outcome stays unknown.
 		}
 		throw error;
 	}

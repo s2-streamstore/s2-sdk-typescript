@@ -28,10 +28,6 @@
       "types": "./dist/tanstack-ai/index.d.ts",
       "default": "./dist/tanstack-ai/index.js"
     },
-    "./tanstack-ai/client": {
-      "types": "./dist/tanstack-ai/client.d.ts",
-      "default": "./dist/tanstack-ai/client.js"
-    },
     "./anthropic": {
       "types": "./dist/anthropic/index.d.ts",
       "default": "./dist/anthropic/index.js"
@@ -57,7 +53,6 @@
     "@anthropic-ai/sdk": "*",
     "@s2-dev/streamstore": "^0.36.0",
     "@tanstack/ai": "^1.15.0",
-    "@tanstack/ai-client": "^1.6.0",
     "ai": ">=5.0.0"
   },
   "peerDependenciesMeta": {
@@ -65,9 +60,6 @@
       "optional": true
     },
     "@tanstack/ai": {
-      "optional": true
-    },
-    "@tanstack/ai-client": {
       "optional": true
     },
     "ai": {

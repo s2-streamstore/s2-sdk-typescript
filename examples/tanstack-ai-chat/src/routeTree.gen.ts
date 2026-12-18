@@ -11,7 +11,6 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ApiChatRouteImport } from './routes/api.chat'
-import { Route as ApiChatThreadRouteImport } from './routes/api.chat.thread'
 import { Route as ApiChatCancelRouteImport } from './routes/api.chat.cancel'
 
 const IndexRoute = IndexRouteImport.update({
@@ -24,11 +23,6 @@ const ApiChatRoute = ApiChatRouteImport.update({
   path: '/api/chat',
   getParentRoute: () => rootRouteImport,
 } as any)
-const ApiChatThreadRoute = ApiChatThreadRouteImport.update({
-  id: '/thread',
-  path: '/thread',
-  getParentRoute: () => ApiChatRoute,
-} as any)
 const ApiChatCancelRoute = ApiChatCancelRouteImport.update({
   id: '/cancel',
   path: '/cancel',
@@ -39,27 +33,24 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/api/chat': typeof ApiChatRouteWithChildren
   '/api/chat/cancel': typeof ApiChatCancelRoute
-  '/api/chat/thread': typeof ApiChatThreadRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/api/chat': typeof ApiChatRouteWithChildren
   '/api/chat/cancel': typeof ApiChatCancelRoute
-  '/api/chat/thread': typeof ApiChatThreadRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/api/chat': typeof ApiChatRouteWithChildren
   '/api/chat/cancel': typeof ApiChatCancelRoute
-  '/api/chat/thread': typeof ApiChatThreadRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/api/chat' | '/api/chat/cancel' | '/api/chat/thread'
+  fullPaths: '/' | '/api/chat' | '/api/chat/cancel'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/api/chat' | '/api/chat/cancel' | '/api/chat/thread'
-  id: '__root__' | '/' | '/api/chat' | '/api/chat/cancel' | '/api/chat/thread'
+  to: '/' | '/api/chat' | '/api/chat/cancel'
+  id: '__root__' | '/' | '/api/chat' | '/api/chat/cancel'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -83,13 +74,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiChatRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/api/chat/thread': {
-      id: '/api/chat/thread'
-      path: '/thread'
-      fullPath: '/api/chat/thread'
-      preLoaderRoute: typeof ApiChatThreadRouteImport
-      parentRoute: typeof ApiChatRoute
-    }
     '/api/chat/cancel': {
       id: '/api/chat/cancel'
       path: '/cancel'
@@ -102,12 +86,10 @@ declare module '@tanstack/react-router' {
 
 interface ApiChatRouteChildren {
   ApiChatCancelRoute: typeof ApiChatCancelRoute
-  ApiChatThreadRoute: typeof ApiChatThreadRoute
 }
 
 const ApiChatRouteChildren: ApiChatRouteChildren = {
   ApiChatCancelRoute: ApiChatCancelRoute,
-  ApiChatThreadRoute: ApiChatThreadRoute,
 }
 
 const ApiChatRouteWithChildren =

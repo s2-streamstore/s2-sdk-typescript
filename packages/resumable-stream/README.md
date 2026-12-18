@@ -43,8 +43,7 @@ The package exposes these entry points:
 - **`@s2-dev/resumable-stream/aisdk`**: a higher-level helper over `UIMessageChunk` streams for the AI SDK's `useChat`, with shared/session stream modes, server-side `stop`, `requestId` retry rejoin, and `readStoredChunks`. See the [AI SDK section](#ai-sdk) below.
 - **`@s2-dev/resumable-stream/anthropic`**: persists and replays raw `client.messages.stream(...)` events. See the [Anthropic section](#anthropic) below.
 - **`@s2-dev/resumable-stream/anthropic/client`**: browser helpers for subscribing to and reconnecting against the replay.
-- **`@s2-dev/resumable-stream/tanstack-ai`**: `s2Stream`, an S2 durability adapter for TanStack AI's built-in resumable streams, `s2Thread` for following a whole thread live, and `cancelRun`. See the [TanStack AI section](#tanstack-ai) below.
-- **`@s2-dev/resumable-stream/tanstack-ai/client`**: `threadConnection`, a TanStack AI connection that follows a thread live across tabs and devices.
+- **`@s2-dev/resumable-stream/tanstack-ai`**: `s2Stream`, an S2 durability adapter for TanStack AI's built-in resumable streams, and `cancelRun` for its `cancelUrl`. See the [TanStack AI section](#tanstack-ai) below.
 
 All entry points automatically split payloads larger than S2's 1 MiB per-record limit (for example, 10 MiB+ files or tool outputs) across multiple S2 records and transparently reassemble them on read.
 
@@ -523,20 +522,28 @@ const { messages, sendMessage, stop } = useChat({
 How it works:
 
 - Each run is one S2 stream, `tanstack-ai/runs/<runId>` by default
-  (`streamPrefix` replaces `tanstack-ai/`). Offsets are S2 sequence numbers.
+  (`streamPrefix` changes the prefix). Offsets are S2 sequence numbers.
 - The producer claims the run with a fencing token, so a second producer for
-  the same run fails instead of writing over it. If a reply to an append is
-  lost, it checks what S2 stored before going on, so nothing is lost or
-  written twice.
-- `cancelRun` writes a terminal `RUN_ERROR` and fences the producer out, from
-  any server. The producer notices within about a second and aborts
-  `abortController` with TanStack's `RUN_CANCEL_REASON`, which stops the model.
-  A cancel that arrives before the run starts ends it in advance, so the model
-  never runs.
+  the same run fails instead of writing over it. If an append's reply is lost,
+  it reads back what S2 stored before going on, so nothing is lost or written
+  twice.
+- `cancelRun` works from any server, as TanStack's own cancel does on one: it
+  records a cancel request on the run, the producer sees it within about a
+  second and aborts `abortController` with TanStack's `RUN_CANCEL_REASON`, and
+  TanStack stops the model and ends the run in the log with its `RUN_ERROR`.
+  So pass the same `abortController` to `s2Stream`, `chat()` and the response
+  helper. A cancel that arrives before the run starts ends it in advance, so
+  the model never runs.
 - A live producer heartbeats while the model is quiet. If it dies without
-  closing the run, the first reader to see no record for `leaseMs` (default
-  30 s) ends the run with a `RUN_ERROR`, exactly once, so no reader waits
-  forever.
+  closing the run, the first read that finds nothing stored for `leaseMs`
+  (default 30 s, by S2's timestamps) ends the run exactly once: with a
+  `RUN_ERROR`, or only the close if the run had finished. This works for short
+  polls too, such as TanStack's JSON transport. A live producer writes at
+  least every two thirds of `leaseMs`, so keep server clocks synced to within
+  a third of it: a reader whose clock runs further ahead of S2's could end a
+  live run.
+- A read retries a failed S2 read from where it stopped, and a run that has
+  expired fails with "Unknown or expired" instead of waiting.
 - A join waits up to `firstChunkDeadlineMs` (default 1 s) for a run to appear.
 - Each batch of chunks reaches the client after one S2 append. Use a basin on
   the Express storage class for the lowest latency.
@@ -544,72 +551,6 @@ How it works:
 To keep the conversation across reloads, add TanStack's client persistence,
 such as `localStoragePersistence()`: a reload then rejoins a run in progress
 through the `GET` route.
-
-### Live threads
-
-TanStack's resumable streams follow one run. To follow a whole thread live, so
-every tab or device sees each new prompt and reply as it happens, list runs on
-their thread and follow it with `threadConnection`:
-
-```ts
-import { s2Stream, s2Thread } from "@s2-dev/resumable-stream/tanstack-ai";
-import { chatParamsFromRequestBody } from "@tanstack/ai";
-
-// POST /api/chat: pass the request's AG-UI messages so other tabs see the prompt.
-const body = await request.json();
-const { messages, threadId, runId } = await chatParamsFromRequestBody(body);
-const adapter = s2Stream(request, {
-  ...durability,
-  abortController,
-  thread: { threadId, messages: body.messages },
-});
-
-// GET /api/chat/thread: the thread, live.
-export function GET(request: Request) {
-  return resumeServerSentEventsResponse({
-    adapter: s2Thread(request, durability),
-  });
-}
-```
-
-```tsx
-import { threadConnection } from "@s2-dev/resumable-stream/tanstack-ai/client";
-
-const connection = useMemo(
-  () =>
-    threadConnection("/api/chat", {
-      threadId,
-      threadUrl: "/api/chat/thread",
-      cancelUrl: "/api/chat/cancel",
-      fromStart: true, // rebuild the whole conversation from S2 on open
-    }),
-  [threadId],
-);
-const { messages, sendMessage, connectionStatus } = useChat({
-  connection,
-  threadId,
-  live: true,
-});
-// With `fromStart`, send once `connectionStatus` is "connected": the
-// transcript has arrived, so the request carries the history.
-```
-
-- A thread runs one run at a time. Listing a run is a compare-and-swap on the
-  thread, so a retried request never lists a run twice, and a second run while
-  one is in progress fails with "already has a run in progress". A run whose
-  producer died stops blocking the thread after `leaseMs`.
-- Every subscription starts with an event that carries its position: a
-  `CUSTOM` `s2.thread.ready` event, or with `fromStart` the transcript. `send()`
-  waits for it before posting, so it never misses its own run, however fast.
-- Each run starts with a `MESSAGES_SNAPSHOT` of its request's messages, then
-  the run itself.
-- `send()` uses TanStack's own `fetchServerSentEvents` request and returns once
-  the run is recorded; the run's chunks arrive through the thread.
-- Without `fromStart`, a subscription follows the runs that start after it.
-  With `fromStart`, it starts with the transcript so far as one
-  `MESSAGES_SNAPSHOT`, built with TanStack's `StreamProcessor`, then the run in
-  progress. A new tab or device then rebuilds the conversation from S2.
-- A dropped connection resumes from its last event.
 
 See
 [`examples/tanstack-ai-chat`](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/tanstack-ai-chat)

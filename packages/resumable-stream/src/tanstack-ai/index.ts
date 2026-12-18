@@ -23,14 +23,12 @@ import {
 	S2Error,
 	type S2Stream,
 	SeqNumMismatchError,
-	ServerError,
 } from "@s2-dev/streamstore";
 import {
 	RUN_CANCEL_REASON,
 	resolveResumeRunId,
 	type StreamChunk,
 	type StreamDurability,
-	StreamProcessor,
 } from "@tanstack/ai";
 import {
 	appendExactly,
@@ -39,13 +37,10 @@ import {
 	isFenceRecord,
 	isTerminalFence,
 	isTrimRecord,
+	partOf,
 	terminalFenceToken,
 } from "../protocol.js";
-import {
-	isMissingStreamError,
-	readAvailableDataRecords,
-	readLastFence,
-} from "../shared.js";
+import { isMissingStreamError, readAvailableDataRecords } from "../shared.js";
 
 /**
  * A position in a run: the S2 sequence number of a chunk's last record, or
@@ -63,7 +58,11 @@ export interface S2StreamInit {
 export interface S2StreamOptions {
 	/** Existing S2 client. The caller owns its lifecycle. */
 	s2?: S2;
-	/** Used when `s2` is not given. Defaults to `process.env.S2_ACCESS_TOKEN`. */
+	/**
+	 * Used when `s2` is not given. Defaults to `process.env.S2_ACCESS_TOKEN`.
+	 * One client is kept per token, endpoints and compression for the life of
+	 * the process; with a token per tenant, pass `s2` instead.
+	 */
 	accessToken?: string;
 	/** Used when `s2` is not given. Defaults to `S2Environment.parse().endpoints`. */
 	endpoints?: S2Endpoints | S2EndpointsInit;
@@ -71,24 +70,13 @@ export interface S2StreamOptions {
 	compression?: S2Compression;
 	/** Basin that holds the runs. Defaults to `process.env.S2_BASIN`. */
 	basin?: string;
-	/**
-	 * Prefix for stream names: runs go under `<prefix>runs/` and threads under
-	 * `<prefix>threads/`. Defaults to `tanstack-ai/`.
-	 */
+	/** Prefix for each run's stream name. Defaults to `tanstack-ai/runs/`. */
 	streamPrefix?: string;
 	/**
-	 * For a producer: also lists the run on its thread, so {@link s2Thread}
-	 * subscribers, such as other tabs, follow it live. `messages` are the
-	 * request's AG-UI messages (the POST body's `messages`); subscribers get
-	 * them as a `MESSAGES_SNAPSHOT` before the run, so they see the prompt too.
-	 * A thread runs one run at a time: while another run on it is in
-	 * progress, this run fails to start.
-	 */
-	thread?: { threadId: string; messages?: ReadonlyArray<unknown> };
-	/**
-	 * Aborted with TanStack's `RUN_CANCEL_REASON` when {@link cancelRun} ends
-	 * this run, from any host. Pass the same controller to `chat()` and to the
-	 * response helper so the model call stops too.
+	 * Aborted with TanStack's `RUN_CANCEL_REASON` when {@link cancelRun} asks
+	 * this run to stop, from any host. Pass the same controller to `chat()` and
+	 * to the response helper: the model stops, and TanStack ends the run with
+	 * its `RUN_ERROR`. Without it, a cancel does not stop the run.
 	 */
 	abortController?: AbortController;
 	/**
@@ -105,12 +93,15 @@ export interface S2StreamOptions {
 	firstChunkDeadlineMs?: number;
 }
 
-const DEFAULT_STREAM_PREFIX = "tanstack-ai/";
+const DEFAULT_STREAM_PREFIX = "tanstack-ai/runs/";
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_FIRST_CHUNK_DEADLINE_MS = 1_000;
 const WATCH_INTERVAL_MS = 1_000;
 const JOIN_POLL_MS = 100;
+const STALE_CHECK_MS = 5_000;
+const RETRY_BACKOFF_MS = [250, 500, 1_000, 2_000, 5_000] as const;
 const HEARTBEAT_HEADER = "s2-heartbeat";
+const CANCEL_HEADER = "s2-cancel";
 
 const clients = new Map<string, S2>();
 
@@ -147,16 +138,9 @@ function basinFor(options: S2StreamOptions) {
 	return clientFor(options).basin(basin);
 }
 
-function streamName(
-	kind: "runs" | "threads",
-	id: string,
-	options: S2StreamOptions,
-): string {
-	return `${options.streamPrefix ?? DEFAULT_STREAM_PREFIX}${kind}/${id}`;
-}
-
 function streamFor(runId: string, options: S2StreamOptions): S2Stream {
-	return basinFor(options).stream(streamName("runs", runId, options));
+	const prefix = options.streamPrefix ?? DEFAULT_STREAM_PREFIX;
+	return basinFor(options).stream(`${prefix}${runId}`);
 }
 
 function assertId(id: string, name = "runId"): string {
@@ -166,15 +150,6 @@ function assertId(id: string, name = "runId"): string {
 		);
 	}
 	return id;
-}
-
-/** Whether records fit one append, so they land together. */
-function fitsOneAppend(records: ReadonlyArray<AppendRecord>): boolean {
-	return (
-		records.length <= MAX_APPEND_RECORDS &&
-		records.reduce((bytes, record) => bytes + record.meteredBytes, 0) <=
-			MAX_APPEND_BYTES
-	);
 }
 
 function parseOffset(offset: string): number | "-1" | "now" {
@@ -210,10 +185,27 @@ function runErrorRecords(message: string, code: string): AppendRecord[] {
 	];
 }
 
-function isHeartbeat(record: Pick<ReadRecord<"string">, "headers">): boolean {
+/** A record that carries no chunk, only a signal in its one header. */
+function controlRecord(header: string): AppendRecord {
+	return AppendRecord.string({ body: "", headers: [[header, ""]] });
+}
+
+function isCancelRequest(
+	record: Pick<ReadRecord<"string">, "headers">,
+): boolean {
 	return (
-		record.headers?.length === 1 && record.headers[0]![0] === HEARTBEAT_HEADER
+		record.headers?.length === 1 && record.headers[0]![0] === CANCEL_HEADER
 	);
+}
+
+/**
+ * What a producer's writes fail with once its readers ended the run, having
+ * taken it for dead. TanStack reports an `AbortError` as `Request aborted`.
+ */
+function takenOver(): Error {
+	const error = new Error("The run was ended by its readers");
+	error.name = "AbortError";
+	return error;
 }
 
 function isFencedOut(error: unknown): boolean {
@@ -268,43 +260,182 @@ function appendBatches(records: ReadonlyArray<AppendRecord>): AppendRecord[][] {
 	return batches;
 }
 
-async function tailOf(stream: S2Stream): Promise<number> {
+/** The next sequence number and the last record's S2 timestamp. */
+async function tailPosition(
+	stream: S2Stream,
+): Promise<{ seqNum: number; timestamp: number }> {
 	return await stream.checkTail().then(
-		({ tail }) => tail.seqNum,
+		({ tail }) => ({ seqNum: tail.seqNum, timestamp: tail.timestamp }),
 		(error: unknown) => {
-			if (isMissingStreamError(error)) return 0;
+			if (isMissingStreamError(error)) return { seqNum: 0, timestamp: 0 };
 			throw error;
 		},
 	);
 }
 
-async function lastRecord(
+/**
+ * The record at `seqNum`, or `undefined` if it is gone. One record is at most
+ * 1 MiB, so it always fits in one read.
+ */
+async function recordAt(
 	stream: S2Stream,
-): Promise<ReadRecord<"string"> | null> {
-	const batch = await stream
+	seqNum: number,
+): Promise<ReadRecord<"string"> | undefined> {
+	const records = await stream
 		.read(
 			{
-				start: { from: { tailOffset: 1 } },
+				start: { from: { seqNum } },
 				stop: { limits: { count: 1 }, waitSecs: 0 },
 			},
 			{ as: "string" },
 		)
-		.catch((error: unknown) => {
-			if (isMissingStreamError(error) || error instanceof ReadUnwrittenError) {
-				return null;
-			}
-			throw error;
-		});
-	return batch?.records.at(-1) ?? null;
+		.then(
+			(batch) => batch.records,
+			(error: unknown) => {
+				if (
+					isMissingStreamError(error) ||
+					error instanceof ReadUnwrittenError
+				) {
+					return [];
+				}
+				throw error;
+			},
+		);
+	return records[0]?.seqNum === seqNum ? records[0] : undefined;
+}
+
+/** Every record from `from` up to `to`, over as many reads as that takes. */
+async function recordsBetween(
+	stream: S2Stream,
+	from: number,
+	to: number,
+): Promise<ReadRecord<"string">[]> {
+	const records: ReadRecord<"string">[] = [];
+	for (let next = from; next < to; ) {
+		const batch = await stream.read(
+			{
+				start: { from: { seqNum: next } },
+				stop: { limits: { count: to - next }, waitSecs: 0 },
+			},
+			{ as: "string" },
+		);
+		const last = batch.records.at(-1);
+		if (!last) break;
+		records.push(...batch.records.filter((record) => record.seqNum < to));
+		next = last.seqNum + 1;
+	}
+	return records;
+}
+
+/**
+ * Whether a chunk ends a run for good, the same rule TanStack core uses: a
+ * `RUN_ERROR`, or a `RUN_FINISHED` that is not an intermediate tool-call turn.
+ */
+function isFinalTerminal(chunk: StreamChunk): boolean {
+	if (chunk.type === "RUN_ERROR") return true;
+	if (chunk.type !== "RUN_FINISHED") return false;
+	const finished = chunk as {
+		finishReason?: string;
+		outcome?: { type?: string };
+		metadata?: { tanstack?: { finishReason?: string; loopStopped?: boolean } };
+	};
+	if (finished.outcome?.type === "interrupt") return true;
+	const tanstack = finished.metadata?.tanstack;
+	if (tanstack?.loopStopped === true) return true;
+	return (finished.finishReason ?? tanstack?.finishReason) !== "tool_calls";
+}
+
+/** Whether a record holds a whole chunk that ends the run for good. */
+function isFinalChunkRecord(record: ReadRecord<"string">): boolean {
+	if (record.headers?.length || !record.body) return false;
+	try {
+		return isFinalTerminal(JSON.parse(record.body) as StreamChunk);
+	} catch {
+		return false;
+	}
+}
+
+interface RunState {
+	/** The producer's fencing token, while the run is open. */
+	token: string | undefined;
+	open: boolean;
+	/** The next sequence number. */
+	tail: number;
+	/** When the last record was stored, by S2's clock. */
+	lastWriteAt: number;
+	/** The run's last chunk ends it; only the close is missing. */
+	finished: boolean;
+	/** The last record, if it is still stored. */
+	last: ReadRecord<"string"> | undefined;
+	/**
+	 * The claim or the last record is gone: retention or a trim removed the
+	 * run's records.
+	 */
+	headless: boolean;
+}
+
+/**
+ * A run's state from a few small reads, however large its records: the tail
+ * gives the last write's time, a terminal fence is always the last record,
+ * and the claim is record 0. `null` if the run does not exist or holds
+ * nothing.
+ */
+async function runState(stream: S2Stream): Promise<RunState | null> {
+	const { seqNum: tail, timestamp: lastWriteAt } = await tailPosition(stream);
+	if (tail === 0) return null;
+	const state: RunState = {
+		token: undefined,
+		open: false,
+		tail,
+		lastWriteAt,
+		finished: false,
+		last: undefined,
+		headless: false,
+	};
+	const last = await recordAt(stream, tail - 1);
+	if (!last) return { ...state, headless: true };
+	state.last = last;
+	if (isFenceRecord(last) && isTerminalFence(last)) {
+		return { ...state, finished: true };
+	}
+	const claim = tail === 1 ? last : await recordAt(stream, 0);
+	if (!claim || !isFenceRecord(claim)) return { ...state, headless: true };
+	// The producer stops heartbeating once its last chunk ends the run, so
+	// only cancel requests can follow that chunk.
+	let chunk: ReadRecord<"string"> | undefined = last;
+	for (let steps = 0; chunk && isCancelRequest(chunk) && steps < 16; steps++) {
+		chunk =
+			chunk.seqNum > 0 ? await recordAt(stream, chunk.seqNum - 1) : undefined;
+	}
+	return {
+		...state,
+		token: claim.body,
+		open: true,
+		finished: chunk !== undefined && isFinalChunkRecord(chunk),
+	};
+}
+
+function assertDuration(value: number, name: string): number {
+	if (!Number.isFinite(value) || value < 0) {
+		throw new RangeError(
+			`${name} must be a finite, non-negative number of milliseconds: ${value}`,
+		);
+	}
+	return value;
 }
 
 interface Producer {
 	stream: S2Stream;
 	token: string;
 	nextSeqNum: number;
+	/** A write's outcome was unknown: read the tail before the next one. */
+	resync: boolean;
 	lastWriteAt: number;
 	stopped: boolean;
 	fencedOut: boolean;
+	cancelRequested: boolean;
+	/** The last chunk written ends the run for good: only the close is left. */
+	finalWritten: boolean;
 }
 
 /**
@@ -316,8 +447,7 @@ interface Producer {
  *   `close()`, never at a terminal chunk, as TanStack requires.
  * - The producer claims the run with a fencing token, so a second producer for
  *   the same run fails instead of writing over it.
- * - {@link cancelRun} ends a run from any host; `abortController` lets the
- *   producer stop the model when that happens.
+ * - {@link cancelRun} stops a run from any host, through `abortController`.
  * - A producer that dies without `close()` is ended by its readers after
  *   `leaseMs` without a record.
  */
@@ -338,11 +468,19 @@ export function s2Stream(
 		);
 	}
 	const runId = assertId(requestedRunId);
-	const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
+	const leaseMs = assertDuration(
+		options.leaseMs ?? DEFAULT_LEASE_MS,
+		"leaseMs",
+	);
+	if (leaseMs === 0) throw new RangeError("leaseMs must be greater than 0");
 	// Ticks often enough that a quiet producer writes well within each lease.
 	const watchMs = Math.min(WATCH_INTERVAL_MS, leaseMs / 3);
-	const firstChunkDeadlineMs =
-		options.firstChunkDeadlineMs ?? DEFAULT_FIRST_CHUNK_DEADLINE_MS;
+	// How often a quiet reader checks whether the run's producer is gone.
+	const checkMs = Math.min(leaseMs, STALE_CHECK_MS);
+	const firstChunkDeadlineMs = assertDuration(
+		options.firstChunkDeadlineMs ?? DEFAULT_FIRST_CHUNK_DEADLINE_MS,
+		"firstChunkDeadlineMs",
+	);
 
 	let opChain: Promise<unknown> = Promise.resolve();
 	const serialized = <R>(fn: () => Promise<R>): Promise<R> => {
@@ -353,6 +491,7 @@ export function s2Stream(
 
 	let producer: Promise<Producer> | undefined;
 
+	/** Readers ended the run, taking this producer for dead: stop the model. */
 	const fenceOut = (state: Producer) => {
 		if (state.fencedOut) return;
 		state.fencedOut = true;
@@ -360,26 +499,110 @@ export function s2Stream(
 		options.abortController?.abort(RUN_CANCEL_REASON);
 	};
 
+	/**
+	 * Stops the model, as TanStack's own cancel does. TanStack then appends the
+	 * run's `RUN_ERROR` and closes it through this adapter.
+	 */
+	const requestCancel = (state: Producer) => {
+		if (state.cancelRequested || state.stopped) return;
+		state.cancelRequested = true;
+		options.abortController?.abort(RUN_CANCEL_REASON);
+	};
+
+	/**
+	 * Counts the records this producer did not: cancel requests, or its own
+	 * from an append whose outcome it could not learn. Throws if the run ended.
+	 */
+	const catchUp = async (state: Producer) => {
+		const { seqNum: tail } = await tailPosition(state.stream);
+		// At most one append of its own plus cancel requests: a small read.
+		const landed =
+			tail < state.nextSeqNum
+				? undefined
+				: await recordsBetween(state.stream, state.nextSeqNum, tail);
+		if (
+			!landed ||
+			landed.some((record) => isFenceRecord(record) && isTerminalFence(record))
+		) {
+			fenceOut(state);
+			throw takenOver();
+		}
+		if (landed.some(isCancelRequest)) requestCancel(state);
+		state.nextSeqNum = tail;
+		state.resync = false;
+	};
+
+	/**
+	 * Whether cancel requests or trims took the place a batch was appended at.
+	 * If so, the batch cannot have landed: it goes after them.
+	 */
+	const skipForeignRecords = async (
+		state: Producer,
+		error: unknown,
+	): Promise<boolean> => {
+		const root = error instanceof S2Error ? error.rootCause() : undefined;
+		if (!(root instanceof SeqNumMismatchError)) return false;
+		const count = root.assignableSeqNum - state.nextSeqNum;
+		if (count <= 0 || count > MAX_APPEND_RECORDS) return false;
+		const between = await state.stream
+			.read(
+				{
+					start: { from: { seqNum: state.nextSeqNum } },
+					stop: { limits: { count }, waitSecs: 0 },
+				},
+				{ as: "string" },
+			)
+			.then(
+				(batch) => batch.records,
+				() => [],
+			);
+		if (
+			between.length !== count ||
+			!between.every(
+				(record) => isCancelRequest(record) || isTrimRecord(record),
+			)
+		) {
+			return false;
+		}
+		state.nextSeqNum = root.assignableSeqNum;
+		if (between.some(isCancelRequest)) requestCancel(state);
+		return true;
+	};
+
+	/** Appends records in order. Returns the sequence number each landed at. */
 	const write = async (
 		state: Producer,
 		records: ReadonlyArray<AppendRecord>,
-	): Promise<void> => {
+	): Promise<number[]> => {
+		if (state.resync) await catchUp(state);
+		const seqNums: number[] = [];
 		for (const batch of appendBatches(records)) {
-			try {
-				state.nextSeqNum = await appendExactly(state.stream, batch, {
-					fencingToken: state.token,
-					matchSeqNum: state.nextSeqNum,
-				});
-			} catch (error) {
-				if (isFencedOut(error)) fenceOut(state);
-				throw error;
+			for (;;) {
+				const start = state.nextSeqNum;
+				try {
+					state.nextSeqNum = await appendExactly(state.stream, batch, {
+						fencingToken: state.token,
+						matchSeqNum: start,
+					});
+					for (let i = 0; i < batch.length; i += 1) seqNums.push(start + i);
+					break;
+				} catch (error) {
+					if (isFencedOut(error)) {
+						fenceOut(state);
+						throw takenOver();
+					}
+					if (await skipForeignRecords(state, error)) continue;
+					state.resync = true;
+					throw error;
+				}
 			}
 			state.lastWriteAt = Date.now();
 		}
+		return seqNums;
 	};
 
-	// While the run is open: notice a cancel from another host, and heartbeat
-	// so readers can tell a quiet model from a dead producer.
+	// While the run is open: notice a cancel request from any host, and
+	// heartbeat so readers can tell a quiet model from a dead producer.
 	const watch = async (state: Producer) => {
 		while (!state.stopped) {
 			await sleep(watchMs);
@@ -388,105 +611,33 @@ export function s2Stream(
 			await serialized(async () => {
 				if (state.stopped) return;
 				const { tail } = await state.stream.checkTail();
-				if (tail.seqNum > state.nextSeqNum) {
-					// Someone else wrote: a cancel or a reaper fenced this run out.
-					const { fence } = await readLastFence(state.stream);
-					if (fence && fence.body !== state.token) fenceOut(state);
-					return;
-				}
+				if (tail.seqNum !== state.nextSeqNum) await catchUp(state);
+				// After the final chunk only the close is left; readers rely on
+				// nothing but cancel requests following that chunk.
+				if (state.finalWritten) return;
 				if (Date.now() - state.lastWriteAt >= leaseMs / 3) {
-					await write(state, [
-						AppendRecord.string({
-							body: "",
-							headers: [[HEARTBEAT_HEADER, ""]],
-						}),
-					]);
+					await write(state, [controlRecord(HEARTBEAT_HEADER)]);
 				}
 			}).catch(() => {});
 		}
 	};
 
-	/** Lists the run on its thread, in one append so concurrent runs cannot split it. */
-	/** Whether a run still has a live producer; a stale one is ended here. */
-	const runIsLive = async (otherRunId: string): Promise<boolean> => {
-		const stream = streamFor(otherRunId, options);
-		try {
-			const { fence, nextSeqNum } = await readLastFence(stream);
-			if (!fence?.active) return false;
-			const last = await lastRecord(stream);
-			// A live producer writes at least every third of a lease.
-			if (last && Date.now() - last.timestamp < leaseMs) return true;
-			await reap(stream, nextSeqNum);
-			return false;
-		} finally {
-			await stream.close();
-		}
-	};
-
-	/**
-	 * Lists the run on its thread. A thread runs one run at a time, and each
-	 * listing is a compare-and-swap on the thread's tail, so a retried listing
-	 * never appears twice.
-	 */
-	const listOnThread = async (
-		thread: NonNullable<S2StreamOptions["thread"]>,
-	) => {
-		const threadId = assertId(thread.threadId, "threadId");
-		const stream = basinFor(options).stream(
-			streamName("threads", threadId, options),
-		);
-		const timestamp = Date.now();
-		let records = dataRecords(
-			JSON.stringify({ runId, timestamp, messages: thread.messages }),
-		);
-		// One append, so the pointer lands whole; a history too large for one
-		// append is left out, and the run still lists.
-		if (!fitsOneAppend(records)) {
-			records = dataRecords(JSON.stringify({ runId, timestamp }));
-		}
-		try {
-			for (;;) {
-				const tail = await tailOf(stream);
-				const last = tail > 0 ? await lastRecord(stream) : null;
-				const previous = last ? (JSON.parse(last.body) as ThreadPointer) : null;
-				// Listed already: a retry whose first attempt landed.
-				if (previous?.runId === runId) return;
-				if (previous && (await runIsLive(previous.runId))) {
-					throw new Error(
-						`Thread ${JSON.stringify(threadId)} already has a run in progress`,
-					);
-				}
-				try {
-					await stream.append(
-						AppendInput.create(records, { matchSeqNum: tail }),
-					);
-					return;
-				} catch (error) {
-					// The thread moved: another listing, or this one after a lost reply.
-					if (!isConflict(error)) throw error;
-				}
-			}
-		} finally {
-			await stream.close();
-		}
-	};
-
+	/** Claims the run for this producer, so no other producer can write it. */
 	const claim = async (): Promise<Producer> => {
 		const stream = streamFor(runId, options);
 		const token = `run-${randomToken(8)}`;
 		let nextSeqNum: number;
 		try {
-			nextSeqNum = await appendExactly(
-				stream,
-				[AppendRecord.fence(token, Date.now())],
-				{ fencingToken: "", matchSeqNum: 0 },
-			);
+			nextSeqNum = await appendExactly(stream, [AppendRecord.fence(token)], {
+				fencingToken: "",
+				matchSeqNum: 0,
+			});
 		} catch (error) {
 			try {
 				if (isConflict(error)) {
-					const { fence } = await readLastFence(stream);
+					const run = await runState(stream);
 					throw new Error(
-						fence?.active === false
+						run?.open === false
 							? `Run ${JSON.stringify(runId)} was cancelled or already ended`
 							: `Run ${JSON.stringify(runId)} already has a producer`,
 						{ cause: error },
@@ -497,30 +648,16 @@ export function s2Stream(
 				await stream.close();
 			}
 		}
-		if (options.thread) {
-			try {
-				await listOnThread(options.thread);
-			} catch (error) {
-				// Unlisted, thread subscribers would never see it: end it instead.
-				await stream
-					.append(
-						AppendInput.create(
-							[AppendRecord.fence(terminalFenceToken("error"))],
-							{ fencingToken: token },
-						),
-					)
-					.catch(() => {});
-				await stream.close();
-				throw error;
-			}
-		}
 		const state: Producer = {
 			stream,
 			token,
 			nextSeqNum,
+			resync: false,
 			lastWriteAt: Date.now(),
 			stopped: false,
 			fencedOut: false,
+			cancelRequested: false,
+			finalWritten: false,
 		};
 		void watch(state);
 		return state;
@@ -530,21 +667,48 @@ export function s2Stream(
 		return producer;
 	};
 
-	/** Ends a run whose producer stopped writing for a whole lease. */
-	const reap = async (stream: S2Stream, tail: number) => {
-		const { fence } = await readLastFence(stream);
-		if (!fence?.active) return;
+	/**
+	 * Ends a run whose producer is gone, exactly once: with a `RUN_ERROR`, or,
+	 * if its last chunk already ended it, with just the close it never wrote.
+	 */
+	const reap = async (stream: S2Stream, state: RunState) => {
+		if (!state.open || state.token === undefined) return;
+		const records = state.finished
+			? [AppendRecord.fence(terminalFenceToken("end"))]
+			: runErrorRecords("Run producer stopped responding", "producer_lost");
 		try {
 			await stream.append(
-				AppendInput.create(
-					runErrorRecords("Run producer stopped responding", "producer_lost"),
-					{ fencingToken: fence.body, matchSeqNum: tail },
-				),
+				AppendInput.create(records, {
+					fencingToken: state.token,
+					matchSeqNum: state.tail,
+				}),
 			);
 		} catch (error) {
 			// Someone else wrote first: the producer, or another reader.
 			if (!isConflict(error)) throw error;
 		}
+	};
+
+	/**
+	 * Ends the run if nothing was stored for a whole lease. A live producer
+	 * writes at least every third of one, so only a dead producer is ended.
+	 * Judged by S2's stored timestamps, not by how long a reader has waited, so
+	 * short polls and proxies that cut connections still end dead runs. Also
+	 * says whether the run is gone.
+	 */
+	const checkRun = async (
+		stream: S2Stream,
+	): Promise<"open" | "closed" | "expired" | "missing"> => {
+		const state = await runState(stream);
+		if (state === null) return "missing";
+		const stale = Date.now() - state.lastWriteAt >= leaseMs;
+		// Without its fences a run cannot be ended here; once nothing has been
+		// written for a lease, nothing will end it.
+		if (state.headless) return stale ? "expired" : "open";
+		if (!state.open) return "closed";
+		if (!stale) return "open";
+		await reap(stream, state);
+		return "closed";
 	};
 
 	/** Waits for a joined run to exist. Returns its tail, or undefined if aborted. */
@@ -570,6 +734,14 @@ export function s2Stream(
 		}
 	};
 
+	const unknownRun = () =>
+		new Error(`Unknown or expired S2 stream run: ${JSON.stringify(runId)}`);
+
+	/**
+	 * Tails the run from `fromSeqNum` until its close. A failed S2 read is
+	 * retried from the next record for as long as the reader is there; the
+	 * liveness check ends a run whose producer is gone.
+	 */
 	async function* tail(
 		stream: S2Stream,
 		fromSeqNum: number,
@@ -579,105 +751,130 @@ export function s2Stream(
 		const forwardAbort = () => abort.abort(signal?.reason);
 		signal?.addEventListener("abort", forwardAbort, { once: true });
 		if (signal?.aborted) forwardAbort();
-		const opened = await stream
-			.readSession(
-				{ start: { from: { seqNum: fromSeqNum } } },
-				{ as: "string", signal: abort.signal },
-			)
-			.then(
-				(session) => ({ session }),
-				(error: unknown) => ({ error }),
-			);
-		if ("error" in opened) {
-			signal?.removeEventListener("abort", forwardAbort);
-			if (abort.signal.aborted) return;
-			if (isMissingStreamError(opened.error)) {
-				throw new Error(
-					`Unknown or expired S2 stream run: ${JSON.stringify(runId)}`,
-				);
-			}
-			throw opened.error;
-		}
-		const { session } = opened;
-		const reader = session.getReader();
 		const assembler = createPartAssembler();
-		let observedTail = fromSeqNum;
-		let observedAt = Date.now();
-		let delivered = false;
-		let pending: ReturnType<typeof reader.read> | undefined;
+		const timedOut = Symbol("timeout");
+		let next = fromSeqNum;
+		let failures = 0;
 		try {
-			const timedOut = Symbol("timeout");
+			// A short-lived read, such as a JSON poll, must still end a dead run.
+			const status = await checkRun(stream).catch(() => "open" as const);
+			if (status === "expired") throw unknownRun();
 			for (;;) {
-				pending ??= reader.read();
-				const timer = new AbortController();
-				const forwardTimer = () => timer.abort();
-				abort.signal.addEventListener("abort", forwardTimer, { once: true });
-				let result: Awaited<typeof pending> | typeof timedOut;
-				try {
-					result = await Promise.race([
-						pending,
-						sleep(leaseMs - (Date.now() - observedAt), timer.signal).then(
-							(): typeof timedOut => timedOut,
-						),
-					]);
-				} catch (error) {
-					if (abort.signal.aborted) return;
-					// The session reports a missing stream on its first read.
-					if (!delivered && isMissingStreamError(error)) {
-						throw new Error(
-							`Unknown or expired S2 stream run: ${JSON.stringify(runId)}`,
+				if (abort.signal.aborted) return;
+				const opened = await stream
+					.readSession(
+						{ start: { from: { seqNum: next } } },
+						{ as: "string", signal: abort.signal },
+					)
+					.then(
+						(session) => ({ session }),
+						(error: unknown) => ({ error }),
+					);
+				let failure: unknown;
+				if ("error" in opened) {
+					failure = opened.error;
+				} else {
+					const { session } = opened;
+					const reader = session.getReader();
+					let observedAt = Date.now();
+					let pending: ReturnType<typeof reader.read> | undefined;
+					try {
+						for (;;) {
+							pending ??= reader.read();
+							const timer = new AbortController();
+							const forwardTimer = () => timer.abort();
+							abort.signal.addEventListener("abort", forwardTimer, {
+								once: true,
+							});
+							let result: Awaited<typeof pending> | typeof timedOut;
+							try {
+								result = await Promise.race([
+									pending,
+									sleep(checkMs - (Date.now() - observedAt), timer.signal).then(
+										(): typeof timedOut => timedOut,
+									),
+								]);
+							} finally {
+								timer.abort();
+								abort.signal.removeEventListener("abort", forwardTimer);
+							}
+							if (abort.signal.aborted) return;
+							if (result === timedOut) {
+								// Quiet for a while: end the run if its producer is gone.
+								const run = await checkRun(stream).catch(() => "open" as const);
+								if (run === "expired" || run === "missing") throw unknownRun();
+								observedAt = Date.now();
+								continue;
+							}
+							pending = undefined;
+							if (result.done) return;
+							const record = result.value;
+							failures = 0;
+							next = record.seqNum + 1;
+							observedAt = Date.now();
+							if (isFenceRecord(record)) {
+								assembler.reset();
+								if (isTerminalFence(record)) return;
+								continue;
+							}
+							// Heartbeats and cancel requests have no body.
+							if (isTrimRecord(record) || !record.body) continue;
+							const body = assembler.push(record);
+							if (body === undefined) continue;
+							yield {
+								offset: String(record.seqNum),
+								chunk: JSON.parse(body) as StreamChunk,
+							};
+						}
+					} catch (error) {
+						failure = error;
+					} finally {
+						await reader.cancel().catch(() => {});
+						reader.releaseLock();
+						await Promise.resolve(session[Symbol.asyncDispose]?.()).catch(
+							() => {},
 						);
 					}
-					throw error;
-				} finally {
-					timer.abort();
-					abort.signal.removeEventListener("abort", forwardTimer);
 				}
 				if (abort.signal.aborted) return;
-				if (result === timedOut) {
-					// No record for a whole lease. A live producer heartbeats, so
-					// unless the tail moved, it is gone: end the run for every reader.
-					try {
-						const { tail: current } = await stream.checkTail();
-						if (current.seqNum === observedTail) {
-							await reap(stream, current.seqNum);
-						}
-						observedTail = current.seqNum;
-					} catch {
-						// A failed check is retried after the next lease.
-					}
-					observedAt = Date.now();
-					continue;
-				}
-				pending = undefined;
-				if (result.done) return;
-				const record = result.value;
-				delivered = true;
-				observedTail = record.seqNum + 1;
-				observedAt = Date.now();
-				if (isFenceRecord(record)) {
-					assembler.reset();
-					if (isTerminalFence(record)) return;
-					continue;
-				}
-				if (isTrimRecord(record) || isHeartbeat(record) || !record.body) {
-					continue;
-				}
-				const body = assembler.push(record);
-				if (body === undefined) continue;
-				yield {
-					offset: String(record.seqNum),
-					chunk: JSON.parse(body) as StreamChunk,
-				};
+				// The session reports a missing stream on open or on its first read.
+				if (isMissingStreamError(failure)) throw unknownRun();
+				const retryable = failure instanceof S2Error && failure.isRetryable();
+				if (!retryable) throw failure;
+				// A transient S2 failure: reopen after the last record delivered.
+				failures += 1;
+				await sleep(
+					RETRY_BACKOFF_MS[Math.min(failures, RETRY_BACKOFF_MS.length) - 1]!,
+					abort.signal,
+				);
 			}
 		} finally {
 			signal?.removeEventListener("abort", forwardAbort);
 			abort.abort();
-			await reader.cancel().catch(() => {});
-			reader.releaseLock();
-			await Promise.resolve(session[Symbol.asyncDispose]?.()).catch(() => {});
 		}
 	}
+
+	/**
+	 * Where a join at "now" starts: the tail, or the first part of a chunk
+	 * still being written, so the join gets that chunk whole, as its offset is
+	 * after "now". `undefined` if the run is already closed.
+	 */
+	const joinPoint = async (
+		stream: S2Stream,
+		current: number,
+	): Promise<number | undefined> => {
+		const last = await recordAt(stream, current - 1);
+		if (last && isFenceRecord(last) && isTerminalFence(last)) return undefined;
+		let start = current;
+		for (let at = last; at; ) {
+			const part = partOf(at);
+			if (part === "first") start = at.seqNum;
+			// Cancel requests can land between the appends of one chunk.
+			if ((part !== "more" && !isCancelRequest(at)) || at.seqNum === 0) break;
+			at = await recordAt(stream, at.seqNum - 1);
+		}
+		return start;
+	};
 
 	return {
 		resumeFrom: () => resumeOffset,
@@ -685,15 +882,17 @@ export function s2Stream(
 		append: (chunks) =>
 			serialized(async () => {
 				const state = await ensureProducer();
+				if (state.fencedOut) throw takenOver();
 				const records: AppendRecord[] = [];
 				const lastRecordIndex: number[] = [];
 				for (const chunk of chunks) {
 					records.push(...dataRecords(JSON.stringify(chunk)));
 					lastRecordIndex.push(records.length - 1);
 				}
-				const firstSeqNum = state.nextSeqNum;
-				await write(state, records);
-				return lastRecordIndex.map((index) => String(firstSeqNum + index));
+				const seqNums = await write(state, records);
+				const lastChunk = chunks.at(-1);
+				if (lastChunk) state.finalWritten = isFinalTerminal(lastChunk);
+				return lastRecordIndex.map((index) => String(seqNums[index]));
 			}),
 
 		close: () =>
@@ -702,13 +901,33 @@ export function s2Stream(
 				const state = await ensureProducer();
 				state.stopped = true;
 				try {
-					if (!state.fencedOut) {
+					if (state.fencedOut) return;
+					try {
 						await write(state, [AppendRecord.fence(terminalFenceToken("end"))]);
+					} catch (error) {
+						if (state.fencedOut) return;
+						const run = await runState(state.stream);
+						// Its readers already ended the run.
+						if (!run?.open || run.token !== state.token) return;
+						// Still this producer's: close it with a check on the token only,
+						// which neither a lost reply nor a stale position can defeat. A
+						// retry after this close landed fails on the token it set.
+						const end = AppendRecord.fence(terminalFenceToken("end"));
+						try {
+							await state.stream.append(
+								AppendInput.create([end], { fencingToken: state.token }),
+							);
+						} catch (retryError) {
+							const root =
+								retryError instanceof S2Error
+									? retryError.rootCause()
+									: undefined;
+							const landed =
+								root instanceof FencingTokenMismatchError &&
+								root.currentFencingToken === end.body;
+							if (!landed) throw retryError;
+						}
 					}
-				} catch (error) {
-					// A cancel or a reaper already ended the run.
-					const { fence } = await readLastFence(state.stream);
-					if (fence?.active !== false) throw error;
 				} finally {
 					await state.stream.close();
 				}
@@ -729,11 +948,10 @@ export function s2Stream(
 						},
 					);
 					if (current > 0) {
-						const { fence, nextSeqNum } = await readLastFence(stream);
-						if (fence && !fence.active && fence.seqNum === nextSeqNum - 1) {
-							return;
-						}
-						yield* tail(stream, current, signal);
+						const start = await joinPoint(stream, current);
+						// Already closed at "now": nothing follows.
+						if (start === undefined) return;
+						yield* tail(stream, start, signal);
 						return;
 					}
 				}
@@ -771,11 +989,13 @@ export function s2Stream(
 }
 
 /**
- * Ends a run from any host: appends a terminal `RUN_ERROR` and fences out its
- * producer, whose `abortController` then aborts with `RUN_CANCEL_REASON`.
- * Call it from the route behind TanStack's `cancelUrl`. A cancel that arrives
- * before the run starts ends it in advance, so the model never runs. Returns
- * `false` if the run already ended.
+ * Stops a run from any host: the server side of TanStack's `cancelUrl`. It
+ * records a cancel request on the run; the producer sees it within about a
+ * second and aborts its `abortController` with `RUN_CANCEL_REASON`, and
+ * TanStack ends the run with its `RUN_ERROR`, as its own cancel does. A cancel
+ * that arrives before the run starts ends it in advance, so the model never
+ * runs. Returns `false` if the run had already ended, or its last chunk had;
+ * a run whose last chunk was already on its way can still finish.
  */
 export async function cancelRun(
 	runId: string,
@@ -783,364 +1003,65 @@ export async function cancelRun(
 ): Promise<boolean> {
 	const stream = streamFor(assertId(runId), options);
 	try {
-		const records = runErrorRecords("Request aborted", "aborted");
-		const endToken = records.at(-1)!.body;
-		const { fence } = await readLastFence(stream);
-		if (fence && !fence.active) return false;
-		try {
-			await stream.append(
-				AppendInput.create(
-					records,
-					fence
-						? { fencingToken: fence.body }
-						: // Not started yet: end it before its producer can claim it.
-							{ fencingToken: "", matchSeqNum: 0 },
-				),
-			);
-			return true;
-		} catch (error) {
-			const root = error instanceof S2Error ? error.rootCause() : undefined;
-			// A retry after this cancel landed fails on the token it set.
-			if (
-				root instanceof FencingTokenMismatchError &&
-				root.currentFencingToken === endToken
-			) {
+		// Each retry follows a change in the run: it started or it ended.
+		for (let attempt = 0; attempt < 8; attempt++) {
+			const run = await runState(stream);
+			try {
+				if (run === null) {
+					// Not started: end it before a producer can claim it.
+					await appendExactly(
+						stream,
+						runErrorRecords("Request aborted", "aborted"),
+						{ fencingToken: "", matchSeqNum: 0 },
+					);
+					return true;
+				}
+				const pending = run.last !== undefined && isCancelRequest(run.last);
+				if (run.headless) {
+					// Its claim is gone, as when retention is shorter than the run, so
+					// there is no token to write under. If it still writes (its own
+					// last record, past any trims, is not an end), append right after
+					// the tail: the request cannot follow an end.
+					let own = run.last;
+					for (let steps = 0; own && isTrimRecord(own) && steps < 16; steps++) {
+						own =
+							own.seqNum > 0
+								? await recordAt(stream, own.seqNum - 1)
+								: undefined;
+					}
+					const writing =
+						own !== undefined &&
+						!isFenceRecord(own) &&
+						!isTrimRecord(own) &&
+						Date.now() - run.lastWriteAt <
+							(options.leaseMs ?? DEFAULT_LEASE_MS);
+					if (!writing) return false;
+					if (pending) return true;
+					await stream.append(
+						AppendInput.create([controlRecord(CANCEL_HEADER)], {
+							matchSeqNum: run.tail,
+						}),
+					);
+					return true;
+				}
+				if (!run.open || run.token === undefined || run.finished) return false;
+				if (pending) return true;
+				// Under the producer's token, so it lands only while the run is open.
+				await stream.append(
+					AppendInput.create([controlRecord(CANCEL_HEADER)], {
+						fencingToken: run.token,
+					}),
+				);
 				return true;
+			} catch (error) {
+				// The run started or ended meanwhile: look again.
+				if (!isConflict(error)) throw error;
 			}
-			if (!isConflict(error)) throw error;
-			// The producer claimed it, or it ended, in the meantime.
-			const { fence: current } = await readLastFence(stream);
-			if (fence === null && current?.active) return cancelRun(runId, options);
-			return false;
 		}
+		throw new Error(
+			`Could not cancel run ${JSON.stringify(runId)}: it kept changing`,
+		);
 	} finally {
 		await stream.close();
 	}
-}
-
-/** Names a thread without a `Request`. */
-export interface S2ThreadInit {
-	threadId: string;
-	/** The offset to resume after. Defaults to the thread's tail. */
-	offset?: string | null;
-}
-
-interface ThreadPointer {
-	runId: string;
-	/** When the run was listed. */
-	timestamp?: number;
-	messages?: ReadonlyArray<unknown>;
-}
-
-/**
- * Where a thread read starts: the transcript, then live (`-1`); the tail
- * (`now`); before the run at a thread position (`p`); or inside that run,
- * after one of its offsets (`p.r`).
- */
-type ThreadPosition =
-	| { kind: "transcript" }
-	| { kind: "now" }
-	| { kind: "before"; pointer: number }
-	| { kind: "in"; pointer: number; run: number };
-
-function parseThreadOffset(offset: string): ThreadPosition {
-	if (offset === "-1") return { kind: "transcript" };
-	if (offset === "now") return { kind: "now" };
-	const match = /^(\d+)(?:\.(\d+))?$/.exec(offset);
-	const pointer = Number(match?.[1]);
-	const run = match?.[2] === undefined ? undefined : Number(match[2]);
-	if (
-		!Number.isSafeInteger(pointer) ||
-		(run !== undefined && !Number.isSafeInteger(run))
-	) {
-		throw new Error(`Invalid S2 thread offset: ${JSON.stringify(offset)}`);
-	}
-	return run === undefined
-		? { kind: "before", pointer }
-		: { kind: "in", pointer, run };
-}
-
-/** The first event of every thread read: where it starts, as an offset. */
-export const THREAD_READY_EVENT = "s2.thread.ready";
-
-function readyChunk(): StreamChunk {
-	return {
-		type: "CUSTOM",
-		name: THREAD_READY_EVENT,
-		value: {},
-		timestamp: Date.now(),
-	} as StreamChunk;
-}
-
-function snapshotChunk(messages: ReadonlyArray<unknown>, timestamp?: number) {
-	return { type: "MESSAGES_SNAPSHOT", messages, timestamp } as StreamChunk;
-}
-
-/**
- * A read-only view of a whole thread, for TanStack's live subscribe mode:
- * every run that {@link s2Stream} listed on it with `thread`, in order, as it
- * happens. A thread runs one run at a time. Serve it on a `GET` with
- * `resumeServerSentEventsResponse({ adapter: s2Thread(request) })`, and follow
- * it with `threadConnection` from `./tanstack-ai/client`.
- *
- * - The thread comes from the `?threadId` query.
- * - Every read starts with an event that carries its starting offset: a
- *   `CUSTOM` `s2.thread.ready` event, or, from `-1`, a `MESSAGES_SNAPSHOT` of
- *   the transcript so far. A client that waits for it before sending never
- *   misses its own run.
- * - Each run starts with a `MESSAGES_SNAPSHOT` of its request's messages, when
- *   the producer passed them, then the run's own chunks.
- * - Without an offset, reading starts at the tail. `-1` starts with the
- *   transcript, built with TanStack's `StreamProcessor`, then the run in
- *   progress, if any, from its start.
- */
-export function s2Thread(
-	source: Request | S2ThreadInit,
-	options: S2StreamOptions = {},
-): StreamDurability<S2StreamOffset> {
-	const resumeOffset =
-		source instanceof Request
-			? readResumeOffset(source)
-			: (source.offset ?? null);
-	const offset = resumeOffset ?? "now";
-	parseThreadOffset(offset);
-	let requestedThreadId: string | null;
-	if (source instanceof Request) {
-		try {
-			requestedThreadId = new URL(source.url).searchParams.get("threadId");
-		} catch {
-			requestedThreadId = null;
-		}
-	} else {
-		requestedThreadId = source.threadId;
-	}
-	if (!requestedThreadId) {
-		throw new Error(
-			"a threadId is required: send it as a ?threadId query param",
-		);
-	}
-	const threadId = assertId(requestedThreadId, "threadId");
-	const name = streamName("threads", threadId, options);
-	const runIsOpen = async (runId: string) => {
-		const run = streamFor(runId, options);
-		try {
-			return (await readLastFence(run)).fence?.active === true;
-		} finally {
-			await run.close();
-		}
-	};
-
-	/** The listed pointers below `endSeqNum`, without waiting. */
-	const storedPointers = async (thread: S2Stream, endSeqNum: number) => {
-		const found: Array<{ position: number; pointer: ThreadPointer }> = [];
-		for await (const { body, nextSeqNum } of readAvailableDataRecords(
-			thread,
-			0,
-			endSeqNum,
-		)) {
-			found.push({
-				position: nextSeqNum - 1,
-				pointer: JSON.parse(body) as ThreadPointer,
-			});
-		}
-		return found;
-	};
-
-	/** The conversation after these runs, as TanStack's client would hold it. */
-	const transcript = async (
-		runs: Array<{ position: number; pointer: ThreadPointer }>,
-	) => {
-		// Each request carries the whole history, so start at the latest one.
-		let from = runs.length - 1;
-		while (from > 0 && !runs[from]?.pointer.messages) from -= 1;
-		const processor = new StreamProcessor();
-		for (const { pointer } of runs.slice(Math.max(from, 0))) {
-			if (pointer.messages) {
-				processor.processChunk(snapshotChunk(pointer.messages));
-			}
-			for (const { chunk } of await s2Stream(
-				{ runId: pointer.runId },
-				options,
-			).snapshot()) {
-				processor.processChunk(chunk);
-			}
-		}
-		processor.finalizeStream();
-		return processor.getMessages();
-	};
-
-	/** Tails the thread's pointers, creating the stream so a new thread can be followed. */
-	async function* pointers(
-		thread: S2Stream,
-		fromSeqNum: number,
-		signal?: AbortSignal,
-	): AsyncIterable<{ position: number; pointer: ThreadPointer }> {
-		for (;;) {
-			if (signal?.aborted) return;
-			const opened = await thread
-				.readSession(
-					{ start: { from: { seqNum: fromSeqNum } } },
-					{ as: "string", signal },
-				)
-				.then(
-					(session) => ({ session }),
-					(error: unknown) => ({ error }),
-				);
-			if ("error" in opened) {
-				if (signal?.aborted) return;
-				if (!isMissingStreamError(opened.error)) throw opened.error;
-			} else {
-				const reader = opened.session.getReader();
-				try {
-					for (;;) {
-						const { done, value } = await reader.read();
-						if (done) return;
-						if (isFenceRecord(value) || isTrimRecord(value) || !value.body) {
-							continue;
-						}
-						yield {
-							position: value.seqNum,
-							pointer: JSON.parse(value.body) as ThreadPointer,
-						};
-					}
-				} catch (error) {
-					if (signal?.aborted) return;
-					if (!isMissingStreamError(error)) throw error;
-				} finally {
-					await reader.cancel().catch(() => {});
-					reader.releaseLock();
-				}
-			}
-			// The thread does not exist yet: create it, then follow it.
-			await basinFor(options)
-				.streams.create({ stream: name })
-				.catch((error: unknown) => {
-					const exists =
-						error instanceof ServerError &&
-						error.hasErrorCode("resource_already_exists");
-					if (!exists) throw error;
-				});
-		}
-	}
-
-	async function* runEntries(
-		position: number,
-		pointer: ThreadPointer,
-		runOffset: number | undefined,
-		signal?: AbortSignal,
-	): AsyncIterable<{ offset: S2StreamOffset; chunk: StreamChunk }> {
-		if (runOffset === undefined && pointer.messages) {
-			yield {
-				offset: `${position}.0`,
-				chunk: snapshotChunk(pointer.messages, pointer.timestamp),
-			};
-		}
-		const run = streamFor(pointer.runId, options);
-		try {
-			// A run that expired since it was listed is skipped.
-			if (!(await readLastFence(run)).fence) return;
-		} finally {
-			await run.close();
-		}
-		for await (const entry of s2Stream({ runId: pointer.runId }, options).read(
-			String(runOffset ?? -1),
-			signal,
-		)) {
-			yield { offset: `${position}.${entry.offset}`, chunk: entry.chunk };
-		}
-	}
-
-	return {
-		resumeFrom: () => offset,
-
-		append: () =>
-			Promise.reject(
-				new Error("s2Thread is read-only; record runs with s2Stream"),
-			),
-
-		close: () => Promise.resolve(),
-
-		read: async function* (from, signal) {
-			const position = parseThreadOffset(from);
-			const thread = basinFor(options).stream(name);
-			try {
-				let startAt: number;
-				let resumeRun: number | undefined;
-				if (position.kind === "in") {
-					startAt = position.pointer;
-					resumeRun = position.run;
-					yield { offset: from, chunk: readyChunk() };
-				} else if (position.kind === "before") {
-					startAt = position.pointer;
-					yield { offset: from, chunk: readyChunk() };
-				} else {
-					startAt = await tailOf(thread);
-					if (position.kind === "transcript") {
-						const runs = await storedPointers(thread, startAt);
-						const last = runs.at(-1);
-						// The run in progress follows live, from its start.
-						if (last && (await runIsOpen(last.pointer.runId))) {
-							runs.pop();
-							startAt = last.position;
-						}
-						if (runs.length > 0) {
-							yield {
-								offset: String(startAt),
-								chunk: snapshotChunk(await transcript(runs)),
-							};
-						} else {
-							yield { offset: String(startAt), chunk: readyChunk() };
-						}
-					} else {
-						yield { offset: String(startAt), chunk: readyChunk() };
-					}
-				}
-				for await (const { position: at, pointer } of pointers(
-					thread,
-					startAt,
-					signal,
-				)) {
-					yield* runEntries(
-						at,
-						pointer,
-						at === startAt ? resumeRun : undefined,
-						signal,
-					);
-					if (signal?.aborted) return;
-				}
-			} finally {
-				await thread.close();
-			}
-		},
-
-		snapshot: async () => {
-			const thread = basinFor(options).stream(name);
-			const entries: Array<{ offset: S2StreamOffset; chunk: StreamChunk }> = [];
-			try {
-				for (const { position, pointer } of await storedPointers(
-					thread,
-					Number.POSITIVE_INFINITY,
-				)) {
-					if (pointer.messages) {
-						entries.push({
-							offset: `${position}.0`,
-							chunk: snapshotChunk(pointer.messages, pointer.timestamp),
-						});
-					}
-					for (const entry of await s2Stream(
-						{ runId: pointer.runId },
-						options,
-					).snapshot()) {
-						entries.push({
-							offset: `${position}.${entry.offset}`,
-							chunk: entry.chunk,
-						});
-					}
-				}
-				return entries;
-			} finally {
-				await thread.close();
-			}
-		},
-	};
 }
