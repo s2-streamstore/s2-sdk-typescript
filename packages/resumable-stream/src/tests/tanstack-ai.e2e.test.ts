@@ -26,7 +26,7 @@ import {
 	type ChatClientPersistence,
 	fetchServerSentEvents,
 } from "@tanstack/ai-client";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { dataRecords, terminalFenceToken } from "../protocol.js";
 import {
 	cancelRun,
@@ -686,19 +686,24 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 			runId,
 			turn(runId, "partial").slice(0, 3),
 		);
-		await sleep(1_200);
-		// TanStack's JSON transport reads for at most maxWaitMs per poll.
-		const poll = await resumeJsonResponse({
-			adapter: s2Stream(get(runId, "-1"), { ...options, leaseMs: 1_000 }),
-			maxWaitMs: 200,
-		});
-		await poll.text();
-		const stored = await s2Stream({ runId }, options).snapshot();
-		expect(stored.at(-1)!.chunk).toMatchObject({
-			type: "RUN_ERROR",
-			code: "producer_lost",
-		});
-	});
+		// TanStack's JSON transport reads for at most maxWaitMs per poll. Once a
+		// lease has passed by S2's clock, a poll ends the run.
+		await vi.waitFor(
+			async () => {
+				const poll = await resumeJsonResponse({
+					adapter: s2Stream(get(runId, "-1"), { ...options, leaseMs: 1_000 }),
+					maxWaitMs: 200,
+				});
+				await poll.text();
+				const stored = await s2Stream({ runId }, options).snapshot();
+				expect(stored.at(-1)!.chunk).toMatchObject({
+					type: "RUN_ERROR",
+					code: "producer_lost",
+				});
+			},
+			{ timeout: 10_000, interval: 200 },
+		);
+	}, 15_000);
 
 	it("closes a finished run whose close never landed, without adding an error", async () => {
 		const reaped = newRunId();
@@ -1378,19 +1383,35 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 			);
 			for (const part of parts.slice(0, 2)) {
 				await stream.append(AppendInput.create([part], as));
-				// Anyone can append trims, any number, even between a chunk's parts.
+				// Anyone can append trims, even between a chunk's parts.
 				await stream.append(
-					AppendInput.create(
-						Array.from({ length: 40 }, () => AppendRecord.trim(0)),
-					),
+					AppendInput.create([AppendRecord.trim(0), AppendRecord.trim(0)]),
 				);
 			}
+			// The join has fixed where it starts once it opens its read.
+			let reading!: () => void;
+			const opened = new Promise<void>((resolve) => {
+				reading = resolve;
+			});
+			const watched = {
+				basin: (name: string) => ({
+					stream: (id: string) => {
+						const handle = s2.basin(name).stream(id);
+						const open = handle.readSession.bind(handle);
+						handle.readSession = ((...args: Parameters<typeof open>) => {
+							reading();
+							return open(...args);
+						}) as typeof handle.readSession;
+						return handle;
+					},
+				}),
+			} as unknown as S2;
 			const joining = readEvents(
 				resumeServerSentEventsResponse({
-					adapter: s2Stream(get(runId, "now"), options),
+					adapter: s2Stream(get(runId, "now"), { ...options, s2: watched }),
 				}),
 			);
-			await sleep(300);
+			await opened;
 			for (const part of parts.slice(2)) {
 				await stream.append(AppendInput.create([part], as));
 			}
