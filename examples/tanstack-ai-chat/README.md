@@ -4,14 +4,15 @@ A TanStack Start chat on TanStack AI's built-in resumable streams, with
 `s2Stream` from `@s2-dev/resumable-stream/tanstack-ai` as the durability
 adapter.
 
-- `POST /api/chat` runs the model and records the run in S2. A reconnect
-  replays the run instead of calling the model again.
-- `GET /api/chat` joins a run, for example after a reload.
+- `POST /api/chat` runs the model, records the run in S2 and lists it on its
+  thread. A reconnect replays the run instead of calling the model again.
+- `GET /api/chat` joins a run.
+- `GET /api/chat/thread` follows the whole thread live (`s2Thread`).
 - `POST /api/chat/cancel` ends a run from any server, which stops the model.
 
-The client uses TanStack's stock `fetchServerSentEvents` connection and
-`localStoragePersistence`, so a dropped connection resumes on its own and a
-reload restores the chat and any reply still streaming.
+The page uses `threadConnection` with `useChat({ live: true })`. Opening the
+chat's URL in any tab or browser rebuilds the conversation from S2 and follows
+it live: a prompt sent in one tab streams its reply in all of them.
 
 ## Run
 
@@ -36,14 +37,15 @@ export OPENAI_MODEL=gpt-4o-mini
 bun run example:tanstack-ai-chat
 ```
 
-Open [http://127.0.0.1:3458](http://127.0.0.1:3458). While a reply streams,
-turn the network off in the browser's dev tools and back on, reload the page,
-or press Stop.
+Open [http://127.0.0.1:3458](http://127.0.0.1:3458), then open the same URL in
+a second tab. While a reply streams, turn the network off in the browser's dev
+tools and back on, reload a tab, or press Stop.
 
 ## Layout
 
-- [`src/server/chat.ts`](src/server/chat.ts): the three handlers.
-- [`src/routes/api.chat.ts`](src/routes/api.chat.ts) and
+- [`src/server/chat.ts`](src/server/chat.ts): the handlers.
+- [`src/routes/api.chat.ts`](src/routes/api.chat.ts),
+  [`src/routes/api.chat.thread.ts`](src/routes/api.chat.thread.ts) and
   [`src/routes/api.chat.cancel.ts`](src/routes/api.chat.cancel.ts): the routes.
-- [`src/routes/index.tsx`](src/routes/index.tsx): `useChat` with the stock
-  connection.
+- [`src/routes/index.tsx`](src/routes/index.tsx): `useChat` with
+  `threadConnection`.

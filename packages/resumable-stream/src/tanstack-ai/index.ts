@@ -13,6 +13,7 @@ import {
 	MAX_APPEND_BYTES,
 	MAX_APPEND_RECORDS,
 	type ReadRecord,
+	ReadUnwrittenError,
 	randomToken,
 	S2,
 	type S2Compression,
@@ -22,6 +23,7 @@ import {
 	S2Error,
 	type S2Stream,
 	SeqNumMismatchError,
+	ServerError,
 } from "@s2-dev/streamstore";
 import {
 	RUN_CANCEL_REASON,
@@ -68,8 +70,18 @@ export interface S2StreamOptions {
 	compression?: S2Compression;
 	/** Basin that holds the runs. Defaults to `process.env.S2_BASIN`. */
 	basin?: string;
-	/** Prefix for each run's stream name. Defaults to `tanstack-ai/runs/`. */
+	/**
+	 * Prefix for stream names: runs go under `<prefix>runs/` and threads under
+	 * `<prefix>threads/`. Defaults to `tanstack-ai/`.
+	 */
 	streamPrefix?: string;
+	/**
+	 * For a producer: also lists the run on its thread, so {@link s2Thread}
+	 * subscribers, such as other tabs, follow it live. `messages` are the
+	 * request's AG-UI messages (the POST body's `messages`); subscribers get
+	 * them as a `MESSAGES_SNAPSHOT` before the run, so they see the prompt too.
+	 */
+	thread?: { threadId: string; messages?: ReadonlyArray<unknown> };
 	/**
 	 * Aborted with TanStack's `RUN_CANCEL_REASON` when {@link cancelRun} ends
 	 * this run, from any host. Pass the same controller to `chat()` and to the
@@ -85,14 +97,14 @@ export interface S2StreamOptions {
 	leaseMs?: number;
 	/**
 	 * How long a join from the start or the tail waits for the run to appear
-	 * before failing. Defaults to 5000.
+	 * before failing. Defaults to 1000.
 	 */
 	firstChunkDeadlineMs?: number;
 }
 
-const DEFAULT_STREAM_PREFIX = "tanstack-ai/runs/";
+const DEFAULT_STREAM_PREFIX = "tanstack-ai/";
 const DEFAULT_LEASE_MS = 30_000;
-const DEFAULT_FIRST_CHUNK_DEADLINE_MS = 5_000;
+const DEFAULT_FIRST_CHUNK_DEADLINE_MS = 1_000;
 const WATCH_INTERVAL_MS = 1_000;
 const JOIN_POLL_MS = 100;
 const HEARTBEAT_HEADER = "s2-heartbeat";
@@ -126,20 +138,40 @@ function clientFor(options: S2StreamOptions): S2 {
 	return client;
 }
 
-function streamFor(runId: string, options: S2StreamOptions): S2Stream {
+function basinFor(options: S2StreamOptions) {
 	const basin = options.basin ?? getEnv()?.S2_BASIN;
 	if (!basin) throw new Error("S2_BASIN is not set");
-	const prefix = options.streamPrefix ?? DEFAULT_STREAM_PREFIX;
-	return clientFor(options).basin(basin).stream(`${prefix}${runId}`);
+	return clientFor(options).basin(basin);
 }
 
-function assertRunId(runId: string): string {
-	if (runId.length === 0 || /[\r\n]/.test(runId)) {
+function streamName(
+	kind: "runs" | "threads",
+	id: string,
+	options: S2StreamOptions,
+): string {
+	return `${options.streamPrefix ?? DEFAULT_STREAM_PREFIX}${kind}/${id}`;
+}
+
+function streamFor(runId: string, options: S2StreamOptions): S2Stream {
+	return basinFor(options).stream(streamName("runs", runId, options));
+}
+
+function assertId(id: string, name = "runId"): string {
+	if (id.length === 0 || /[\r\n]/.test(id)) {
 		throw new Error(
-			`Invalid runId (must be non-empty and contain no CR/LF): ${JSON.stringify(runId)}`,
+			`Invalid ${name} (must be non-empty and contain no CR/LF): ${JSON.stringify(id)}`,
 		);
 	}
-	return runId;
+	return id;
+}
+
+/** Whether records fit one append, so they land together. */
+function fitsOneAppend(records: ReadonlyArray<AppendRecord>): boolean {
+	return (
+		records.length <= MAX_APPEND_RECORDS &&
+		records.reduce((bytes, record) => bytes + record.meteredBytes, 0) <=
+			MAX_APPEND_BYTES
+	);
 }
 
 function parseOffset(offset: string): number | "-1" | "now" {
@@ -272,7 +304,7 @@ export function s2Stream(
 			"a runId is required: send it as an X-Run-Id header or a ?runId query param",
 		);
 	}
-	const runId = assertRunId(requestedRunId);
+	const runId = assertId(requestedRunId);
 	const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
 	// Ticks often enough that a quiet producer writes well within each lease.
 	const watchMs = Math.min(WATCH_INTERVAL_MS, leaseMs / 3);
@@ -341,25 +373,38 @@ export function s2Stream(
 		}
 	};
 
+	/** Lists the run on its thread, in one append so concurrent runs cannot split it. */
+	const listOnThread = async (
+		thread: NonNullable<S2StreamOptions["thread"]>,
+	) => {
+		const stream = basinFor(options).stream(
+			streamName("threads", assertId(thread.threadId, "threadId"), options),
+		);
+		const timestamp = Date.now();
+		let records = dataRecords(
+			JSON.stringify({ runId, timestamp, messages: thread.messages }),
+		);
+		// A history too large for one append is left out; the run still lists.
+		if (!fitsOneAppend(records)) {
+			records = dataRecords(JSON.stringify({ runId, timestamp }));
+		}
+		try {
+			await stream.append(AppendInput.create(records));
+		} finally {
+			await stream.close();
+		}
+	};
+
 	const claim = async (): Promise<Producer> => {
 		const stream = streamFor(runId, options);
 		const token = `run-${randomToken(8)}`;
+		let nextSeqNum: number;
 		try {
-			const nextSeqNum = await appendExactly(
+			nextSeqNum = await appendExactly(
 				stream,
 				[AppendRecord.fence(token, Date.now())],
 				{ fencingToken: "", matchSeqNum: 0 },
 			);
-			const state: Producer = {
-				stream,
-				token,
-				nextSeqNum,
-				lastWriteAt: Date.now(),
-				stopped: false,
-				fencedOut: false,
-			};
-			void watch(state);
-			return state;
 		} catch (error) {
 			try {
 				if (isConflict(error)) {
@@ -376,6 +421,33 @@ export function s2Stream(
 				await stream.close();
 			}
 		}
+		if (options.thread) {
+			try {
+				await listOnThread(options.thread);
+			} catch (error) {
+				// Unlisted, thread subscribers would never see it: end it instead.
+				await stream
+					.append(
+						AppendInput.create(
+							[AppendRecord.fence(terminalFenceToken("error"))],
+							{ fencingToken: token },
+						),
+					)
+					.catch(() => {});
+				await stream.close();
+				throw error;
+			}
+		}
+		const state: Producer = {
+			stream,
+			token,
+			nextSeqNum,
+			lastWriteAt: Date.now(),
+			stopped: false,
+			fencedOut: false,
+		};
+		void watch(state);
+		return state;
 	};
 	const ensureProducer = () => {
 		producer ??= claim();
@@ -621,7 +693,7 @@ export async function cancelRun(
 	runId: string,
 	options: S2StreamOptions = {},
 ): Promise<boolean> {
-	const stream = streamFor(assertRunId(runId), options);
+	const stream = streamFor(assertId(runId), options);
 	try {
 		const records = runErrorRecords("Request aborted", "aborted");
 		const endToken = records.at(-1)!.body;
@@ -656,4 +728,277 @@ export async function cancelRun(
 	} finally {
 		await stream.close();
 	}
+}
+
+/** Names a thread without a `Request`. */
+export interface S2ThreadInit {
+	threadId: string;
+	/** The offset to resume after. Defaults to the run in progress. */
+	offset?: string | null;
+}
+
+interface ThreadPointer {
+	runId: string;
+	/** When the run was listed. */
+	timestamp?: number;
+	messages?: ReadonlyArray<unknown>;
+}
+
+type ThreadPosition =
+	| { kind: "start" }
+	| { kind: "now" }
+	| { kind: "at"; pointer: number; run: number };
+
+function parseThreadOffset(offset: string): ThreadPosition {
+	if (offset === "-1") return { kind: "start" };
+	if (offset === "now") return { kind: "now" };
+	const match = /^(\d+)\.(\d+)$/.exec(offset);
+	const pointer = Number(match?.[1]);
+	const run = Number(match?.[2]);
+	if (!Number.isSafeInteger(pointer) || !Number.isSafeInteger(run)) {
+		throw new Error(`Invalid S2 thread offset: ${JSON.stringify(offset)}`);
+	}
+	return { kind: "at", pointer, run };
+}
+
+function snapshotChunk(pointer: ThreadPointer): StreamChunk {
+	return {
+		type: "MESSAGES_SNAPSHOT",
+		messages: pointer.messages,
+		timestamp: pointer.timestamp,
+	} as StreamChunk;
+}
+
+/**
+ * A read-only view of a whole thread, for TanStack's live subscribe mode:
+ * every run that {@link s2Stream} listed on it with `thread`, in the order
+ * they started, as they happen. Serve it on a `GET` with
+ * `resumeServerSentEventsResponse({ adapter: s2Thread(request) })`, and
+ * follow it with `threadConnection` from `./tanstack-ai/client`.
+ *
+ * - The thread comes from the `?threadId` query.
+ * - A run starts with a `MESSAGES_SNAPSHOT` of its request's messages, when
+ *   the producer passed them, then the run's own chunks.
+ * - Offsets are `<thread position>.<run offset>`. Without one, reading starts
+ *   at the run in progress, or at the next run. `-1` replays the whole thread.
+ * - Runs arrive one after another; a run that starts while another is in
+ *   progress follows once that one ends.
+ */
+export function s2Thread(
+	source: Request | S2ThreadInit,
+	options: S2StreamOptions = {},
+): StreamDurability<S2StreamOffset> {
+	const resumeOffset =
+		source instanceof Request
+			? readResumeOffset(source)
+			: (source.offset ?? null);
+	const offset = resumeOffset ?? "now";
+	parseThreadOffset(offset);
+	let requestedThreadId: string | null;
+	if (source instanceof Request) {
+		try {
+			requestedThreadId = new URL(source.url).searchParams.get("threadId");
+		} catch {
+			requestedThreadId = null;
+		}
+	} else {
+		requestedThreadId = source.threadId;
+	}
+	if (!requestedThreadId) {
+		throw new Error(
+			"a threadId is required: send it as a ?threadId query param",
+		);
+	}
+	const threadId = assertId(requestedThreadId, "threadId");
+	const name = streamName("threads", threadId, options);
+
+	/** Where reading starts without an offset: the run in progress, or the next. */
+	const startOfActiveRun = async (thread: S2Stream): Promise<number> => {
+		const batch = await thread
+			.read(
+				{
+					start: { from: { tailOffset: 1 } },
+					stop: { limits: { count: 1 }, waitSecs: 0 },
+				},
+				{ as: "string" },
+			)
+			.catch((error: unknown) => {
+				if (
+					isMissingStreamError(error) ||
+					error instanceof ReadUnwrittenError
+				) {
+					return null;
+				}
+				throw error;
+			});
+		const last = batch?.records.at(-1);
+		if (!last) return 0;
+		const { runId } = JSON.parse(last.body) as ThreadPointer;
+		const run = streamFor(runId, options);
+		try {
+			const { fence } = await readLastFence(run);
+			return fence?.active ? last.seqNum : last.seqNum + 1;
+		} finally {
+			await run.close();
+		}
+	};
+
+	/** Tails the thread's pointers, creating the stream so a new thread can be followed. */
+	async function* pointers(
+		thread: S2Stream,
+		fromSeqNum: number,
+		signal?: AbortSignal,
+	): AsyncIterable<{ position: number; pointer: ThreadPointer }> {
+		for (;;) {
+			if (signal?.aborted) return;
+			const opened = await thread
+				.readSession(
+					{ start: { from: { seqNum: fromSeqNum } } },
+					{ as: "string", signal },
+				)
+				.then(
+					(session) => ({ session }),
+					(error: unknown) => ({ error }),
+				);
+			let missing = "error" in opened;
+			if (!missing && "session" in opened) {
+				const reader = opened.session.getReader();
+				try {
+					for (;;) {
+						const { done, value } = await reader.read();
+						if (done) return;
+						if (isFenceRecord(value) || isTrimRecord(value) || !value.body) {
+							continue;
+						}
+						yield {
+							position: value.seqNum,
+							pointer: JSON.parse(value.body) as ThreadPointer,
+						};
+					}
+				} catch (error) {
+					if (signal?.aborted) return;
+					if (!isMissingStreamError(error)) throw error;
+					missing = true;
+				} finally {
+					await reader.cancel().catch(() => {});
+					reader.releaseLock();
+				}
+			} else if ("error" in opened) {
+				if (signal?.aborted) return;
+				if (!isMissingStreamError(opened.error)) throw opened.error;
+			}
+			if (missing) {
+				await basinFor(options)
+					.streams.create({ stream: name })
+					.catch((error: unknown) => {
+						const exists =
+							error instanceof ServerError &&
+							error.hasErrorCode("resource_already_exists");
+						if (!exists) throw error;
+					});
+			}
+		}
+	}
+
+	async function* runEntries(
+		position: number,
+		pointer: ThreadPointer,
+		runOffset: string | undefined,
+		signal?: AbortSignal,
+	): AsyncIterable<{ offset: S2StreamOffset; chunk: StreamChunk }> {
+		if (runOffset === undefined && pointer.messages) {
+			yield { offset: `${position}.0`, chunk: snapshotChunk(pointer) };
+		}
+		const run = streamFor(pointer.runId, options);
+		try {
+			// A run that expired since it was listed is skipped.
+			const { fence } = await readLastFence(run);
+			if (!fence) return;
+		} finally {
+			await run.close();
+		}
+		for await (const entry of s2Stream({ runId: pointer.runId }, options).read(
+			runOffset ?? "-1",
+			signal,
+		)) {
+			yield { offset: `${position}.${entry.offset}`, chunk: entry.chunk };
+		}
+	}
+
+	return {
+		resumeFrom: () => offset,
+
+		append: () =>
+			Promise.reject(
+				new Error("s2Thread is read-only; record runs with s2Stream"),
+			),
+
+		close: () => Promise.resolve(),
+
+		read: async function* (from, signal) {
+			const position = parseThreadOffset(from);
+			const thread = basinFor(options).stream(name);
+			try {
+				const startAt =
+					position.kind === "start"
+						? 0
+						: position.kind === "now"
+							? await startOfActiveRun(thread)
+							: position.pointer;
+				const seen = new Set<string>();
+				for await (const { position: at, pointer } of pointers(
+					thread,
+					startAt,
+					signal,
+				)) {
+					// A listing retried after a lost reply appears twice.
+					if (seen.has(pointer.runId)) continue;
+					seen.add(pointer.runId);
+					const runOffset =
+						position.kind === "at" && at === position.pointer
+							? String(position.run)
+							: undefined;
+					yield* runEntries(at, pointer, runOffset, signal);
+					if (signal?.aborted) return;
+				}
+			} finally {
+				await thread.close();
+			}
+		},
+
+		snapshot: async () => {
+			const thread = basinFor(options).stream(name);
+			const entries: Array<{ offset: S2StreamOffset; chunk: StreamChunk }> = [];
+			try {
+				const seen = new Set<string>();
+				for await (const { body, nextSeqNum } of readAvailableDataRecords(
+					thread,
+					0,
+				)) {
+					const pointer = JSON.parse(body) as ThreadPointer;
+					if (seen.has(pointer.runId)) continue;
+					seen.add(pointer.runId);
+					const position = nextSeqNum - 1;
+					if (pointer.messages) {
+						entries.push({
+							offset: `${position}.0`,
+							chunk: snapshotChunk(pointer),
+						});
+					}
+					for (const entry of await s2Stream(
+						{ runId: pointer.runId },
+						options,
+					).snapshot()) {
+						entries.push({
+							offset: `${position}.${entry.offset}`,
+							chunk: entry.chunk,
+						});
+					}
+				}
+				return entries;
+			} finally {
+				await thread.close();
+			}
+		},
+	};
 }

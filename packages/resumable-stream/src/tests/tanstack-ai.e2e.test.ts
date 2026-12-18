@@ -5,18 +5,31 @@ import {
 	S2Environment,
 } from "@s2-dev/streamstore";
 import {
+	chat,
+	chatParamsFromRequestBody,
 	RUN_CANCEL_REASON,
+	resumeHttpResponse,
 	resumeServerSentEventsResponse,
 	type StreamChunk,
+	toHttpResponse,
+	toolDefinition,
 	toServerSentEventsResponse,
+	type UIMessage,
 } from "@tanstack/ai";
-import { fetchServerSentEvents } from "@tanstack/ai-client";
+import { fakeText } from "@tanstack/ai/testing";
+import {
+	ChatClient,
+	type ChatClientPersistence,
+	fetchServerSentEvents,
+} from "@tanstack/ai-client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { dataRecords } from "../protocol.js";
+import { threadConnection } from "../tanstack-ai/client.js";
 import {
 	cancelRun,
 	type S2StreamOptions,
 	s2Stream,
+	s2Thread,
 } from "../tanstack-ai/index.js";
 
 const describeIf = process.env.S2_ACCESS_TOKEN ? describe : describe.skip;
@@ -129,6 +142,75 @@ const get = (runId: string, offset: string) =>
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function waitFor(condition: () => boolean, timeoutMs = 10_000) {
+	const deadline = Date.now() + timeoutMs;
+	while (!condition()) {
+		if (Date.now() > deadline) throw new Error("timed out waiting");
+		await sleep(25);
+	}
+}
+
+const textOf = (message: UIMessage | undefined) =>
+	(message?.parts ?? [])
+		.map((part) => (part.type === "text" ? part.content : ""))
+		.join("");
+const lastAssistantText = (client: ChatClient) =>
+	textOf(
+		client.getMessages().findLast((message) => message.role === "assistant"),
+	);
+const userTexts = (client: ChatClient) =>
+	client
+		.getMessages()
+		.filter((message) => message.role === "user")
+		.map(textOf);
+
+function parseNdjson(text: string): Event[] {
+	return text
+		.split("\n")
+		.filter((line) => line.trim().length > 0)
+		.map((line) => JSON.parse(line) as Event);
+}
+
+/**
+ * An in-process app with the routes from the README: POST and GET /api/chat,
+ * GET /api/chat/thread and POST /api/chat/cancel.
+ */
+function app(options: S2StreamOptions, model: ReturnType<typeof fakeText>) {
+	const handle = async (request: Request): Promise<Response> => {
+		const { pathname } = new URL(request.url);
+		if (pathname === "/api/chat/thread") {
+			return resumeServerSentEventsResponse({
+				adapter: s2Thread(request, options),
+			});
+		}
+		if (pathname === "/api/chat/cancel") {
+			const { runId } = (await request.json()) as { runId: string };
+			await cancelRun(runId, options);
+			return new Response(null, { status: 204 });
+		}
+		if (request.method === "GET") {
+			return resumeServerSentEventsResponse({
+				adapter: s2Stream(request, options),
+			});
+		}
+		const body = (await request.json()) as { messages: unknown[] };
+		const { messages, threadId, runId } = await chatParamsFromRequestBody(body);
+		const adapter = s2Stream(request, {
+			...options,
+			thread: { threadId, messages: body.messages },
+		});
+		return toServerSentEventsResponse(
+			chat({ adapter: model, messages, threadId, runId }),
+			{ durability: { adapter, batchWaitMs: 0 } },
+		);
+	};
+	const fetchClient = ((input: RequestInfo | URL, init?: RequestInit) =>
+		handle(
+			new Request(new URL(String(input), "http://localhost"), init),
+		)) as typeof fetch;
+	return { handle, fetchClient };
+}
+
 describeIf("s2Stream (TanStack AI durability on S2)", () => {
 	let s2: S2;
 	let options: S2StreamOptions;
@@ -186,45 +268,55 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		expect(snapshot.map(({ chunk }) => chunk.type)).toEqual(types(live));
 	});
 
-	it("keeps reading past an intermediate RUN_FINISHED until the producer closes", async () => {
+	it("replays a real tool-calling run exactly as it streamed live", async () => {
 		const runId = newRunId();
-		const timestamp = Date.now();
-		const chunks = [
-			{ type: "RUN_STARTED", runId, threadId: "t1", timestamp },
-			{
-				type: "RUN_FINISHED",
-				runId,
-				threadId: "t1",
-				finishReason: "tool_calls",
-				timestamp,
-			},
-			{ type: "RUN_STARTED", runId, threadId: "t1", timestamp },
-			{
-				type: "RUN_FINISHED",
-				runId,
-				threadId: "t1",
-				finishReason: "stop",
-				timestamp,
-			},
-		] as StreamChunk[];
-		await readEvents(
-			toServerSentEventsResponse(fromChunks(chunks), {
-				durability: { adapter: s2Stream(post(runId), options) },
-			}),
+		const lookup = toolDefinition({
+			name: "lookup",
+			description: "Looks up a fact",
+			inputSchema: { type: "object", properties: { q: { type: "string" } } },
+		}).server(async () => ({ answer: 42 }));
+		const model = fakeText();
+		model.setResponses([
+			{ toolCalls: [{ name: "lookup", input: { q: "life" } }] },
+			{ text: "The answer is 42." },
+		]);
+		const live = await readEvents(
+			toServerSentEventsResponse(
+				chat({
+					adapter: model,
+					messages: [{ role: "user", content: "What is the answer?" }],
+					tools: [lookup],
+					threadId: "t1",
+					runId,
+				}),
+				{ durability: { adapter: s2Stream(post(runId), options) } },
+			),
 		);
+		expect(types(live)).toContain("TOOL_CALL_START");
+		expect(types(live)).toContain("TOOL_CALL_RESULT");
 
 		const joined = await readEvents(
 			resumeServerSentEventsResponse({
 				adapter: s2Stream(get(runId, "-1"), options),
 			}),
 		);
-		expect(types(joined)).toEqual([
-			"CUSTOM",
-			"RUN_STARTED",
-			"RUN_FINISHED",
-			"RUN_STARTED",
-			"RUN_FINISHED",
-		]);
+		expect(joined).toEqual(live);
+	});
+
+	it("works over NDJSON as well as SSE", async () => {
+		const runId = newRunId();
+		const live = parseNdjson(
+			await toHttpResponse(fromChunks(turn(runId, "ndjson")), {
+				durability: { adapter: s2Stream(post(runId), options) },
+			}).text(),
+		);
+		expect(live.map(({ chunk }) => chunk.type)).toContain("RUN_FINISHED");
+		const joined = parseNdjson(
+			await resumeHttpResponse({
+				adapter: s2Stream(get(runId, "-1"), options),
+			}).text(),
+		);
+		expect(joined).toEqual(live);
 	});
 
 	it("lets a join tail a run that is still producing", async () => {
@@ -509,6 +601,129 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 			.join("");
 		expect(text).toBe(words.join(""));
 		expect(received.at(-1)!.type).toBe("RUN_FINISHED");
+	});
+
+	it("rejoins a run after a reload, with TanStack's client persistence", async () => {
+		const threadId = newRunId();
+		const answer = "an answer long enough to still be streaming at the reload";
+		const model = fakeText({ tokensPerSecond: 10 });
+		model.setResponses([{ text: answer }]);
+		const { fetchClient } = app(options, model);
+		const store = new Map<string, unknown>();
+		const persistence = {
+			getItem: (id: string) => structuredClone(store.get(id)),
+			setItem: (id: string, state: unknown) => {
+				store.set(id, structuredClone(state));
+			},
+			removeItem: (id: string) => {
+				store.delete(id);
+			},
+		} as ChatClientPersistence;
+		// What `useChat` does on mount: create the client and attach it.
+		const tab = () => {
+			const client = new ChatClient({
+				threadId,
+				persistence,
+				connection: fetchServerSentEvents("http://localhost/api/chat", {
+					fetchClient,
+				}),
+			});
+			client.attach();
+			return client;
+		};
+
+		const before = tab();
+		void before.sendMessage("Tell me something").catch(() => {});
+		await waitFor(() => lastAssistantText(before).length > 5);
+		before.dispose();
+
+		const after = tab();
+		await waitFor(() => lastAssistantText(after) === answer, 20_000);
+		expect(userTexts(after)).toEqual(["Tell me something"]);
+		after.dispose();
+	}, 30_000);
+
+	it("lets every client on a thread follow it live, prompts included", async () => {
+		const threadId = newRunId();
+		const model = fakeText({ tokensPerSecond: 200 });
+		model.setResponses([{ text: "Hello from S2." }, { text: "Second reply." }]);
+		const { fetchClient } = app(options, model);
+		const tab = (fromStart = false) =>
+			new ChatClient({
+				threadId,
+				connection: threadConnection("http://localhost/api/chat", {
+					threadId,
+					threadUrl: "http://localhost/api/chat/thread",
+					fetchClient,
+					fromStart,
+				}),
+			});
+		const a = tab();
+		const b = tab();
+		a.subscribe();
+		b.subscribe();
+		await sleep(300);
+
+		await a.sendMessage("Hi from tab A");
+		await waitFor(() => lastAssistantText(b) === "Hello from S2.");
+		expect(userTexts(b)).toEqual(["Hi from tab A"]);
+
+		await b.sendMessage("Hi from tab B");
+		await waitFor(() => lastAssistantText(a) === "Second reply.");
+		expect(userTexts(a)).toEqual(["Hi from tab A", "Hi from tab B"]);
+		expect(a.getMessages().map(textOf)).toEqual(b.getMessages().map(textOf));
+
+		// A tab opened later rebuilds the whole conversation from S2.
+		const c = tab(true);
+		c.subscribe();
+		await waitFor(() => lastAssistantText(c) === "Second reply.");
+		expect(c.getMessages().map(textOf)).toEqual(a.getMessages().map(textOf));
+		a.dispose();
+		b.dispose();
+		c.dispose();
+	}, 30_000);
+
+	it("resumes a thread from its last event after a drop", async () => {
+		const threadId = newRunId();
+		for (const text of ["first", "second"]) {
+			const runId = newRunId();
+			await readEvents(
+				toServerSentEventsResponse(fromChunks(turn(runId, text)), {
+					durability: {
+						adapter: s2Stream(post(runId), {
+							...options,
+							thread: {
+								threadId,
+								messages: [{ id: runId, role: "user", content: text }],
+							},
+						}),
+					},
+				}),
+			);
+		}
+		const threadGet = (lastEventId?: string) =>
+			new Request(
+				`http://localhost/api/chat/thread?threadId=${threadId}&offset=-1`,
+				{ headers: lastEventId ? { "Last-Event-ID": lastEventId } : {} },
+			);
+		// Each run: its prompt snapshot, the run.accepted event and 5 chunks.
+		const all = await readEvents(
+			resumeServerSentEventsResponse({
+				adapter: s2Thread(threadGet(), options),
+			}),
+			14,
+		);
+		expect(
+			types(all).filter((type) => type === "MESSAGES_SNAPSHOT"),
+		).toHaveLength(2);
+
+		const resumed = await readEvents(
+			resumeServerSentEventsResponse({
+				adapter: s2Thread(threadGet(all[4]!.id), options),
+			}),
+			all.length - 5,
+		);
+		expect(resumed).toEqual(all.slice(5));
 	});
 
 	it("needs a run id, and fails for an unknown run", async () => {

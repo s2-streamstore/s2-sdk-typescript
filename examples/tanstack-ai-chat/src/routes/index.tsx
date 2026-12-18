@@ -1,19 +1,8 @@
+import { threadConnection } from "@s2-dev/resumable-stream/tanstack-ai/client";
 import type { UIMessage } from "@tanstack/ai-react";
-import {
-	fetchServerSentEvents,
-	localStoragePersistence,
-	useChat,
-} from "@tanstack/ai-react";
+import { useChat } from "@tanstack/ai-react";
 import { createFileRoute } from "@tanstack/react-router";
-import { type FormEvent, useEffect, useRef, useState } from "react";
-
-// TanStack's stock connection: it reconnects with `Last-Event-ID` after a
-// drop, joins a run after a reload, and calls `cancelUrl` on Stop.
-const connection = fetchServerSentEvents("/api/chat", {
-	cancelUrl: "/api/chat/cancel",
-});
-// Keeps the transcript and any run in progress across reloads.
-const persistence = localStoragePersistence({ keyPrefix: "s2-tanstack-chat:" });
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
 export const Route = createFileRoute("/")({
 	component: ChatRoute,
@@ -46,10 +35,22 @@ function ChatRoute() {
 }
 
 function Chat({ threadId }: { threadId: string }) {
+	// Follows the thread in S2: the whole conversation on open, then every run
+	// from any tab, live. Sending and Stop go through TanStack's own routes.
+	const connection = useMemo(
+		() =>
+			threadConnection("/api/chat", {
+				threadId,
+				threadUrl: "/api/chat/thread",
+				cancelUrl: "/api/chat/cancel",
+				fromStart: true,
+			}),
+		[threadId],
+	);
 	const { messages, sendMessage, isLoading, stop } = useChat({
 		connection,
 		threadId,
-		persistence,
+		live: true,
 	});
 	const [input, setInput] = useState("");
 	const end = useRef<HTMLDivElement | null>(null);

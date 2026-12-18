@@ -43,7 +43,8 @@ The package exposes these entry points:
 - **`@s2-dev/resumable-stream/aisdk`**: a higher-level helper over `UIMessageChunk` streams for the AI SDK's `useChat`, with shared/session stream modes, server-side `stop`, `requestId` retry rejoin, and `readStoredChunks`. See the [AI SDK section](#ai-sdk) below.
 - **`@s2-dev/resumable-stream/anthropic`**: persists and replays raw `client.messages.stream(...)` events. See the [Anthropic section](#anthropic) below.
 - **`@s2-dev/resumable-stream/anthropic/client`**: browser helpers for subscribing to and reconnecting against the replay.
-- **`@s2-dev/resumable-stream/tanstack-ai`**: `s2Stream`, an S2 durability adapter for TanStack AI's built-in resumable streams, and `cancelRun`. See the [TanStack AI section](#tanstack-ai) below.
+- **`@s2-dev/resumable-stream/tanstack-ai`**: `s2Stream`, an S2 durability adapter for TanStack AI's built-in resumable streams, `s2Thread` for following a whole thread live, and `cancelRun`. See the [TanStack AI section](#tanstack-ai) below.
+- **`@s2-dev/resumable-stream/tanstack-ai/client`**: `threadConnection`, a TanStack AI connection that follows a thread live across tabs and devices.
 
 All entry points automatically split payloads larger than S2's 1 MiB per-record limit (for example, 10 MiB+ files or tool outputs) across multiple S2 records and transparently reassemble them on read.
 
@@ -522,7 +523,7 @@ const { messages, sendMessage, stop } = useChat({
 How it works:
 
 - Each run is one S2 stream, `tanstack-ai/runs/<runId>` by default
-  (`streamPrefix` changes the prefix). Offsets are S2 sequence numbers.
+  (`streamPrefix` replaces `tanstack-ai/`). Offsets are S2 sequence numbers.
 - The producer claims the run with a fencing token, so a second producer for
   the same run fails instead of writing over it. If a reply to an append is
   lost, it checks what S2 stored before going on, so nothing is lost or
@@ -536,10 +537,65 @@ How it works:
   closing the run, the first reader to see no record for `leaseMs` (default
   30 s) ends the run with a `RUN_ERROR`, exactly once, so no reader waits
   forever.
-- A join waits up to `firstChunkDeadlineMs` (default 5 s) for a run to appear.
+- A join waits up to `firstChunkDeadlineMs` (default 1 s) for a run to appear.
+- Each batch of chunks reaches the client after one S2 append. Use a basin on
+  the Express storage class for the lowest latency.
 
-`s2Stream` is delivery only: it replays runs. To keep the conversation itself
-across reloads or devices, add TanStack's persistence, such as
-`localStoragePersistence()` on the client. See
+To keep the conversation across reloads, add TanStack's client persistence,
+such as `localStoragePersistence()`: a reload then rejoins a run in progress
+through the `GET` route.
+
+### Live threads
+
+TanStack's resumable streams follow one run. To follow a whole thread live, so
+every tab or device sees each new prompt and reply as it happens, list runs on
+their thread and follow it with `threadConnection`:
+
+```ts
+import { s2Stream, s2Thread } from "@s2-dev/resumable-stream/tanstack-ai";
+import { chatParamsFromRequestBody } from "@tanstack/ai";
+
+// POST /api/chat: pass the request's AG-UI messages so other tabs see the prompt.
+const body = await request.json();
+const { messages, threadId, runId } = await chatParamsFromRequestBody(body);
+const adapter = s2Stream(request, {
+  ...durability,
+  abortController,
+  thread: { threadId, messages: body.messages },
+});
+
+// GET /api/chat/thread: the thread, live.
+export function GET(request: Request) {
+  return resumeServerSentEventsResponse({
+    adapter: s2Thread(request, durability),
+  });
+}
+```
+
+```tsx
+import { threadConnection } from "@s2-dev/resumable-stream/tanstack-ai/client";
+
+const connection = useMemo(
+  () =>
+    threadConnection("/api/chat", {
+      threadId,
+      threadUrl: "/api/chat/thread",
+      cancelUrl: "/api/chat/cancel",
+      fromStart: true, // rebuild the whole conversation from S2 on open
+    }),
+  [threadId],
+);
+const { messages, sendMessage } = useChat({ connection, threadId, live: true });
+```
+
+- Each run on the thread starts with a `MESSAGES_SNAPSHOT` of its request's
+  messages, then the run itself. Runs arrive in the order they started.
+- `send()` uses TanStack's own `fetchServerSentEvents` request and returns once
+  the run is recorded; the run's chunks arrive through the thread.
+- A dropped connection resumes from its last event. With `fromStart`, a new tab
+  or device rebuilds the whole conversation from S2, so S2 holds the
+  transcript too.
+
+See
 [`examples/tanstack-ai-chat`](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/tanstack-ai-chat)
 for a complete app.

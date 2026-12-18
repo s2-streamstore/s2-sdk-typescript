@@ -2,11 +2,12 @@ import {
 	cancelRun,
 	type S2StreamOptions,
 	s2Stream,
+	s2Thread,
 } from "@s2-dev/resumable-stream/tanstack-ai";
 import { S2, S2Environment } from "@s2-dev/streamstore";
 import {
 	chat,
-	chatParamsFromRequest,
+	chatParamsFromRequestBody,
 	type ModelMessage,
 	resumeServerSentEventsResponse,
 	type StreamChunk,
@@ -89,10 +90,16 @@ async function* echo(
 
 export async function postChat(request: Request): Promise<Response> {
 	const abortController = new AbortController();
-	// On a reconnect, `toServerSentEventsResponse` replays the run from S2 and
-	// never starts the model.
-	const adapter = s2Stream(request, { ...durability, abortController });
-	const { messages, threadId, runId } = await chatParamsFromRequest(request);
+	const body = (await request.json()) as { messages: unknown[] };
+	const { messages, threadId, runId } = await chatParamsFromRequestBody(body);
+	// Records the run and lists it on its thread, with the request's messages,
+	// so every tab on the thread sees the prompt and the reply. On a reconnect,
+	// `toServerSentEventsResponse` replays the run instead of calling the model.
+	const adapter = s2Stream(request, {
+		...durability,
+		abortController,
+		thread: { threadId, messages: body.messages },
+	});
 	let stream: AsyncIterable<StreamChunk>;
 	if (process.env.OPENAI_API_KEY) {
 		const { openaiText } = await import("@tanstack/ai-openai");
@@ -123,6 +130,13 @@ export async function postChat(request: Request): Promise<Response> {
 export function joinChat(request: Request): Response {
 	return resumeServerSentEventsResponse({
 		adapter: s2Stream(request, durability),
+	});
+}
+
+/** Follows the whole thread live, for `threadConnection`. */
+export function followThread(request: Request): Response {
+	return resumeServerSentEventsResponse({
+		adapter: s2Thread(request, durability),
 	});
 }
 
