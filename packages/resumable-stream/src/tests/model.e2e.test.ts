@@ -679,10 +679,19 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 					]);
 					expect(reaper1).not.toBeNull();
 					expect(reaper2).not.toBeNull();
-					const [reaped1, reaped2] = await Promise.all([
-						reaper1!.drain(5_000),
-						reaper2!.drain(5_000),
-					]);
+					let reaped1: ReaderItem[];
+					let reaped2: ReaderItem[];
+					try {
+						[reaped1, reaped2] = await Promise.all([
+							reaper1!.drain(5_000),
+							reaper2!.drain(5_000),
+						]);
+					} finally {
+						await Promise.all([
+							reaper1?.cancel().catch(() => {}),
+							reaper2?.cancel().catch(() => {}),
+						]);
+					}
 					for (const reapedItems of [reaped1, reaped2]) {
 						expect(reapedItems.some((i) => i.kind === "chunk")).toBe(true);
 						if (driver.name === "generic") {

@@ -469,6 +469,7 @@ async function reapIfStale(
 		next,
 		leaseDurationMs,
 		reapErrorRecords,
+		alreadyTerminated,
 		now,
 		signal,
 	}: {
@@ -477,10 +478,11 @@ async function reapIfStale(
 		next: number;
 		leaseDurationMs: number;
 		reapErrorRecords?: () => ReadonlyArray<AppendRecord>;
+		alreadyTerminated?: boolean;
 		now: () => number;
 		signal?: AbortSignal;
 	},
-): Promise<"open" | "reaped" | "expired"> {
+): Promise<"open" | "reaped" | "terminated" | "expired"> {
 	if (typeof stream.checkTail !== "function") return "open";
 	let tail: { seqNum: number; timestamp: number };
 	try {
@@ -504,7 +506,9 @@ async function reapIfStale(
 			throw error;
 		}
 	}
-	if (now() - tail.timestamp < leaseDurationMs) return "open";
+	if (alreadyTerminated || now() - tail.timestamp < leaseDurationMs) {
+		return "open";
+	}
 
 	const records: AppendRecord[] = [
 		...(reapErrorRecords ? reapErrorRecords() : []),
@@ -546,6 +550,9 @@ async function reapIfStale(
 					);
 					if (!readable) return "expired";
 				}
+				if (isTerminalFence({ body: root.currentFencingToken })) {
+					return "terminated";
+				}
 			}
 			return "open";
 		}
@@ -581,6 +588,7 @@ export async function* consumeGenerationSession(
 	let lastRecordTimestamp = opened.claimTimestamp;
 	let observedAt = now();
 	let checkedAfterCaughtUp = false;
+	let terminated = false;
 
 	let pending: ReturnType<typeof opened.reader.read> | undefined;
 	try {
@@ -589,6 +597,7 @@ export async function* consumeGenerationSession(
 			let result: Awaited<typeof pending> | typeof TIMED_OUT;
 			if (checkMs !== undefined) {
 				const alreadyStaleAtTail =
+					!terminated &&
 					(opened.session.isCaughtUp?.() ?? false) &&
 					!checkedAfterCaughtUp &&
 					lastRecordTimestamp > 0 &&
@@ -611,11 +620,15 @@ export async function* consumeGenerationSession(
 					next,
 					leaseDurationMs: leaseDurationMs!,
 					reapErrorRecords: options.reapErrorRecords,
+					alreadyTerminated: terminated,
 					now,
 					signal: opened.abort.signal,
 				});
 				if (opened.abort.signal.aborted) return;
 				if (status === "expired") throw expiredError();
+				if (status === "reaped" || status === "terminated") {
+					terminated = true;
+				}
 				observedAt = now();
 				continue;
 			}

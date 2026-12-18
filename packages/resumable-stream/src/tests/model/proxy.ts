@@ -147,13 +147,15 @@ export async function startTestProxy(
 		onReply: (reply: http.IncomingMessage) => void,
 		onError: (err: Error) => void,
 	): http.ClientRequest => {
+		const headers = { ...captured.headers, connection: "close" };
 		const out = http.request(
 			{
 				host: upstream.hostname,
 				port: upstream.port || 80,
 				method: captured.method,
 				path: captured.url,
-				headers: captured.headers,
+				headers,
+				agent: false,
 			},
 			onReply,
 		);
@@ -186,9 +188,23 @@ export async function startTestProxy(
 					return;
 				}
 				res.writeHead(reply.statusCode ?? 502, reply.headers);
-				reply.pipe(res);
-				reply.on("end", cleanup);
-				reply.on("close", cleanup);
+				if (captured.isSse) {
+					res.flushHeaders?.();
+					reply.on("data", (chunk: Buffer) => {
+						if (!res.writableEnded && !req.socket.destroyed) {
+							res.write(chunk);
+						}
+					});
+					reply.on("end", () => {
+						cleanup();
+						if (!res.writableEnded) res.end();
+					});
+					reply.on("close", cleanup);
+				} else {
+					reply.pipe(res);
+					reply.on("end", cleanup);
+					reply.on("close", cleanup);
+				}
 			},
 			() => {
 				cleanup();
@@ -315,6 +331,8 @@ export async function startTestProxy(
 	// response whose client disconnected.
 	const relay = createNetServer((client) => {
 		const peer = connect(serverPort, "127.0.0.1");
+		client.setNoDelay(true);
+		peer.setNoDelay(true);
 		relayClients.add(client);
 		// Capture while connected: Bun drops `localPort` once the socket closes.
 		let relayPort: number | undefined;
