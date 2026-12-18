@@ -175,7 +175,11 @@ function parseNdjson(text: string): Event[] {
  * An in-process app with the routes from the README: POST and GET /api/chat,
  * GET /api/chat/thread and POST /api/chat/cancel.
  */
-function app(options: S2StreamOptions, model: ReturnType<typeof fakeText>) {
+function app(
+	options: S2StreamOptions,
+	model: ReturnType<typeof fakeText>,
+	{ threadDelayMs = 0 } = {},
+) {
 	const handle = async (request: Request): Promise<Response> => {
 		const { pathname } = new URL(request.url);
 		if (pathname === "/api/chat/thread") {
@@ -204,10 +208,17 @@ function app(options: S2StreamOptions, model: ReturnType<typeof fakeText>) {
 			{ durability: { adapter, batchWaitMs: 0 } },
 		);
 	};
-	const fetchClient = ((input: RequestInfo | URL, init?: RequestInit) =>
-		handle(
-			new Request(new URL(String(input), "http://localhost"), init),
-		)) as typeof fetch;
+	const fetchClient = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const request = new Request(
+			new URL(String(input), "http://localhost"),
+			init,
+		);
+		// A slow network on the subscription only.
+		if (new URL(request.url).pathname === "/api/chat/thread") {
+			await sleep(threadDelayMs);
+		}
+		return handle(request);
+	}) as typeof fetch;
 	return { handle, fetchClient };
 }
 
@@ -701,17 +712,18 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 				}),
 			);
 		}
-		const threadGet = (lastEventId?: string) =>
+		const threadGet = (offset: string, lastEventId?: string) =>
 			new Request(
-				`http://localhost/api/chat/thread?threadId=${threadId}&offset=-1`,
+				`http://localhost/api/chat/thread?threadId=${threadId}&offset=${offset}`,
 				{ headers: lastEventId ? { "Last-Event-ID": lastEventId } : {} },
 			);
-		// Each run: its prompt snapshot, the run.accepted event and 5 chunks.
+		// From before the first run: a ready event, then per run its prompt
+		// snapshot, the run.accepted event and 5 chunks.
 		const all = await readEvents(
 			resumeServerSentEventsResponse({
-				adapter: s2Thread(threadGet(), options),
+				adapter: s2Thread(threadGet("0"), options),
 			}),
-			14,
+			15,
 		);
 		expect(
 			types(all).filter((type) => type === "MESSAGES_SNAPSHOT"),
@@ -719,11 +731,144 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 
 		const resumed = await readEvents(
 			resumeServerSentEventsResponse({
-				adapter: s2Thread(threadGet(all[4]!.id), options),
+				adapter: s2Thread(threadGet("0", all[5]!.id), options),
 			}),
 			all.length - 5,
 		);
-		expect(resumed).toEqual(all.slice(5));
+		// The resume starts where it left off, then continues exactly.
+		expect(resumed[0]!.id).toBe(all[5]!.id);
+		expect(resumed.slice(1)).toEqual(all.slice(6));
+	});
+
+	it("never misses a fast run behind a slow subscription", async () => {
+		const threadId = newRunId();
+		const model = fakeText();
+		model.setResponses([{ text: "Quick." }]);
+		const { fetchClient } = app(options, model, { threadDelayMs: 300 });
+		const client = new ChatClient({
+			threadId,
+			connection: threadConnection("http://localhost/api/chat", {
+				threadId,
+				threadUrl: "http://localhost/api/chat/thread",
+				fetchClient,
+			}),
+		});
+		await client.sendMessage("Hi");
+		expect(lastAssistantText(client)).toBe("Quick.");
+		expect(client.getIsLoading()).toBe(false);
+		client.dispose();
+	}, 15_000);
+
+	it("does not end a send on a run from the transcript", async () => {
+		const threadId = newRunId();
+		const model = fakeText({ tokensPerSecond: 50 });
+		model.setResponses([{ text: "First reply." }, { text: "A new reply." }]);
+		const fast = app(options, model);
+		const writer = new ChatClient({
+			threadId,
+			connection: threadConnection("http://localhost/api/chat", {
+				threadId,
+				threadUrl: "http://localhost/api/chat/thread",
+				fetchClient: fast.fetchClient,
+			}),
+		});
+		await writer.sendMessage("First");
+		writer.dispose();
+
+		// A new tab that sends while its transcript is still loading.
+		const slow = app(options, model, { threadDelayMs: 300 });
+		const tab = new ChatClient({
+			threadId,
+			connection: threadConnection("http://localhost/api/chat", {
+				threadId,
+				threadUrl: "http://localhost/api/chat/thread",
+				fetchClient: slow.fetchClient,
+				fromStart: true,
+			}),
+		});
+		await tab.sendMessage("Second");
+		expect(lastAssistantText(tab)).toBe("A new reply.");
+		expect(tab.getIsLoading()).toBe(false);
+		tab.dispose();
+	}, 20_000);
+
+	it("lists each run on its thread once, one run at a time", async () => {
+		const threadId = newRunId();
+		const thread = s2.basin(basin).stream(`tanstack-ai/threads/${threadId}`);
+		const runA = newRunId();
+		// A listing whose reply was lost: it is stored, the producer does not know.
+		await thread.append(
+			AppendInput.create(dataRecords(JSON.stringify({ runId: runA })), {
+				matchSeqNum: 0,
+			}),
+		);
+		const source = controlledSource();
+		const producingA = readEvents(
+			toServerSentEventsResponse(source.stream(), {
+				durability: {
+					adapter: s2Stream(post(runA), { ...options, thread: { threadId } }),
+					batchWaitMs: 0,
+				},
+			}),
+		);
+		await sleep(300);
+
+		// While A runs, another run on the thread is refused.
+		const runB = newRunId();
+		const refused = await readEvents(
+			toServerSentEventsResponse(fromChunks(turn(runB, "B")), {
+				durability: {
+					adapter: s2Stream(post(runB), { ...options, thread: { threadId } }),
+				},
+			}),
+		);
+		expect(types(refused)).toEqual(["RUN_ERROR"]);
+		expect(refused[0]!.chunk).toMatchObject({
+			message: expect.stringMatching(/already has a run in progress/),
+		});
+
+		for (const chunk of turn(runA, "A")) source.push(chunk);
+		source.push(null);
+		await producingA;
+		const runC = newRunId();
+		await readEvents(
+			toServerSentEventsResponse(fromChunks(turn(runC, "C")), {
+				durability: {
+					adapter: s2Stream(post(runC), { ...options, thread: { threadId } }),
+				},
+			}),
+		);
+
+		const listed = (
+			await thread.read({ start: { from: { seqNum: 0 } } }, { as: "string" })
+		).records.map(
+			(record) => (JSON.parse(record.body) as { runId: string }).runId,
+		);
+		expect(listed).toEqual([runA, runC]);
+		await thread.close();
+	}, 15_000);
+
+	it("reads a run from its start when a join at 'now' arrives before it", async () => {
+		const runId = newRunId();
+		const joining = readEvents(
+			resumeServerSentEventsResponse({
+				adapter: s2Stream(get(runId, "now"), options),
+			}),
+		);
+		await sleep(100);
+		await readEvents(
+			toServerSentEventsResponse(fromChunks(turn(runId, "late")), {
+				durability: { adapter: s2Stream(post(runId), options) },
+			}),
+		);
+		expect(types(await joining)).toEqual([
+			"CUSTOM",
+			"RUN_STARTED",
+			"TEXT_MESSAGE_START",
+			"TEXT_MESSAGE_CONTENT",
+			"TEXT_MESSAGE_END",
+			"RUN_FINISHED",
+		]);
 	});
 
 	it("needs a run id, and fails for an unknown run", async () => {

@@ -585,16 +585,31 @@ const connection = useMemo(
     }),
   [threadId],
 );
-const { messages, sendMessage } = useChat({ connection, threadId, live: true });
+const { messages, sendMessage, connectionStatus } = useChat({
+  connection,
+  threadId,
+  live: true,
+});
+// With `fromStart`, send once `connectionStatus` is "connected": the
+// transcript has arrived, so the request carries the history.
 ```
 
-- Each run on the thread starts with a `MESSAGES_SNAPSHOT` of its request's
-  messages, then the run itself. Runs arrive in the order they started.
+- A thread runs one run at a time. Listing a run is a compare-and-swap on the
+  thread, so a retried request never lists a run twice, and a second run while
+  one is in progress fails with "already has a run in progress". A run whose
+  producer died stops blocking the thread after `leaseMs`.
+- Every subscription starts with an event that carries its position: a
+  `CUSTOM` `s2.thread.ready` event, or with `fromStart` the transcript. `send()`
+  waits for it before posting, so it never misses its own run, however fast.
+- Each run starts with a `MESSAGES_SNAPSHOT` of its request's messages, then
+  the run itself.
 - `send()` uses TanStack's own `fetchServerSentEvents` request and returns once
   the run is recorded; the run's chunks arrive through the thread.
-- A dropped connection resumes from its last event. With `fromStart`, a new tab
-  or device rebuilds the whole conversation from S2, so S2 holds the
-  transcript too.
+- Without `fromStart`, a subscription follows the runs that start after it.
+  With `fromStart`, it starts with the transcript so far as one
+  `MESSAGES_SNAPSHOT`, built with TanStack's `StreamProcessor`, then the run in
+  progress. A new tab or device then rebuilds the conversation from S2.
+- A dropped connection resumes from its last event.
 
 See
 [`examples/tanstack-ai-chat`](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/tanstack-ai-chat)

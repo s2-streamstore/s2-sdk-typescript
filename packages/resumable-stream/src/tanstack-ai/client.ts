@@ -24,8 +24,8 @@ export interface ThreadConnectionOptions extends FetchConnectionOptions {
 	/** `GET` route that serves `s2Thread`. It receives `?threadId`. */
 	threadUrl: string;
 	/**
-	 * Replay the whole thread on the first connect, instead of starting at the
-	 * run in progress. Use it when nothing else restores the transcript.
+	 * Start with the transcript so far, and the run in progress, instead of
+	 * only what happens next. Use it when nothing else restores the transcript.
 	 */
 	fromStart?: boolean;
 	/** Waits before each reconnect, in ms; the last one repeats. */
@@ -33,6 +33,22 @@ export interface ThreadConnectionOptions extends FetchConnectionOptions {
 }
 
 const DEFAULT_BACKOFF_MS = [0, 250, 500, 1000, 2000, 5000] as const;
+interface Gate {
+	promise: Promise<void>;
+	open: () => void;
+	fail: (reason: unknown) => void;
+}
+
+function gate(): Gate {
+	let open!: () => void;
+	let fail!: (reason: unknown) => void;
+	const promise = new Promise<void>((resolve, reject) => {
+		open = resolve;
+		fail = reject;
+	});
+	promise.catch(() => {});
+	return { promise, open, fail };
+}
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	return new Promise((resolve) => {
@@ -47,10 +63,29 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	});
 }
 
-/** Tails the thread, reconnecting from the last event id after a drop. */
+/**
+ * Tails the thread, reconnecting from the last event id after a drop. Opens
+ * `ready` at the first event, which carries the subscription's start.
+ */
 async function* followThread(
 	options: ThreadConnectionOptions,
 	signal: AbortSignal | undefined,
+	ready: Gate,
+): AsyncIterable<StreamChunk> {
+	try {
+		yield* followThreadOnce(options, signal, ready);
+	} catch (error) {
+		ready.fail(error);
+		throw error;
+	} finally {
+		ready.fail(new Error("Thread subscription ended"));
+	}
+}
+
+async function* followThreadOnce(
+	options: ThreadConnectionOptions,
+	signal: AbortSignal | undefined,
+	ready: Gate,
 ): AsyncIterable<StreamChunk> {
 	const doFetch = options.fetchClient ?? globalThis.fetch.bind(globalThis);
 	const backoff = options.reconnectBackoffMs ?? DEFAULT_BACKOFF_MS;
@@ -103,6 +138,9 @@ async function* followThread(
 				} catch {
 					continue;
 				}
+				// The first event, a CUSTOM `s2.thread.ready` or the transcript,
+				// carries where the subscription starts.
+				if (cursor !== undefined) ready.open();
 				atYield = true;
 				yield chunk;
 				atYield = false;
@@ -130,9 +168,17 @@ export function threadConnection(
 	options: ThreadConnectionOptions,
 ): SubscribeConnectionAdapter {
 	const http = fetchServerSentEvents(url, options);
+	let ready = gate();
 	return {
-		subscribe: (signal) => followThread(options, signal),
+		subscribe(signal) {
+			ready = gate();
+			return followThread(options, signal, ready);
+		},
 		async send(messages, data, signal, runContext) {
+			// TanStack starts the subscription before sending. Wait until it knows
+			// where it starts, so it cannot miss this run however fast it is, and
+			// no earlier run can end this send.
+			await ready.promise;
 			for await (const chunk of http.connect(
 				messages,
 				data,

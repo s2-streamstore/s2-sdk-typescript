@@ -47,11 +47,13 @@ function Chat({ threadId }: { threadId: string }) {
 			}),
 		[threadId],
 	);
-	const { messages, sendMessage, isLoading, stop } = useChat({
+	const { messages, sendMessage, isLoading, stop, connectionStatus } = useChat({
 		connection,
 		threadId,
 		live: true,
 	});
+	// Send once the transcript has arrived, so the request carries the history.
+	const busy = isLoading || connectionStatus !== "connected";
 	const [input, setInput] = useState("");
 	const end = useRef<HTMLDivElement | null>(null);
 
@@ -62,7 +64,7 @@ function Chat({ threadId }: { threadId: string }) {
 	function onSubmit(event: FormEvent<HTMLFormElement>) {
 		event.preventDefault();
 		const content = input.trim();
-		if (!content || isLoading) return;
+		if (!content || busy) return;
 		setInput("");
 		void sendMessage(content);
 	}
@@ -113,12 +115,12 @@ function Chat({ threadId }: { threadId: string }) {
 				<input
 					aria-label="Message"
 					autoComplete="off"
-					disabled={isLoading}
+					disabled={busy}
 					onChange={(event) => setInput(event.target.value)}
 					placeholder="Message"
 					value={input}
 				/>
-				<button type="submit" disabled={isLoading || !input.trim()}>
+				<button type="submit" disabled={busy || !input.trim()}>
 					Send
 				</button>
 			</form>
