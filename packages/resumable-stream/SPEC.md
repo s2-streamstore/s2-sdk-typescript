@@ -1,6 +1,6 @@
 # Resumable Stream Protocol Specification
 
-This document specifies the protocol, invariants, and public interface for `@s2-dev/resumable-stream`. It defines the target design across all entry points rather than the current state of every implementation. Implementations must uphold the [invariants](#8-invariants), verified by the [model-based test suite](#11-verification).
+This document specifies the protocol, invariants, and public interface for `@s2-dev/resumable-stream` across all entry points. Implementations uphold the [invariants](#8-invariants), verified by the [model-based test suite](#11-verification).
 
 **Contents**
 1. [Terms](#1-terms)
@@ -296,7 +296,7 @@ Connection settings and environment defaults:
 | Mode | Behavior | Empty response |
 | --- | --- | --- |
 | `single-use`, `shared` | Streams the active generation from its start (or `fromSeqNum` if later within the generation) until its terminal fence. | `204` (`Cache-Control: no-store`) when no generation is active. |
-| `session` (`live: false`) | Streams stored chunks from `fromSeqNum` (default `0`) through any active generation until its terminal fence. | `204` (`Cache-Control: no-store`) when no chunks exist at or after `fromSeqNum`. |
+| `session` (`live: false`) | Streams stored chunks from `fromSeqNum` (an opaque `<incarnation>:<seqNum>` cursor or non-negative integer, default `0`) through any active generation until its terminal fence. A cursor from a different incarnation restarts at `0`. | `204` (`Cache-Control: no-store`) when no chunks exist at or after the resolved start position. |
 | `session` (`live: true`) | Streams everything from `fromSeqNum` across generations, remaining open at the tail. | — |
 
 **`stop(name)`** follows 6.4 and resolves to `true` if an active generation was stopped or `false` otherwise. **`close()`** closes the internally created `S2` client, if any.
@@ -309,12 +309,12 @@ Connection settings and environment defaults:
 | --- | --- | --- |
 | Chunk type | `UIMessageChunk` | `RawMessageStreamEvent` or error envelope |
 | Response headers | `UI_MESSAGE_STREAM_HEADERS` | `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`, `X-Accel-Buffering: no` |
-| SSE frame | `id: <nextSeqNum>`<br>`data: <chunk>` | `event: <chunk.type>`<br>`data: <chunk>`<br>`id: <nextSeqNum>` |
+| SSE frame | `id: <cursor>`<br>`data: <chunk>` | `event: <chunk.type>`<br>`data: <chunk>`<br>`id: <cursor>` |
 | Clean EOF terminator | `data: [DONE]` | — |
 | Error chunk | `{ type: "error", errorText }` | `{ type: "error", error: { type: "api_error", message } }` |
 | Stop events | `[{ type: "abort" }]` | `[{ type: "message_stop" }]` |
 
-Each SSE `id:` carries the next unread sequence number (`nextSeqNum`) so clients can resume without duplicating the last delivered chunk.
+Each SSE `id:` carries the resume cursor: `<nextSeqNum>` in `single-use` and `shared` modes, or `<incarnation>:<nextSeqNum>` in `session` mode (where `<incarnation>` is a 16-hex-char SHA-256 digest of sequence number `0`'s claim fence token), so clients resume without duplicating the last delivered chunk and automatically restart on delete-and-recreate ([D2](#10-design-decisions)).
 
 ### 7.4 Anthropic browser client
 
@@ -322,7 +322,7 @@ Each SSE `id:` carries the next unread sequence number (`nextSeqNum`) so clients
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `url` | required | Replay endpoint URL. A string receives `?from=<cursor>` on reconnect; a function receives the current `cursor` (`number \| undefined`). |
+| `url` | required | Replay endpoint URL. A string receives `?from=<cursor>` on reconnect; a function receives the current `cursor` (`string \| undefined`). |
 | `signal` | — | `AbortSignal` to cancel the subscription. |
 | `fetch` | `globalThis.fetch` | Fetch implementation override. |
 | `headers` | — | Static headers or a function returning headers (sync or async) for every request. |
@@ -330,7 +330,7 @@ Each SSE `id:` carries the next unread sequence number (`nextSeqNum`) so clients
 | `reconnectBackoffMs` | `[0, 250, 500, 1000, 2000, 5000]` | Delay schedule (ms) between reconnects. Repeats the last entry; resets to index `0` on any data event. Pass `[]` to disable reconnects. |
 
 Behavior:
-- **Requests and cursor:** Sends `GET` requests and tracks the latest valid non-negative integer SSE `id:` as `cursor` (allowing backward resets when a server restarts a stale cursor at `0`).
+- **Requests and cursor:** Sends `GET` requests and tracks the latest valid SSE `id:` cursor (`<incarnation>:<seqNum>` or `<seqNum>`) as `cursor` (allowing resets when a server restarts a stale cursor or new incarnation at `0`).
 - **Reconnects:** Reconnects from `cursor` when the response body ends or drops, or on transient errors (network errors, HTTP `408`, `429`, `5xx`), following `reconnectBackoffMs`.
 - **Termination:** Ends cleanly on HTTP `204` (or an empty body), when `signal` aborts, or when the body ends with reconnects disabled (`[]`). Fails immediately on permanent HTTP errors (other `4xx`) or errors thrown by `url`/`headers` factories.
 - **Consumer errors:** Errors thrown by the consumer into the async iterator propagate directly to the consumer and never trigger a reconnect.
@@ -348,7 +348,7 @@ Behavior:
 | `basin` | `S2_BASIN` | Target S2 basin name. |
 | `streamPrefix` | `"tanstack-ai/runs/"` | Prefix prepended to `runId` to form the stream name. |
 | `abortController` | — | On producers: aborted with `RUN_CANCEL_REASON` on remote cancel (6.4) or reader reaping (6.6). Pass the same controller to `chat()` and the response helper. |
-| `leaseDurationMs` (currently `leaseMs`) | `30000` | Run idle lease duration (ms); see 6.6. |
+| `leaseDurationMs` | `30000` | Run idle lease duration (ms); see 6.6. |
 | `firstChunkDeadlineMs` | `1000` | Maximum time (ms) a join at `"-1"` or an unstarted `"now"` waits for the run to appear. |
 
 | Member | Behavior |
@@ -361,7 +361,7 @@ Behavior:
 
 Offsets are stringified S2 sequence numbers: a chunk's offset is the sequence number of its last data record, and resuming continues at `offset + 1`.
 
-`cancelRun(runId, options?)` stops a run from any server (6.4). It accepts `S2StreamOptions` (using `s2`, `basin`, `streamPrefix`, and `leaseDurationMs`/`leaseMs` for headless runs) and resolves to `true` if it recorded the cancel for an active or unstarted run, or `false` if the run had already ended or written its terminal chunk. A run whose terminal chunk was already in flight may still finish.
+`cancelRun(runId, options?)` stops a run from any server (6.4). It accepts `S2StreamOptions` (using `s2`, `basin`, `streamPrefix`, and `leaseDurationMs` for headless runs) and resolves to `true` if it recorded the cancel for an active or unstarted run, or `false` if the run had already ended or written its terminal chunk. A run whose terminal chunk was already in flight may still finish.
 
 ## 8. Invariants
 
@@ -403,14 +403,14 @@ Offsets are stringified S2 sequence numbers: a chunk's offset is the sequence nu
 | ID | Decision | Rationale |
 | --- | --- | --- |
 | D1 | **Fail closed when a generation's claim fence has expired (R7).** Basin retention must exceed the longest generation. | Correctness over availability: without the claim fence, a reader cannot distinguish the original generation from a replacement. |
-| D2 | **Include the stream incarnation in chat `session` cursors** *(planned for a major release; current cursors carry only the sequence number)*. | Without an incarnation identifier, a cursor from before a delete-and-recreate points into the new incarnation. |
+| D2 | **Include the stream incarnation in chat `session` cursors.** | Without an incarnation identifier, a cursor from before a delete-and-recreate points into the new incarnation. |
 | D3 | **Apply leases to all writers, including generic streams.** | Abandoned streams eventually terminate and become reclaimable after expiration rather than remaining permanently active. |
 | D4 | **Identify generations by claim token, never by sequence number alone.** | Sequence numbers reset to `0` on a new incarnation (A5); claim tokens are unique. |
 | D5 | **Live writers own termination.** Stops and readers append terminal fences only when explicitly stopping or reaping an abandoned generation. | Only the writer knows when its source has finished. In TanStack AI, `cancelRun` signals intent via `s2-cancel` so TanStack itself emits `RUN_ERROR` and closes the run. |
 
 ## 11. Verification
 
-Target verification: a model-based test suite driving S2 Lite through randomized interleavings of:
+A model-based test suite (`src/tests/model.e2e.test.ts`) drives S2 Lite through deterministic protocol scenarios and randomized interleavings of:
 - claim, append, end, stop, and cancel operations;
 - writer crashes and idle pauses;
 - lost acknowledgments and silent transport resends;

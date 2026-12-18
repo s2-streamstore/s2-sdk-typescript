@@ -828,9 +828,20 @@ describe("tailStringRecords", () => {
 
 		const records = await drainAsyncIterable(tailStringRecords(handle as any));
 		expect(records).toEqual([
-			{ body: "first", nextSeqNum: 2 },
-			{ body: "second", nextSeqNum: 3 },
+			{
+				body: "first",
+				nextSeqNum: 2,
+				cursor: expect.stringMatching(/^[0-9a-f]{16}:2$/),
+			},
+			{
+				body: "second",
+				nextSeqNum: 3,
+				cursor: expect.stringMatching(/^[0-9a-f]{16}:3$/),
+			},
 		]);
+		expect(records[0]!.cursor!.split(":")[0]).toBe(
+			records[1]!.cursor!.split(":")[0],
+		);
 	});
 });
 
@@ -1093,8 +1104,16 @@ describe("replaySessionStringRecords", () => {
 			replaySessionStringRecords(handle as any, 1),
 		);
 		expect(records).toEqual([
-			{ body: "first", nextSeqNum: 2 },
-			{ body: "second", nextSeqNum: 5 },
+			{
+				body: "first",
+				nextSeqNum: 2,
+				cursor: expect.stringMatching(/^[0-9a-f]{16}:2$/),
+			},
+			{
+				body: "second",
+				nextSeqNum: 5,
+				cursor: expect.stringMatching(/^[0-9a-f]{16}:5$/),
+			},
 		]);
 	});
 
@@ -1112,7 +1131,13 @@ describe("replaySessionStringRecords", () => {
 		const records = await drainAsyncIterable(
 			replaySessionStringRecords(handle as any, 1),
 		);
-		expect(records).toEqual([{ body: "live", nextSeqNum: 2 }]);
+		expect(records).toEqual([
+			{
+				body: "live",
+				nextSeqNum: 2,
+				cursor: expect.stringMatching(/^[0-9a-f]{16}:2$/),
+			},
+		]);
 	});
 
 	it("stops an active tail at the terminal fence", async () => {

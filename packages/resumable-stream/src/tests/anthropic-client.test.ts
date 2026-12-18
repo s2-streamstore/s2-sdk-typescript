@@ -310,4 +310,57 @@ describe("subscribe", () => {
 
 		expect(fetchCalls).toBe(0);
 	}, 2_000);
+
+	it("tracks opaque incarnation cursors and handles resets on new incarnation (SPEC D2)", async () => {
+		const events = textTurnEvents("msg_inc", "incarnation");
+		const encoder = new TextEncoder();
+		const makeBody = (
+			slice: RawMessageStreamEvent[],
+			incarnation: string,
+			startSeq: number,
+		) =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						for (let i = 0; i < slice.length; i += 1) {
+							const ev = slice[i]!;
+							controller.enqueue(
+								encoder.encode(
+									`event: ${ev.type}\nid: ${incarnation}:${startSeq + i}\ndata: ${JSON.stringify(ev)}\n\n`,
+								),
+							);
+						}
+						controller.close();
+					},
+				}),
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+
+		const inc1 = "a1b2c3d4e5f60708";
+		const inc2 = "0807f6e5d4c3b2a1";
+		const { fetch, calls } = recordingFetch([
+			makeBody(events.slice(0, 2), inc1, 2),
+			makeBody(events.slice(0, 2), inc2, 2),
+			new Response(null, { status: 204 }),
+		]);
+
+		const collected: RawMessageStreamEvent[] = [];
+		for await (const event of subscribe({
+			url: "/stream",
+			fetch,
+			reconnectBackoffMs: [0],
+		})) {
+			collected.push(event as RawMessageStreamEvent);
+		}
+
+		expect(collected).toHaveLength(4);
+		expect(calls).toHaveLength(3);
+		expect(calls[0]!.url).toBe("/stream");
+		expect(calls[1]!.url).toBe(
+			`/stream?from=${encodeURIComponent(`${inc1}:3`)}`,
+		);
+		expect(calls[2]!.url).toBe(
+			`/stream?from=${encodeURIComponent(`${inc2}:3`)}`,
+		);
+	});
 });

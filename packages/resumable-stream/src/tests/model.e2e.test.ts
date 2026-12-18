@@ -31,8 +31,9 @@ const SEED = Number(process.env.S2_MODEL_SEED || Date.now() % 2 ** 31);
 // Pinned regression seeds:
 // - 1: generic resumeStream() on an expired stream (tail > 0, no records) must fail closed, not leak a later generation (I5).
 // - 2: TanStack catchUp() must fail closed when records in [nextSeqNum, tail) were trimmed, not miss s2-cancel and heartbeat forever (I6, I12).
+// - 110: single-generation reader reconnecting after cutReads + full record expiration must fail with expired, not hang waiting at tail (R3, I5, I6).
 // - 20261218: baseline multi-generation delete/fault interleaving across all drivers.
-const PINNED_SEEDS = [1, 2, 20261218] as const;
+const PINNED_SEEDS = [1, 2, 110, 20261218] as const;
 
 const LEASE_MS = 500;
 
@@ -256,9 +257,14 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 		const handle = direct.basin(basin).stream(s2Name);
 		try {
 			const { tail } = await handle.checkTail();
-			await handle.append(
+			const ack = await handle.append(
 				AppendInput.create([AppendRecord.trim(tail.seqNum + 1)]),
 			);
+			if (ack.start.seqNum >= tail.seqNum + 1) {
+				await handle.append(
+					AppendInput.create([AppendRecord.trim(ack.end.seqNum + 1)]),
+				);
+			}
 			await vi.waitFor(
 				async () => {
 					const records = await handle
@@ -273,7 +279,15 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 								throw e;
 							},
 						);
-					expect(records).toEqual([]);
+					const nonTrims = records.filter(
+						(r) =>
+							!(
+								r.headers.length === 1 &&
+								r.headers[0]![0] === "" &&
+								r.headers[0]![1] === "trim"
+							),
+					);
+					expect(nonTrims).toEqual([]);
 				},
 				{ timeout: 5_000, interval: 25 },
 			);
@@ -529,8 +543,8 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 			}
 		}, 15_000);
 
-		it("keeps readers and writers healthy across foreign trims, stops, and liveness", async () => {
-			const { basin, driver } = await setupHarness(factory, 400);
+		it("keeps readers and writers healthy across foreign trims, idle heartbeats, stops, and reader reaping", async () => {
+			const { basin, driver } = await setupHarness(factory, 450);
 			try {
 				const streamId = "liveness-and-stop";
 				const s2Name = driver.s2StreamName(streamId);
@@ -544,12 +558,15 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 				await started.writer.emit(0, "before-trim");
 				await waitForTailAtLeast(basin, s2Name, 2);
 
-				// Verify resume/replay works on an active stream, and survives foreign trim(0).
-				const reader = await driver.openReader(
-					streamId,
-					driver.layout === "run" ? "join" : "replay",
-					{ targetGenId: 1 },
-				);
+				const readerKind =
+					driver.layout === "run"
+						? "join"
+						: driver.layout === "single"
+							? "resume"
+							: "replay";
+				const reader = await driver.openReader(streamId, readerKind, {
+					targetGenId: 1,
+				});
 				expect(reader).not.toBeNull();
 				const firstItem = await reader!.pullOne(3_000);
 				expect(firstItem?.kind).toBe("chunk");
@@ -557,57 +574,278 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 					expect(firstItem.payload).toBe("before-trim");
 				}
 
-				// Foreign trim(0) on a non-TanStack or TanStack stream.
+				// Foreign trim(0) while both writer and reader are active (I9).
 				await appendTrim(basin, s2Name, 0);
 
-				// If heartbeats are supported, wait past 1 lease while idle -> writer stays alive (I8).
-				if (driver.capabilities.heartbeats) {
-					await sleep(550);
+				// Wait > 1.5x lease while writer is idle and reader is open:
+				// writer heartbeats keep the lease alive so reader must NOT reap (I8).
+				expect(driver.capabilities.heartbeats).toBe(true);
+				await sleep(750);
+
+				// Writer must still be alive and skip past the foreign trim cleanly (I8, I9).
+				await started.writer.emit(1, "after-idle-and-trim");
+				const secondItem = await reader!.pullOne(3_000);
+				expect(secondItem?.kind).toBe("chunk");
+				if (secondItem?.kind === "chunk") {
+					expect(secondItem.payload).toBe("after-idle-and-trim");
 				}
 
-				// Test idle stop abort (I12).
+				// Stop while writer is idle: writer source aborts promptly (I12).
 				const stopped = await driver.stop(streamId);
-				if (driver.capabilities.stopConditionalOnActive) {
+				if (driver.name !== "generic") {
 					expect(stopped).toBe(true);
 				}
-				if (driver.capabilities.stopAbortsIdleWriter) {
-					await vi.waitFor(
-						() => expect(started.writer.isAborted()).toBe(true),
-						{
-							timeout: 3_000,
-							interval: 30,
-						},
-					);
-				}
+				await vi.waitFor(() => expect(started.writer.isAborted()).toBe(true), {
+					timeout: 3_000,
+					interval: 30,
+				});
 				// Reader must terminate after stop (I6).
 				const tail = await reader!.drain(5_000);
 				expect(tail.at(-1)?.kind).toBe("done");
+				await started.writer.waitSettled(3_000);
 				await started.writer.forceCleanup();
 
-				// Second stop when idle must return false where conditional.
-				if (driver.capabilities.stopConditionalOnActive) {
-					expect(await driver.stop(streamId)).toBe(false);
+				// Second stop when idle must be a no-op (6.4, I7).
+				const tailAfterFirstStop = await s2Tail(basin, s2Name);
+				const secondStop = await driver.stop(streamId);
+				if (driver.name !== "generic") {
+					expect(secondStop).toBe(false);
+				}
+				expect(await s2Tail(basin, s2Name)).toBe(tailAfterFirstStop);
+
+				// Stopping a missing stream: no-op for generic/chat; pre-start cancel for TanStack (6.4).
+				const missingId = "never-created-stream";
+				const missingStop = await driver.stop(missingId);
+				if (driver.layout === "run") {
+					expect(missingStop).toBe(true);
+					// A producer starting after pre-start cancelRun must see in-use (6.4).
+					const afterCancel = await driver.startWriter(missingId, 99);
+					expect(afterCancel.status).toBe("in-use");
+				} else {
+					if (driver.name !== "generic") {
+						expect(missingStop).toBe(false);
+					}
+					expect(await s2Tail(basin, driver.s2StreamName(missingId))).toBe(0);
 				}
 
-				// If reader reaping is supported, test crashed producer -> reaped after lease (6.6).
-				if (driver.capabilities.readerReaping) {
-					for (const afterFinalChunk of [false, true]) {
-						const crashedId = `reap-${afterFinalChunk ? "final" : "mid"}`;
-						const w = await driver.startWriter(crashedId, 10);
-						expect(w.status).toBe("claimed");
-						if (w.status !== "claimed") return;
-						await w.writer.emit(0, "partial");
-						await w.writer.crash({ afterFinalChunk });
+				// Reader reaping of crashed writer after lease expires (6.6, I6, I7).
+				expect(driver.capabilities.readerReaping).toBe(true);
+				const crashModes =
+					driver.layout === "run"
+						? ([false, true] as const)
+						: ([false] as const);
+				for (const afterFinalChunk of crashModes) {
+					const crashedId = `reap-${afterFinalChunk ? "final" : "mid"}`;
+					const crashedS2Name = driver.s2StreamName(crashedId);
+					const w = await driver.startWriter(crashedId, 10, {
+						delivery: "replay",
+					});
+					expect(w.status).toBe("claimed");
+					if (w.status !== "claimed") return;
+					await w.writer.emit(0, "partial");
+					await waitForTailAtLeast(basin, crashedS2Name, 2);
+					await w.writer.crash({ afterFinalChunk });
 
-						await sleep(500);
-						const reaper = await driver.openReader(crashedId, "join", {
-							targetGenId: 10,
-						});
-						const reapedItems = await reaper!.drain(5_000);
+					await sleep(550);
+					// Two concurrent readers racing to reap must both terminate with a single reap (I7).
+					const [reaper1, reaper2] = await Promise.all([
+						driver.openReader(crashedId, readerKind, { targetGenId: 10 }),
+						driver.openReader(crashedId, readerKind, { targetGenId: 10 }),
+					]);
+					expect(reaper1).not.toBeNull();
+					expect(reaper2).not.toBeNull();
+					const [reaped1, reaped2] = await Promise.all([
+						reaper1!.drain(5_000),
+						reaper2!.drain(5_000),
+					]);
+					for (const reapedItems of [reaped1, reaped2]) {
 						expect(reapedItems.some((i) => i.kind === "chunk")).toBe(true);
-						const hasError = reapedItems.some((i) => i.kind === "error-chunk");
-						expect(hasError).toBe(!afterFinalChunk);
+						if (driver.name === "generic") {
+							// Generic streams end with an error- fence -> reader errors (R5).
+							expect(reapedItems.at(-1)?.kind).toBe("error");
+						} else {
+							const hasError = reapedItems.some(
+								(i) => i.kind === "error-chunk",
+							);
+							expect(hasError).toBe(!afterFinalChunk);
+							expect(reapedItems.at(-1)?.kind).toBe("done");
+						}
 					}
+					expect(driver.persistErrors).toEqual([]);
+				}
+			} finally {
+				await driver.close();
+			}
+		}, 25_000);
+
+		it("enforces demand-driven reads and aborts S2 read sessions on cancel (R10 / I11)", async () => {
+			const { proxy, driver } = await setupHarness(factory);
+			try {
+				const streamId = "backpressure-cancel";
+				const started = await driver.startWriter(streamId, 1, {
+					delivery: "response",
+				});
+				expect(started.status).toBe("claimed");
+				if (started.status !== "claimed") return;
+
+				// Unread initial reader must not open an S2 read session until pulled (R10).
+				const readsBeforeEmit = proxy.requests.filter(
+					(r) =>
+						r.method === "GET" && r.isSse && /\/records(?:\?|$)/.test(r.url),
+				).length;
+				for (let i = 0; i < 6; i += 1) {
+					await started.writer.emit(i, `chunk-${i}`);
+				}
+				await started.writer.finish();
+				if (started.initialReader) {
+					const readsWhileUnread = proxy.requests.filter(
+						(r) =>
+							r.method === "GET" && r.isSse && /\/records(?:\?|$)/.test(r.url),
+					).length;
+					expect(readsWhileUnread).toBe(readsBeforeEmit);
+					await started.initialReader.cancel();
+				}
+
+				// Start a second active stream, open a reader, pull 1 chunk, then cancel:
+				// the underlying S2 read session must abort promptly (I11).
+				const liveId = "cancel-active";
+				const w2 = await driver.startWriter(liveId, 2, { delivery: "replay" });
+				expect(w2.status).toBe("claimed");
+				if (w2.status !== "claimed") return;
+				await w2.writer.emit(0, "first");
+				const reader = await driver.openReader(
+					liveId,
+					driver.layout === "run"
+						? "join"
+						: driver.layout === "single"
+							? "resume"
+							: "replay",
+					{ targetGenId: 2 },
+				);
+				expect(reader).not.toBeNull();
+				const first = await reader!.pullOne(3_000);
+				expect(first?.kind).toBe("chunk");
+				await reader!.cancel();
+				await vi.waitFor(() => expect(proxy.activeReads).toBe(0), {
+					timeout: 3_000,
+					interval: 25,
+				});
+				await w2.writer.finish();
+			} finally {
+				await driver.close();
+			}
+		}, 15_000);
+
+		it("encodes stream incarnation in chat session cursors and restarts on delete-and-recreate (D2)", async () => {
+			if (factory.name !== "chat:session") return;
+			const { basin, driver } = await setupHarness(factory);
+			expect(driver.capabilities.incarnationCursors).toBe(true);
+			try {
+				const streamId = "session-incarnation";
+				const s2Name = driver.s2StreamName(streamId);
+
+				// Incarnation 1: emit 3 chunks and capture cursor after chunk 1.
+				const g1 = await driver.startWriter(streamId, 1, {
+					delivery: "response",
+				});
+				expect(g1.status).toBe("claimed");
+				if (g1.status !== "claimed") return;
+				await g1.writer.emit(0, "inc1-a");
+				await g1.writer.emit(1, "inc1-b");
+				await g1.writer.emit(2, "inc1-c");
+				await g1.writer.finish();
+
+				const inc1Items = await g1.initialReader!.drain(5_000);
+				const inc1Chunks = inc1Items.filter((i) => i.kind === "chunk");
+				expect(inc1Chunks).toHaveLength(3);
+				const cursorAfterFirst = inc1Chunks[0]!.cursor;
+				expect(cursorAfterFirst).toMatch(/^[0-9a-f]{16}:\d+$/);
+				const inc1Id = cursorAfterFirst!.split(":")[0]!;
+
+				// Replaying same incarnation from cursorAfterFirst delivers only chunks 1 & 2.
+				const sameInc = await driver.openReader(streamId, "replay", {
+					from: cursorAfterFirst,
+				});
+				expect(sameInc).not.toBeNull();
+				const sameIncChunks = (await sameInc!.drain(5_000)).filter(
+					(i) => i.kind === "chunk",
+				);
+				expect(sameIncChunks.map((c) => c.payload)).toEqual([
+					"inc1-b",
+					"inc1-c",
+				]);
+
+				// Delete and recreate with 5 chunks (so cursorAfterFirst's seqNum <= tail!).
+				await deleteStream(basin, s2Name);
+				const g2 = await driver.startWriter(streamId, 2, {
+					delivery: "replay",
+				});
+				expect(g2.status).toBe("claimed");
+				if (g2.status !== "claimed") return;
+				for (let i = 0; i < 5; i += 1) {
+					await g2.writer.emit(i, `inc2-${i}`);
+				}
+				await g2.writer.finish();
+
+				// Reconnecting with incarnation 1's cursor MUST restart at chunk 0 of incarnation 2!
+				const recreated = await driver.openReader(streamId, "replay", {
+					from: cursorAfterFirst,
+				});
+				expect(recreated).not.toBeNull();
+				const recreatedChunks = (await recreated!.drain(5_000)).filter(
+					(i) => i.kind === "chunk",
+				);
+				expect(recreatedChunks.map((c) => c.payload)).toEqual([
+					"inc2-0",
+					"inc2-1",
+					"inc2-2",
+					"inc2-3",
+					"inc2-4",
+				]);
+				expect(recreatedChunks[0]!.cursor).toMatch(/^[0-9a-f]{16}:\d+$/);
+				expect(recreatedChunks[0]!.cursor!.split(":")[0]).not.toBe(inc1Id);
+
+				// Live session tab must also reap a crashed writer and keep streaming the next turn (6.6).
+				const liveId = "session-live-reap";
+				const liveHarness = await setupHarness(factory, 400);
+				try {
+					const liveReader = await liveHarness.driver.openReader(
+						liveId,
+						"live",
+					);
+					expect(liveReader).not.toBeNull();
+					const w1 = await liveHarness.driver.startWriter(liveId, 1, {
+						delivery: "replay",
+					});
+					expect(w1.status).toBe("claimed");
+					if (w1.status !== "claimed") return;
+					await w1.writer.emit(0, "live-before-crash");
+					await waitForTailAtLeast(liveHarness.basin, liveId, 2);
+					const item1 = await liveReader!.pullOne(3_000);
+					expect(item1?.kind).toBe("chunk");
+					await w1.writer.crash();
+
+					// Live reader reaps G1 after lease expiry and delivers its error chunk.
+					const reapedItem = await liveReader!.pullOne(3_000);
+					expect(reapedItem?.kind).toBe("error-chunk");
+
+					// Next generation starts and streams right through the same live tab!
+					const w2 = await liveHarness.driver.startWriter(liveId, 2, {
+						delivery: "replay",
+					});
+					expect(w2.status).toBe("claimed");
+					if (w2.status !== "claimed") return;
+					await w2.writer.emit(0, "live-after-reap");
+					await w2.writer.finish();
+					const item2 = await liveReader!.pullOne(3_000);
+					expect(item2?.kind).toBe("chunk");
+					if (item2?.kind === "chunk") {
+						expect(item2.genId).toBe(2);
+						expect(item2.payload).toBe("live-after-reap");
+					}
+					await liveReader!.cancel();
+				} finally {
+					await liveHarness.driver.close();
 				}
 			} finally {
 				await driver.close();
@@ -641,6 +879,7 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 					const history: string[] = [];
 					let streamSeq = 0;
 					let streamId = `s-${streamSeq}`;
+					let savedSessionCursor: string | undefined;
 					const ctx = () =>
 						`driver=${driver.name} seed=${runSeed} history=[${history.join(" -> ")}]`;
 
@@ -742,10 +981,14 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 									});
 								}
 
-								history.push(`start(G${genId},${delivery},${fault})`);
+								const claimOrResume = driver.name === "generic" && rng() < 0.35;
+								history.push(
+									`start(G${genId},${delivery},${fault}${claimOrResume ? ",orResume" : ""})`,
+								);
 								const res = await driver.startWriter(streamId, genId, {
 									requestId,
 									delivery,
+									claimOrResume,
 								});
 
 								const leaseElapsed =
@@ -794,6 +1037,17 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 											handle: res.initialReader,
 											expectedGenId:
 												driver.layout === "session" ? undefined : genId,
+											lastIdx: undefined,
+											lastGenId: undefined,
+											partialStart: false,
+										});
+									}
+								} else if (res.status === "rejoined") {
+									if (res.reader) {
+										oracle.readers.push({
+											handle: res.reader,
+											expectedGenId:
+												driver.layout === "session" ? undefined : cur?.id,
 											lastIdx: undefined,
 											lastGenId: undefined,
 											partialStart: false,
@@ -863,7 +1117,11 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 							} else if (action === "stop" && cur) {
 								history.push(`stop(G${cur.id})`);
 								const res = await driver.stop(streamId);
-								if (driver.capabilities.stopConditionalOnActive && hasActive) {
+								if (
+									driver.capabilities.stopConditionalOnActive &&
+									hasActive &&
+									driver.name !== "generic"
+								) {
 									expect(res, ctx()).toBe(true);
 								}
 								if (hasActive) {
@@ -882,9 +1140,15 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 												: "replay";
 								const includeEnded = driver.name === "generic" && rng() < 0.5;
 								const from =
-									driver.layout === "run" && rng() < 0.3 ? "now" : undefined;
+									driver.layout === "run" && rng() < 0.3
+										? "now"
+										: driver.capabilities.incarnationCursors &&
+												savedSessionCursor &&
+												rng() < 0.35
+											? savedSessionCursor
+											: undefined;
 								history.push(
-									`openReader(${kind}${includeEnded ? ",ended" : ""}${from ? ",now" : ""})`,
+									`openReader(${kind}${includeEnded ? ",ended" : ""}${from ? `,from=${from}` : ""})`,
 								);
 								const reader = await driver.openReader(streamId, kind, {
 									includeEnded,
@@ -898,14 +1162,23 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 											driver.layout === "session" ? undefined : cur?.id,
 										lastIdx: undefined,
 										lastGenId: undefined,
-										partialStart: from === "now",
+										partialStart: from !== undefined,
 									});
 								}
 							} else if (action === "pull_reader" && openReaders.length > 0) {
 								const r = pick(openReaders);
 								history.push(`pull(${r.handle.id})`);
 								const item = await r.handle.pullOne(250);
-								if (item) oracle.verifyItems(r, [item], ctx());
+								if (item) {
+									if (
+										driver.capabilities.incarnationCursors &&
+										item.kind === "chunk" &&
+										item.cursor
+									) {
+										savedSessionCursor = item.cursor;
+									}
+									oracle.verifyItems(r, [item], ctx());
+								}
 							} else if (action === "cancel_reader" && openReaders.length > 0) {
 								const r = pick(openReaders);
 								history.push(`cancel(${r.handle.id})`);
@@ -956,14 +1229,21 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 									cur.status === "crashed" &&
 									driver.capabilities.readerReaping
 								) {
-									const reaper = await driver.openReader(streamId, "join", {
+									const reapKind =
+										driver.layout === "run"
+											? "join"
+											: driver.layout === "single"
+												? "resume"
+												: "replay";
+									const reaper = await driver.openReader(streamId, reapKind, {
 										targetGenId: cur.id,
 									});
 									if (reaper) {
 										const items = await reaper.drain(5_000);
 										const tmp: TrackedReader = {
 											handle: reaper,
-											expectedGenId: cur.id,
+											expectedGenId:
+												driver.layout === "session" ? undefined : cur.id,
 											lastIdx: undefined,
 											lastGenId: undefined,
 											partialStart: false,

@@ -188,22 +188,52 @@ describeIf("persistToS2 when an append's reply is lost", () => {
 		]);
 	}, 30_000);
 
-	it("fails when another writer's trim moved the stream, instead of counting it as ours", async () => {
-		const { basin, stream, s2 } = await setup();
+	it("skips a foreign trim that moved the stream and writes all records in order (SPEC 6.2 / I9)", async () => {
+		const { basin, stream, s2, bodies } = await setup();
 		await stream.append(
 			AppendInput.create([AppendRecord.trim(0)], { fencingToken: "session-1" }),
 		);
 		const { done, appended } = persist(s2, basin, ["alpha", "beta", "gamma"]);
 
-		// The read-back finds another writer's record where ours would be.
-		await expect(done).rejects.toThrow(/Another writer appended/);
-		expect(appended).toEqual([]);
+		await done;
+		expect(appended).toEqual([2, 3, 4]);
+		const stored = (await bodies()).filter((b) => !b.includes("\0"));
+		expect(stored).toEqual([
+			"session-1",
+			"alpha",
+			"beta",
+			"gamma",
+			"end-1-done",
+		]);
 	}, 30_000);
 
-	it("fails when another writer's trim lands while an append's reply is lost", async () => {
+	it("skips a foreign trim landing while an append's reply is lost (SPEC 6.2 / I9)", async () => {
 		const { basin, s2, bodies, dropped } = await setup("alpha", (stream) =>
 			stream.append(
 				AppendInput.create([AppendRecord.trim(0)], {
+					fencingToken: "session-1",
+				}),
+			),
+		);
+		const { done, appended } = persist(s2, basin, ["alpha", "beta", "gamma"]);
+
+		await done;
+		expect(dropped()).toBe(true);
+		expect(appended).toEqual([1, 3, 4]);
+		const stored = (await bodies()).filter((b) => !b.includes("\0"));
+		expect(stored).toEqual([
+			"session-1",
+			"alpha",
+			"beta",
+			"gamma",
+			"end-1-done",
+		]);
+	}, 30_000);
+
+	it("fails when another writer's data record lands while an append's reply is lost", async () => {
+		const { basin, s2, bodies, dropped } = await setup("alpha", (stream) =>
+			stream.append(
+				AppendInput.create([AppendRecord.string({ body: "rogue" })], {
 					fencingToken: "session-1",
 				}),
 			),

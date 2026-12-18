@@ -495,7 +495,10 @@ describe("persistToS2", () => {
 					async submit(input: AppendInput) {
 						const body = toText(input.records[0]!.body);
 						if (body === "alpha") {
-							stored.push(...input.records, AppendRecord.trim(0));
+							stored.push(
+								...input.records,
+								AppendRecord.string({ body: "rogue-writer" }),
+							);
 							return {
 								ack: () =>
 									new Promise<AppendAck>((_, reject) => {
@@ -1013,11 +1016,11 @@ describe("Vercel resumable-stream drop-in context", () => {
 			expect(await ctx.hasExistingStream("broken")).toBe("DONE");
 			expect(await ctx.resumeExistingStream("broken")).toBeNull();
 
-			// resumeStream must close cleanly at the error fence instead of hanging.
+			// resumeStream must fail with an error on an error- fence instead of hanging (SPEC R5).
 			const resumed = await ctx.resumeStream("broken");
 			expect(resumed).not.toBeNull();
 			const reader = resumed!.getReader();
-			expect(await reader.read()).toEqual({ done: true, value: undefined });
+			await expect(reader.read()).rejects.toThrow("Stream ended with an error");
 		}
 	}, 3_000);
 
@@ -1487,4 +1490,284 @@ describe("Vercel resumable-stream drop-in context", () => {
 		const headlessCtx = makeCtx(headless);
 		expect(await headlessCtx.resumeExistingStream("s2")).toBeNull();
 	}, 3_000);
+
+	it("applies backpressure in resumeStream and aborts readSession on cancel (SPEC R10 / I11)", async () => {
+		const records: ReadRecord<"string">[] = [
+			{ seqNum: 0, body: "session-1", headers: [["", "fence"]], timestamp: 0 },
+			...Array.from({ length: 20 }, (_, i) => ({
+				seqNum: i + 1,
+				body: `chunk-${i}`,
+				headers: [] as ReadonlyArray<readonly [string, string]>,
+				timestamp: 0,
+			})),
+			{
+				seqNum: 21,
+				body: "end-0-abcd",
+				headers: [["", "fence"]],
+				timestamp: 0,
+			},
+		];
+		let pulled = 0;
+		let readSignal: AbortSignal | undefined;
+		const fakeHandle = {
+			async readSession(_input?: unknown, options?: { signal?: AbortSignal }) {
+				readSignal = options?.signal;
+				let index = 0;
+				return new ReadableStream<ReadRecord<"string">>(
+					{
+						pull(controller) {
+							if (index < records.length) {
+								pulled += 1;
+								controller.enqueue(records[index++]!);
+							} else {
+								controller.close();
+							}
+						},
+					},
+					{ highWaterMark: 0 },
+				);
+			},
+			async close() {},
+		};
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2: { basin: () => ({ stream: () => fakeHandle }) } as unknown as S2,
+			basin: "test-basin",
+		});
+
+		const stream = await ctx.resumeStream("bp-stream");
+		expect(stream).not.toBeNull();
+		const reader = stream!.getReader();
+
+		expect(await reader.read()).toEqual({ done: false, value: "chunk-0" });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		// Only the opening fence and first data record should have been pulled.
+		expect(pulled).toBe(2);
+
+		await reader.cancel("client disconnected");
+		expect(readSignal?.aborted).toBe(true);
+		reader.releaseLock();
+	}, 3_000);
+
+	it("cancels an idle generic producer on stopStream and passes AbortSignal to idle polls (SPEC 6.2 / I12)", async () => {
+		const stored: ReadRecord<"string">[] = [];
+		const currentToken = () =>
+			stored.findLast((r) => r.headers[0]?.[1] === "fence")?.body ?? "";
+		const push = (input: AppendInput) => {
+			if (
+				input.fencingToken !== undefined &&
+				input.fencingToken !== currentToken()
+			) {
+				throw new FencingTokenMismatchError({
+					message: "fenced",
+					currentFencingToken: currentToken(),
+				});
+			}
+			const start = stored.length;
+			for (const record of input.records) {
+				stored.push({
+					seqNum: stored.length,
+					body: toText(record.body),
+					headers: (record.headers ?? []).map(([k, v]) => [
+						toText(k),
+						toText(v),
+					]),
+					timestamp: Date.now(),
+				});
+			}
+			return makeAck(start, stored.length);
+		};
+
+		let checkTailSignal: AbortSignal | undefined;
+		let readSignal: AbortSignal | undefined;
+		const fakeHandle = {
+			async checkTail(options?: { signal?: AbortSignal }) {
+				checkTailSignal = options?.signal;
+				return { tail: { seqNum: stored.length, timestamp: Date.now() } };
+			},
+			async read(
+				input?: {
+					start?: { from?: { seqNum?: number; tailOffset?: number } };
+					stop?: { limits?: { count?: number } };
+				},
+				options?: { signal?: AbortSignal },
+			) {
+				if (options?.signal) readSignal = options.signal;
+				if (stored.length === 0) {
+					throw new ReadUnwrittenError({ tail: { seqNum: 0, timestamp: 0 } });
+				}
+				const from = input?.start?.from;
+				const start =
+					from?.tailOffset !== undefined
+						? Math.max(0, stored.length - from.tailOffset)
+						: (from?.seqNum ?? 0);
+				const count = input?.stop?.limits?.count ?? stored.length;
+				return { records: stored.slice(start, start + count) };
+			},
+			async readSession(input?: {
+				start?: { from?: { seqNum?: number; tailOffset?: number } };
+			}) {
+				const from = input?.start?.from;
+				const start =
+					from?.tailOffset !== undefined
+						? Math.max(0, stored.length - from.tailOffset)
+						: (from?.seqNum ?? 0);
+				const slice = stored.slice(start);
+				return new ReadableStream<ReadRecord<"string">>({
+					start(controller) {
+						for (const record of slice) controller.enqueue(record);
+						controller.close();
+					},
+				});
+			},
+			async append(input: AppendInput) {
+				return push(input);
+			},
+			producer: openTestProducer,
+			async appendSession() {
+				return {
+					readable: new ReadableStream<AppendAck>(),
+					writable: new WritableStream<AppendInput>(),
+					acks: () => new ReadableStream<AppendAck>(),
+					state: testSessionState,
+					async submit(input: AppendInput) {
+						const ack = push(input);
+						return {
+							ack: async () => ack,
+							bytes: 0,
+							numRecords: input.records.length,
+						};
+					},
+					async close() {},
+					async [Symbol.asyncDispose]() {},
+				};
+			},
+			async close() {},
+		};
+		const onPersistError = vi.fn();
+		let bg!: Promise<unknown>;
+		const ctx = createResumableStreamContext({
+			s2: {
+				basin: () => ({ stream: () => fakeHandle }),
+				close: async () => {},
+			} as unknown as S2,
+			basin: "test-basin",
+			batchSize: 1,
+			lingerDuration: 0,
+			leaseDurationMs: 600,
+			onPersistError,
+			waitUntil: (p) => {
+				bg = p;
+			},
+		});
+
+		const cancel = vi.fn();
+		let controller!: ReadableStreamDefaultController<string>;
+		const idleSource = new ReadableStream<string>({
+			start(c) {
+				controller = c;
+				c.enqueue("started");
+			},
+			cancel,
+		});
+
+		await ctx.createNewResumableStream("idle-stop", () => idleSource);
+		await vi.waitFor(() => expect(stored.length).toBeGreaterThanOrEqual(2));
+
+		await ctx.stopStream("idle-stop");
+		try {
+			await bg;
+		} finally {
+			if (!cancel.mock.calls.length) controller.close();
+		}
+
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(idleSource.locked).toBe(false);
+		expect(onPersistError).not.toHaveBeenCalled();
+		expect(checkTailSignal).toBeInstanceOf(AbortSignal);
+		expect(readSignal).toBeInstanceOf(AbortSignal);
+		expect(checkTailSignal?.aborted).toBe(true);
+	}, 4_000);
+
+	it("aborts in-flight idle watcher checkTail/read polls immediately when persistence finishes", async () => {
+		for (const pendingMethod of ["checkTail", "read"] as const) {
+			let pollStarted!: () => void;
+			const started = new Promise<void>((resolve) => {
+				pollStarted = resolve;
+			});
+			let releaseSource!: () => void;
+			const sourceDone = new Promise<void>((resolve) => {
+				releaseSource = resolve;
+			});
+			const waitForAbort = (signal?: AbortSignal) =>
+				new Promise<never>((_, reject) => {
+					pollStarted();
+					const onAbort = () => reject(new Error("aborted"));
+					if (signal?.aborted) onAbort();
+					else signal?.addEventListener("abort", onAbort, { once: true });
+				});
+
+			const handleClose = vi.fn(async () => {});
+			const fakeHandle = {
+				async checkTail(options?: { signal?: AbortSignal }) {
+					if (pendingMethod === "checkTail") {
+						return waitForAbort(options?.signal);
+					}
+					return { tail: { seqNum: 5, timestamp: Date.now() } };
+				},
+				async read(_input?: unknown, options?: { signal?: AbortSignal }) {
+					if (pendingMethod === "read") {
+						return waitForAbort(options?.signal);
+					}
+					return { records: [] };
+				},
+				producer: openTestProducer,
+				async appendSession() {
+					let seq = 1;
+					return {
+						readable: new ReadableStream<AppendAck>(),
+						writable: new WritableStream<AppendInput>(),
+						acks: () => new ReadableStream<AppendAck>(),
+						state: testSessionState,
+						async submit(input: AppendInput) {
+							const start = seq;
+							seq += input.records.length;
+							const ack = makeAck(start, seq);
+							return {
+								ack: async () => ack,
+								bytes: 0,
+								numRecords: input.records.length,
+							};
+						},
+						async close() {},
+						async [Symbol.asyncDispose]() {},
+					};
+				},
+				close: handleClose,
+			};
+
+			const persist = persistToS2({
+				s2: { basin: () => ({ stream: () => fakeHandle }) } as unknown as S2,
+				basin: "test-basin",
+				stream: "s1",
+				source: (async function* () {
+					await sourceDone;
+				})(),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				leaseDurationMs: 60,
+				toRecord: (value: string) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-0-abcd")],
+			});
+
+			await started;
+			expect(handleClose).not.toHaveBeenCalled();
+
+			releaseSource();
+			await persist;
+			expect(handleClose).toHaveBeenCalledOnce();
+		}
+	}, 2_000);
 });

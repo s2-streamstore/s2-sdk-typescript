@@ -181,7 +181,7 @@ Returns a `ResumableStreamContext`.
 | `basin` | `S2_BASIN` | |
 | `batchSize` | `S2_BATCH_SIZE`, or `10` | Records per append. |
 | `lingerDuration` | `S2_LINGER_DURATION_MS`, or `50` | Longest wait before a batch is appended, in milliseconds. |
-| `leaseDurationMs` | `60000` | Duration (in milliseconds) a generation may remain idle before it is considered abandoned; once its records expire, the stream can be claimed again. |
+| `leaseDurationMs` | `60000` | Duration (in milliseconds) a generation may remain idle before readers reap it (and, once its records expire, claims can reclaim the stream). Live writers heartbeat every `leaseDurationMs / 3` while idle. |
 | `onPersistError` | `console.error` | Called when background persistence fails, or when `createNewResumableStream` cannot claim its stream. |
 
 #### ResumableStreamContext
@@ -193,7 +193,7 @@ Returns a `ResumableStreamContext`.
 | `resumeExistingStream(id, skip?)` | stream or `null` | Resumes an active stream. `null` if it is missing or completed. |
 | `hasExistingStream(id)` | `null`, `true` or `"DONE"` | Whether the stream is missing, active or completed, from its tail alone. |
 | `resumeStream(id, skip?)` | stream or `null` | Replays the stream from its start, even after it completed. |
-| `stopStream(id)` | | Ends an active stream for its readers. |
+| `stopStream(id)` | | Ends an active generation for its readers and cancels its writer's source. No-op if none is active. |
 | `close()` | | Closes the `S2` client the context created. Does nothing for your own `s2`. |
 
 `skip` drops that many leading UTF-16 code units. When they create a stream,
@@ -384,7 +384,7 @@ config.
 | `endpoints` | | Used without `s2`, for example with S2 Lite. |
 | `compression` | | `"gzip"`, `"zstd"` or `"none"`. Used without `s2`. |
 | `mode` | `"single-use"` | `"single-use"`: a new stream for each generation. `"shared"`: one stream reused by every generation; replay returns the one in progress. `"session"`: one stream that keeps every generation; replay follows them all. |
-| `leaseDurationMs` | `60000` | Duration (in milliseconds) a generation may remain idle before it can be taken over: immediately by the next generation in `"shared"` and `"session"`, or once its records expire in `"single-use"`. |
+| `leaseDurationMs` | `60000` | Duration (in milliseconds) a generation may remain idle before readers reap it or claims take it over. Live writers heartbeat every `leaseDurationMs / 3` while idle. |
 | `batchSize` | `10` | Chunks per append. |
 | `lingerDuration` | `50` | Longest wait before a batch is appended, in milliseconds. |
 | `onError` | `"An error occurred."` | Maps an upstream error to the message the client sees. |
@@ -406,7 +406,7 @@ config.
 
 | `replay` option | Description |
 | --- | --- |
-| `fromSeqNum` | `"session"` only. The S2 position to resume from; the client tracks it from SSE ids. |
+| `fromSeqNum` | `"session"` only. Resume cursor from an SSE `id:` (`"<incarnation>:<seqNum>"`) or a non-negative integer sequence number. |
 | `live` | `"session"` only. Keeps the response open for later generations, for other tabs. |
 
 #### readStoredChunks(stream, fromSeqNum?)
@@ -447,16 +447,14 @@ export async function POST(req: Request) {
 export async function GET(req: Request) {
   const url = new URL(req.url);
   return chat.replay(`chat-${url.searchParams.get("id")}`, {
-    fromSeqNum: url.searchParams.has("from")
-      ? Number(url.searchParams.get("from"))
-      : undefined,
+    fromSeqNum: url.searchParams.get("from") ?? undefined,
     live: url.searchParams.get("live") === "1",
   });
 }
 ```
 
 In the browser, `subscribe` follows the replay. It tracks the cursor and
-reconnects with `?from=<seqNum>` when the body drops:
+reconnects with `?from=<cursor>` when the body drops:
 
 ```ts
 import { subscribe } from "@s2-dev/resumable-stream/anthropic/client";
@@ -470,7 +468,8 @@ await fetch("/api/chat", {
 });
 
 for await (const event of subscribe({
-  url: (cursor) => `/api/chat/stream?id=${chatId}&from=${cursor ?? 0}&live=1`,
+  url: (cursor) =>
+    `/api/chat/stream?id=${chatId}&live=1${cursor ? `&from=${encodeURIComponent(cursor)}` : ""}`,
   signal: ac.signal,
 })) {
   // Anthropic events, plus the adapter's `error` envelope.
@@ -603,7 +602,7 @@ produces the run.
 | `basin` | `S2_BASIN` | |
 | `streamPrefix` | `"tanstack-ai/runs/"` | Each run's stream is this prefix plus its run ID. |
 | `abortController` | | Where a run is produced: aborted with `RUN_CANCEL_REASON` when `cancelRun` stops the run. Pass the same one to `chat()` and the response helper. |
-| `leaseMs` | `30000` | How long a run may go without a record before a reader ends it. |
+| `leaseDurationMs` | `30000` | How long a run may go without a record before a reader ends it. |
 | `firstChunkDeadlineMs` | `1000` | How long a join waits for a run to appear. |
 
 #### cancelRun(runId, options?)
@@ -624,9 +623,9 @@ starts ends the run in advance, so the model never runs.
   second and aborts with `RUN_CANCEL_REASON`, and TanStack ends the run with
   its `RUN_ERROR`, as its own cancel does on one server.
 - The producer heartbeats while the model is quiet. If it dies, the first read
-  that finds nothing new for `leaseMs`, by S2's timestamps, ends the run once:
+  that finds nothing new for `leaseDurationMs`, by S2's timestamps, ends the run once:
   with a `RUN_ERROR`, or just the close if the run had finished. Short JSON
-  polls do this too. Keep server clocks within a third of `leaseMs` of S2's.
+  polls do this too. Keep server clocks within a third of `leaseDurationMs` of S2's.
 - Reads ride out S2 outages. A run whose records expired fails with "Unknown
   or expired".
 - Each batch of chunks takes one S2 append, or a few at 1 MiB and over. Use

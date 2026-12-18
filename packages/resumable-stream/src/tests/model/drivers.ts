@@ -30,6 +30,8 @@ export interface DriverCapabilities {
 	readsAfterEnd: boolean;
 	/** Writer skips foreign trim records without failing its generation (I9, 6.2). */
 	skipsForeignTrims: boolean;
+	/** Chat session cursors encode stream incarnation (D2). */
+	incarnationCursors: boolean;
 }
 
 export type ReaderItem =
@@ -456,15 +458,16 @@ export function createGenericDriver(config: DriverConfig): IntegrationDriver {
 		name: "generic",
 		layout: "single",
 		capabilities: {
-			heartbeats: false,
-			readerReaping: false,
+			heartbeats: true,
+			readerReaping: true,
 			claimTakeover: false,
-			stopAbortsIdleWriter: false,
-			stopConditionalOnActive: false,
+			stopAbortsIdleWriter: true,
+			stopConditionalOnActive: true,
 			requestIdRejoin: false,
 			liveSessionReplay: false,
 			readsAfterEnd: true,
-			skipsForeignTrims: false,
+			skipsForeignTrims: true,
+			incarnationCursors: false,
 		},
 		persistErrors,
 		s2StreamName: (id) => id,
@@ -599,15 +602,16 @@ export function createChatDriver(
 		name: `chat:${mode}`,
 		layout: mode === "single-use" ? "single" : mode,
 		capabilities: {
-			heartbeats: false,
-			readerReaping: false,
+			heartbeats: true,
+			readerReaping: true,
 			claimTakeover: mode !== "single-use",
 			stopAbortsIdleWriter: true,
 			stopConditionalOnActive: true,
 			requestIdRejoin: true,
 			liveSessionReplay: mode === "session",
 			readsAfterEnd: mode === "session",
-			skipsForeignTrims: false,
+			skipsForeignTrims: true,
+			incarnationCursors: mode === "session",
 		},
 		persistErrors,
 		s2StreamName: (id) => id,
@@ -739,12 +743,10 @@ export function createChatDriver(
 				kind === "live"
 					? {
 							live: true,
-							fromSeqNum:
-								opts?.from !== undefined ? Number(opts.from) : undefined,
+							fromSeqNum: opts?.from,
 						}
 					: {
-							fromSeqNum:
-								opts?.from !== undefined ? Number(opts.from) : undefined,
+							fromSeqNum: opts?.from,
 						};
 			const response = aiChat
 				? await aiChat.replay(streamId, replayOpts)
@@ -805,13 +807,34 @@ function makeKillableS2(s2: S2): {
 	const fail = () => {
 		throw new Error("Simulated writer crash");
 	};
+	const wrapProducer = (
+		p: Awaited<
+			ReturnType<ReturnType<ReturnType<S2["basin"]>["stream"]>["producer"]>
+		>,
+	) =>
+		new Proxy(p, {
+			get(target, prop) {
+				if (killed && prop === "submit") {
+					return () => Promise.reject(new Error("Simulated writer crash"));
+				}
+				const val = Reflect.get(target, prop, target);
+				return typeof val === "function" ? val.bind(target) : val;
+			},
+		});
 	const wrapStream = (stream: ReturnType<ReturnType<S2["basin"]>["stream"]>) =>
 		new Proxy(stream, {
-			get(target, prop, receiver) {
+			get(target, prop) {
 				if (killed && prop !== "close") {
 					return () => Promise.reject(new Error("Simulated writer crash"));
 				}
-				const val = Reflect.get(target, prop, receiver);
+				if (prop === "producer") {
+					return async (...args: Parameters<typeof target.producer>) => {
+						if (killed) fail();
+						const p = await target.producer(...args);
+						return wrapProducer(p);
+					};
+				}
+				const val = Reflect.get(target, prop, target);
 				return typeof val === "function" ? val.bind(target) : val;
 			},
 		});
@@ -845,7 +868,7 @@ export function createTanStackDriver(config: DriverConfig): IntegrationDriver {
 		s2: config.s2,
 		basin: config.basin,
 		streamPrefix: TANSTACK_PREFIX,
-		leaseMs: config.leaseDurationMs,
+		leaseDurationMs: config.leaseDurationMs,
 		firstChunkDeadlineMs: 500,
 	};
 
@@ -862,6 +885,7 @@ export function createTanStackDriver(config: DriverConfig): IntegrationDriver {
 			liveSessionReplay: false,
 			readsAfterEnd: true,
 			skipsForeignTrims: true,
+			incarnationCursors: false,
 		},
 		persistErrors,
 		s2StreamName: (runId) => `${TANSTACK_PREFIX}${runId}`,

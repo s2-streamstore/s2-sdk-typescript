@@ -86,7 +86,7 @@ export interface S2StreamOptions {
 	 * producer heartbeats every third of this while the model is quiet.
 	 * @defaultValue `30000`
 	 */
-	leaseMs?: number;
+	leaseDurationMs?: number;
 	/**
 	 * How long a join waits for a run to appear.
 	 * @defaultValue `1000`
@@ -204,8 +204,8 @@ function isFinalMarker(
 }
 
 /**
- * What a producer's writes fail with once its readers ended the run, having
- * taken it for dead. TanStack reports an `AbortError` as `Request aborted`.
+ * Error raised on producer writes once readers have reaped an abandoned run.
+ * TanStack reports an `AbortError` as `Request aborted`.
  */
 function takenOver(): Error {
 	const error = new Error("The run was ended by its readers");
@@ -418,6 +418,7 @@ interface Producer {
 	cancelRequested: boolean;
 	/** The run's final chunk is stored: only the close is left. */
 	finalWritten: boolean;
+	watchAbort: AbortController;
 }
 
 /**
@@ -426,7 +427,7 @@ interface Producer {
  * Pass it as `durability.adapter` where a run is produced, and as `adapter`
  * where one is joined. It works with TanStack's SSE, NDJSON and JSON response
  * helpers. A second producer for the same run fails instead of writing over
- * it, and a run whose producer dies is ended by its readers after `leaseMs`.
+ * it, and a run whose producer dies is ended by its readers after `leaseDurationMs`.
  *
  * @param source - The `Request`, which carries the run ID (`X-Run-Id` or
  *   `?runId`) and where to resume (`Last-Event-ID` or `?offset`), or a
@@ -466,15 +467,17 @@ export function s2Stream(
 		);
 	}
 	const runId = assertId(requestedRunId);
-	const leaseMs = assertDuration(
-		options.leaseMs ?? DEFAULT_LEASE_MS,
-		"leaseMs",
+	const leaseDurationMs = assertDuration(
+		options.leaseDurationMs ?? DEFAULT_LEASE_MS,
+		"leaseDurationMs",
 	);
-	if (leaseMs === 0) throw new RangeError("leaseMs must be greater than 0");
+	if (leaseDurationMs === 0) {
+		throw new RangeError("leaseDurationMs must be greater than 0");
+	}
 	// Ticks often enough that a quiet producer writes well within each lease.
-	const watchMs = Math.min(WATCH_INTERVAL_MS, leaseMs / 3);
+	const watchMs = Math.min(WATCH_INTERVAL_MS, leaseDurationMs / 3);
 	// How often a quiet reader checks whether the run's producer is gone.
-	const checkMs = Math.min(leaseMs, STALE_CHECK_MS);
+	const checkMs = Math.min(leaseDurationMs, STALE_CHECK_MS);
 	const firstChunkDeadlineMs = assertDuration(
 		options.firstChunkDeadlineMs ?? DEFAULT_FIRST_CHUNK_DEADLINE_MS,
 		"firstChunkDeadlineMs",
@@ -489,11 +492,12 @@ export function s2Stream(
 
 	let producer: Promise<Producer> | undefined;
 
-	/** Readers ended the run, taking this producer for dead: stop the model. */
+	/** Readers reaped the run after its lease expired: abort the model. */
 	const fenceOut = (state: Producer) => {
 		if (state.fencedOut) return;
 		state.fencedOut = true;
 		state.stopped = true;
+		state.watchAbort.abort();
 		options.abortController?.abort(RUN_CANCEL_REASON);
 	};
 
@@ -616,18 +620,22 @@ export function s2Stream(
 	// While the run is open: notice a cancel request from any host, and
 	// heartbeat so readers can tell a quiet model from a dead producer.
 	const watch = async (state: Producer) => {
-		while (!state.stopped) {
-			await sleep(watchMs);
-			if (state.stopped) return;
+		while (!state.stopped && !state.watchAbort.signal.aborted) {
+			const remaining = Math.max(0, watchMs - (Date.now() - state.lastWriteAt));
+			await sleep(remaining || watchMs, state.watchAbort.signal);
+			if (state.stopped || state.watchAbort.signal.aborted) return;
 			if (Date.now() - state.lastWriteAt < watchMs) continue;
 			await serialized(async () => {
-				if (state.stopped) return;
-				const { tail } = await state.stream.checkTail();
+				if (state.stopped || state.watchAbort.signal.aborted) return;
+				const { tail } = await state.stream.checkTail({
+					signal: state.watchAbort.signal,
+				});
+				if (state.stopped || state.watchAbort.signal.aborted) return;
 				if (tail.seqNum !== state.nextSeqNum) await catchUp(state);
 				// After the final chunk only the close is left; readers rely on
 				// nothing but cancel requests following that chunk.
 				if (state.finalWritten) return;
-				if (Date.now() - state.lastWriteAt >= leaseMs / 3) {
+				if (Date.now() - state.lastWriteAt >= leaseDurationMs / 3) {
 					await write(state, [controlRecord(HEARTBEAT_HEADER)]);
 				}
 			}).catch(() => {});
@@ -668,6 +676,7 @@ export function s2Stream(
 			fencedOut: false,
 			cancelRequested: false,
 			finalWritten: false,
+			watchAbort: new AbortController(),
 		};
 		void watch(state);
 		return state;
@@ -717,7 +726,7 @@ export function s2Stream(
 	}> => {
 		const state = await runState(stream);
 		if (state === null) return { status: "missing" };
-		const stale = Date.now() - state.lastWriteAt >= leaseMs;
+		const stale = Date.now() - state.lastWriteAt >= leaseDurationMs;
 		// Its own records are gone: nothing is left to read or to end.
 		if (state.own === undefined) {
 			return { status: stale ? "expired" : "open" };
@@ -918,6 +927,7 @@ export function s2Stream(
 				// Claims the run if nothing was appended, so readers still see an end.
 				const state = await ensureProducer();
 				state.stopped = true;
+				state.watchAbort.abort();
 				try {
 					if (state.fencedOut) return;
 					try {
@@ -1058,7 +1068,7 @@ export async function cancelRun(
 						run.own !== undefined &&
 						!isFenceRecord(run.own) &&
 						Date.now() - run.lastWriteAt <
-							(options.leaseMs ?? DEFAULT_LEASE_MS);
+							(options.leaseDurationMs ?? DEFAULT_LEASE_MS);
 					if (!writing) return false;
 					if (pending) return true;
 					await stream.append(

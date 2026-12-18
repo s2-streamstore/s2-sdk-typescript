@@ -38,6 +38,10 @@ export interface HeldRequest {
 
 export interface TestProxy {
 	origin: string;
+	/** Every request received by this proxy, in arrival order. */
+	readonly requests: ReadonlyArray<CapturedRequest>;
+	/** Number of currently open SSE read streams through this proxy. */
+	readonly activeReads: number;
 	/** Create an S2 client whose stream operations go over HTTP/1.1 through this proxy. */
 	createClient(options?: {
 		maxAttempts?: number;
@@ -122,6 +126,7 @@ export async function startTestProxy(
 ): Promise<TestProxy> {
 	const upstream = new URL(upstreamEndpoint);
 	const rules: Rule[] = [];
+	const requests: CapturedRequest[] = [];
 	const openSockets = new Set<Socket>();
 	const activeReads = new Set<{
 		client: Socket;
@@ -199,6 +204,7 @@ export async function startTestProxy(
 				body: Buffer.concat(parts),
 				isSse: accept.includes("text/event-stream"),
 			};
+			requests.push(captured);
 
 			const ruleIndex = rules.findIndex((r) => matches(captured, r.match));
 			if (ruleIndex === -1) {
@@ -307,6 +313,10 @@ export async function startTestProxy(
 
 	return {
 		origin,
+		requests,
+		get activeReads() {
+			return activeReads.size;
+		},
 
 		createClient(options) {
 			const raw = new S2({
