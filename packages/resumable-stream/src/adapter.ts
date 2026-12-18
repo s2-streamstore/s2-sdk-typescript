@@ -20,11 +20,8 @@ import {
 	terminalFenceToken,
 } from "./protocol.js";
 import {
-	claimSessionGeneration,
-	claimSharedGeneration,
-	claimUnusedStream,
+	claimStream,
 	isExpectedTakeover,
-	isFencingOrSeqConflict,
 	isFencingTakeover,
 	readAvailableDataRecords,
 	readLastFence,
@@ -387,48 +384,22 @@ export function createChat<T>(
 
 			let claimed = false;
 			try {
-				if (isSession) {
-					const claim = await claimSessionGeneration({
-						stream: handle,
-						fencingToken,
-						leaseDurationMs,
-						// The recovery batch must fit atomically, regardless of onError.
-						takeoverError: () =>
-							AppendRecord.string({
-								body: toBody(
-									adapter.makeErrorChunk(new Error("Generation lease expired")),
-								),
-							}),
-					});
-					if (!claim) {
-						return inUse();
-					}
-					generationStartSeqNum = claim.fromSeqNum;
-					matchSeqNumStart = claim.matchSeqNumStart;
-				} else if (isShared) {
-					const claim = await claimSharedGeneration({
-						stream: handle,
-						fencingToken,
-						leaseDurationMs,
-					});
-					if (!claim) {
-						return inUse();
-					}
-					generationStartSeqNum = claim.fromSeqNum;
-					matchSeqNumStart = claim.matchSeqNumStart;
-				} else {
-					// Single-use: only a stream no generation holds can be claimed.
-					const claim = await claimUnusedStream(handle, fencingToken);
-					if (!claim) return inUse();
-					generationStartSeqNum = claim.fromSeqNum;
-					matchSeqNumStart = claim.matchSeqNumStart;
-				}
+				const claim = await claimStream(handle, {
+					layout: mode === "single-use" ? "single" : mode,
+					token: fencingToken,
+					leaseDurationMs,
+					// The recovery batch must fit atomically, regardless of onError.
+					takeoverError: () =>
+						AppendRecord.string({
+							body: toBody(
+								adapter.makeErrorChunk(new Error("Generation lease expired")),
+							),
+						}),
+				});
+				if (!claim) return inUse();
+				generationStartSeqNum = claim.fromSeqNum;
+				matchSeqNumStart = claim.matchSeqNumStart;
 				claimed = true;
-			} catch (err) {
-				if (isFencingOrSeqConflict(err)) {
-					return inUse();
-				}
-				throw err;
 			} finally {
 				if (!claimed) await handle.close();
 			}

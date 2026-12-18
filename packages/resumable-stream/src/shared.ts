@@ -260,232 +260,297 @@ function parseFenceRecord(
 	};
 }
 
+/** Where a claim landed. */
+export interface Claim {
+	/** The claim fence's position: where the generation starts. */
+	fromSeqNum: number;
+	/** The position after the claim, where the writer appends next. */
+	matchSeqNumStart: number;
+}
+
 /**
- * Appends a claim: records whose last fence sets a token unique to this
- * claim, pinned at `matchSeqNum`. The claim counts as made if a retry fails on
- * that token, or if, after a failure that leaves the outcome open, that fence
- * is stored where it would be. Returns where the claim ends.
+ * What a claim may take (SPEC.md 6.1). `single`: a stream that holds one
+ * generation, as a generic stream or a `single-use` chat. `shared` and
+ * `session`: streams that hold generations one after another.
  */
+export type ClaimLayout = "single" | "shared" | "session";
+
+export interface ClaimOptions {
+	layout: ClaimLayout;
+	/** The new generation's token, unique to this claim. */
+	token: string;
+	/**
+	 * How long a held generation may go without a new record before a claim
+	 * takes it over. Without it, a held stream stays in use.
+	 */
+	leaseDurationMs?: number;
+	/** `session`: the error chunk that ends a generation taken over. */
+	takeoverError?: () => AppendRecord;
+	/** Time source override for tests. */
+	now?: () => number;
+}
+
+/** A claim's view of a stream. */
+interface StreamView {
+	/** The last record, if any is readable. */
+	last?: ReadRecord<"string">;
+	/** The next position, and the S2 timestamp of the last record. */
+	tail: { seqNum: number; timestamp: number };
+}
+
+/** Enough to see each change a claim races with, and still settle. */
+const CLAIM_ATTEMPTS = 6;
+
+const isHeld = (token: string) =>
+	token !== "" && !isTerminalFence({ body: token });
+
+/**
+ * Claims a stream for a new generation, as SPEC.md 6.1 lays out. Resolves to
+ * where the claim landed, or to `null` if the stream is in use, and throws
+ * only S2's errors. Each claim is an append conditional on the token and tail
+ * it saw, so it never acts on a stale view: after a conflict, it looks again.
+ */
+export async function claimStream(
+	stream: S2Stream,
+	options: ClaimOptions,
+): Promise<Claim | null> {
+	// S2's token, as a conflict reported it: all a claim has when no fence is
+	// readable.
+	let known: string | undefined;
+	// Most single-generation streams are new: try the empty stream first.
+	let assumed = options.layout === "single";
+	let view: StreamView | undefined = assumed
+		? { tail: { seqNum: 0, timestamp: 0 } }
+		: undefined;
+	let deleted: unknown;
+	for (let attempt = 0; attempt < CLAIM_ATTEMPTS; attempt += 1) {
+		// A held stream with no lease can't be taken: no need to look.
+		if (
+			known !== undefined &&
+			isHeld(known) &&
+			options.leaseDurationMs === undefined
+		) {
+			return null;
+		}
+		try {
+			view ??= await observeStream(stream);
+			// A stream with no records has never been fenced, whatever it was.
+			if (view.tail.seqNum === 0) known = undefined;
+			const plan = await planClaim(stream, view, known, options);
+			if (!plan) return null;
+			const outcome = await appendClaim(stream, plan.records, {
+				fencingToken: plan.expect,
+				matchSeqNum: view.tail.seqNum,
+			});
+			if (outcome.claimed) {
+				return { fromSeqNum: outcome.at, matchSeqNumStart: outcome.end };
+			}
+			known = outcome.token ?? known;
+			// If nothing was readable, the token was all the claim lacked.
+			const keep = !assumed && !view.last && outcome.token !== undefined;
+			if (!keep) view = undefined;
+			deleted = undefined;
+		} catch (error) {
+			if (!isMissingStreamError(error)) throw error;
+			// Deleted along the way: start over.
+			deleted = error;
+			view = undefined;
+		}
+		assumed = false;
+	}
+	if (deleted) throw deleted;
+	return null;
+}
+
+/**
+ * The stream's last record and tail. When no record is readable, the tail
+ * comes from a second call; a record appended in between changes the token or
+ * refreshes the tail's timestamp, so a claim still can't take a live stream.
+ */
+async function observeStream(stream: S2Stream): Promise<StreamView> {
+	let missing = false;
+	const batch = await stream
+		.read(
+			{
+				start: { from: { tailOffset: 1 } },
+				stop: { limits: { count: 1 }, waitSecs: 0 },
+			},
+			{ as: "string" },
+		)
+		.catch((error: unknown) => {
+			missing = isMissingStreamError(error);
+			if (missing || error instanceof ReadUnwrittenError) return null;
+			throw error;
+		});
+	const last = batch?.records.at(-1);
+	if (last) {
+		return {
+			last,
+			tail: { seqNum: last.seqNum + 1, timestamp: Number(last.timestamp) },
+		};
+	}
+	const absent = { tail: { seqNum: 0, timestamp: 0 } };
+	if (missing) return absent;
+	return await stream.checkTail().catch((error: unknown) => {
+		if (isMissingStreamError(error)) return absent;
+		throw error;
+	});
+}
+
+/** What to append to claim the stream as seen, or `null` if it is in use. */
+async function planClaim(
+	stream: S2Stream,
+	{ last, tail }: StreamView,
+	known: string | undefined,
+	{
+		layout,
+		token,
+		leaseDurationMs,
+		takeoverError,
+		now = Date.now,
+	}: ClaimOptions,
+): Promise<{ expect: string; records: AppendRecord[] } | null> {
+	const claim = AppendRecord.fence(token);
+	const stale =
+		leaseDurationMs !== undefined && now() - tail.timestamp >= leaseDurationMs;
+	// One generation, still readable: never claimed again. A trim is foreign,
+	// so look past one for the generation's fences.
+	if (
+		last &&
+		layout === "single" &&
+		(!isTrimRecord(last) || (await readLastFence(stream)).fence)
+	) {
+		return null;
+	}
+	if (!last || layout === "single") {
+		// New, or the generation's records expired. S2 keeps the last token (A2).
+		const current = known ?? "";
+		if (isHeld(current) && !stale) return null;
+		return { expect: current, records: [claim] };
+	}
+	// A record from a live writer: no need to find its fence.
+	if (!isFenceRecord(last) && !isTrimRecord(last) && !stale) return null;
+	const fence = isFenceRecord(last)
+		? parseFenceRecord(last)
+		: (await readLastFence(stream)).fence;
+	// Without a readable fence, as when its generation's start expired, the
+	// token comes from a conflict.
+	const current = fence?.body ?? known ?? "";
+	if (!isHeld(current)) {
+		// Ended. Shared keeps the generation just ended, and trims older ones.
+		const start = terminalGenerationStart(current);
+		return {
+			expect: current,
+			records:
+				layout === "shared" && start
+					? [claim, AppendRecord.trim(start)]
+					: [claim],
+		};
+	}
+	if (!stale) return null;
+	// Abandoned for a whole lease: take it over.
+	const start = fence?.seqNum;
+	if (layout === "session") {
+		// End it first, so its readers finish: in the same append.
+		return {
+			expect: current,
+			records: [
+				...(takeoverError ? [takeoverError()] : []),
+				AppendRecord.fence(terminalFenceToken("error", start)),
+				claim,
+			],
+		};
+	}
+	return {
+		expect: current,
+		records: start ? [claim, AppendRecord.trim(start)] : [claim],
+	};
+}
+
+export type ClaimOutcome =
+	| { claimed: true; at: number; end: number }
+	| { claimed: false; token?: string; conflict: S2Error };
+
+/**
+ * Appends a claim: records whose last fence sets a token unique to it,
+ * conditional on the token and position it expects. The answer is certain:
+ * the claim is stored, at `at`, or the stream moved on, to the token S2
+ * reports if it reported one. Throws if S2 can't say.
+ */
+/** Whether the fence with `token` is stored at `seqNum`. */
+async function isStoredAt(
+	stream: S2Stream,
+	seqNum: number,
+	token: string | undefined,
+): Promise<boolean> {
+	const batch = await stream
+		.read(
+			{
+				start: { from: { seqNum } },
+				stop: { limits: { count: 1 }, waitSecs: 0 },
+			},
+			{ as: "string" },
+		)
+		.catch((error: unknown) => {
+			if (isMissingStreamError(error) || error instanceof ReadUnwrittenError) {
+				return null;
+			}
+			throw error;
+		});
+	const record = batch?.records[0];
+	return (
+		record?.seqNum === seqNum && isFenceRecord(record) && record.body === token
+	);
+}
+
 export async function appendClaim(
 	stream: S2Stream,
 	records: AppendRecord[],
-	options: { fencingToken: string | undefined; matchSeqNum: number },
-): Promise<number> {
+	options: { fencingToken: string; matchSeqNum: number },
+): Promise<ClaimOutcome> {
 	let fenceAt = records.length - 1;
 	while (fenceAt > 0 && fenceTokenOf(records[fenceAt]!) === undefined) {
 		fenceAt -= 1;
 	}
 	const token = fenceTokenOf(records[fenceAt]!);
-	const end = options.matchSeqNum + records.length;
-	try {
-		const ack = await stream.append(AppendInput.create(records, options));
-		return ack.end.seqNum;
-	} catch (error) {
-		const root = error instanceof S2Error ? error.rootCause() : error;
-		if (
-			root instanceof FencingTokenMismatchError &&
-			root.currentFencingToken === token
-		) {
-			return end;
-		}
-		if (
-			error instanceof S2Error &&
-			!error.hasNoSideEffects() &&
-			!isFencingOrSeqConflict(error)
-		) {
-			const seqNum = options.matchSeqNum + fenceAt;
-			const stored = await stream
-				.read(
-					{
-						start: { from: { seqNum } },
-						stop: { limits: { count: 1 }, waitSecs: 0 },
-					},
-					{ as: "string" },
-				)
-				.then(
-					(batch) => batch.records[0],
-					() => undefined,
-				);
+	const claimed = {
+		claimed: true,
+		at: options.matchSeqNum + fenceAt,
+		end: options.matchSeqNum + records.length,
+	} as const;
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			await stream.append(AppendInput.create(records, options));
+			return claimed;
+		} catch (error) {
+			const root = error instanceof S2Error ? error.rootCause() : error;
+			if (root instanceof FencingTokenMismatchError) {
+				const current = root.currentFencingToken;
+				// Tokens are unique: S2 holding this claim's token means the claim
+				// landed, whole, where it expected (A1, A3), even if the reply to
+				// that attempt was lost.
+				if (current === token) return claimed;
+				// A stop or an end may have followed an attempt that landed unseen,
+				// within a lease no other claim can: look where it would be.
+				const ending =
+					isTerminalFence({ body: current }) || current.startsWith("stop-");
+				if (ending && (await isStoredAt(stream, claimed.at, token))) {
+					return claimed;
+				}
+				return { claimed: false, token: current, conflict: root };
+			}
+			if (root instanceof SeqNumMismatchError) {
+				return { claimed: false, conflict: root };
+			}
+			// The outcome is unknown. The same append, sent again, settles it.
 			if (
-				stored !== undefined &&
-				stored.seqNum === seqNum &&
-				isFenceRecord(stored) &&
-				stored.body === token
+				attempt > 0 ||
+				(error instanceof S2Error && error.hasNoSideEffects())
 			) {
-				return end;
+				throw error;
 			}
 		}
-		throw error;
 	}
-}
-
-/**
- * Claims a stream that no generation holds: one never written, or one whose
- * records are gone, as after retention, and whose last generation ended or,
- * with `leaseDurationMs`, wrote nothing for a whole lease. S2 keeps a stream's
- * fencing token after its records go, so such a claim is made over that token.
- * Returns `null` if the stream is in use.
- */
-export async function claimUnusedStream(
-	stream: S2Stream,
-	fencingToken: string,
-	leaseDurationMs?: number,
-): Promise<{ fromSeqNum: number; matchSeqNumStart: number } | null> {
-	const claim = [AppendRecord.fence(fencingToken)];
-	let current = "";
-	try {
-		const end = await appendClaim(stream, claim, {
-			fencingToken: "",
-			matchSeqNum: 0,
-		});
-		return { fromSeqNum: end - 1, matchSeqNumStart: end };
-	} catch (error) {
-		if (!isFencingOrSeqConflict(error)) throw error;
-		const root = error instanceof S2Error ? error.rootCause() : error;
-		if (root instanceof FencingTokenMismatchError) {
-			current = root.currentFencingToken;
-		}
-	}
-	// Written before: free only once its records are gone and no generation
-	// holds it. The claim is pinned at this tail, so nothing can land between
-	// these checks and the claim.
-	const { tail } = await stream.checkTail();
-	const held = current !== "" && !isTerminalFence({ body: current });
-	const stale =
-		leaseDurationMs !== undefined &&
-		Date.now() - tail.timestamp >= leaseDurationMs;
-	if (held && !stale) return null;
-	if (await readTailRecord(stream)) return null;
-	try {
-		const end = await appendClaim(stream, claim, {
-			fencingToken: current,
-			matchSeqNum: tail.seqNum,
-		});
-		return { fromSeqNum: end - 1, matchSeqNumStart: end };
-	} catch (error) {
-		if (isFencingOrSeqConflict(error)) return null;
-		throw error;
-	}
-}
-
-export async function claimSharedGeneration({
-	stream,
-	fencingToken,
-	leaseDurationMs,
-	now = () => Date.now(),
-	trim = true,
-}: {
-	stream: S2Stream;
-	fencingToken: string;
-	leaseDurationMs: number;
-	/** Time source override for tests. */
-	now?: () => number;
-	/**
-	 * Trim generations older than the previous one after claiming, so slow
-	 * readers of the previous generation are not cut off. `false` for session
-	 * logs that need to preserve history across generations.
-	 *
-	 * @default true
-	 */
-	trim?: boolean;
-}): Promise<{
-	fromSeqNum: number;
-	matchSeqNumStart: number;
-} | null> {
-	const lastRecord = await readTailRecord(stream);
-	if (!lastRecord) {
-		return await claimUnusedStream(stream, fencingToken, leaseDurationMs);
-	}
-
-	let currentToken: string | null = null;
-	let trimBeforeSeqNum: number | undefined;
-
-	if (isFenceRecord(lastRecord) && isTerminalFence(lastRecord)) {
-		currentToken = lastRecord.body;
-		trimBeforeSeqNum = terminalGenerationStart(lastRecord.body);
-	} else {
-		// Check liveness from the tail record before scanning older data records.
-		if (now() - Number(lastRecord.timestamp) < leaseDurationMs) {
-			return null;
-		}
-		const fence = isFenceRecord(lastRecord)
-			? parseFenceRecord(lastRecord)
-			: (await readLastFence(stream)).fence;
-		if (!fence) return null;
-		currentToken = fence.body;
-		trimBeforeSeqNum = fence.seqNum;
-	}
-
-	const records =
-		trim && trimBeforeSeqNum && trimBeforeSeqNum > 0
-			? [
-					AppendRecord.fence(fencingToken, now()),
-					AppendRecord.trim(trimBeforeSeqNum),
-				]
-			: [AppendRecord.fence(fencingToken, now())];
-
-	// The writer may have resumed or changed during a large fence lookup.
-	const end = await appendClaim(stream, records, {
-		fencingToken: currentToken ?? undefined,
-		matchSeqNum: lastRecord.seqNum + 1,
-	});
-	return { fromSeqNum: lastRecord.seqNum + 1, matchSeqNumStart: end };
-}
-
-export async function claimSessionGeneration({
-	stream,
-	fencingToken,
-	leaseDurationMs,
-	takeoverError,
-}: {
-	stream: S2Stream;
-	fencingToken: string;
-	/** A client-visible failure for the abandoned generation. */
-	takeoverError: () => AppendRecord;
-	/** Take over an active generation that hasn't written for this long. */
-	leaseDurationMs?: number;
-}): Promise<{
-	fromSeqNum: number;
-	matchSeqNumStart: number;
-} | null> {
-	const lastRecord = await readTailRecord(stream);
-	if (!lastRecord) {
-		return await claimUnusedStream(stream, fencingToken, leaseDurationMs);
-	}
-
-	if (!isFenceRecord(lastRecord) || !isTerminalFence(lastRecord)) {
-		if (
-			leaseDurationMs === undefined ||
-			Date.now() - Number(lastRecord.timestamp) < leaseDurationMs
-		) {
-			return null;
-		}
-		// End the abandoned generation so its readers finish, and claim atomically.
-		const fence = isFenceRecord(lastRecord)
-			? parseFenceRecord(lastRecord)
-			: (await readLastFence(stream)).fence;
-		if (!fence?.active) return null;
-		const end = await appendClaim(
-			stream,
-			[
-				takeoverError(),
-				AppendRecord.fence(terminalFenceToken("error", fence.seqNum)),
-				AppendRecord.fence(fencingToken),
-			],
-			{
-				fencingToken: fence.body,
-				// The fence lookup may observe a writer newer than our stale tail.
-				matchSeqNum: lastRecord.seqNum + 1,
-			},
-		);
-		return { fromSeqNum: end - 1, matchSeqNumStart: end };
-	}
-
-	const end = await appendClaim(stream, [AppendRecord.fence(fencingToken)], {
-		fencingToken: lastRecord.body,
-		matchSeqNum: lastRecord.seqNum + 1,
-	});
-	return { fromSeqNum: end - 1, matchSeqNumStart: end };
 }
 
 export interface LastFence {

@@ -12,8 +12,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createChat } from "../adapter.js";
 import { createResumableStreamContext } from "../index.js";
 import {
-	claimSessionGeneration,
-	claimSharedGeneration,
+	claimStream,
 	isMissingStreamError,
 	replayActiveGenerationStringRecords,
 	replaySessionStringRecords,
@@ -205,7 +204,7 @@ class MissingStreamHandle extends MockStreamHandle {
 	}
 }
 
-describe("claimSharedGeneration lease takeover", () => {
+describe("claimStream: shared", () => {
 	it("returns null when the active generation wrote a record within the lease", async () => {
 		const now = 10_000_000;
 		const handle = new MockStreamHandle([
@@ -222,9 +221,9 @@ describe("claimSharedGeneration lease takeover", () => {
 			}),
 		]);
 
-		const result = await claimSharedGeneration({
-			stream: handle as any,
-			fencingToken: "session-new",
+		const result = await claimStream(handle as any, {
+			layout: "shared",
+			token: "session-new",
 			leaseDurationMs: 60_000, // lease = 60s, last record 1s ago → alive
 			now: () => now,
 		});
@@ -263,9 +262,9 @@ describe("claimSharedGeneration lease takeover", () => {
 			}),
 		]);
 
-		const result = await claimSharedGeneration({
-			stream: handle as any,
-			fencingToken: "session-new",
+		const result = await claimStream(handle as any, {
+			layout: "shared",
+			token: "session-new",
 			leaseDurationMs: 60_000,
 			now: () => now,
 		});
@@ -307,9 +306,9 @@ describe("claimSharedGeneration lease takeover", () => {
 			}
 		})([]);
 
-		const result = await claimSharedGeneration({
-			stream: handle as any,
-			fencingToken: "holder-2",
+		const result = await claimStream(handle as any, {
+			layout: "shared",
+			token: "holder-2",
 			leaseDurationMs: 60_000,
 		});
 
@@ -328,9 +327,9 @@ describe("claimSharedGeneration lease takeover", () => {
 			}),
 		]);
 
-		const result = await claimSharedGeneration({
-			stream: handle as any,
-			fencingToken: "session-new",
+		const result = await claimStream(handle as any, {
+			layout: "shared",
+			token: "session-new",
 			leaseDurationMs: 60_000,
 			now: () => now,
 		});
@@ -350,9 +349,9 @@ describe("claimSharedGeneration lease takeover", () => {
 			}),
 		]);
 
-		const result = await claimSharedGeneration({
-			stream: handle as any,
-			fencingToken: "session-new",
+		const result = await claimStream(handle as any, {
+			layout: "shared",
+			token: "session-new",
 			leaseDurationMs: 60_000,
 			now: () => now,
 		});
@@ -392,9 +391,9 @@ describe("claimSharedGeneration lease takeover", () => {
 			}),
 		]);
 
-		const result = await claimSharedGeneration({
-			stream: handle as any,
-			fencingToken: "session-3",
+		const result = await claimStream(handle as any, {
+			layout: "shared",
+			token: "session-3",
 			leaseDurationMs: 60_000,
 			now: () => now,
 		});
@@ -432,10 +431,7 @@ describe("claimSharedGeneration lease takeover", () => {
 
 const takeoverError = () => AppendRecord.string({ body: "error" });
 
-describe.each([
-	["session", claimSessionGeneration],
-	["shared", claimSharedGeneration],
-] as const)("%s lease takeover", (_mode, claim) => {
+describe.each(["session", "shared"] as const)("%s lease takeover", (layout) => {
 	const ts = 10_000_000;
 
 	it.each(["takeover", "append"] as const)(
@@ -459,9 +455,9 @@ describe.each([
 						this.interleave = false;
 						// Advance after the claimant's tail snapshot, before its fence lookup.
 						if (intervening === "takeover") {
-							await claim({
-								stream: this as any,
-								fencingToken: "winner",
+							await claimStream(this as any, {
+								layout,
+								token: "winner",
 								takeoverError,
 								leaseDurationMs: 5000,
 							});
@@ -514,29 +510,30 @@ describe.each([
 				}
 			})(records);
 
+			// The loser's claim fails on the tail it saw, then it looks again.
 			await expect(
-				claim({
-					stream: handle as any,
-					fencingToken: "loser",
+				claimStream(handle as any, {
+					layout,
+					token: "loser",
 					takeoverError,
 					leaseDurationMs: 5000,
 				}),
-			).rejects.toBeInstanceOf(SeqNumMismatchError);
+			).resolves.toBeNull();
 			expect(handle.appends).toHaveLength(1);
 		},
 		1000,
 	);
 });
 
-describe("claimSessionGeneration", () => {
+describe("claimStream: session", () => {
 	const ts = 10_000_000;
 
 	it("claims an empty session with matchSeqNum 0", async () => {
 		const handle = new MockStreamHandle([]);
 
-		const result = await claimSessionGeneration({
-			stream: handle as any,
-			fencingToken: "session-new",
+		const result = await claimStream(handle as any, {
+			layout: "session",
+			token: "session-new",
 			takeoverError,
 		});
 
@@ -562,9 +559,9 @@ describe("claimSessionGeneration", () => {
 			}),
 		]);
 
-		const result = await claimSessionGeneration({
-			stream: handle as any,
-			fencingToken: "session-new",
+		const result = await claimStream(handle as any, {
+			layout: "session",
+			token: "session-new",
 			takeoverError,
 		});
 
@@ -583,9 +580,9 @@ describe("claimSessionGeneration", () => {
 			readRecord({ seqNum: 1, body: "chunk-a", timestamp: ts }),
 		]);
 
-		const result = await claimSessionGeneration({
-			stream: handle as any,
-			fencingToken: "session-new",
+		const result = await claimStream(handle as any, {
+			layout: "session",
+			token: "session-new",
 			takeoverError,
 		});
 

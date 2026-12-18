@@ -28,7 +28,7 @@ import {
 	terminalFenceToken,
 } from "./protocol.js";
 import {
-	claimUnusedStream,
+	claimStream,
 	isExpectedTakeover,
 	isMissingStreamError,
 } from "./shared.js";
@@ -53,6 +53,11 @@ interface S2Config {
 	 */
 	readonly lingerDuration: number;
 	/**
+	 * How long a generation may go without a new record before it is taken
+	 * for dead (ms).
+	 */
+	readonly leaseDurationMs: number;
+	/**
 	 * Optional endpoint overrides (e.g. for s2-lite).
 	 * Populated from S2_ACCOUNT_ENDPOINT / S2_BASIN_ENDPOINT env vars.
 	 */
@@ -76,6 +81,12 @@ interface CreateResumableStreamContextBaseOptions {
 	batchSize?: number;
 	/** Maximum time to wait before flushing a batch (ms). Defaults to `S2_LINGER_DURATION_MS` or 50. */
 	lingerDuration?: number;
+	/**
+	 * How long a generation may go without a new record before it is taken
+	 * for dead, so its stream can be claimed again once its records expire (ms).
+	 * Defaults to 60000.
+	 */
+	leaseDurationMs?: number;
 	/**
 	 * Called when background persistence fails, or when
 	 * `createNewResumableStream` cannot claim its stream. Defaults to `console.error`.
@@ -195,6 +206,8 @@ export interface ResumableStreamContext {
 	close: () => Promise<void>;
 }
 
+const DEFAULT_LEASE_DURATION_MS = 60_000;
+
 function generateFencingToken(): string {
 	return randomToken(6);
 }
@@ -226,6 +239,7 @@ function getS2Config(options?: CreateResumableStreamContextOptions): S2Config {
 		basin,
 		batchSize,
 		lingerDuration,
+		leaseDurationMs: options?.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS,
 		endpoints,
 		compression: options?.compression,
 	};
@@ -253,13 +267,14 @@ async function appendErrorFenceBestEffort(
 	basin: string,
 	streamId: string,
 	sessionFencingToken: string,
+	generationStart: number,
 ): Promise<void> {
 	const handle = s2.basin(basin).stream(streamId);
 	try {
 		await appendFenceCommand(
 			handle,
 			sessionFencingToken,
-			terminalFenceToken("error", 0),
+			terminalFenceToken("error", generationStart),
 		);
 	} catch {
 		// Best-effort cleanup so later resumers don't tail-follow forever.
@@ -576,7 +591,11 @@ async function createNewStream(
 	try {
 		// Inside the try: basin() and stream() throw ValidationError synchronously.
 		handle = s2.basin(basin).stream(streamId);
-		const claim = await claimUnusedStream(handle, sessionFencingToken);
+		const claim = await claimStream(handle, {
+			layout: "single",
+			token: sessionFencingToken,
+			leaseDurationMs: config.leaseDurationMs,
+		});
 		if (!claim) {
 			debugLog("Stream already exists:", streamId);
 			return null;
@@ -598,7 +617,13 @@ async function createNewStream(
 			throw new TypeError("makeStream() must return a ReadableStream");
 		}
 	} catch (error) {
-		await appendErrorFenceBestEffort(s2, basin, streamId, sessionFencingToken);
+		await appendErrorFenceBestEffort(
+			s2,
+			basin,
+			streamId,
+			sessionFencingToken,
+			matchSeqNumStart - 1,
+		);
 		throw error;
 	}
 
@@ -619,7 +644,10 @@ async function createNewStream(
 			}
 			return [
 				AppendRecord.fence(
-					terminalFenceToken(sourceError !== undefined ? "error" : "end", 0),
+					terminalFenceToken(
+						sourceError !== undefined ? "error" : "end",
+						matchSeqNumStart - 1,
+					),
 				),
 			];
 		},
@@ -674,7 +702,11 @@ async function createResumableStream(
 	let matchSeqNumStart = 1;
 	const claimHandle = s2.basin(basin).stream(streamId);
 	try {
-		const claim = await claimUnusedStream(claimHandle, sessionFencingToken);
+		const claim = await claimStream(claimHandle, {
+			layout: "single",
+			token: sessionFencingToken,
+			leaseDurationMs: config.leaseDurationMs,
+		});
 		if (!claim) {
 			debugLog("Stream already exists, resuming existing stream:", streamId);
 			const generation = await readGeneration(s2, basin, streamId);
@@ -701,7 +733,13 @@ async function createResumableStream(
 			throw new TypeError("makeStream() must return a ReadableStream");
 		}
 	} catch (error) {
-		await appendErrorFenceBestEffort(s2, basin, streamId, sessionFencingToken);
+		await appendErrorFenceBestEffort(
+			s2,
+			basin,
+			streamId,
+			sessionFencingToken,
+			matchSeqNumStart - 1,
+		);
 		throw error;
 	}
 
@@ -729,7 +767,7 @@ async function createResumableStream(
 						AppendRecord.fence(
 							terminalFenceToken(
 								sourceError !== undefined ? "error" : "end",
-								0,
+								matchSeqNumStart - 1,
 							),
 						),
 					];

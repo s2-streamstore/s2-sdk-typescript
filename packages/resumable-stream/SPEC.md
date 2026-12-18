@@ -109,29 +109,38 @@ stateDiagram-v2
 - **Absent:** the stream doesn't exist; it was never written, or it was deleted. A claim creates a new incarnation.
 - **Held:** a generation is in progress, under its token.
 - **Ended:** the last generation has its final fence and its records are readable. A generic stream or `single-use` chat is done. `shared` and `session` chats can start the next generation.
-- **Expired:** no records are left, but S2 keeps the token (A2). The stream is free if that token is final, or once the abandoned generation's lease is over.
+- **Expired:** no records of its generations are left, though foreign ones may be, and S2 keeps the token (A2). The stream is free if that token is final, or once the abandoned generation's lease is over.
 
 ## 6. Operations
 
 ### 6.1 Claim
 
-A claim appends a fence carrying a fresh, unique token. It is pinned with `matchSeqNum` at the position it was decided for, and carries the fencing token S2 should currently hold. One primitive serves every claim site. It answers **claimed at *s***, **in use**, or **throws**, and never guesses.
+A claim appends a fence carrying a fresh, unique token. The append is conditional on the fencing token S2 should hold, and pinned with `matchSeqNum` at the tail the claim saw. Every claim is appended by one step that settles its outcome, and generic and chat claims share one procedure, the table below. A claim answers **claimed at *s***, **in use**, or **throws**, and never guesses.
 
 | Stream as found | Generic, `single-use` | `shared` | `session` |
 | --- | --- | --- | --- |
 | Absent | claim at 0 | claim at 0 | claim at 0 |
 | Our token is current: a retry of our own claim | **claimed** | **claimed** | **claimed** |
-| Outcome unknown: every reply lost | read back the claim's position: our fence there means **claimed**; anything else means not claimed; S2 unreadable means **throw** | same | same |
-| Held, within the lease | **in use**, with no further reads | **in use** | **in use** |
-| Held, past the lease, records readable | **in use**; a reader ends it first (6.6) | take over at the tail | end it with an error chunk and a final fence, then claim, in one append |
+| Outcome unknown: every reply lost | send the same append again, which settles it; if that is lost too, **throw** | same | same |
+| Held, within the lease or with no lease | **in use** | **in use** | **in use** |
+| Held, past the lease, records readable | **in use**; a reader ends it first (6.6) | take over at the tail, trimming before the abandoned generation | end it with an error chunk and a final fence, then claim, in one append |
 | Ended, records readable | **in use** | claim at the tail, trimming before the previous generation | claim at the tail |
 | Expired under a final token | claim at the tail | same | same |
 | Expired under a held token, past the lease | take over at the tail | same | same |
 | Deleted during the claim | start over | same | same |
 
+A TanStack run is claimed only when absent. Run IDs are never reused, so any other state means **in use**.
+
 Rules:
-- **A claim is pinned at the tail it read,** and that tail is read *before* checking for readable records. Anything appended in between makes the claim fail (no check-then-act).
-- **A conflict on the claim's own token is proof** that the whole claim landed where it was pinned (A1, A3), so no read-back is needed.
+- **A claim decides from the stream's last record,** whose position and timestamp give the tail. A `single` claim first tries the empty stream without reading, since most are new.
+- **When no record is readable,** the claim asks S2 for the tail as well. A record appended between the two either changes the token or refreshes the tail's timestamp, so the claim still can't take a live generation.
+- **A trim is looked past.** When the last record is a trim, or a takeover needs the token, the claim reads back to the stream's last fence. A stream where only trims are readable counts as expired.
+- **A foreign trim counts as activity for the lease.** It can delay a takeover by one lease, never cause one.
+- **A claim is enforced, not checked.** It is pinned at the tail it saw and on the token it expects, so anything appended since makes it fail (I10). After a failure it looks again, a bounded number of times, then answers **in use**.
+- **A conflict on the claim's own token is proof** that the whole claim landed where it was pinned (A1, A3).
+- **Any other conflict is final.** S2 holds another token or a later tail, and the claim, conditional on both, can't land after it.
+- **Except a stop or an end.** Only those can follow the claim within its own call, if an attempt landed unseen, so the claim reads its position back. Its fence there means **claimed**: the writer's first append is then fenced, and the stop stands.
+- **The token comes from the stream's last fence.** When no fence is readable, as after expiry, it comes from a conflict: the claim first expects no token, and S2's answer names the one it holds.
 
 ```mermaid
 sequenceDiagram
@@ -360,7 +369,7 @@ Offsets are sequence numbers: a chunk's offset is the sequence number of its las
 | --- | --- |
 | I1 | **One writer.** Only the writer holding a generation's token can append to it. |
 | I2 | **Exactly once.** Each record a writer sends is stored at most once, in order. A write reported as done is stored exactly once. |
-| I3 | **Claims are certain.** A claim reports *claimed* exactly when its fence is stored, and never reports an outcome it doesn't know. |
+| I3 | **Claims are certain.** A claim answers *claimed* only when its fence is stored, *in use* only when its fence can't land, and throws when it can't tell. |
 | I4 | **One generation per read.** A reader delivers records of exactly the generation it identified, in order, with no gaps or repeats. |
 | I5 | **Fail closed.** When a reader can't prove which generation it has, it answers `null` or "expired", never another generation's data. |
 | I6 | **Every read ends:** at the final fence, at expiry, or once the writer is dead past its lease. |
@@ -375,7 +384,8 @@ Offsets are sequence numbers: a chunk's offset is the sequence number of its las
 
 | Fault | Handled by | Invariants |
 | --- | --- | --- |
-| An append's reply is lost, on any attempt | the token proves the claim landed (6.1); read-back for data (6.2) | I2, I3 |
+| An append's reply is lost, on any attempt | the token proves the claim landed, or a resend settles it (6.1); read-back for data (6.2) | I2, I3 |
+| Every attempt of a claim is lost | the claim throws; if it landed, its lease runs out and it is taken over (6.1, 6.6) | I3, I6 |
 | A request is re-sent without the SDK seeing it | a bare conflict is treated as possibly landed (A8) | I2, I3 |
 | Two writers race for a stream | fencing token and `matchSeqNum` | I1 |
 | A writer crashes mid-generation | heartbeats stop; a reader ends it after the lease (6.6); the next claim proceeds | I6, I7 |

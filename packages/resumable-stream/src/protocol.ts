@@ -269,11 +269,6 @@ function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
 }
 
 /**
- * The final attempt's error when a failed append may still have landed in an
- * earlier attempt. A definite error, such as a bare {@link SeqNumMismatchError},
- * means nothing landed and another writer moved the stream.
- */
-/**
  * The conflict an append failed on, if any: the final attempt of an indefinite
  * append, or a bare one, which a re-send the SDK never saw leaves, as with
  * Bun's fetch. Either can follow an earlier attempt that landed.
@@ -299,6 +294,7 @@ function appendConflict(
 		: undefined;
 }
 
+/** The final attempt's error, if a failed append may have landed earlier. */
 function indefiniteFinalError(failure: unknown): S2Error | undefined {
 	if (failure instanceof AggregateError) {
 		for (const error of failure.errors) {

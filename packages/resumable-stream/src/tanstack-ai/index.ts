@@ -34,6 +34,7 @@ import {
 	terminalFenceToken,
 } from "../protocol.js";
 import {
+	appendClaim,
 	isFencingOrSeqConflict,
 	isFencingTakeover,
 	isMissingStreamError,
@@ -633,25 +634,23 @@ export function s2Stream(
 		const token = `run-${randomToken(8)}`;
 		let nextSeqNum: number;
 		try {
-			nextSeqNum = await appendExactly(stream, [AppendRecord.fence(token)], {
+			const claim = await appendClaim(stream, [AppendRecord.fence(token)], {
 				fencingToken: "",
 				matchSeqNum: 0,
 			});
-		} catch (error) {
-			try {
-				if (isFencingOrSeqConflict(error)) {
-					const run = await runState(stream);
-					throw new Error(
-						run?.open === false
-							? `Run ${JSON.stringify(runId)} was cancelled or already ended`
-							: `Run ${JSON.stringify(runId)} already has a producer`,
-						{ cause: error },
-					);
-				}
-				throw error;
-			} finally {
-				await stream.close();
+			if (!claim.claimed) {
+				const run = await runState(stream);
+				throw new Error(
+					run?.open === false
+						? `Run ${JSON.stringify(runId)} was cancelled or already ended`
+						: `Run ${JSON.stringify(runId)} already has a producer`,
+					{ cause: claim.conflict },
+				);
 			}
+			nextSeqNum = claim.end;
+		} catch (error) {
+			await stream.close();
+			throw error;
 		}
 		const state: Producer = {
 			stream,
