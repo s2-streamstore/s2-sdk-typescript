@@ -400,11 +400,13 @@ Browsers can resend a request on a reused connection independently of the SDK’
 
 On Node.js and Bun, set `compression` to `"gzip"` or `"zstd"` on the client. The default is `"none"`. The SDK compresses request bodies and session messages of at least 1 KiB when this reduces their size. Zstd requires a runtime with built-in zstd support.
 
-The SDK limits non-streaming responses to 8 MiB and error bodies to 1 MiB. On Node.js, enabling compression routes non-streaming requests through the built-in HTTP client so the SDK can check for incomplete responses before decoding them.
+The SDK limits non-streaming responses to 8 MiB and error bodies to 1 MiB. On Node.js, the SDK reads compressed responses itself, over HTTP/2 or through the built-in HTTP client, so it can check for incomplete responses before decoding them.
 
 Browsers manage response compression themselves. Leave `compression` unset in browsers.
 
-### Session transports
+### Transports
+
+On Node.js and Bun 1.3.11+, unary calls to HTTPS endpoints share the client's HTTP/2 connections with sessions. The SDK uses `fetch` instead when a server does not offer HTTP/2 or `globalThis.fetch` has been replaced, such as by a mock or instrumentation. Other runtimes send unary calls with `fetch`.
 
 Sessions can use either:
 - `fetch` (HTTP/1.1)
@@ -421,7 +423,7 @@ const stream = basin.stream(streamName, {
 ```
 <!-- snippet:end force-transport -->
 
-... or rely on environment auto-detection to specify the transport, as is the default behavior.
+... or rely on environment auto-detection to specify the transport, as is the default behavior. Set `forceTransport` on the client to apply it to every unary call and session, such as `"fetch"` to keep all traffic on `fetch`.
 
 > [!IMPORTANT]
 > HTTP/2 library use, required for `s2s`, is enabled by default on Node.js and Bun >= 1.3.11. Older Bun versions default to HTTP/1.1 due to `node:http2` bugs ([#113](https://github.com/s2-streamstore/s2-sdk-typescript/issues/113)), but `s2s` can be forced using the mechanism described above.

@@ -1,7 +1,7 @@
 import { S2Endpoints, type S2EndpointsInit } from "./endpoints.js";
 import { ValidationError } from "./error.js";
 import type { CompressionType } from "./lib/stream/transport/s2s/framing.js";
-import type { Http2Settings } from "./lib/stream/types.js";
+import type { Http2Settings, SessionTransports } from "./lib/stream/types.js";
 
 /**
  * Compression for unary requests and sessions on Node.js and Bun.
@@ -148,7 +148,7 @@ export type S2ClientOptions = {
 	 */
 	requestTimeoutMillis?: number;
 	/**
-	 * Time in milliseconds to connect, including TLS, for HTTP/2 sessions and
+	 * Time in milliseconds to connect, including TLS, for HTTP/2 connections and
 	 * compressed unary requests on Node.js. The request timeout starts after
 	 * connecting. When using fetch, the request timeout covers both phases.
 	 *
@@ -174,6 +174,17 @@ export type S2ClientOptions = {
 	 * by the fetch transport.
 	 */
 	http2?: Http2Settings;
+	/**
+	 * Transport for unary calls and sessions: `"s2s"` for HTTP/2 (Node.js and
+	 * Bun) or `"fetch"`. A stream's own `forceTransport` overrides this for its
+	 * sessions.
+	 *
+	 * By default, Node.js and Bun 1.3.11+ send unary calls to HTTPS endpoints
+	 * over the client's HTTP/2 connections, and use fetch when the server does
+	 * not offer HTTP/2 or `globalThis.fetch` has been replaced. Other runtimes
+	 * use fetch.
+	 */
+	forceTransport?: SessionTransports;
 };
 
 /**

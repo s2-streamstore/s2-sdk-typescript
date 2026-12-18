@@ -521,8 +521,8 @@ describe.each(TRANSPORTS)(
 					})
 				)[Symbol.asyncIterator]();
 				await records.next();
-				// Let the session fetch the second record and see the read end.
-				await sleep(50);
+				// Wait for the read to end, by which time both records were fetched.
+				await waitFor(() => server.open() === 0);
 
 				await withinDeadline(stream.close());
 				await expect(withinDeadline(records.next())).rejects.toBeInstanceOf(

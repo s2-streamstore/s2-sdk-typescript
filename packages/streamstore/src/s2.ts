@@ -16,7 +16,7 @@ import * as Redacted from "./lib/redacted.js";
 import { DEFAULT_RETRY_CONFIG } from "./lib/retry.js";
 import { resolveHttp2Settings } from "./lib/stream/http2-settings.js";
 import { detectRuntime } from "./lib/stream/runtime.js";
-import type { Http2Settings } from "./lib/stream/types.js";
+import type { Http2Settings, SessionTransports } from "./lib/stream/types.js";
 import { S2Locations } from "./locations.js";
 import { S2Metrics } from "./metrics.js";
 import { S2NetworkPolicies } from "./networkPolicies.js";
@@ -106,6 +106,7 @@ export class S2 {
 	private readonly retryConfig: RetryConfig;
 	private readonly compression: S2Compression;
 	private readonly http2: Http2Settings;
+	private readonly forceTransport?: SessionTransports;
 
 	/**
 	 * Account-scoped basin management operations.
@@ -137,6 +138,7 @@ export class S2 {
 			endpoints,
 			compression = "none",
 			http2,
+			forceTransport,
 		} = options ?? {};
 		if (
 			typeof accessToken !== "string" ||
@@ -156,6 +158,13 @@ export class S2 {
 		validateCompression(compression);
 		this.compression = compression;
 		this.http2 = resolveHttp2Settings(http2);
+		if (
+			forceTransport !== undefined &&
+			forceTransport !== "fetch" &&
+			forceTransport !== "s2s"
+		)
+			throw new ValidationError('forceTransport must be "fetch" or "s2s"');
+		this.forceTransport = forceTransport;
 		this.client = createApiClient(
 			this.endpoints.accountBaseUrl(),
 			() => Redacted.value(this.accessToken),
@@ -164,6 +173,8 @@ export class S2 {
 				compression: this.compression,
 				lifecycle: this.lifecycle,
 				connectionTimeoutMillis: this.retryConfig.connectionTimeoutMillis,
+				http2: this.http2,
+				forceTransport: this.forceTransport,
 			},
 		);
 
@@ -195,6 +206,7 @@ export class S2 {
 			retryConfig: this.retryConfig,
 			compression: this.compression,
 			http2: this.http2,
+			forceTransport: this.forceTransport,
 		});
 	}
 }
