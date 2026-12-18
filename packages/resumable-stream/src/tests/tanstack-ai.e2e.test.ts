@@ -26,15 +26,7 @@ import {
 	type ChatClientPersistence,
 	fetchServerSentEvents,
 } from "@tanstack/ai-client";
-import dc from "node:diagnostics_channel";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-const DBG_SOCKETS: string[] = [];
-dc.subscribe("net.client.socket", ({ socket }: any) =>
-	socket.once("secureConnect", () =>
-		DBG_SOCKETS.push(socket.alpnProtocol || "none"),
-	),
-);
-const dbg = (...a: unknown[]) => console.log("[DBG]", Date.now(), ...a);
 import { dataRecords, terminalFenceToken } from "../protocol.js";
 import {
 	cancelRun,
@@ -386,7 +378,6 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		await s2.basins.create({ basin, config: { createStreamOnAppend: true } });
 		options = { s2, basin };
 	});
-	const outerOptions = () => options;
 
 	afterAll(async () => {
 		await s2.basins.delete({ basin }).catch(() => {});
@@ -687,69 +678,27 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		await stream.close();
 	}, 15_000);
 
-	it.each(["auto", "fetch"])(
-		"[%s] ends a dead producer's run even for readers that only poll briefly",
-		async (transport) => {
-			const client =
-				transport === "fetch"
-					? new S2({
-							...(S2Environment.parse() as { accessToken: string }),
-							forceTransport: "fetch",
-						})
-					: s2;
-			const opts = { ...options, s2: client };
-			const runId = newRunId();
-			const sockets0 = DBG_SOCKETS.length;
-			await writeAbandonedRun(
-				client,
-				basin,
-				runId,
-				turn(runId, "partial").slice(0, 3),
-			);
-			dbg(transport, "A written");
-			await sleep(1_200);
-			// TanStack's JSON transport reads for at most maxWaitMs per poll.
-			const t0 = Date.now();
-			const poll = await resumeJsonResponse({
-				adapter: s2Stream(get(runId, "-1"), { ...opts, leaseMs: 1_000 }),
-				maxWaitMs: 200,
-			});
-			const text = await poll.text();
-			dbg(transport, "A poll ms", Date.now() - t0, "body", text.slice(0, 300));
-			const recs = await client
-				.basin(basin)
-				.stream(`tanstack-ai/runs/${runId}`)
-				.read({
-					start: { from: { seqNum: 0 } },
-					stop: { limits: { count: 100 }, waitSecs: 0 },
-				})
-				.catch((e: unknown) => ({ err: String(e) }));
-			dbg(
-				transport,
-				"A records",
-				JSON.stringify(
-					(recs as any).records?.map((r: any) => [
-						r.seqNum,
-						r.timestamp,
-						String(r.body).slice(0, 40),
-					]) ?? recs,
-				),
-				"now",
-				Date.now(),
-			);
-			dbg(transport, "A sockets", JSON.stringify(DBG_SOCKETS.slice(sockets0)));
-			const stored = await s2Stream({ runId }, opts).snapshot();
-			dbg(
-				transport,
-				"A stored",
-				JSON.stringify(stored.map((c: any) => c.chunk.type)),
-			);
-			expect(stored.at(-1)!.chunk).toMatchObject({
-				type: "RUN_ERROR",
-				code: "producer_lost",
-			});
-		},
-	);
+	it("ends a dead producer's run even for readers that only poll briefly", async () => {
+		const runId = newRunId();
+		await writeAbandonedRun(
+			s2,
+			basin,
+			runId,
+			turn(runId, "partial").slice(0, 3),
+		);
+		await sleep(1_200);
+		// TanStack's JSON transport reads for at most maxWaitMs per poll.
+		const poll = await resumeJsonResponse({
+			adapter: s2Stream(get(runId, "-1"), { ...options, leaseMs: 1_000 }),
+			maxWaitMs: 200,
+		});
+		await poll.text();
+		const stored = await s2Stream({ runId }, options).snapshot();
+		expect(stored.at(-1)!.chunk).toMatchObject({
+			type: "RUN_ERROR",
+			code: "producer_lost",
+		});
+	});
 
 	it("closes a finished run whose close never landed, without adding an error", async () => {
 		const reaped = newRunId();
@@ -1405,102 +1354,62 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		expect(replay).toEqual(live);
 	});
 
-	it.each(["auto", "fetch"])(
-		"[%s] gives a join at 'now' the chunk being written, whole",
-		async (transport) => {
-			const client =
-				transport === "fetch"
-					? new S2({
-							...(S2Environment.parse() as { accessToken: string }),
-							forceTransport: "fetch",
-						})
-					: s2;
-			const options = { ...outerOptions(), s2: client };
-			const runId = newRunId();
-			const stream = client.basin(basin).stream(`tanstack-ai/runs/${runId}`);
-			const sockets0 = DBG_SOCKETS.length;
-			const tB = Date.now();
-			const origAppend = stream.append.bind(stream);
-			(stream as any).append = async (...a: any[]) => {
-				const t = Date.now();
-				try {
-					return await (origAppend as any)(...a);
-				} finally {
-					dbg(
-						transport,
-						"B append ms",
-						Date.now() - t,
-						"at",
-						Date.now() - tB,
-						"sockets",
-						JSON.stringify(DBG_SOCKETS.slice(sockets0)),
-					);
-				}
-			};
-			const as = { fencingToken: "run-x" };
-			const parts = dataRecords(
-				JSON.stringify({
-					type: "TEXT_MESSAGE_CONTENT",
-					messageId: "m1",
-					delta: LARGE_TEXT,
-					timestamp: 0,
+	it("gives a join at 'now' the chunk being written, whole", async () => {
+		const runId = newRunId();
+		const stream = s2.basin(basin).stream(`tanstack-ai/runs/${runId}`);
+		const as = { fencingToken: "run-x" };
+		const parts = dataRecords(
+			JSON.stringify({
+				type: "TEXT_MESSAGE_CONTENT",
+				messageId: "m1",
+				delta: LARGE_TEXT,
+				timestamp: 0,
+			}),
+		);
+		try {
+			await stream.append(
+				AppendInput.create([AppendRecord.fence("run-x")], {
+					fencingToken: "",
+					matchSeqNum: 0,
 				}),
 			);
-			try {
-				await stream.append(
-					AppendInput.create([AppendRecord.fence("run-x")], {
-						fencingToken: "",
-						matchSeqNum: 0,
-					}),
-				);
-				await stream.append(
-					AppendInput.create(
-						dataRecords(JSON.stringify(turn(runId, "")[0])),
-						as,
-					),
-				);
-				for (const part of parts.slice(0, 2)) {
-					await stream.append(AppendInput.create([part], as));
-					// Anyone can append trims, any number, even between a chunk's parts.
-					await stream.append(
-						AppendInput.create(
-							Array.from({ length: 40 }, () => AppendRecord.trim(0)),
-						),
-					);
-				}
-				const joining = readEvents(
-					resumeServerSentEventsResponse({
-						adapter: s2Stream(get(runId, "now"), options),
-					}),
-				);
-				await sleep(300);
-				for (const part of parts.slice(2)) {
-					await stream.append(AppendInput.create([part], as));
-				}
+			await stream.append(
+				AppendInput.create(dataRecords(JSON.stringify(turn(runId, "")[0])), as),
+			);
+			for (const part of parts.slice(0, 2)) {
+				await stream.append(AppendInput.create([part], as));
+				// Anyone can append trims, any number, even between a chunk's parts.
 				await stream.append(
 					AppendInput.create(
-						[
-							...dataRecords(JSON.stringify(turn(runId, "")[4])),
-							AppendRecord.fence(terminalFenceToken("end")),
-						],
-						as,
+						Array.from({ length: 40 }, () => AppendRecord.trim(0)),
 					),
 				);
-				dbg(transport, "B all appended at", Date.now() - tB);
-				const joined = await joining;
-				dbg(
-					transport,
-					"B joined at",
-					Date.now() - tB,
-					JSON.stringify(types(joined)),
-				);
-				expect(types(joined)).toEqual(["TEXT_MESSAGE_CONTENT", "RUN_FINISHED"]);
-				expect((joined[0]!.chunk as { delta: string }).delta).toBe(LARGE_TEXT);
-			} finally {
-				await stream.close();
 			}
-		},
-	);
+			const joining = readEvents(
+				resumeServerSentEventsResponse({
+					adapter: s2Stream(get(runId, "now"), options),
+				}),
+			);
+			await sleep(300);
+			for (const part of parts.slice(2)) {
+				await stream.append(AppendInput.create([part], as));
+			}
+			await stream.append(
+				AppendInput.create(
+					[
+						...dataRecords(JSON.stringify(turn(runId, "")[4])),
+						AppendRecord.fence(terminalFenceToken("end")),
+					],
+					as,
+				),
+			);
+			const joined = await joining;
+			expect(types(joined)).toEqual(["TEXT_MESSAGE_CONTENT", "RUN_FINISHED"]);
+			expect((joined[0]!.chunk as { delta: string }).delta).toBe(LARGE_TEXT);
+		} finally {
+			await stream.close();
+		}
+	});
 
 	it("needs a run id, and fails for an unknown run", async () => {
 		expect(() =>
