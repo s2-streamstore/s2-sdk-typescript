@@ -1,6 +1,7 @@
 import type {
 	ReadBatch,
 	ReadRecord,
+	ReadStart,
 	S2Compression,
 	S2Endpoints,
 	S2EndpointsInit,
@@ -459,18 +460,14 @@ export function createResumableStreamContext(
 			);
 		},
 		resumeExistingStream: async (streamId: string, skipCharacters?: number) => {
-			const { state, lastSeqNum } = await readStreamState(
-				s2,
-				config.basin,
-				streamId,
-			);
-			if (state !== true) return null;
+			const generation = await readGeneration(s2, config.basin, streamId);
+			if (!generation || generation.done) return null;
 			return await resumeStream(
 				streamId,
 				skipCharacters,
 				s2,
 				config,
-				lastSeqNum,
+				generation,
 			);
 		},
 		hasExistingStream: async (streamId: string) => {
@@ -493,15 +490,6 @@ async function checkExistingStream(
 	basin: string,
 	streamId: string,
 ): Promise<null | true | "DONE"> {
-	return (await readStreamState(s2, basin, streamId)).state;
-}
-
-/** The stream's state, and the last record it was judged by. */
-async function readStreamState(
-	s2: S2,
-	basin: string,
-	streamId: string,
-): Promise<{ state: null | true | "DONE"; lastSeqNum?: number }> {
 	const handle = s2.basin(basin).stream(streamId);
 	try {
 		const lastBatch = await handle.read(
@@ -511,17 +499,63 @@ async function readStreamState(
 			},
 			{ as: "string" },
 		);
-		const last = lastBatch.records?.[0];
-		if (!last) return { state: null };
-		return {
-			state: isStreamDone(lastBatch) ? "DONE" : true,
-			lastSeqNum: last.seqNum,
-		};
+		if (!lastBatch.records || lastBatch.records.length === 0) return null;
+		return isStreamDone(lastBatch) ? "DONE" : true;
 	} catch (error: unknown) {
 		if (error instanceof ReadUnwrittenError || isMissingStreamError(error)) {
-			return { state: null };
+			return null;
 		}
 		throw error;
+	} finally {
+		await handle.close?.();
+	}
+}
+
+/** A generic stream's generation: where its claim is, the claim's token, and whether it ended. */
+interface Generation {
+	seqNum: number;
+	/** `undefined` if the claim itself is gone, as after a long generation's head expired. */
+	token: string | undefined;
+	done: boolean;
+}
+
+/** Reads the generation a generic stream holds, or `null` if it holds no records. */
+async function readGeneration(
+	s2: S2,
+	basin: string,
+	streamId: string,
+): Promise<Generation | null> {
+	const handle = s2.basin(basin).stream(streamId);
+	const readOne = (start: ReadStart) =>
+		handle
+			.read(
+				{ start, stop: { limits: { count: 1 }, waitSecs: 0 } },
+				{ as: "string" },
+			)
+			.then(
+				(batch) => batch.records[0],
+				(error: unknown) => {
+					if (
+						error instanceof ReadUnwrittenError ||
+						isMissingStreamError(error)
+					) {
+						return undefined;
+					}
+					throw error;
+				},
+			);
+	try {
+		const first = await readOne({ from: { seqNum: 0 }, clamp: true });
+		const last = first && (await readOne({ from: { tailOffset: 1 } }));
+		if (!first || !last) return null;
+		return {
+			seqNum: first.seqNum,
+			token:
+				isFenceRecord(first) && !isTerminalFence(first)
+					? first.body
+					: undefined,
+			done: isFenceRecord(last) && isTerminalFence(last),
+		};
 	} finally {
 		await handle.close?.();
 	}
@@ -643,7 +677,15 @@ async function createResumableStream(
 		const claim = await claimUnusedStream(claimHandle, sessionFencingToken);
 		if (!claim) {
 			debugLog("Stream already exists, resuming existing stream:", streamId);
-			return await resumeStream(streamId, skipCharacters, s2, config);
+			const generation = await readGeneration(s2, basin, streamId);
+			if (!generation || generation.done) return null;
+			return await resumeStream(
+				streamId,
+				skipCharacters,
+				s2,
+				config,
+				generation,
+			);
 		}
 		matchSeqNumStart = claim.matchSeqNumStart;
 	} finally {
@@ -713,25 +755,26 @@ async function createResumableStream(
 }
 
 /**
- * Reads the stream from its start. With `checkedSeqNum`, the record a check
- * found the generation active at: if the read starts after it, or finds
- * nothing, that generation's records expired, so it returns `null` rather
- * than read a generation that reused the ID.
+ * Reads one generation: `generation`, from its claim, or else the one the
+ * stream starts with. It returns `null` if that claim is gone or carries
+ * another token, as after expiry and reuse or deletion and recreation, and
+ * the read ends at any later generation's claim.
  */
 async function resumeStream(
 	streamId: string,
 	skipCharacters: number | undefined,
 	s2: S2,
 	config: S2Config,
-	checkedSeqNum?: number,
+	generation?: Generation,
 ): Promise<ReadableStream<string> | null> {
+	const fromSeqNum = generation?.seqNum ?? 0;
 	debugLog("Resuming stream:", streamId);
 	const handle = s2.basin(config.basin).stream(streamId);
 
 	try {
 		const session = await handle.readSession(
 			{
-				start: { from: { seqNum: 0 } },
+				start: { from: { seqNum: fromSeqNum } },
 			},
 			{ as: "string" },
 		);
@@ -741,26 +784,28 @@ async function resumeStream(
 		first.catch(() => {});
 		// Without a way to tell an empty read, wait for the first record when it
 		// has to be checked.
-		let firstSeqNum: number | undefined;
+		let firstRecord: ReadRecord<"string"> | undefined;
 		try {
 			const caughtUp = session.caughtUp?.();
 			caughtUp?.catch(() => {});
 			const result = caughtUp
 				? await Promise.race([first, caughtUp.then(() => undefined)])
-				: checkedSeqNum !== undefined
+				: generation !== undefined
 					? await first
 					: undefined;
-			firstSeqNum = result?.done ? undefined : result?.value.seqNum;
+			firstRecord = result?.done ? undefined : result?.value;
 		} catch (error) {
 			await reader.cancel().catch(() => {});
 			reader.releaseLock();
 			throw error;
 		}
 		if (
-			checkedSeqNum !== undefined &&
-			(firstSeqNum === undefined || firstSeqNum > checkedSeqNum)
+			generation !== undefined &&
+			(firstRecord?.seqNum !== generation.seqNum ||
+				(generation.token !== undefined &&
+					firstRecord.body !== generation.token))
 		) {
-			debugLog("The checked generation expired:", streamId);
+			debugLog("The generation expired:", streamId);
 			await reader.cancel().catch(() => {});
 			reader.releaseLock();
 			await handle.close?.();
@@ -768,6 +813,7 @@ async function resumeStream(
 		}
 		let cancelled = false;
 		let sessionDone = false;
+		let openingSeqNum: number | undefined;
 		let cleanupPromise: Promise<void> | undefined;
 		let remainingSkip =
 			skipCharacters !== undefined && skipCharacters > 0 ? skipCharacters : 0;
@@ -794,9 +840,12 @@ async function resumeStream(
 							break;
 						}
 						if (cancelled) break;
+						openingSeqNum ??= record.seqNum;
 						if (isFenceRecord(record)) {
 							assembler.reset();
 							if (isTerminalFence(record)) break;
+							// Another generation's claim: this one is over.
+							if (record.seqNum !== openingSeqNum) break;
 							continue;
 						}
 						if (isTrimRecord(record)) continue;
