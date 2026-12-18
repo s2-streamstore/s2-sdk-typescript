@@ -1,10 +1,10 @@
-# Resumable stream protocol
+# Resumable Stream Protocol Specification
 
-This document specifies how `@s2-dev/resumable-stream` stores streams in S2, how its writers and readers behave, and what each entry point promises. The code must uphold the [invariants](#8-invariants), and the [model test](#11-verification) checks them.
+This document specifies the protocol, invariants, and public interface for `@s2-dev/resumable-stream`. It defines the target design across all entry points rather than the current state of every implementation. Implementations must uphold the [invariants](#8-invariants), verified by the [model-based test suite](#11-verification).
 
-**Contents:**
+**Contents**
 1. [Terms](#1-terms)
-2. [What we rely on from S2](#2-what-we-rely-on-from-s2)
+2. [S2 guarantees and transport assumptions](#2-s2-guarantees-and-transport-assumptions)
 3. [Records](#3-records)
 4. [Stream layouts](#4-stream-layouts)
 5. [Lifecycle](#5-lifecycle)
@@ -19,74 +19,76 @@ This document specifies how `@s2-dev/resumable-stream` stores streams in S2, how
 
 | Term | Meaning |
 | --- | --- |
-| **Stream** | One S2 stream, named by the caller: a stream ID, a chat's name, or `<prefix><runId>` for a TanStack run. |
-| **Incarnation** | One life of a stream, from its creation to its deletion. A stream recreated under the same name is a new incarnation, whose sequence numbers start again at 0. |
-| **Generation** | One response written to a stream: a claim, its data, and its final fence. A generic stream or TanStack run holds one generation per incarnation. A chat stream holds one after another. |
-| **Writer** | The process that claimed a generation and appends to it. It is called the producer in the TanStack adapter. |
-| **Reader** | Anything that reads a generation back: a lazy reader, a resume, a replay, or a TanStack join. |
-| **Token** | The fencing token a claim sets. It is unique to that claim, so it identifies the generation. |
-| **Lease** | How long a generation may go without a new record before it is taken for dead. |
-| **Foreign record** | A record that someone other than the writer may append, anywhere: a trim, or a TanStack cancel request. |
+| **Stream** | A single S2 stream named by the caller: a stream ID, a chat stream name, or `<prefix><runId>` for a TanStack AI run. |
+| **Incarnation** | A single lifetime of a stream, from creation to deletion. Recreating a deleted stream under the same name starts a new incarnation whose sequence numbers reset to `0`. |
+| **Generation** | A single response written to a stream: its claim fence, data records, and terminal fence. Generic streams and `single-use` chats hold one active or readable generation at a time (reusable only after expiration); TanStack AI runs hold at most one generation ever; `shared` and `session` chats append generations sequentially. |
+| **Writer** | The owner that claimed a generation and appends its records (called the *producer* in the TanStack AI adapter). |
+| **Reader** | Any consumer reading a generation from S2: a lazy reader, resume stream, chat replay, or TanStack AI join. |
+| **Claim token** | The unique fencing token set by a generation's claim fence. Because it is unique to that claim, it identifies the generation. |
+| **Tail** | The stream's next assignable sequence number and the S2-assigned timestamp of its latest record. |
+| **Lease** | The maximum duration an active generation may remain idle (no new records appended) before it is considered abandoned and eligible for reaping or takeover. |
+| **Foreign record** | A record appended by a party other than the active writer—specifically a trim command or a TanStack AI cancel request—which may appear at any sequence number. |
 
-## 2. What we rely on from S2
+## 2. S2 guarantees and transport assumptions
 
-These are assumptions. Each line says what breaks if it stops holding.
+The protocol relies on the following server guarantees and transport behaviors. Each row states what depends on it.
 
-| | Assumption | What depends on it |
+| ID | Assumption | Depends on it |
 | --- | --- | --- |
-| A1 | An append is atomic and ordered: all of its records land, contiguously and in order, or none do. | A claim lands whole, and a final chunk lands with its marker. |
-| A2 | Only a fence command changes a stream's fencing token. The token survives trims, retention, and the loss of every record. A recreated stream starts with no token. | Writers are fenced. Claim outcomes are recognized. Expired streams can be reclaimed. |
-| A3 | On append, S2 checks the fencing token before `matchSeqNum`. | A retry of a claim that landed fails on the claim's own token. |
-| A4 | A record's timestamp is S2's arrival time, unless the client sets one. We never set one. | Leases are judged by S2's clock. |
-| A5 | A deleted and recreated stream restarts its sequence numbers at 0. | Sequence numbers alone never identify a generation; tokens do. |
-| A6 | A read from a trimmed position starts at the first record still stored. A read session reports when it has caught up with the tail. | Readers detect expiry. |
-| A7 | An append holds at most 1000 records and 1 MiB, a record at most 1 MiB, and a fencing token at most 36 bytes. | Chunk splitting, batching, and the room left for the final marker. |
-| A8 | A conflict can arrive without the SDK's "indefinite" wrapper even though an earlier attempt landed. Bun's `fetch` before 1.3.14 re-sends a request without the SDK seeing it. This applies wherever unary calls still go over `fetch`: `http://` endpoints, servers without HTTP/2, older Bun, and a replaced `globalThis.fetch`. Elsewhere, Node and Bun 1.3.11+ send them over HTTP/2. | Writers treat a bare conflict as possibly landed. |
+| A1 | Every append is atomic and ordered: either all records in the batch are committed contiguously and in order, or none are. | Atomic claims (including `shared` trims and `session` takeovers) and atomic pairing of TanStack's terminal chunk with `s2-final`. |
+| A2 | Only a fence command changes a stream's fencing token. The token persists across trims, retention expiration, and empty streams. A recreated stream starts with the empty token (`""`). | Writer fencing, claim outcome reconciliation, and reclaiming expired streams. |
+| A3 | On a conditional append, S2 evaluates `fencingToken` before `matchSeqNum`. | Retrying a claim that already committed returns `FencingTokenMismatchError` carrying the claim's own token rather than `SeqNumMismatchError`. |
+| A4 | When an appended record omits a timestamp, S2 assigns its arrival time. Writers never set client timestamps on records. | Leases are evaluated against S2's clock rather than writer clocks. |
+| A5 | Deleting and recreating a stream resets sequence numbers to `0`. | Generations are identified by claim token rather than sequence number alone. |
+| A6 | Reading from a sequence number before the earliest retained record starts at the first retained record (if any). Read sessions signal when they have caught up to the tail. | Reliable detection of record expiration. |
+| A7 | An append batch holds at most 1,000 records and 1 MiB metered bytes; a single record holds at most 1 MiB metered bytes (`8 + 2 × headers.length + sum(header bytes) + body bytes`); a fencing token is at most 36 bytes. | Multipart chunk splitting, batching, and reserving space for `s2-final`. |
+| A8 | A `412` conflict (`SeqNumMismatchError` or `FencingTokenMismatchError`) can arrive unwrapped—without `IndefiniteAppendError`—even when an earlier attempt committed, because some `fetch` runtimes (such as Bun before 1.3.14) silently resend a `POST` after a connection reset without notifying the SDK. This applies whenever unary calls use `fetch` (for example, `http://` endpoints, servers without HTTP/2, browsers or workers, `forceTransport: "fetch"`, or a replaced `globalThis.fetch`). | Writers treat bare conflicts as potentially committed and verify stored records before failing. |
 
 ## 3. Records
 
-Every record in a stream is one of these:
+Every record stored in a stream has one of the following types:
 
 | Record | Body | Headers | Written by |
 | --- | --- | --- | --- |
-| **Claim fence** | The token: `session-…`, `req-<request digest>-…` or `run-…` | `["", "fence"]` | The writer, to start a generation. |
-| **Final fence** | `end-…` or `error-…`, optionally `<generation start in base 36>-` before the random part | `["", "fence"]` | The writer at the end; or a stop, a cancel, or a reader ending a dead generation. |
-| **Stop fence** | `stop-<generation start in base 36>-…` | `["", "fence"]` | A chat stop, before stop events derived from the stored chunks. |
-| **Data** | A chunk: UTF-8 text or JSON | none | The writer. |
-| **Data part** | A slice of a chunk over the record limit | `["part", "first" \| "more" \| "last"]` | The writer. |
-| **Heartbeat** | empty | `["s2-heartbeat", ""]` | The writer, while its source is quiet. |
-| **Final marker** | empty | `["s2-final", ""]` | The TanStack writer, in the same append as the record that completes the run's final chunk. |
-| **Cancel request** | empty | `["s2-cancel", ""]` | `cancelRun`, under the run's token. |
-| **Trim** | — | S2 command | Anyone. |
+| **Claim fence** | Unique claim token: `session-…`, `req-<digest>-…`, or `run-…` | `["", "fence"]` | Writer, to start a generation. |
+| **Terminal fence** | `end-…` or `error-…`, optionally encoding the generation's opening fence sequence number in base 36 (`end-<seq36>-…`, `error-<seq36>-…`) | `["", "fence"]` | Writer on completion or error; chat `stop`; generic `stopStream`; pre-start `cancelRun`; chat `session` takeover; or a reader reaping an abandoned generation. |
+| **Stop fence** | `stop-<seq36>-…` (encoding the generation's opening fence sequence number in base 36) | `["", "fence"]` | Chat `stop`, when freezing the stream before deriving dynamic stop events from stored chunks. |
+| **Data** | UTF-8 text (generic) or JSON-encoded chunk (chat, TanStack AI) | none | Writer (and error/stop chunks written by `stop`, `session` takeovers, reader reaping, or pre-start `cancelRun`). |
+| **Data part** | Slice of a payload exceeding the single-record limit | `["part", "first" \| "more" \| "last"]` | Writer (or oversized error/stop chunks). |
+| **Heartbeat** | empty | `["s2-heartbeat", ""]` | Writer, while its source is idle. |
+| **Final marker** | empty | `["s2-final", ""]` | TanStack AI producer, in the same atomic append as the last record of the run's terminal chunk. |
+| **Cancel request** | empty | `["s2-cancel", ""]` | `cancelRun`, conditional on the run's claim token (or pinned to `matchSeqNum` if the claim record expired while the run is still within its lease). |
+| **Trim** | 8-byte big-endian unsigned integer sequence number | `["", "trim"]` | `shared`-mode claims, or any external caller. |
 
 Encoding rules:
-- **Chunks within one record.** A chunk of at most 32 KiB is a string record, and one of at most 1 MiB is a bytes record.
-- **Larger chunks** are split on UTF-8 code point boundaries into data parts, all within one generation. A reader reassembles them, and drops parts that never got their `last`.
-- **Bodiless records carry no data.** Readers skip every record with an empty body before reassembly, so heartbeats, markers and cancel requests can sit between a chunk's parts.
-- **No timestamps from the client.** Writers never set record timestamps (A4).
+- **Single-record payloads:** Payloads up to 32 KiB UTF-8 are stored as string records (preventing worst-case JSON escaping over `fetch` from exceeding S2's HTTP body limit). Larger payloads that fit within S2's 1 MiB metered-record ceiling—minus 8 bytes of record overhead, and minus `s2-final`'s metered size when paired with TanStack's terminal chunk—are stored as binary (`bytes`) records.
+- **Multipart payloads:** Payloads above the single-record limit are split on UTF-8 code-point boundaries into `part` records (`first`, zero or more `more`, `last`), all within a single generation. Readers reassemble them in order and discard any incomplete sequence (for example, one interrupted by a fence or a plain data record).
+- **Empty-body control records:** Heartbeats, final markers, and cancel requests have empty bodies. Readers skip trim commands and empty-body records before part reassembly, so control records may appear between parts of a multipart chunk without corrupting it.
+- **Server-assigned timestamps:** Writers never set record timestamps (A4).
 
 ## 4. Stream layouts
 
-**Generic resumer** and **chat `single-use`:** one generation.
+**Generic resumer** and **chat `single-use`:** one generation at a time.
 
 ```
 seq   0          1      2            n-1     n
-      claim T    data   data   ...   data    final (end- | error-)
+      claim T    data   data   ...   data    terminal (end- | error-)
 ```
 
-**Chat `shared`:** generations one after another. A claim trims every generation before the previous one, in the same append, so at most two are stored.
+**Chat `shared`:** sequential generations in one stream. Each claim atomically appends its claim fence and trims everything strictly before the previous generation (when that generation's opening sequence number is greater than `0`), retaining at most two generations.
 
 ```
-      ... final(G1) | claim T2  trim(<G1)  data ... final(G2) | claim T3  trim(<G2) ...
+      ... terminal(G1) | claim T2  trim(<G1)  data ... terminal(G2) | claim T3  trim(<G2) ...
 ```
 
-**Chat `session`:** generations one after another, never trimmed by the adapter; basin retention bounds the stream. A takeover first ends the abandoned generation with an error chunk and a final fence.
+**Chat `session`:** sequential generations in one stream, never trimmed by the adapter; basin retention bounds storage. On a lease takeover, the claim atomically appends an error chunk, a terminal `error-` fence, and the new claim fence in one batch so existing readers terminate cleanly.
 
-**TanStack run:** one run per stream; run IDs are never reused.
+**TanStack AI run:** at most one run per stream; run IDs are never reused. TanStack AI's `durableStreamSource` emits a synthetic `run.accepted` `CUSTOM` chunk before pulling the first model chunk so joiners see data immediately during cold starts. A pre-start `cancelRun` writes `[RUN_ERROR, error-]` starting at sequence number `0` with no claim fence.
 
 ```
-      claim run-…   run.accepted   chunk ...   final chunk  [s2-final]   final (end-)
-                         heartbeats and cancel requests may appear between them
+seq   0           1              2 ...       k             k+1         k+2
+      claim run-  run.accepted   chunk ...   final chunk   [s2-final]  terminal (end-)
+                       heartbeats and cancel requests may appear anywhere between records
 ```
 
 ## 5. Lifecycle
@@ -95,326 +97,324 @@ seq   0          1      2            n-1     n
 stateDiagram-v2
     direction LR
     [*] --> Absent
-    Absent --> Held: claim at 0
-    Held --> Ended: final fence (end, stop, error)
-    Held --> Ended: a reader ends it, dead past its lease
-    Held --> Held: chat takeover after the lease
-    Ended --> Held: next chat generation (shared, session)
-    Ended --> Expired: retention removes every record
-    Held --> Expired: retention, while abandoned
-    Expired --> Held: claim at the tail over the kept token
+    Absent --> Active: claim at seq 0
+    Active --> Ended: terminal fence (end-, error-)
+    Active --> Ended: reader reaps after lease expiry
+    Active --> Active: chat takeover after lease expiry
+    Ended --> Active: next chat generation (shared, session)
+    Ended --> Expired: retention or trim removes all generation records
+    Active --> Expired: retention or trim while abandoned
+    Expired --> Active: claim at tail over retained token
     Expired --> Absent: delete-on-empty
 ```
 
-- **Absent:** the stream doesn't exist; it was never written, or it was deleted. A claim creates a new incarnation.
-- **Held:** a generation is in progress, under its token.
-- **Ended:** the last generation has its final fence and its records are readable. A generic stream or `single-use` chat is done. `shared` and `session` chats can start the next generation.
-- **Expired:** no records of its generations are left, though foreign ones may be, and S2 keeps the token (A2). The stream is free if that token is final, or once the abandoned generation's lease is over.
+- **Absent:** The stream does not exist (never created, or deleted). A claim creates a new incarnation starting at sequence number `0`.
+- **Active:** A generation is in progress under its claim token (or a transient `stop-` fence while dynamic stop events are being computed).
+- **Ended:** The latest generation closed with a terminal fence (`end-` or `error-`) and its records remain readable. Generic streams and `single-use` chats reject new claims while readable; `shared` and `session` chats can start the next generation.
+- **Expired:** No generation records remain readable (removed by retention or a trim, though foreign trim records may remain), while S2 retains the stream's last fencing token (A2). The stream can be claimed at its tail immediately if that token is terminal, or once the lease elapses if it is active.
 
 ## 6. Operations
 
 ### 6.1 Claim
 
-A claim appends a fence carrying a fresh, unique token. The append is conditional on the fencing token S2 should hold, and pinned with `matchSeqNum` at the tail the claim saw. Every claim is appended by one step that settles its outcome, and generic and chat claims share one procedure, the table below. A claim answers **claimed at *s***, **in use**, or **throws**, and never guesses.
+A claim appends a batch whose final fence sets a fresh, unique claim token, conditional on both the expected `fencingToken` and `matchSeqNum` at the observed tail. A single low-level append primitive (`appendClaim`) settles individual claim attempts for all integrations, and generic and chat streams share one claim state machine (`claimStream`) implementing the table below. Every claim resolves to **claimed** (with the claim fence's sequence number and the writer's next sequence number), returns **in use**, or **throws** on an unresolvable S2 error—never assuming an ambiguous outcome.
 
-| Stream as found | Generic, `single-use` | `shared` | `session` |
+| Observed stream state | Generic, `single-use` | `shared` | `session` |
 | --- | --- | --- | --- |
-| Absent | claim at 0 | claim at 0 | claim at 0 |
-| Our token is current: a retry of our own claim | **claimed** | **claimed** | **claimed** |
-| Outcome unknown: every reply lost | send the same append again, which settles it; if that is lost too, **throw** | same | same |
-| Held, within the lease or with no lease | **in use** | **in use** | **in use** |
-| Held, past the lease, records readable | **in use**; a reader ends it first (6.6) | take over at the tail, trimming before the abandoned generation | end it with an error chunk and a final fence, then claim, in one append |
-| Ended, records readable | **in use** | claim at the tail, trimming before the previous generation | claim at the tail |
-| Expired under a final token | claim at the tail | same | same |
-| Expired under a held token, past the lease | take over at the tail | same | same |
-| Deleted during the claim | start over | same | same |
+| Absent | Claim at seq `0` | Claim at seq `0` | Claim at seq `0` |
+| Retry observes own claim token | **claimed** | **claimed** | **claimed** |
+| Outcome ambiguous (initial attempt lost) | Resend the same append once; if still ambiguous, **throw** | Same | Same |
+| Active, within lease (or no lease configured) | **in use** | **in use** | **in use** |
+| Active, past lease, records readable | **in use** (not reused while readable; readers reap per 6.6) | Take over at tail, trimming records before the abandoned generation | Atomically append error chunk, terminal `error-` fence, and new claim at tail |
+| Ended, records readable | **in use** | Claim at tail, trimming records before the previous generation | Claim at tail |
+| Expired under a terminal token | Claim at tail | Same | Same |
+| Expired under an active token, past lease | Take over at tail | Same | Same |
+| Deleted during claim | Restart from scratch | Same | Same |
 
-A TanStack run is claimed only when absent. Run IDs are never reused, so any other state means **in use**.
+A TanStack AI run is claimed only when absent (`fencingToken: ""`, `matchSeqNum: 0`). Because run IDs are never reused, any other state means **in use**.
 
 Rules:
-- **A claim decides from the stream's last record,** whose position and timestamp give the tail. A `single` claim first tries the empty stream without reading, since most are new.
-- **When no record is readable,** the claim asks S2 for the tail as well. A record appended between the two either changes the token or refreshes the tail's timestamp, so the claim still can't take a live generation.
-- **A trim is looked past.** When the last record is a trim, or a takeover needs the token, the claim reads back to the stream's last fence. A stream where only trims are readable counts as expired.
-- **A foreign trim counts as activity for the lease.** It can delay a takeover by one lease, never cause one.
-- **A claim is enforced, not checked.** It is pinned at the tail it saw and on the token it expects, so anything appended since makes it fail (I10). After a failure it looks again, a bounded number of times, then answers **in use**.
-- **A conflict on the claim's own token is proof** that the whole claim landed where it was pinned (A1, A3).
-- **Any other conflict is final.** S2 holds another token or a later tail, and the claim, conditional on both, can't land after it.
-- **Except a stop or an end.** Only those can follow the claim within its own call, if an attempt landed unseen, so the claim reads its position back. Its fence there means **claimed**: the writer's first append is then fenced, and the stop stands.
-- **The token comes from the stream's last fence.** When no fence is readable, as after expiry, it comes from a conflict: the claim first expects no token, and S2's answer names the one it holds.
+- **Tail-first inspection:** A claim inspects the stream's last readable record for both its sequence number and S2 timestamp. Single-generation claims (generic and `single-use` chat) optimistically attempt an empty-stream claim at sequence number `0` first, since most streams are new.
+- **Empty readable range:** When no record is readable, the claim calls `checkTail()` to obtain the tail sequence number and last-record timestamp. Any record appended between the two calls changes the fencing token or advances the tail, causing the conditional append to fail rather than preempting a live writer.
+- **Trailing trims:** Trims are transparent to state inspection. When the last record is a trim—or when a takeover needs the abandoned generation's opening fence—the claim scans backward to the last fence. A stream with only trim records readable is treated as expired.
+- **Foreign trims and leases:** Because a trim updates the stream's tail timestamp, a foreign trim counts as activity for lease timing; it can delay a takeover by at most one lease, never trigger one prematurely.
+- **Conditional enforcement (no TOCTOU):** Every claim append conditions on both the expected `fencingToken` and `matchSeqNum` at the observed tail (I10). On conflict, the claim re-observes the stream and retries up to a bounded number of iterations before returning **in use**.
+- **Self-token conflict confirms commitment:** Because claim tokens are unique and S2 evaluates `fencingToken` before `matchSeqNum` (A3), a `FencingTokenMismatchError` reporting this claim's own token proves the entire claim batch committed atomically at the pinned sequence number (A1).
+- **Other conflicts vs. concurrent stops or ends:** Within a single `appendClaim` attempt, a `SeqNumMismatchError` or a `FencingTokenMismatchError` naming another active token proves the claim did not commit (allowing the outer loop to re-observe and retry if eligible). However, if an attempt committed without its reply reaching the writer and a `stop-` or terminal fence landed before the retry arrived, S2 reports that stop or terminal token. In that case, `appendClaim` reads back its pinned claim sequence number: finding its own claim fence there returns **claimed** (leaving the stop intact—the writer's first append will be fenced out—and preventing a duplicate claim on `shared` or `session` streams).
+- **Discovering retained tokens after expiration:** When no fence record is readable (after retention expiry or trim), the claim first attempts with `fencingToken: ""`. S2's `FencingTokenMismatchError` reveals the retained fencing token, which the next iteration uses to decide whether the stream is free or past its lease.
 
 ```mermaid
 sequenceDiagram
     participant W as Writer
     participant S as S2
-    W->>S: append [claim T], token "", at seq 0
-    S--xW: reply lost
-    W->>S: retry: append [claim T], token "", at seq 0
-    S-->>W: fencing token mismatch, current = T
-    Note over W: T is unique to this claim, so it landed at 0
+    W->>S: append [claim T], fencingToken "", matchSeqNum 0
+    S--xW: acknowledgment lost
+    W->>S: retry: append [claim T], fencingToken "", matchSeqNum 0
+    S-->>W: FencingTokenMismatchError (current = T)
+    Note over W: T is unique to this claim, so it committed at seq 0
 ```
 
 ### 6.2 Write
 
-- **Every append is fenced.** It carries the generation's token and pins `matchSeqNum` to the writer's next position.
-- **Writes are batched,** up to `batchSize` records, or for at most `lingerDuration` milliseconds, and within A7.
-- **An append whose outcome is unknown** is reconciled by reading back what S2 stored at the pinned position. This covers a lost reply, a conflict after the SDK's retries, and a bare conflict (A8). The records are credited only if they are byte for byte ours. Otherwise the generation fails; it never guesses.
-- **Final records go under the token only.** Those are the error chunk and the final fence. A retry after they landed fails on the new final token, so they can't be written twice.
-- **A quiet writer heartbeats.** Once it has written nothing for a third of the lease, it appends a heartbeat through its own append path, so its position stays exact.
-- **The writer watches for being stopped.** While idle, it polls the tail at least every `min(1 s, lease / 3)`. A fence it didn't write means it was stopped or taken over, so it cancels its source, even one waiting on a slow model. A cancel request (TanStack) aborts the source and lets TanStack write the end. Each poll can be aborted, so a finished writer never waits on one.
-- **Foreign records don't stop a writer.** A trim or cancel request that takes the writer's pinned position is skipped, and the append is retried after it.
-- **A writer outlives its response** where the platform allows. Persistence is handed to `waitUntil`, and a reader disconnecting never stops a generation.
+- **Fenced, ordered appends:** Every data append specifies the generation's claim token (`fencingToken`) and pins `matchSeqNum` to the writer's next expected sequence number.
+- **Batching:** Generic and chat writers batch up to `batchSize` records, flushing after at most `lingerDuration` ms, within S2's record and byte limits (A7). TanStack AI batches chunks before calling `append(chunks)`, which splits records into valid S2 append batches.
+- **Reconciling ambiguous appends:** When an append fails with an ambiguous outcome—including lost replies, indefinite errors after SDK retries, and bare `412` conflicts (A8)—the writer reads back the records stored at the pinned sequence number and credits them only if they match byte-for-byte. Otherwise the generation fails; the writer never assumes an unverified write succeeded.
+- **Terminal writes:** Terminal records (optional error chunk and terminal fence) are appended under the generation's claim token. On fallback paths that omit `matchSeqNum` once data writes finish, conditioning on `fencingToken` alone remains idempotent because the terminal fence atomically rotates the stream's token, preventing duplicate appends on retry.
+- **Heartbeats:** Once a writer has appended nothing for `lease / 3`, it appends an empty-body `s2-heartbeat` record through its fenced write path so its `matchSeqNum` remains exact and the tail timestamp stays fresh.
+- **Stop and takeover polling:** While idle, the writer polls the stream tail at least every `min(1 s, lease / 3)`. Seeing any fence it did not write means the generation was stopped or taken over, so it cancels or aborts its source even while waiting on a slow model or tool call. In TanStack AI, seeing an `s2-cancel` record aborts the producer's `AbortController` with `RUN_CANCEL_REASON` so TanStack writes `RUN_ERROR` and closes the run. Poll requests accept an `AbortSignal` so a finishing writer never blocks on an in-flight poll.
+- **Skipping foreign records:** If a trim or cancel request takes the writer's pinned `matchSeqNum`, the writer verifies that all intervening records are foreign, advances `matchSeqNum` past them, and retries the append.
+- **Background persistence:** Where the platform provides a lifecycle hook, persistence is registered with `waitUntil` so a disconnecting reader does not abort the generation.
 
 ### 6.3 End
 
-- **Normal end:** the writer appends the final fence, `end-` on success or `error-` after an error chunk on failure, then stops writing.
-- **A source that fails before it starts** (generic `makeStream()` throws) still gets an `error-` final fence, so readers end.
-- **A generation ends once:** exactly one final fence, and nothing of the generation after it.
-- **TanStack's final chunk** lands together with its final marker, so a run that finished but whose close never landed is recognized from its last record alone.
+- **Normal and error termination:** The writer appends a terminal fence—`end-` on clean completion, or an error chunk followed by `error-` on source failure—and stops writing.
+- **Pre-start source failure:** If a generic stream's `makeStream()` throws (or returns an invalid value) after the claim commits, the writer still appends an `error-` terminal fence before rethrowing so readers do not hang.
+- **Single termination:** A generation terminates once: one terminal fence, with no records of that generation appended after it.
+- **Atomic final marker (TanStack AI):** The final record of TanStack's terminal chunk (`RUN_ERROR`, or a `RUN_FINISHED` that ends the run rather than continuing tool calls) is appended atomically with an `s2-final` marker. If the producer crashes before calling `close()`, a reader reaping the run sees `s2-final` and appends only an `end-` fence instead of a spurious `RUN_ERROR`.
 
 ### 6.4 Stop and cancel
 
 | Integration | Operation | Effect |
 | --- | --- | --- |
-| Generic | `stopStream(id)` | Appends a final fence under the token of the generation in progress, if there is one. The writer sees it within a poll and cancels its source. |
-| Chat | `stop(name)` | Appends the adapter's stop events and a final fence, under the token. It returns `false` if no generation is in progress. The writer's source is aborted. |
-| TanStack | `cancelRun(runId)` | Appends a cancel request under the run's token. The producer aborts with `RUN_CANCEL_REASON`, and TanStack writes the run's `RUN_ERROR` and end. Before the run starts, it ends the run in advance at seq 0. |
+| Generic | `stopStream(id)` | Appends an `end-` terminal fence conditional on the active generation's claim token (no-op if no generation is active). The writer detects the fence on its next poll and cancels its source. |
+| Chat | `stop(name)` | Appends the adapter's stop events and an `end-` terminal fence conditional on the active generation's token (writing a `stop-<seq36>-…` fence first if the adapter derives stop events dynamically from stored chunks). Returns `false` if no generation is active or another termination won the race. The writer detects the fence and aborts its source. |
+| TanStack AI | `cancelRun(runId, options?)` | Appends an `s2-cancel` record under the run's claim token (or pinned to `matchSeqNum` if the claim record expired while the run is still within its lease). The producer aborts with `RUN_CANCEL_REASON`, and TanStack writes `RUN_ERROR` and closes the run. Before the run starts, `cancelRun` atomically writes `RUN_ERROR` and an `error-` fence at sequence number `0`. Returns `true` if recorded for an active or unstarted run, or `false` if already ended. |
 
 ### 6.5 Read
 
-One reader implementation serves every read. It reads **one generation**, identified by its claim's position *c* and token *T*, in **one** read session, and decides everything from the records that session delivers.
+A single reader state machine serves every single-generation read. It reads **one generation**, identified by its claim sequence number *c* and claim token *T*, in **one** S2 read session, making every delivery and termination decision from that session's records.
 
-| | Rule |
+| ID | Rule |
 | --- | --- |
-| R1 | Start at *c*. The first record must be the claim fence with token *T*; otherwise the generation is gone, so answer **expired**. |
-| R2 | If the session catches up with the tail before delivering the claim, the records are gone: **expired**. Detecting this must not depend on promise ordering. |
-| R3 | Sequence numbers must be contiguous. A gap means records expired mid-read: **expired**. |
-| R4 | Skip trims and records with an empty body. Reassemble data parts. |
-| R5 | The final fence ends the read. `end` means complete. `error` means fail with the writer's error when it is known, or a generic one otherwise. For chats the stored error chunk comes first. |
-| R6 | Another claim fence means the generation is over. A chat replay ends there; a generic read answers **expired**. |
-| R7 | If *T* can't be established, because the claim itself expired, **fail closed**: answer **expired** and never guess ([D1](#10-design-decisions)). |
-| R8 | While waiting, check liveness at least every `min(lease, 5 s)`. If no record has arrived for a whole lease by S2's clock, end the generation (6.6). |
-| R9 | A failed S2 read is retried from the next sequence number while the reader is open. A permanent error, such as a missing permission, ends the read with that error. |
-| R10 | **Readers are pull-based.** They open no S2 read until first pulled, fetch only as the consumer pulls, and abort the S2 read when cancelled. |
+| R1 | Start at sequence number *c*. The first delivered record must be the claim fence at *c* carrying token *T*; otherwise the generation has expired or been replaced—fail with **expired**. |
+| R2 | If the read session catches up to the tail before delivering record *c*, the generation's records are gone—fail with **expired**. Catch-up detection must not depend on promise-settlement ordering. |
+| R3 | Sequence numbers must be contiguous (`next = prev + 1`). Any gap indicates mid-read retention expiry—fail with **expired**. |
+| R4 | Skip trim commands and empty-body control records before part reassembly. Reassemble multipart data records (`first`/`more`/`last`) and drop incomplete sequences on fences or plain records. |
+| R5 | A terminal fence ends the read: `end-` completes cleanly; `error-` fails with the writer's error when known in-process, or a generic error otherwise (for chat adapters, the preceding stored error chunk is delivered first). |
+| R6 | Any non-terminal fence after *c* other than a `stop-` fence for generation *c* means the generation has ended and another generation has begun: chat replays complete cleanly at that boundary; generic reads fail with **expired**. |
+| R7 | If token *T* cannot be established because the claim record itself expired, **fail closed**: report **expired** rather than guessing ([D1](#10-design-decisions)). |
+| R8 | While idle waiting for records, check liveness at least every `min(lease, 5 s)`. If the generation's latest record is at least one lease old according to S2's timestamp, reap the generation (6.6). |
+| R9 | Retry transient S2 read failures from the next unread sequence number while the reader remains open. Permanent errors (such as missing permissions or invalid credentials) fail the read with that error. |
+| R10 | **Pull-based with cancellation.** Readers open no S2 read session until first pulled, fetch records only as the consumer pulls, and immediately abort the S2 read session when cancelled. |
 
-How each caller identifies a generation:
-- **Lazy reader (generic):** it knows its own claim: *c* = claim position, *T* = its token.
-- **Resume (generic):** reads the stream's first record (the claim) and last record, then reads that generation.
-- **Chat replay and rejoin:** read the generation in progress, from its active fence (position and token).
-- **Chat `session` live replay:** reads across generations by design. Its identity is the incarnation ([D2](#10-design-decisions)).
-- **TanStack join:** the run's claim at seq 0, with R5 replaced by TanStack's own ending, which comes at the producer's close.
+How each caller identifies its generation:
+- **Generic lazy reader:** Knows its own claim (*c* = claim sequence number, *T* = claim token).
+- **Generic resume (`resumeExistingStream`, `resumeStream`, `resumableStream` rejoin):** Probes the stream's earliest and latest records to identify the generation (*c*, *T*), then reads that generation.
+- **Chat replay (`single-use`, `shared`, and `requestId` rejoin):** Reads the active generation from its claim fence (*c*, *T*).
+- **Chat `session` replay (`live: false` and `live: true`):** Spans generations by design; its identity is the stream incarnation ([D2](#10-design-decisions)).
+- **TanStack AI join:** Reads the run starting from sequence number `0` (or after a caller-supplied offset / from `"now"`), terminating cleanly on the terminal fence (`end-` or `error-`) because run failures are delivered as `RUN_ERROR` chunks beforehand.
 
 ### 6.6 Liveness
 
-- **Heartbeats keep quiet writers alive.** A live writer appends at least once every two thirds of a lease: data, or a heartbeat (6.2).
-- **A reader ends a dead generation.** When a reader finds the generation's last record older than the lease by S2's timestamp, it ends it with one conditional append: under the generation's token, at the tail it saw. The append holds an error chunk and a final fence, or only the final fence if the generation's last chunk had already finished it. If another append lands first, the reader's fails and changes nothing.
-- **Clock skew.** Readers compare their own clock against S2's timestamps, so server clocks must stay within a third of the lease of S2's.
+- **Heartbeats and clock-skew budget:** Because an idle writer polls every `min(1 s, lease / 3)` and appends a heartbeat once idle for `lease / 3` (6.2), a live writer appends at least once every `2/3` of the lease in the worst case. That leaves `1/3` of the lease as headroom for clock skew between application servers and S2.
+- **Reader reaping:** When a reader finds that an active generation's latest record is at least one full lease old by S2's timestamp, it terminates the generation with a single conditional append specifying the generation's claim token and `matchSeqNum` equal to the observed tail. The append writes an error chunk followed by an `error-` terminal fence—or only an `end-` terminal fence if an `s2-final` marker shows the run's terminal chunk already committed. If the writer or another reader appends first, the conditional append fails with a conflict and has no effect.
+- **Clock skew requirement:** Readers compare local wall-clock time against S2's record timestamps, so server clocks must remain within `lease / 3` of S2's clock.
 
 ## 7. Interface
 
 ### 7.1 Entry points and configuration
 
-| Import | Contents | Optional peer |
+| Import | Exports | Optional peer |
 | --- | --- | --- |
-| `@s2-dev/resumable-stream` | `createResumableStreamContext`, its option and context types | — |
-| `@s2-dev/resumable-stream/aisdk` | `createResumableChat`, `readStoredChunks`, chat types | `ai` >= 5.0.0 |
-| `@s2-dev/resumable-stream/anthropic` | `createResumableChat`, chat types, `Chunk` | `@anthropic-ai/sdk` |
+| `@s2-dev/resumable-stream` | `createResumableStreamContext`, `CreateResumableStreamContextOptions`, `ResumableStreamContext` | — |
+| `@s2-dev/resumable-stream/aisdk` | `createResumableChat`, `readStoredChunks`, `Chunk`, `ResumableChat`, chat option/config types | `ai` >= 5.0.0 |
+| `@s2-dev/resumable-stream/anthropic` | `createResumableChat`, `Chunk`, `ResumableChat`, chat option/config types | `@anthropic-ai/sdk` |
 | `@s2-dev/resumable-stream/anthropic/client` | `subscribe`, `SubscribeOptions`, `Chunk` | — |
 | `@s2-dev/resumable-stream/tanstack-ai` | `s2Stream`, `cancelRun`, `S2StreamOptions`, `S2StreamInit`, `S2StreamOffset` | `@tanstack/ai` ^1.15.0 |
 
-`@s2-dev/streamstore` ^0.36.0 is a required peer.
+`@s2-dev/streamstore` `^0.36.0` is a required peer dependency.
 
-Connection settings, wherever an entry point takes them:
-- **Client:** an `S2` client you own (`s2`), or one the entry point creates from `accessToken`, `endpoints` and `compression`.
-- **Environment defaults:** `S2_ACCESS_TOKEN`; `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT`; and `S2_BASIN` (generic resumer and TanStack).
-- **Generic resumer only:** `S2_BATCH_SIZE` and `S2_LINGER_DURATION_MS`.
-- **Lifetime:** a client an entry point created is closed by its `close()`. TanStack's default client lives for the process.
-
-The basin needs **Create Stream on Append**. It should leave **Create Stream on Read** off, so that probing a missing stream answers `null` or `204` instead of creating it.
+Connection settings and environment defaults:
+- **Client configuration:** Generic and chat entry points accept either a caller-owned `S2` client (`s2`) or credentials/transport options (`accessToken`, `endpoints`, `compression`) to construct an internal client. TanStack AI accepts `s2` or falls back to a process-wide client created from environment variables.
+- **Environment defaults:**
+  - Generic resumer: `S2_ACCESS_TOKEN`, `S2_ACCOUNT_ENDPOINT`, `S2_BASIN_ENDPOINT`, `S2_BASIN`, `S2_BATCH_SIZE`, and `S2_LINGER_DURATION_MS`.
+  - Chat adapters (`./aisdk`, `./anthropic`): `basin` and either `s2` or `accessToken` must be passed explicitly.
+  - TanStack AI: `S2_ACCESS_TOKEN`, `S2_ACCOUNT_ENDPOINT`, `S2_BASIN_ENDPOINT`, and `S2_BASIN`.
+- **Client lifetime:** An `S2` client created by a context or chat instance is closed by its `close()` method (a no-op when `s2` was supplied by the caller). TanStack AI's default client lives for the process.
+- **Basin settings:** Enable **Create Stream on Append**. Leave **Create Stream on Read** disabled so probing a missing stream returns `null` or `204` instead of creating an empty stream.
 
 ### 7.2 Generic resumer
 
-`createResumableStreamContext(options)` returns a `ResumableStreamContext`. It is a drop-in for Vercel's `resumable-stream` API, with one stream ID per generation.
+`createResumableStreamContext(options)` returns a `ResumableStreamContext`, providing a drop-in API for Vercel's `resumable-stream` with one stream ID per generation.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `waitUntil` | required | Keeps persistence running after the response returns. `null` on long-running servers. |
+| `waitUntil` | required | Keeps background persistence running after the response returns. Pass `null` on long-running servers. |
 | `s2` / `accessToken`, `endpoints`, `compression` | environment | See 7.1. |
-| `basin` | `S2_BASIN` | |
-| `batchSize` | `S2_BATCH_SIZE`, or `10` | Records per append. |
-| `lingerDuration` | `S2_LINGER_DURATION_MS`, or `50` | Longest wait before a batch is appended, in milliseconds. |
-| `leaseDurationMs` | `60000` | 6.6. |
-| `onPersistError` | `console.error` | Persistence failures, and `createNewResumableStream`'s S2 errors. |
+| `basin` | `S2_BASIN` | Target S2 basin name. |
+| `batchSize` | `S2_BATCH_SIZE`, or `10` | Maximum records per append batch. |
+| `lingerDuration` | `S2_LINGER_DURATION_MS`, or `50` | Maximum wait before flushing a partial batch (ms). |
+| `leaseDurationMs` | `60000` | Generation idle lease duration (ms); see 6.6. |
+| `onPersistError` | `console.error` | Callback for background persistence failures and `createNewResumableStream` S2 errors. |
 
 | Method | Behavior | Result |
 | --- | --- | --- |
-| `resumableStream(id, makeStream, skip?)` | If the stream's generation has ended, `null`. Otherwise claim (6.1). Claimed: write `makeStream()` (6.2) and return its lazy reader. In use: resume the generation that holds it, or `null` if it ended. | stream or `null` |
-| `createNewResumableStream(id, makeStream, skip?)` | Claim. Claimed: write `makeStream()` and return its lazy reader. Otherwise `null`. | stream or `null` |
-| `resumeExistingStream(id, skip?)` | Identify the stream's generation. Missing or ended: `null`. Otherwise read it (6.5). | stream or `null` |
-| `hasExistingStream(id)` | Judge from the last record alone. | `null`, `true` or `"DONE"` |
-| `resumeStream(id, skip?)` | Read the stream's generation from its start, even after it ended. | stream or `null` |
-| `stopStream(id)` | 6.4. | — |
-| `close()` | Close the client the context created. | — |
+| `resumableStream(id, makeStream, skip?)` | Returns `null` if the generation has ended. Otherwise attempts to claim (6.1). If claimed, persists `makeStream()` (6.2) and returns a lazy reader. If in use, resumes the active generation (or returns `null` if it ended). | `ReadableStream<string> \| null` |
+| `createNewResumableStream(id, makeStream, skip?)` | Attempts to claim. If claimed, persists `makeStream()` and returns a lazy reader. Otherwise returns `null`. | `ReadableStream<string> \| null` |
+| `resumeExistingStream(id, skip?)` | Identifies the stream's generation. Returns `null` if missing or ended; otherwise reads it (6.5). | `ReadableStream<string> \| null` |
+| `hasExistingStream(id)` | Checks the stream's last record alone. | `null \| true \| "DONE"` |
+| `resumeStream(id, skip?)` | Reads the stream's generation from its start, including after completion. | `ReadableStream<string> \| null` |
+| `stopStream(id)` | Stops the active generation (6.4). | `void` |
+| `close()` | Closes the internally created `S2` client, if any. | `void` |
 
-- **Errors:** `null` only ever describes stream state. S2 errors reject. The exception is `createNewResumableStream`, which the AI SDK's `consumeSseStream` does not await: it reports S2 errors to `onPersistError` and answers `null`.
-- **`makeStream()`** is called only after a claim, and must return a `ReadableStream<string>`. If it throws, the generation gets its `error-` fence and the call rethrows.
-- **Lazy readers:** the reader `resumableStream` and `createNewResumableStream` return reads the generation from S2. It opens no S2 read until pulled (R10), so an unread one, as in `consumeSseStream`, costs nothing. On an `error-` fence it fails with the source's own error.
-- **`skip`** drops that many leading UTF-16 code units of the generation's text.
+- **Error handling:** `null` represents stream state only; S2 errors reject the returned promise. The exception is `createNewResumableStream` (which the AI SDK's `consumeSseStream` does not await): it reports S2 errors to `onPersistError` and returns `null`.
+- **`makeStream()`:** Invoked only after the claim commits; must return a `ReadableStream<string>`. If it throws or returns an invalid value, the writer appends an `error-` terminal fence and rethrows.
+- **Lazy readers:** Readers returned by `resumableStream` and `createNewResumableStream` read the generation back from S2 without opening a read session until first pulled (R10), so discarding an unread stream (as in `consumeSseStream`) incurs no read traffic. On an `error-` fence, the lazy reader fails with the source's error when available.
+- **`skip`:** Skips that many leading UTF-16 code units of the generation's text.
 
 ### 7.3 Chat adapter
 
-`createResumableChat(config)` returns a `ResumableChat`. It is the same in `./aisdk` and `./anthropic`, which differ only in their chunks (7.3.1).
+`createResumableChat(config)` returns a `ResumableChat`. Both `./aisdk` and `./anthropic` share the same implementation and differ only in chunk encoding and wire format (7.3.1).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `waitUntil` | required | As in 7.2. |
-| `basin` | required | |
-| `accessToken` or `s2`; `endpoints`, `compression` | — | See 7.1. |
-| `mode` | `"single-use"` | The layout (4): `"single-use"`, `"shared"` or `"session"`. |
-| `leaseDurationMs` | `60000` | 6.6, and when a claim may take over (6.1). |
-| `batchSize` | `10` | Chunks per append. |
-| `lingerDuration` | `50` | Longest wait before a batch is appended, in milliseconds. |
-| `onError` | `"An error occurred."` | Maps a source's error to the error chunk's message. |
-| `onPersistError` | `console.error` | Persistence failures. |
+| `basin` | required | Target S2 basin name. |
+| `s2` / `accessToken`, `endpoints`, `compression` | required (`s2` or `accessToken`) | See 7.1. |
+| `mode` | `"single-use"` | Stream layout (Section 4): `"single-use"`, `"shared"`, or `"session"`. |
+| `leaseDurationMs` | `60000` | Lease duration (ms) for liveness reaping (6.6) and claim takeover (6.1). |
+| `batchSize` | `10` | Maximum chunks per append batch. |
+| `lingerDuration` | `50` | Maximum wait before flushing a partial batch (ms). |
+| `onError` | `"An error occurred."` | Maps a source error to the error chunk's message text. |
+| `onPersistError` | `console.error` | Callback for background persistence failures. |
 
 **`makeResumable(name, source, options?)`:**
-- **`source`:** an async iterable or `ReadableStream` of chunks, or a function returning one (or a promise of one). A function runs only after the claim, with a signal that aborts on stop or takeover.
-- **Claim:** made per `mode` (6.1).
-  - **With `requestId`,** the token starts with a digest of it, so a retry of the same request recognizes its own generation. That retry rejoins the generation instead of getting `409`.
-  - **The rejoin's response:** with `delivery: "response"` it streams the generation from its start; with `"replay"` it answers `202`.
-- **Responses:**
+- **`source`:** An `AsyncIterable<Chunk>`, `ReadableStream<Chunk>`, or `(signal: AbortSignal) => ...` factory returning one (synchronously or as a promise). A factory runs only after the claim commits, receiving an `AbortSignal` that aborts on stop, takeover, or unrecoverable write failure.
+- **Claiming and `requestId` rejoin:** Claims follow `mode` (6.1). When `requestId` is provided, the claim token starts with a SHA-256 prefix derived from `requestId` (`req-<digest>-…`) so a retry of the same request recognizes its active generation and rejoins instead of receiving `409`. On rejoin, `delivery: "response"` streams the generation from its start (`200`); `delivery: "replay"` returns `202`.
+- **HTTP responses:**
 
-| Status | When | Body |
+| Status | Condition | Body / headers |
 | --- | --- | --- |
-| `200` | Claimed or rejoined, `delivery: "response"` (the default) | The generation as SSE (7.3.1), read back from S2. |
-| `202` | `delivery: "replay"` | Empty, `Cache-Control: no-store`; the client reads `replay`. |
-| `409` | The stream is in use by another request | `Stream already in use`. |
+| `200` | Claimed or rejoined with `delivery: "response"` (default) | Active generation streamed as SSE (7.3.1), read back from S2. |
+| `202` | Claimed or rejoined with `delivery: "replay"` | Empty body, `Cache-Control: no-store`; client connects to `replay()`. |
+| `409` | Stream is in use by another request | Plain text `Stream already in use`. |
 
-- **On a source error,** the writer appends the adapter's error chunk and an `error-` fence.
+- **Source failure:** When `source` throws, the writer appends the adapter's error chunk followed by an `error-` terminal fence.
 
 **`replay(name, options?)`:**
 
-| Mode | Behavior | Empty |
+| Mode | Behavior | Empty response |
 | --- | --- | --- |
-| `single-use`, `shared` | The generation in progress, from its start, until its final fence. | `204` when none is in progress. |
-| `session` | The stored chunks from `fromSeqNum` (default `0`) through the generation in progress, until its final fence. | `204` when there is nothing to send. |
-| `session`, `live: true` | Everything from `fromSeqNum`, across generations, staying open at the tail. | — |
+| `single-use`, `shared` | Streams the active generation from its start (or `fromSeqNum` if later within the generation) until its terminal fence. | `204` (`Cache-Control: no-store`) when no generation is active. |
+| `session` (`live: false`) | Streams stored chunks from `fromSeqNum` (default `0`) through any active generation until its terminal fence. | `204` (`Cache-Control: no-store`) when no chunks exist at or after `fromSeqNum`. |
+| `session` (`live: true`) | Streams everything from `fromSeqNum` across generations, remaining open at the tail. | — |
 
-**`stop(name)`** follows 6.4 and resolves to whether a generation was in progress. **`close()`** closes the client the chat created.
+**`stop(name)`** follows 6.4 and resolves to `true` if an active generation was stopped or `false` otherwise. **`close()`** closes the internally created `S2` client, if any.
 
-**`readStoredChunks(stream, fromSeqNum?)`** (`./aisdk` only) yields `{ chunk, nextSeqNum }` for the chunks stored now, reassembled, without waiting for new ones. You own `stream`.
+**`readStoredChunks(stream, fromSeqNum?)`** (`./aisdk` only) yields `{ chunk, nextSeqNum }` for all chunks currently stored in `stream` (reassembling multipart records) without waiting for new records. The caller owns and closes `stream`.
 
-#### 7.3.1 Chunks on the wire
+#### 7.3.1 Wire format
 
-| | AI SDK | Anthropic |
+| Property | AI SDK (`./aisdk`) | Anthropic (`./anthropic`) |
 | --- | --- | --- |
-| Chunk | `UIMessageChunk` | `RawMessageStreamEvent`, or the error envelope |
-| Response headers | the AI SDK's `UI_MESSAGE_STREAM_HEADERS` | `text/event-stream`, `no-cache`, `keep-alive`, `X-Accel-Buffering: no` |
-| SSE frame | `id: <next seq>`, `data: <chunk>` | `event: <chunk type>`, `data: <chunk>`, `id: <next seq>` |
-| End of a clean response | `data: [DONE]` | — |
+| Chunk type | `UIMessageChunk` | `RawMessageStreamEvent` or error envelope |
+| Response headers | `UI_MESSAGE_STREAM_HEADERS` | `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`, `X-Accel-Buffering: no` |
+| SSE frame | `id: <nextSeqNum>`<br>`data: <chunk>` | `event: <chunk.type>`<br>`data: <chunk>`<br>`id: <nextSeqNum>` |
+| Clean EOF terminator | `data: [DONE]` | — |
 | Error chunk | `{ type: "error", errorText }` | `{ type: "error", error: { type: "api_error", message } }` |
-| Stop events | `{ type: "abort" }` | the events that close the open content block and the message: `content_block_stop`, `message_delta`, `message_stop` |
+| Stop events | `[{ type: "abort" }]` | `[{ type: "message_stop" }]` |
 
-Each SSE `id` is the next sequence number to read; a client resumes from it.
+Each SSE `id:` carries the next unread sequence number (`nextSeqNum`) so clients can resume without duplicating the last delivered chunk.
 
 ### 7.4 Anthropic browser client
 
-`subscribe(options)` returns an async iterable of `Chunk`s.
+`subscribe(options)` returns an `AsyncIterable<Chunk>`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `url` | required | The replay URL. A string gets `?from=<cursor>` on reconnect; a function receives the cursor. |
-| `signal` | — | Ends the subscription. |
-| `fetch` | `globalThis.fetch` | |
-| `headers` | — | Headers for every request, or a function returning them. |
-| `credentials` | `"same-origin"` | |
-| `reconnectBackoffMs` | `[0, 250, 500, 1000, 2000, 5000]` | Waits between reconnects. The last value repeats, and any event resets the schedule. `[]` turns reconnects off. |
+| `url` | required | Replay endpoint URL. A string receives `?from=<cursor>` on reconnect; a function receives the current `cursor` (`number \| undefined`). |
+| `signal` | — | `AbortSignal` to cancel the subscription. |
+| `fetch` | `globalThis.fetch` | Fetch implementation override. |
+| `headers` | — | Static headers or a function returning headers (sync or async) for every request. |
+| `credentials` | `"same-origin"` | Forwarded to `fetch`. |
+| `reconnectBackoffMs` | `[0, 250, 500, 1000, 2000, 5000]` | Delay schedule (ms) between reconnects. Repeats the last entry; resets to index `0` on any data event. Pass `[]` to disable reconnects. |
 
 Behavior:
-- **Requests:** each request is a `GET`. The cursor is the last SSE `id` received.
-- **Reconnects:** when the body ends or drops, it reconnects from the cursor. A transient failure (network, `408`, `429`, `5xx`) is retried on the same schedule.
-- **Endings:** it ends when a response is `204`, when `signal` aborts, or with reconnects off, when the body ends. A permanent failure (other `4xx`) ends it with an error.
-- **Consumer errors:** an error the consumer throws into the iterator propagates to the consumer, and never triggers a reconnect.
+- **Requests and cursor:** Sends `GET` requests and tracks the latest valid non-negative integer SSE `id:` as `cursor` (allowing backward resets when a server restarts a stale cursor at `0`).
+- **Reconnects:** Reconnects from `cursor` when the response body ends or drops, or on transient errors (network errors, HTTP `408`, `429`, `5xx`), following `reconnectBackoffMs`.
+- **Termination:** Ends cleanly on HTTP `204` (or an empty body), when `signal` aborts, or when the body ends with reconnects disabled (`[]`). Fails immediately on permanent HTTP errors (other `4xx`) or errors thrown by `url`/`headers` factories.
+- **Consumer errors:** Errors thrown by the consumer into the async iterator propagate directly to the consumer and never trigger a reconnect.
 
 ### 7.5 TanStack AI
 
-`s2Stream(source, options?)` returns TanStack's `StreamDurability`. Pass it as `durability.adapter` where a run is produced, and as `adapter` where one is joined. It works with TanStack's SSE, NDJSON and JSON response helpers.
+`s2Stream(source, options?)` returns a TanStack `StreamDurability<S2StreamOffset>`. Pass it as `durability.adapter` when producing a run and as `adapter` when joining one. It works with TanStack's SSE, NDJSON, and JSON response helpers.
 
-- **`source`:** the `Request` carries the run ID (`X-Run-Id`, or `?runId`) and where to resume (`Last-Event-ID`, or `?offset`). Without a `Request`, pass `{ runId, offset? }`. Without an offset, the call produces the run.
-- **Errors:** it throws if the run ID is missing or contains CR or LF, if the offset is invalid, or if an option is out of range.
+- **`source`:** A `Request` carrying the run ID (`X-Run-Id` header or `?runId` query parameter) and optional resume offset (`Last-Event-ID` header or `?offset` query parameter), or an explicit `{ runId, offset? }` object. When no offset is present, the adapter produces the run.
+- **Validation:** Throws synchronously if `runId` is missing, empty, or contains CR/LF; if `offset` is invalid; or if a numeric option is out of range (non-positive lease duration, negative `firstChunkDeadlineMs`, or non-finite).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `s2` | one client for the process, from the environment | See 7.1. |
-| `basin` | `S2_BASIN` | |
-| `streamPrefix` | `"tanstack-ai/runs/"` | Each run's stream is this prefix and its run ID. |
-| `abortController` | — | Where a run is produced: aborted with `RUN_CANCEL_REASON` when the run is cancelled (6.4). Pass the same one to `chat()` and the response helper. |
-| `leaseDurationMs` | `30000` | 6.6. |
-| `firstChunkDeadlineMs` | `1000` | How long a join from the start or at `now` waits for a run to appear. |
+| `s2` | Process-wide client from env | Caller-owned `S2` client (see 7.1). |
+| `basin` | `S2_BASIN` | Target S2 basin name. |
+| `streamPrefix` | `"tanstack-ai/runs/"` | Prefix prepended to `runId` to form the stream name. |
+| `abortController` | — | On producers: aborted with `RUN_CANCEL_REASON` on remote cancel (6.4) or reader reaping (6.6). Pass the same controller to `chat()` and the response helper. |
+| `leaseDurationMs` (currently `leaseMs`) | `30000` | Run idle lease duration (ms); see 6.6. |
+| `firstChunkDeadlineMs` | `1000` | Maximum time (ms) a join at `"-1"` or an unstarted `"now"` waits for the run to appear. |
 
 | Member | Behavior |
 | --- | --- |
-| `resumeFrom()` | The resume offset from `source`, or `null`. |
-| `append(chunks)` | Claims the run on its first call (6.1), then writes the chunks (6.2). It resolves to each chunk's offset, and refuses anything after the run's final chunk. After a cancel or a reader's takeover, it fails with an `AbortError`. |
-| `close()` | Appends the final fence (6.3). It claims the run first if nothing was appended, so readers still see an end. |
-| `read(offset, signal?)` | Yields `{ offset, chunk }` until the producer's close (6.5). An `offset` of `"-1"` waits up to `firstChunkDeadlineMs` for the run, then reads it from the start. `"now"` reads from the tail at call time, including a chunk still being written. A number reads after that offset. An unknown or expired run fails. |
-| `snapshot()` | The chunks stored when called, reassembled, without waiting. |
+| `resumeFrom()` | Returns the resume offset parsed from `source`, or `null`. |
+| `append(chunks)` | Claims the run on first call (6.1), appends chunks (6.2), pairs the run's terminal chunk with `s2-final` (6.3), and returns each chunk's offset. Rejects appends after the terminal chunk. Fails with `AbortError` if readers already reaped the run. |
+| `close()` | Appends an `end-` terminal fence (6.3), claiming the run first if nothing was appended so readers still observe completion. No-op if already fenced out. |
+| `read(offset, signal?)` | Yields `{ offset, chunk }` until the terminal fence (6.5). `"-1"` waits up to `firstChunkDeadlineMs` for the run and reads from sequence number `0`; `"now"` starts at the tail at call time (backing up to the `first` part of any in-progress multipart chunk, or waiting up to `firstChunkDeadlineMs` if unstarted); a numeric offset reads starting at `offset + 1`. Fails if the run is unknown or expired. |
+| `snapshot()` | Returns all currently stored `{ offset, chunk }` entries (reassembled), bounded by the tail at call time, without waiting. |
 
-Offsets are sequence numbers: a chunk's offset is the sequence number of its last record, and a resume continues after it.
+Offsets are stringified S2 sequence numbers: a chunk's offset is the sequence number of its last data record, and resuming continues at `offset + 1`.
 
-`cancelRun(runId, options?)` stops a run from any server (6.4). It takes `s2`, `basin` and `streamPrefix`. It resolves to `true` if it recorded the cancel while the run was going, and `false` if the run had already ended. A run whose final chunk was already on its way can still finish.
+`cancelRun(runId, options?)` stops a run from any server (6.4). It accepts `S2StreamOptions` (using `s2`, `basin`, `streamPrefix`, and `leaseDurationMs`/`leaseMs` for headless runs) and resolves to `true` if it recorded the cancel for an active or unstarted run, or `false` if the run had already ended or written its terminal chunk. A run whose terminal chunk was already in flight may still finish.
 
 ## 8. Invariants
 
-| | Invariant |
+| ID | Invariant |
 | --- | --- |
-| I1 | **One writer.** Only the writer holding a generation's token can append to it. |
-| I2 | **Exactly once.** Each record a writer sends is stored at most once, in order. A write reported as done is stored exactly once. |
-| I3 | **Claims are certain.** A claim answers *claimed* only when its fence is stored, *in use* only when its fence can't land, and throws when it can't tell. |
-| I4 | **One generation per read.** A reader delivers records of exactly the generation it identified, in order, with no gaps or repeats. |
-| I5 | **Fail closed.** When a reader can't prove which generation it has, it answers `null` or "expired", never another generation's data. |
-| I6 | **Every read ends:** at the final fence, at expiry, or once the writer is dead past its lease. |
-| I7 | **A generation ends once:** one final fence, and none of its records after it. |
-| I8 | **A quiet writer is never taken for dead.** Its heartbeats keep the lease from running out. |
-| I9 | **Foreign records are inert.** Trims and cancel requests never change what a reader delivers, and never make a writer fail. |
-| I10 | **No check-then-act.** Every decision that is acted on is enforced by a conditional append (token and `matchSeqNum`) or re-checked by the same read session that delivers the data. |
-| I11 | **Readers cost what is read.** No S2 read opens before a reader is pulled, records are fetched only as they are consumed, and cancelling a reader ends its S2 read. |
-| I12 | **Stopping stops.** A stop ends the generation for its readers and cancels its writer's source, even an idle one. |
+| I1 | **Single writer.** Only the writer holding a generation's claim token can append data to it. |
+| I2 | **Exactly-once durable writes.** Every record a writer submits is stored at most once and in order; every write reported as committed is stored exactly once. |
+| I3 | **Unambiguous claim outcomes.** A claim returns *claimed* only when its claim fence is durable, returns *in use* only when its claim cannot commit, and throws when the outcome remains unknown. |
+| I4 | **Generation isolation.** A single-generation reader delivers records belonging exclusively to its identified generation, in order, with no gaps or duplicates. |
+| I5 | **Fail closed.** When a reader cannot verify which generation it is reading, it returns `null` or fails with an expiration error—never delivering data from another generation. |
+| I6 | **Guaranteed read termination.** Every single-generation read eventually terminates: at a terminal fence, on expiration, or after an abandoned writer exceeds its lease. |
+| I7 | **Single generation termination.** A generation ends with at most one terminal fence, and no records of that generation follow it. |
+| I8 | **No false reaping of idle writers.** Heartbeats keep an active generation's lease from expiring while its source is idle. |
+| I9 | **Foreign records are transparent.** Trims and cancel requests never alter the data a reader delivers and never cause a writer to fail. |
+| I10 | **No TOCTOU races.** Every state-dependent mutation is enforced by a conditional append (`fencingToken` and `matchSeqNum`), and every read validity check runs on the same read session that delivers the records. |
+| I11 | **Demand-driven reads.** No S2 read session opens before the first pull, records are fetched only as consumed, and cancelling a reader immediately aborts its S2 read session. |
+| I12 | **Stop terminates both readers and writers.** Stopping a generation closes it for readers and aborts the writer's source, even while idle. |
 
 ## 9. Failure model
 
-| Fault | Handled by | Invariants |
+| Fault | Mitigation | Invariants |
 | --- | --- | --- |
-| An append's reply is lost, on any attempt | the token proves the claim landed, or a resend settles it (6.1); read-back for data (6.2) | I2, I3 |
-| Every attempt of a claim is lost | the claim throws; if it landed, its lease runs out and it is taken over (6.1, 6.6) | I3, I6 |
-| A request is re-sent without the SDK seeing it | a bare conflict is treated as possibly landed (A8) | I2, I3 |
-| Two writers race for a stream | fencing token and `matchSeqNum` | I1 |
-| A writer crashes mid-generation | heartbeats stop; a reader ends it after the lease (6.6); the next claim proceeds | I6, I7 |
-| A writer is quiet for a long tool call | heartbeats | I8 |
-| A writer is stopped while waiting on its source | its watcher cancels the source (6.2) | I12 |
-| A reader's connection to S2 drops | retried from the next sequence number (R9) | I4, I6 |
-| A slow or gone consumer | pull-based readers; cancel aborts the S2 read (R10) | I11 |
-| Retention removes records | claims at the tail (6.1); readers fail closed (R1–R3, R7) | I3, I5 |
-| The stream is deleted and recreated | generations are identified by token, not position (R1) | I4, I5 |
-| A foreign trim or cancel request lands | skipped by readers (R4) and writers (6.2) | I9 |
-| Server clocks drift | leases are judged by S2's timestamps; skew must stay within a third of a lease | I8 |
+| Lost append acknowledgment | Unique claim token or single resend resolves claims (6.1); read-back verification reconciles data appends (6.2). | I2, I3 |
+| All claim attempts fail ambiguously | Claim throws; if the fence actually committed, its lease expires and it is reaped or taken over (6.1, 6.6). | I3, I6 |
+| Silent transport retry (`fetch` resend) | Bare `412` conflicts are treated as potentially committed and verified via read-back (A8). | I2, I3 |
+| Concurrent writers racing for a stream | Conditional append with `fencingToken` and `matchSeqNum` (6.1). | I1 |
+| Writer crashes mid-generation | Heartbeats stop; a reader reaps the generation after one lease (6.6); subsequent claims proceed. | I6, I7 |
+| Long pause between chunks (e.g., slow tool call) | Periodic writer heartbeats (6.2, 6.6). | I8 |
+| Generation stopped while writer is idle | Idle poll detects foreign fence and aborts the source (6.2). | I12 |
+| Reader's S2 connection drops | Read retries from the next unread sequence number (R9). | I4, I6 |
+| Slow or disconnected consumer | Pull-based reader with backpressure; cancellation aborts the S2 read session (R10). | I11 |
+| Retention or trim expires records | Claims proceed at the tail over the retained token (6.1); readers fail closed (R1–R3, R7). | I3, I5 |
+| Stream deleted and recreated | Generations are identified by claim token rather than sequence number (R1, D4). | I4, I5 |
+| Foreign trim or cancel request interleaved | Skipped by readers before reassembly (R4) and skipped by writers on `SeqNumMismatchError` (6.2). | I9 |
+| Server clock skew | Leases use S2-assigned timestamps; application clocks must stay within `lease / 3` of S2's clock (6.6). | I8 |
 
 ## 10. Design decisions
 
-| | Decision | Why |
+| ID | Decision | Rationale |
 | --- | --- | --- |
-| D1 | **Fail closed when a generation's claim has expired** (R7). Basin retention must exceed the longest generation. | Correctness over availability: without its claim, a generation can't be told apart from a replacement. |
-| D2 | **Chat `session` cursors carry the stream's incarnation** as well as the sequence number. | Otherwise a cursor from before a delete and recreate points into the new incarnation. |
-| D3 | **Every writer has a lease,** generic streams included. | An abandoned stream ends and can be claimed again, instead of staying held forever. |
-| D4 | **Identity is a token, never a position.** | Sequence numbers restart with a new incarnation (A5); tokens are unique. |
-| D5 | **The writer ends a generation it is alive to end.** A stop or a reader writes the end only for a generation that is stopped or dead. | Only the writer knows when its source has stopped. A TanStack cancel only asks, and TanStack writes the end. |
+| D1 | **Fail closed when a generation's claim fence has expired (R7).** Basin retention must exceed the longest generation. | Correctness over availability: without the claim fence, a reader cannot distinguish the original generation from a replacement. |
+| D2 | **Include the stream incarnation in chat `session` cursors** *(planned for a major release; current cursors carry only the sequence number)*. | Without an incarnation identifier, a cursor from before a delete-and-recreate points into the new incarnation. |
+| D3 | **Apply leases to all writers, including generic streams.** | Abandoned streams eventually terminate and become reclaimable after expiration rather than remaining permanently active. |
+| D4 | **Identify generations by claim token, never by sequence number alone.** | Sequence numbers reset to `0` on a new incarnation (A5); claim tokens are unique. |
+| D5 | **Live writers own termination.** Stops and readers append terminal fences only when explicitly stopping or reaping an abandoned generation. | Only the writer knows when its source has finished. In TanStack AI, `cancelRun` signals intent via `s2-cancel` so TanStack itself emits `RUN_ERROR` and closes the run. |
 
 ## 11. Verification
 
-One model-based test drives S2 Lite through random interleavings of:
-- claim, append, end, stop and cancel;
-- a writer crashing or going quiet;
-- a lost or re-sent reply;
-- trimming every record, deleting and recreating the stream;
-- every kind of read, resume, replay and join, including slow and cancelled readers.
+Target verification: a model-based test suite driving S2 Lite through randomized interleavings of:
+- claim, append, end, stop, and cancel operations;
+- writer crashes and idle pauses;
+- lost acknowledgments and silent transport resends;
+- full stream trims, record expiration, and stream deletion/recreation;
+- all read modes (lazy reader, resume, replay, live session, and TanStack join), including slow and cancelled consumers.
 
-After each step it checks I1–I12 against a model of what each generation holds. A new failure becomes a seed of that test, not a new example test.
+After each step, the suite verifies invariants I1–I12 against a reference model of each generation's committed state. Any discovered failure is captured as a deterministic seed for the model test rather than a one-off example test.

@@ -181,7 +181,7 @@ Returns a `ResumableStreamContext`.
 | `basin` | `S2_BASIN` | |
 | `batchSize` | `S2_BATCH_SIZE`, or `10` | Records per append. |
 | `lingerDuration` | `S2_LINGER_DURATION_MS`, or `50` | Longest wait before a batch is appended, in milliseconds. |
-| `leaseDurationMs` | `60000` | A generation that writes nothing for this long is taken for dead: once its records expire, its stream can be claimed again. |
+| `leaseDurationMs` | `60000` | Duration (in milliseconds) a generation may remain idle before it is considered abandoned; once its records expire, the stream can be claimed again. |
 | `onPersistError` | `console.error` | Called when background persistence fails, or when `createNewResumableStream` cannot claim its stream. |
 
 #### ResumableStreamContext
@@ -384,7 +384,7 @@ config.
 | `endpoints` | | Used without `s2`, for example with S2 Lite. |
 | `compression` | | `"gzip"`, `"zstd"` or `"none"`. Used without `s2`. |
 | `mode` | `"single-use"` | `"single-use"`: a new stream for each generation. `"shared"`: one stream reused by every generation; replay returns the one in progress. `"session"`: one stream that keeps every generation; replay follows them all. |
-| `leaseDurationMs` | `60000` | A generation that writes nothing for this long can be taken over: in `"shared"` and `"session"`, by the next generation; in `"single-use"`, once its records expire. |
+| `leaseDurationMs` | `60000` | Duration (in milliseconds) a generation may remain idle before it can be taken over: immediately by the next generation in `"shared"` and `"session"`, or once its records expire in `"single-use"`. |
 | `batchSize` | `10` | Chunks per append. |
 | `lingerDuration` | `50` | Longest wait before a batch is appended, in milliseconds. |
 | `onError` | `"An error occurred."` | Maps an upstream error to the message the client sees. |

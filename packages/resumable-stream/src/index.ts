@@ -53,8 +53,8 @@ interface S2Config {
 	 */
 	readonly lingerDuration: number;
 	/**
-	 * How long a generation may go without a new record before it is taken
-	 * for dead (ms).
+	 * Duration (in milliseconds) a generation may remain idle before it is
+	 * considered abandoned.
 	 */
 	readonly leaseDurationMs: number;
 	/**
@@ -82,9 +82,9 @@ interface CreateResumableStreamContextBaseOptions {
 	/** Maximum time to wait before flushing a batch (ms). Defaults to `S2_LINGER_DURATION_MS` or 50. */
 	lingerDuration?: number;
 	/**
-	 * How long a generation may go without a new record before it is taken
-	 * for dead, so its stream can be claimed again once its records expire (ms).
-	 * Defaults to 60000.
+	 * Duration (in milliseconds) a generation may remain idle before it is
+	 * considered abandoned, allowing its stream to be claimed again once its
+	 * records expire. Defaults to 60000.
 	 */
 	leaseDurationMs?: number;
 	/**
