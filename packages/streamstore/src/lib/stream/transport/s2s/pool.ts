@@ -16,8 +16,12 @@ import {
 	ConnectError,
 	ConnectionLostError,
 	ProtocolError,
+	S2Error,
+	s2Error,
+	unprocessedHttp2StreamError,
 } from "../../../../error.js";
 import { scheduleTimeout } from "../../../../internal/timer.js";
+import type { ClientLifecycle } from "../../../lifecycle.js";
 import {
 	DEFAULT_CONCURRENT_STREAMS,
 	type ResolvedHttp2Settings,
@@ -26,6 +30,64 @@ import {
 import type { Http2Settings } from "../../types.js";
 
 const debug = createDebug("s2:s2s:pool");
+
+// `http2.constants.NGHTTP2_*`; node:http2 is only imported for types here.
+const NGHTTP2_NO_ERROR = 0x0;
+const NGHTTP2_REFUSED_STREAM = 0x7;
+
+/**
+ * Normalize an HTTP/2 stream failure into a retryable S2Error while preserving
+ * RFC 9113 definite no-side-effects guarantees (`NGHTTP2_REFUSED_STREAM` and
+ * streams above a peer `GOAWAY` `lastStreamID`).
+ */
+export function http2StreamError(
+	stream: ClientHttp2Stream,
+	isUnprocessedByGoaway: () => boolean,
+	cause?: unknown,
+): S2Error {
+	if (cause instanceof S2Error) {
+		return cause;
+	}
+	if (isUnprocessedByGoaway()) {
+		return unprocessedHttp2StreamError(
+			`HTTP/2 stream ${stream.id} was not processed by server (GOAWAY)`,
+			cause,
+		);
+	}
+	if (stream.rstCode === NGHTTP2_REFUSED_STREAM) {
+		return unprocessedHttp2StreamError(
+			"HTTP/2 stream refused by server (NGHTTP2_REFUSED_STREAM)",
+			cause,
+		);
+	}
+	if (cause !== undefined) {
+		const normalized = s2Error(cause);
+		if (normalized.isRetryable() || stream.rstCode === NGHTTP2_NO_ERROR) {
+			return normalized;
+		}
+	}
+	return new ConnectionLostError(
+		`HTTP/2 stream closed with error code ${stream.rstCode}`,
+		cause instanceof Error ? { cause } : undefined,
+	);
+}
+
+/** The server did not negotiate HTTP/2 over TLS. */
+export class Http2UnavailableError extends ConnectError {}
+
+const pools = new WeakMap<ClientLifecycle, Http2ConnectionPool>();
+
+/** The connection pool owned by a client, destroyed when the client closes. */
+export function clientPool(owner?: ClientLifecycle): Http2ConnectionPool {
+	if (!owner) return new Http2ConnectionPool();
+	const existing = pools.get(owner);
+	if (existing) return existing;
+
+	const pool = new Http2ConnectionPool();
+	owner.register(() => pool.destroy());
+	pools.set(owner, pool);
+	return pool;
+}
 
 const DEFAULT_CONNECTION_TIMEOUT_MS = 3000;
 // Matches the Rust SDK's `http2_keep_alive_interval` / `_timeout`.
@@ -387,6 +449,17 @@ export class Http2ConnectionPool {
 			session.once("remoteSettings", () => resolve(connection));
 			session.once("connect", () => {
 				if (session.destroyed) return;
+				// Without ALPN `h2`, the server would only fail later with a protocol error.
+				const alpn = session.alpnProtocol;
+				if (
+					origin.startsWith("https:") &&
+					alpn !== undefined &&
+					alpn !== "h2"
+				) {
+					reject(new Http2UnavailableError(`${origin} does not offer HTTP/2`));
+					session.destroy();
+					return;
+				}
 				try {
 					session.setLocalWindowSize(windowSize);
 				} catch {
@@ -397,8 +470,15 @@ export class Http2ConnectionPool {
 				this.startKeepAlive(connection);
 			});
 			session.once("error", (err) => {
+				const { code, message } = err as NodeJS.ErrnoException;
+				// Node fails the TLS handshake; Bun connects, then reports this.
+				const ErrorType =
+					code === "ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL" ||
+					(code === "ERR_HTTP2_ERROR" && message === "h2 is not supported")
+						? Http2UnavailableError
+						: ConnectError;
 				reject(
-					new ConnectError(
+					new ErrorType(
 						`Failed to connect to ${origin}: ${err instanceof Error ? err.message : String(err)}`,
 						err instanceof Error ? { cause: err } : undefined,
 					),

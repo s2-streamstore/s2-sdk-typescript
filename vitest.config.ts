@@ -1,5 +1,5 @@
 import { loadEnv } from 'vite'
-import { defineConfig } from 'vitest/config'
+import { configDefaults, defineConfig } from 'vitest/config'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 
@@ -33,12 +33,23 @@ export default defineConfig(({ mode }) => ({
   test: {
     env: loadEnv(mode, process.cwd(), ''),
     setupFiles: [resolve(__dirname, 'packages/streamstore/src/tests/setup.ts')],
-    // Run e2e tests in a separate pool with limited concurrency
-    poolMatchGlobs: [['**/*.e2e.test.ts', 'forks']],
-    poolOptions: {
-      forks: {
-        maxForks: 1,
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'unit',
+          exclude: [...configDefaults.exclude, '**/*.e2e.test.ts'],
+        },
       },
-    },
+      {
+        extends: true,
+        test: {
+          name: 'e2e',
+          include: ['**/*.e2e.test.ts'],
+          fileParallelism: false,
+          sequence: { groupOrder: 1 },
+        },
+      },
+    ],
   },
 }))

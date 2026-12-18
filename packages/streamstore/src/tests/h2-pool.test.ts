@@ -205,9 +205,7 @@ describe("Http2ConnectionPool", () => {
 			]);
 
 			expect(pool.connectionCount(server.origin)).toBe(1);
-			// The server observes the session slightly after the client connects.
-			await waitFor(() => server.sessionCount() === 1);
-			await sleep(50);
+			await waitFor(() => server.heldStreams.length === 2);
 			expect(server.sessionCount()).toBe(1);
 
 			s1.close();
@@ -236,8 +234,7 @@ describe("Http2ConnectionPool", () => {
 			).map((pooled) => pooled.stream);
 
 			expect(pool.connectionCount(server.origin)).toBe(2);
-			await waitFor(() => server.sessionCount() === 2);
-			await sleep(50);
+			await waitFor(() => server.heldStreams.length === 3);
 			expect(server.sessionCount()).toBe(2);
 
 			// Freed capacity is reused instead of opening a third connection.
@@ -247,7 +244,7 @@ describe("Http2ConnectionPool", () => {
 			server.endAllStreams();
 			await waitFor(() => streams.every((s) => s.closed));
 			const { stream: reused } = await pool.request(server.origin, GET_HEADERS);
-			await sleep(50);
+			await waitFor(() => server.heldStreams.length === 1);
 			expect(server.sessionCount()).toBe(2);
 
 			reused.close();
@@ -590,13 +587,8 @@ describe("S2STransport read cancellation", () => {
 	it(
 		"does not enqueue after cancellation closes a partial frame",
 		async () => {
-			let resolveStreamStarted: (() => void) | undefined;
-			const streamStarted = new Promise<void>((resolve) => {
-				resolveStreamStarted = resolve;
-			});
 			const server = await startServer((stream) => {
 				stream.write(Buffer.from([0, 0, 8, 0, 1]));
-				resolveStreamStarted?.();
 			});
 
 			try {
@@ -604,15 +596,37 @@ describe("S2STransport read cancellation", () => {
 					baseUrl: `${server.origin}/v1`,
 					accessToken: Redacted.make("test-token"),
 				});
+				const internals = transport as unknown as {
+					openH2Stream: (
+						...args: unknown[]
+					) => Promise<{ stream: NodeJS.EventEmitter }>;
+				};
+				const openH2Stream = internals.openH2Stream.bind(transport);
+				let buffered = false;
+				let closed = false;
+				internals.openH2Stream = async (...args) => {
+					const pooled = await openH2Stream(...args);
+					// Hook after `"response"` so we never switch the stream to flowing
+					// mode before the session registers its own `"data"` listener.
+					pooled.stream.once("response", () => {
+						pooled.stream.once("data", () => {
+							buffered = true;
+						});
+					});
+					pooled.stream.once("close", () => {
+						closed = true;
+					});
+					return pooled;
+				};
 				const session = await transport.makeReadSession("test-stream");
 				const reader = session.getReader();
 				const pending = reader.read();
-				await streamStarted;
-				await sleep(50);
+				await waitFor(() => buffered);
 
 				await reader.cancel();
 				await pending;
-				await sleep(50);
+				// The stream's close used to enqueue into the cancelled reader.
+				await waitFor(() => closed);
 				await transport.close();
 			} finally {
 				await server.close().catch(() => {});

@@ -9,5 +9,6 @@
   - Test behavior that comes from parts working together (e.g. retries across transports, concurrency, I/O), not what one function plainly does.
   - Don't test a lone guard, branch, or one-line rule. A comment explaining why is better.
   - A test must fail when what it guards breaks. Verify against the base branch, and fail fast instead of hanging.
+  - Don't sleep to wait for something to happen. Wait for the condition with a deadline (`waitFor` in the tests' `helpers.ts`). Sleep only when elapsed time is what the test is about.
   - Prefer one test of an invariant over several that restate its steps.
   - Real bugs get regression tests that reference the issue.

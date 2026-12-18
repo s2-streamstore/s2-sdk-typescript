@@ -340,6 +340,7 @@ describe.each(TRANSPORTS)(
 				});
 				const reader = session.getReader();
 
+				// Nothing is reported before the first read.
 				await sleep(30);
 				expect(session.nextReadPosition()).toBeUndefined();
 				expect(session.lastObservedTail()).toBeUndefined();

@@ -51,18 +51,6 @@ async function* arrayToAsyncIterable<T>(items: T[]): AsyncIterable<T> {
 	for (const item of items) yield item;
 }
 
-async function* delayedAsyncIterable<T>(
-	items: T[],
-	delayMs = 25,
-): AsyncIterable<T> {
-	for (let index = 0; index < items.length; index += 1) {
-		yield items[index]!;
-		if (index < items.length - 1) {
-			await sleep(delayMs);
-		}
-	}
-}
-
 async function* heldOpenAsyncIterable<T>(
 	items: T[],
 	release: Promise<void>,

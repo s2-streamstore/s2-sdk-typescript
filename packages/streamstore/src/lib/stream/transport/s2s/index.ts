@@ -30,7 +30,6 @@ import {
 	S2Error,
 	s2Error,
 	TimeoutError,
-	unprocessedHttp2StreamError,
 	ValidationError,
 } from "../../../../error.js";
 import type * as API from "../../../../generated/index.js";
@@ -38,7 +37,6 @@ import * as Proto from "../../../../generated/proto/s2.js";
 import { MAX_APPEND_BYTES, MAX_APPEND_RECORDS } from "../../../../limits.js";
 import type * as Types from "../../../../types.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
-import type { ClientLifecycle } from "../../../lifecycle.js";
 import { FifoQueue } from "../../../queue.js";
 import { AdvisedReconnects } from "../../../reconnect.js";
 import * as Redacted from "../../../redacted.js";
@@ -90,28 +88,19 @@ import {
 	MAX_FRAME_PAYLOAD_BYTES,
 	S2SFrameParser,
 } from "./framing.js";
-import { Http2ConnectionPool, type PooledStream } from "./pool.js";
+import {
+	clientPool,
+	type Http2ConnectionPool,
+	http2StreamError,
+	type PooledStream,
+} from "./pool.js";
 
 const debug = createDebug("s2:s2s");
-
-const pools = new WeakMap<ClientLifecycle, Http2ConnectionPool>();
-
-function clientPool(owner?: ClientLifecycle): Http2ConnectionPool {
-	if (!owner) return new Http2ConnectionPool();
-	const existing = pools.get(owner);
-	if (existing) return existing;
-
-	const pool = new Http2ConnectionPool();
-	owner.register(() => pool.destroy());
-	pools.set(owner, pool);
-	return pool;
-}
 
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 // `http2.constants.NGHTTP2_*`; node:http2 is only imported for types here.
 const NGHTTP2_NO_ERROR = 0x0;
-const NGHTTP2_REFUSED_STREAM = 0x7;
 const NGHTTP2_CANCEL = 0x8;
 
 function singleHeader(
@@ -241,43 +230,6 @@ function createErrorBuffer(compression: CompressionType) {
 			return parseHttpError(status, body, headers, compression);
 		},
 	};
-}
-
-/**
- * Normalize an HTTP/2 stream failure into a retryable S2Error while preserving
- * RFC 9113 definite no-side-effects guarantees (`NGHTTP2_REFUSED_STREAM` and
- * streams above a peer `GOAWAY` `lastStreamID`).
- */
-function http2StreamError(
-	stream: ClientHttp2Stream,
-	isUnprocessedByGoaway: () => boolean,
-	cause?: unknown,
-): S2Error {
-	if (cause instanceof S2Error) {
-		return cause;
-	}
-	if (isUnprocessedByGoaway()) {
-		return unprocessedHttp2StreamError(
-			`HTTP/2 stream ${stream.id} was not processed by server (GOAWAY)`,
-			cause,
-		);
-	}
-	if (stream.rstCode === NGHTTP2_REFUSED_STREAM) {
-		return unprocessedHttp2StreamError(
-			"HTTP/2 stream refused by server (NGHTTP2_REFUSED_STREAM)",
-			cause,
-		);
-	}
-	if (cause !== undefined) {
-		const normalized = s2Error(cause);
-		if (normalized.isRetryable() || stream.rstCode === NGHTTP2_NO_ERROR) {
-			return normalized;
-		}
-	}
-	return new ConnectionLostError(
-		`HTTP/2 stream closed with error code ${stream.rstCode}`,
-		cause instanceof Error ? { cause } : undefined,
-	);
 }
 
 function recordsPath(baseUrl: URL, streamName: string): string {

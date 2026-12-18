@@ -40,6 +40,7 @@ export class S2Basin {
 			retryConfig?: RetryConfig;
 			compression?: S2Compression;
 			http2?: Http2Settings;
+			forceTransport?: SessionTransports;
 		},
 	) {
 		validateBasinName(name);
@@ -56,6 +57,7 @@ export class S2Basin {
 			lifecycle: options.lifecycle,
 			compression: options.compression,
 			http2: options.http2 && { ...options.http2 },
+			forceTransport: options.forceTransport,
 		};
 		const headers: Record<string, string> = {};
 		if (options.includeBasinHeader) {
@@ -86,7 +88,8 @@ export class S2Basin {
 				...this.transportConfig,
 				encryptionKey: resolveEncryptionKey(options?.encryptionKey),
 				...(streamConfig !== undefined ? { streamConfig } : {}),
-				forceTransport: options?.forceTransport,
+				forceTransport:
+					options?.forceTransport ?? this.transportConfig.forceTransport,
 			},
 			this.retryConfig,
 		);

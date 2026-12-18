@@ -197,7 +197,8 @@ describeIf(`appends and reads under network faults (seed ${SEED})`, () => {
 
 			// The truth, read without the proxy once it holds no connection. A
 			// batch on a stalled connection can land after the writer gave up
-			// on it, on either side of the marker.
+			// on it, on either side of the marker. Nothing signals when the
+			// server has applied the last bytes forwarded before the reset.
 			proxy.reset();
 			await sleep(200);
 			const all: string[] = [];

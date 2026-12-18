@@ -1,6 +1,7 @@
 import type { RawMessageStreamEvent } from "@anthropic-ai/sdk/resources/messages";
 import { describe, expect, it } from "vitest";
 import { subscribe } from "../anthropic/client.js";
+import { waitFor } from "./helpers.js";
 
 const baseUsage = {
 	input_tokens: 5,
@@ -108,8 +109,6 @@ function truncatedSseResponse(
 		headers: { "Content-Type": "text/event-stream" },
 	});
 }
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("subscribe", () => {
 	it("rethrows an error thrown into the iterator instead of reconnecting", async () => {
@@ -231,10 +230,7 @@ describe("subscribe", () => {
 
 	it("aborts via signal", async () => {
 		const encoder = new TextEncoder();
-		let resolveCancelled: () => void = () => {};
-		const cancelled = new Promise<void>((resolve) => {
-			resolveCancelled = resolve;
-		});
+		let cancelled = false;
 		const firstEvent = textTurnEvents("msg_cancel", "partial")[0]!;
 		const body = new ReadableStream<Uint8Array>({
 			start(controller) {
@@ -245,7 +241,7 @@ describe("subscribe", () => {
 				);
 			},
 			cancel() {
-				resolveCancelled();
+				cancelled = true;
 			},
 		});
 		const { fetch } = recordingFetch([
@@ -264,12 +260,8 @@ describe("subscribe", () => {
 		);
 
 		ac.abort();
-		const didCancel = await Promise.race([
-			cancelled.then(() => true),
-			sleep(100).then(() => false),
-		]);
+		await waitFor(() => cancelled, 1_000);
 		await iter.return?.();
-		expect(didCancel).toBe(true);
 	});
 
 	it("surfaces errors thrown by lazy headers or url factories instead of retrying forever", async () => {

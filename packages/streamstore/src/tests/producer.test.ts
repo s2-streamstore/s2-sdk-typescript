@@ -366,7 +366,7 @@ describe("Producer", () => {
 		await Promise.all(submissions);
 
 		await producer.close();
-		await new Promise((resolve) => setTimeout(resolve, 25));
+		await waitFor(() => session.getValues().length === 4);
 
 		expect(session.getValues()).toEqual(["rec-0", "rec-1", "rec-2", "rec-3"]);
 	});

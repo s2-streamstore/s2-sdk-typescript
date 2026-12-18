@@ -15,7 +15,7 @@ import type {
 	TransportAppendSession,
 } from "../lib/stream/types.js";
 import type { AppendAck, StreamPosition } from "../types.js";
-import { withinDeadline } from "./helpers.js";
+import { waitFor, withinDeadline } from "./helpers.js";
 
 /**
  * Minimal controllable AppendSession for testing AppendSessionImpl.
@@ -699,7 +699,7 @@ describe("AppendSessionImpl (unit)", () => {
 				() => undefined,
 				(err: unknown) => err,
 			);
-		await new Promise((r) => setTimeout(r, 10));
+		await waitFor(() => sent.length === 1);
 
 		const reason = Symbol("stop");
 		await withinDeadline(writer.abort(reason));
@@ -710,6 +710,7 @@ describe("AppendSessionImpl (unit)", () => {
 				tail: { seqNum: 1, timestamp: 0 },
 			}),
 		);
+		// Even once the first batch is acked, the blocked write is never sent.
 		await new Promise((r) => setTimeout(r, 20));
 
 		expect(sent).toEqual([full]);

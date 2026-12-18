@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Batcher } from "../batching.js";
 import { S2Error } from "../error.js";
 import { AppendInput, AppendRecord } from "../index.js";
+import { withinDeadline } from "./helpers.js";
 
 describe("Batcher", () => {
 	it("batches records based on linger duration", async () => {
@@ -18,11 +19,8 @@ describe("Batcher", () => {
 		writer.write(AppendRecord.string({ body: "b" }));
 		writer.write(AppendRecord.string({ body: "c" }));
 
-		// Wait for linger duration
-		await new Promise((resolve) => setTimeout(resolve, 60));
-
-		// Should get one batch with all 3 records
-		const result = await reader.read();
+		// Should get one batch with all 3 records once the linger timer fires
+		const result = await withinDeadline(reader.read());
 		expect(result.done).toBe(false);
 		expect(result.value?.records).toHaveLength(3);
 		expect(result.value?.records[0]?.body).toBe("a");
@@ -140,9 +138,7 @@ describe("Batcher", () => {
 		writer.write(AppendRecord.bytes({ body: new Uint8Array([1, 2, 3]) }));
 		writer.write(AppendRecord.bytes({ body: new Uint8Array([4, 5, 6]) }));
 
-		await new Promise((resolve) => setTimeout(resolve, 60));
-
-		const result = await reader.read();
+		const result = await withinDeadline(reader.read());
 		expect(result.done).toBe(false);
 		expect(result.value?.records).toHaveLength(2);
 
@@ -202,10 +198,7 @@ describe("Batcher", () => {
 			writer.write(AppendRecord.string({ body: `record-${i}` }));
 		}
 
-		// Wait for linger
-		await new Promise((resolve) => setTimeout(resolve, 30));
-
-		const result = await reader.read();
+		const result = await withinDeadline(reader.read());
 		expect(result.done).toBe(false);
 		expect(result.value?.records).toHaveLength(5);
 

@@ -33,6 +33,7 @@ import {
 	type S2StreamOptions,
 	s2Stream,
 } from "../tanstack-ai/index.js";
+import { waitFor } from "./helpers.js";
 
 const describeIf = process.env.S2_ACCESS_TOKEN ? describe : describe.skip;
 
@@ -56,28 +57,29 @@ function parseSse(text: string): Event[] {
 		});
 }
 
-/** Reads SSE events until the body ends or `count` events arrive. */
+/** Reads SSE events until the body ends, adding each to `received` as it arrives. */
 async function readEvents(
 	response: Response,
-	count = Infinity,
+	received: Event[] = [],
 ): Promise<Event[]> {
 	const reader = response.body!.getReader();
 	const decoder = new TextDecoder();
 	let text = "";
 	try {
-		while (parseSse(text).length < count) {
+		for (;;) {
 			const { done, value } = await reader.read();
 			if (done) break;
 			text += decoder.decode(value, { stream: true });
+			received.push(...parseSse(text).slice(received.length));
 		}
 	} finally {
 		await reader.cancel().catch(() => {});
 	}
-	const events = parseSse(text);
-	return Number.isFinite(count) ? events.slice(0, count) : events;
+	return received;
 }
 
-const types = (events: Event[]) => events.map((event) => event.chunk.type);
+const types = (events: Event[]): string[] =>
+	events.map((event) => event.chunk.type);
 
 function turn(runId: string, text: string): StreamChunk[] {
 	const timestamp = Date.now();
@@ -305,12 +307,27 @@ async function proxyDroppingReplyTo(
 	};
 }
 
-async function waitFor(condition: () => boolean, timeoutMs = 10_000) {
-	const deadline = Date.now() + timeoutMs;
-	while (!condition()) {
-		if (Date.now() > deadline) throw new Error("timed out waiting");
-		await sleep(25);
-	}
+/** A client for `s2` that counts the tail checks its streams have finished. */
+function countingTailChecks(s2: S2) {
+	let checks = 0;
+	const client = {
+		basin: (name: string) => ({
+			stream: (stream: string) =>
+				new Proxy(s2.basin(name).stream(stream), {
+					get(target, property) {
+						if (property === "checkTail") {
+							return (...args: Parameters<typeof target.checkTail>) =>
+								target.checkTail(...args).finally(() => {
+									checks += 1;
+								});
+						}
+						const value = Reflect.get(target, property, target);
+						return typeof value === "function" ? value.bind(target) : value;
+					},
+				}),
+		}),
+	} as unknown as S2;
+	return { s2: client, checks: () => checks };
 }
 
 const textOf = (message: UIMessage | undefined) =>
@@ -478,24 +495,29 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 	it("lets a join tail a run that is still producing", async () => {
 		const runId = newRunId();
 		const source = controlledSource();
+		const live: Event[] = [];
 		const producing = readEvents(
 			toServerSentEventsResponse(source.stream(), {
 				durability: { adapter: s2Stream(post(runId), options), batchWaitMs: 0 },
 			}),
+			live,
 		);
 		const [started, ...rest] = turn(runId, "streamed");
 		source.push(started!);
-		await sleep(200);
+		// A live event is stored before it is sent.
+		await waitFor(() => types(live).includes("RUN_STARTED"));
+		const joined: Event[] = [];
 		const joining = readEvents(
 			resumeServerSentEventsResponse({
 				adapter: s2Stream(get(runId, "-1"), options),
 			}),
+			joined,
 		);
-		await sleep(200);
+		await waitFor(() => types(joined).includes("RUN_STARTED"));
 		for (const chunk of rest) source.push(chunk);
 		source.push(null);
 
-		const [live, joined] = await Promise.all([producing, joining]);
+		await Promise.all([producing, joining]);
 		expect(joined).toEqual(live);
 		expect(types(joined).at(-1)).toBe("RUN_FINISHED");
 	});
@@ -527,6 +549,7 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		const runId = newRunId();
 		const source = controlledSource();
 		const abortController = new AbortController();
+		const live: Event[] = [];
 		const producing = readEvents(
 			toServerSentEventsResponse(source.stream(), {
 				abortController,
@@ -535,21 +558,19 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 					batchWaitMs: 0,
 				},
 			}),
+			live,
 		);
 		// A large chunk first: the cancel must still be seen behind it.
 		for (const chunk of turn(runId, LARGE_TEXT).slice(0, 3)) source.push(chunk);
-		await sleep(300);
+		await waitFor(() => types(live).includes("TEXT_MESSAGE_CONTENT"));
 
 		const otherHost = new S2(S2Environment.parse() as { accessToken: string });
 		try {
 			expect(await cancelRun(runId, { s2: otherHost, basin })).toBe(true);
-			const deadline = Date.now() + 5_000;
-			while (!abortController.signal.aborted && Date.now() < deadline) {
-				await sleep(50);
-			}
+			await waitFor(() => abortController.signal.aborted, 5_000);
 			expect(abortController.signal.reason).toBe(RUN_CANCEL_REASON);
 			source.push(null);
-			const live = await producing;
+			await producing;
 			// TanStack ends the run in the log with its own RUN_ERROR, after
 			// everything the live view got.
 			const joined = await readEvents(
@@ -689,26 +710,27 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 			runId,
 			turn(runId, "partial").slice(0, 3),
 		);
-		// TanStack's JSON transport reads for at most maxWaitMs per poll. Once a
-		// lease has passed by S2's clock, a poll ends the run.
-		await vi.waitFor(
-			async () => {
-				const poll = await resumeJsonResponse({
-					adapter: s2Stream(get(runId, "-1"), {
-						...options,
-						leaseDurationMs: 1_000,
-					}),
-					maxWaitMs: 200,
-				});
-				await poll.text();
-				const stored = await s2Stream({ runId }, options).snapshot();
-				expect(stored.at(-1)!.chunk).toMatchObject({
-					type: "RUN_ERROR",
-					code: "producer_lost",
-				});
-			},
-			{ timeout: 10_000, interval: 200 },
-		);
+		await sleep(1_200);
+		const lastStored = async () =>
+			(await s2Stream({ runId }, options).snapshot()).at(-1)!.chunk;
+		// TanStack's JSON transport reads for at most maxWaitMs per poll. The
+		// lease runs on S2's clock, which may be ahead of ours: poll until one
+		// poll ends the run.
+		await waitFor(async () => {
+			const poll = await resumeJsonResponse({
+				adapter: s2Stream(get(runId, "-1"), {
+					...options,
+					leaseDurationMs: 1_000,
+				}),
+				maxWaitMs: 200,
+			});
+			await poll.text();
+			return (await lastStored()).type === "RUN_ERROR";
+		}, 5_000);
+		expect(await lastStored()).toMatchObject({
+			type: "RUN_ERROR",
+			code: "producer_lost",
+		});
 	}, 15_000);
 
 	it("closes a finished run whose close never landed, without adding an error", async () => {
@@ -900,12 +922,15 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 				);
 				const chunks = turn(runId, "through the outage");
 				source.push(chunks[0]!);
+				const joined: Event[] = [];
 				const joining = readEvents(
 					resumeServerSentEventsResponse({
 						adapter: s2Stream(get(runId, "-1"), { s2: proxy.s2, basin }),
 					}),
+					joined,
 				);
-				await sleep(300);
+				// Cut the join while it tails the run.
+				await waitFor(() => types(joined).includes("RUN_STARTED"));
 				proxy.cut(1_500);
 				for (const chunk of chunks.slice(1)) source.push(chunk);
 				source.push(null);
@@ -922,6 +947,7 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		const runId = newRunId();
 		const source = controlledSource();
 		const abortController = new AbortController();
+		const live: Event[] = [];
 		const producing = readEvents(
 			toServerSentEventsResponse(source.stream(), {
 				abortController,
@@ -930,10 +956,11 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 					batchWaitMs: 0,
 				},
 			}),
+			live,
 		);
 		const chunks = turn(runId, "kept");
 		for (const chunk of chunks.slice(0, 3)) source.push(chunk);
-		await sleep(300);
+		await waitFor(() => types(live).includes("TEXT_MESSAGE_CONTENT"));
 		// As retention shorter than the run would: the claim is gone.
 		const stream = s2.basin(basin).stream(`tanstack-ai/runs/${runId}`);
 		try {
@@ -941,16 +968,14 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		} finally {
 			await stream.close();
 		}
+		const sent = live.length;
 		source.push(chunks[2]!);
-		await sleep(300);
+		await waitFor(() => live.length > sent);
 		expect(await cancelRun(runId, options)).toBe(true);
-		const deadline = Date.now() + 5_000;
-		while (!abortController.signal.aborted && Date.now() < deadline) {
-			await sleep(50);
-		}
+		await waitFor(() => abortController.signal.aborted, 5_000);
 		expect(abortController.signal.reason).toBe(RUN_CANCEL_REASON);
 		source.push(null);
-		const live = await producing;
+		await producing;
 		expect(types(live)).not.toContain("RUN_ERROR");
 		const stored = await s2Stream({ runId }, options).snapshot();
 		expect(stored.at(-1)!.chunk).toMatchObject({
@@ -978,6 +1003,7 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 			} finally {
 				await stream.close();
 			}
+			// Quiet for longer than the readers' lease.
 			await sleep(1_100);
 			for (const offset of ["-1", "2"]) {
 				const events = await readEvents(
@@ -1161,16 +1187,19 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		);
 		const chunks = turn(runId, LARGE_TEXT);
 		for (const chunk of chunks.slice(0, 3)) source.push(chunk);
-		const reader = () =>
+		const reader = (received?: Event[]) =>
 			readEvents(
 				resumeServerSentEventsResponse({
 					adapter: s2Stream(get(runId, "-1"), { ...options, leaseDurationMs }),
 				}),
+				received,
 			);
 		const early = reader();
 		await sleep(4 * leaseDurationMs);
-		const late = reader();
-		await sleep(300);
+		const lateEvents: Event[] = [];
+		const late = reader(lateEvents);
+		// The late join has caught up, so it tails the run rather than replays it.
+		await waitFor(() => types(lateEvents).includes("TEXT_MESSAGE_CONTENT"));
 		for (const chunk of chunks.slice(3)) source.push(chunk);
 		source.push(null);
 
@@ -1325,12 +1354,14 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 
 	it("reads a run from its start when a join at 'now' arrives before it", async () => {
 		const runId = newRunId();
+		const joiner = countingTailChecks(s2);
 		const joining = readEvents(
 			resumeServerSentEventsResponse({
-				adapter: s2Stream(get(runId, "now"), options),
+				adapter: s2Stream(get(runId, "now"), { ...options, s2: joiner.s2 }),
 			}),
 		);
-		await sleep(100);
+		// The join has read "now" off the run's tail, before the run exists.
+		await waitFor(() => joiner.checks() > 0);
 		await readEvents(
 			toServerSentEventsResponse(fromChunks(turn(runId, "late")), {
 				durability: { adapter: s2Stream(post(runId), options) },
@@ -1403,30 +1434,14 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 					AppendInput.create([AppendRecord.trim(0), AppendRecord.trim(0)]),
 				);
 			}
-			// The join has fixed where it starts once it opens its read.
-			let reading!: () => void;
-			const opened = new Promise<void>((resolve) => {
-				reading = resolve;
-			});
-			const watched = {
-				basin: (name: string) => ({
-					stream: (id: string) => {
-						const handle = s2.basin(name).stream(id);
-						const open = handle.readSession.bind(handle);
-						handle.readSession = ((...args: Parameters<typeof open>) => {
-							reading();
-							return open(...args);
-						}) as typeof handle.readSession;
-						return handle;
-					},
-				}),
-			} as unknown as S2;
+			const joiner = countingTailChecks(s2);
 			const joining = readEvents(
 				resumeServerSentEventsResponse({
-					adapter: s2Stream(get(runId, "now"), { ...options, s2: watched }),
+					adapter: s2Stream(get(runId, "now"), { ...options, s2: joiner.s2 }),
 				}),
 			);
-			await opened;
+			// The join has read "now" off the tail, in the middle of the chunk.
+			await waitFor(() => joiner.checks() > 0);
 			for (const part of parts.slice(2)) {
 				await stream.append(AppendInput.create([part], as));
 			}
@@ -1445,7 +1460,7 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		} finally {
 			await stream.close();
 		}
-	});
+	}, 15_000);
 
 	it("needs a run id, and fails for an unknown run", async () => {
 		expect(() =>
