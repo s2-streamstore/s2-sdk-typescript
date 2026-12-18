@@ -95,6 +95,14 @@ export type AppendRecord = StringAppendRecord | BytesAppendRecord;
 
 const textEncoder = new TextEncoder();
 
+// Records built by the AppendRecord factories already own copies of their fields.
+const ownedRecords = new WeakSet<AppendRecord>();
+
+function own<T extends AppendRecord>(record: T): T {
+	ownedRecords.add(record);
+	return record;
+}
+
 /** @internal */
 export function validateFencingToken(token: string): void {
 	if (utf8ByteLength(token) > MAX_FENCING_TOKEN_BYTES) {
@@ -130,12 +138,12 @@ export function snapshotAppendRecord(record: AppendRecord): AppendRecord {
 		throw new ValidationError("Record exceeds maximum batch size");
 	const copy =
 		typeof body === "string"
-			? AppendRecord.string({
+			? stringRecord({
 					body,
 					headers: headers as StringAppendRecord["headers"],
 					timestamp,
 				})
-			: AppendRecord.bytes({ body, headers, timestamp });
+			: bytesRecord({ body, headers, timestamp });
 	if (copy.meteredBytes > MAX_APPEND_BYTES)
 		throw new ValidationError("Record exceeds maximum batch size");
 	return copy;
@@ -144,6 +152,7 @@ export function snapshotAppendRecord(record: AppendRecord): AppendRecord {
 /** @internal */
 export function snapshotAppendInput(
 	input: Omit<AppendInput, "meteredBytes">,
+	reuseOwnedRecords = false,
 ): AppendInput {
 	const { records, matchSeqNum, fencingToken } = input;
 	if (!Array.isArray(records))
@@ -156,7 +165,13 @@ export function snapshotAppendInput(
 	let totalBytes = 0;
 	const owned: AppendRecord[] = [];
 	for (let i = 0; i < count; i++) {
-		const copy = snapshotAppendRecord(records[i]!);
+		const record = records[i]!;
+		const copy =
+			reuseOwnedRecords && ownedRecords.has(record)
+				? record
+				: snapshotAppendRecord(record);
+		if (copy.meteredBytes > MAX_APPEND_BYTES)
+			throw new ValidationError("Record exceeds maximum batch size");
 		owned.push(copy);
 		totalBytes += copy.meteredBytes;
 		if (totalBytes > MAX_APPEND_BYTES) {
@@ -193,6 +208,38 @@ export function batchFromOwnedRecords(
 	return { records, matchSeqNum, fencingToken, meteredBytes };
 }
 
+function stringRecord(
+	params: Parameters<typeof AppendRecord.string>[0],
+): StringAppendRecord {
+	const { body, headers, timestamp } = params;
+	const record = {
+		body,
+		headers: headers?.map(
+			([name, value]) => [copyField(name), copyField(value)] as const,
+		),
+		timestamp:
+			timestamp === undefined ? undefined : integer("timestamp", timestamp),
+	};
+	return { ...record, meteredBytes: calculateMeteredBytes(record) };
+}
+
+function bytesRecord(
+	params: Parameters<typeof AppendRecord.bytes>[0],
+): BytesAppendRecord {
+	const { body, headers, timestamp } = params;
+	const encode = (field: string | Uint8Array) =>
+		typeof field === "string" ? textEncoder.encode(field) : copyField(field);
+	const record = {
+		body: copyField(body),
+		headers: headers?.map(
+			([name, value]) => [encode(name), encode(value)] as const,
+		),
+		timestamp:
+			timestamp === undefined ? undefined : integer("timestamp", timestamp),
+	};
+	return { ...record, meteredBytes: calculateMeteredBytes(record) };
+}
+
 /**
  * Factory functions for creating AppendRecord instances.
  */
@@ -205,16 +252,7 @@ export namespace AppendRecord {
 		readonly headers?: ReadonlyArray<readonly [string, string]>;
 		readonly timestamp?: number;
 	}): StringAppendRecord {
-		const { body, headers, timestamp } = params;
-		const record = {
-			body,
-			headers: headers?.map(
-				([name, value]) => [copyField(name), copyField(value)] as const,
-			),
-			timestamp:
-				timestamp === undefined ? undefined : integer("timestamp", timestamp),
-		};
-		return { ...record, meteredBytes: calculateMeteredBytes(record) };
+		return own(stringRecord(params));
 	}
 
 	/**
@@ -228,18 +266,7 @@ export namespace AppendRecord {
 		>;
 		readonly timestamp?: number;
 	}): BytesAppendRecord {
-		const { body, headers, timestamp } = params;
-		const encode = (field: string | Uint8Array) =>
-			typeof field === "string" ? textEncoder.encode(field) : copyField(field);
-		const record = {
-			body: copyField(body),
-			headers: headers?.map(
-				([name, value]) => [encode(name), encode(value)] as const,
-			),
-			timestamp:
-				timestamp === undefined ? undefined : integer("timestamp", timestamp),
-		};
-		return { ...record, meteredBytes: calculateMeteredBytes(record) };
+		return own(bytesRecord(params));
 	}
 
 	/**
@@ -342,11 +369,16 @@ export namespace AppendInput {
 			readonly fencingToken?: string;
 		},
 	): AppendInput {
-		return snapshotAppendInput({
-			records,
-			matchSeqNum: options?.matchSeqNum,
-			fencingToken: options?.fencingToken,
-		});
+		// Factory-built records are not copied again here; `append()` and
+		// `submit()` still snapshot the batch when it is passed to them.
+		return snapshotAppendInput(
+			{
+				records,
+				matchSeqNum: options?.matchSeqNum,
+				fencingToken: options?.fencingToken,
+			},
+			true,
+		);
 	}
 }
 

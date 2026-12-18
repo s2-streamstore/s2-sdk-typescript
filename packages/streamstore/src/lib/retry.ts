@@ -211,7 +211,9 @@ export function createAttemptTimeout(
 	onSend?: ApiClient["onSend"],
 ): AttemptTimeout {
 	const controller = new AbortController();
-	const error = requestTimeoutError(timeoutMillis);
+	// Built on first use: an Error captures a stack trace, and most attempts never time out.
+	let error: TimeoutError | undefined;
+	const timeoutError = () => (error ??= requestTimeoutError(timeoutMillis));
 	let timedOut = false;
 	let cancelTimer: (() => void) | undefined;
 	let settled = false;
@@ -246,8 +248,8 @@ export function createAttemptTimeout(
 			() => {
 				if (settled || callerSignal?.aborted) return;
 				timedOut = true;
-				controller.abort(error);
-				rejectAttempt(error);
+				controller.abort(timeoutError());
+				rejectAttempt(timeoutError());
 			},
 			Math.max(0, timeoutMillis),
 		);
@@ -260,7 +262,9 @@ export function createAttemptTimeout(
 		abortPromise,
 		didTimeout: () => timedOut,
 		abort: () => controller.abort(),
-		error,
+		get error() {
+			return timeoutError();
+		},
 		cleanup: () => {
 			settled = true;
 			cancelTimer?.();

@@ -16,16 +16,21 @@ import type * as Types from "../../../../types.js";
 import { computeAppendRecordFormat } from "../../../../utils.js";
 import type { ReadArgs, ReadBatch } from "../../types.js";
 
-const loadProtoCodec = async () => {
+// Memoized: import() resolves the specifier again on every call, even once loaded.
+let protoCodec: ReturnType<typeof importProtoCodec> | undefined;
+const loadProtoCodec = () => (protoCodec ??= importProtoCodec());
+
+async function importProtoCodec() {
 	try {
 		return await import("../proto.js");
 	} catch (cause) {
+		protoCodec = undefined;
 		throw new ProtocolError(
 			`Failed to load the protobuf codec: ${cause instanceof Error ? cause.message : String(cause)}`,
 			{ cause },
 		);
 	}
-};
+}
 
 function decodeProto<T>(label: string, decode: () => T): T {
 	try {
