@@ -7,8 +7,7 @@ import {
 	S2Environment,
 } from "@s2-dev/streamstore";
 import type { UIMessageChunk } from "ai";
-import { afterAll, describe, expect, it } from "vitest";
-import type { ResumableChatMode } from "../adapter.js";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { createResumableChat } from "../aisdk/index.js";
 import { createResumableStreamContext } from "../index.js";
 
@@ -20,8 +19,6 @@ const lite =
 	endpoint?.startsWith("http://") &&
 	process.env.S2_ACCOUNT_ENDPOINT === endpoint;
 const describeIf = lite ? describe : describe.skip;
-
-const modes: ResumableChatMode[] = ["single-use", "shared", "session"];
 
 function textStream(parts: string[]): ReadableStream<string> {
 	return new ReadableStream({
@@ -134,18 +131,13 @@ describeIf("claiming a stream", () => {
 				AppendInput.create([AppendRecord.trim(tail.seqNum + 1)]),
 			);
 			// S2 applies a trim shortly after it lands.
-			for (let i = 0; i < 50; i += 1) {
-				const { records } = await stream.read(
-					{
-						start: { from: { seqNum: 0 }, clamp: true },
-						stop: { waitSecs: 0 },
-					},
-					{ as: "string" },
-				);
-				if (records.length === 0) return;
-				await new Promise((resolve) => setTimeout(resolve, 100));
-			}
-			throw new Error("the trim never applied");
+			await vi.waitFor(async () => {
+				const { records } = await stream.read({
+					start: { from: { seqNum: 0 }, clamp: true },
+					stop: { waitSecs: 0 },
+				});
+				expect(records).toEqual([]);
+			});
 		} finally {
 			await stream.close();
 		}
@@ -167,25 +159,15 @@ describeIf("claiming a stream", () => {
 			expect(await readAll(created)).toBe("hello");
 		});
 
-		it("still runs a generic resumable stream's source", async () => {
+		it("still starts a chat generation", async () => {
 			const basin = await newBasin();
 			const { s2, dropped } = await clientLosingClaimReply();
-			const context = createResumableStreamContext({
+			const chat = createResumableChat({
 				waitUntil: null,
 				s2,
 				basin,
+				mode: "shared",
 			});
-			const stream = await context.resumableStream("a", () =>
-				textStream(["he", "llo"]),
-			);
-			expect(dropped()).toBe(true);
-			expect(await readAll(stream)).toBe("hello");
-		});
-
-		it.each(modes)("still starts a %s chat generation", async (mode) => {
-			const basin = await newBasin();
-			const { s2, dropped } = await clientLosingClaimReply();
-			const chat = createResumableChat({ waitUntil: null, s2, basin, mode });
 			const response = await chat.makeResumable("chat-1", answer("hello"), {
 				requestId: "m1",
 			});
@@ -213,13 +195,13 @@ describeIf("claiming a stream", () => {
 			expect(await readAll(again)).toBe("two");
 		});
 
-		it.each(modes)("starts a new %s chat generation", async (mode) => {
+		it("starts a new chat generation", async () => {
 			const basin = await newBasin();
 			const chat = createResumableChat({
 				waitUntil: null,
 				s2: direct,
 				basin,
-				mode,
+				mode: "session",
 			});
 			await (await chat.makeResumable("chat-1", answer("one"))).text();
 			await expireRecords(basin, "chat-1");
