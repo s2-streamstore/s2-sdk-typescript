@@ -6,11 +6,13 @@ import {
 	S2,
 	S2Environment,
 	type S2Stream,
+	SeqNumMismatchError,
 } from "@s2-dev/streamstore";
 import { afterAll, describe, expect, it } from "vitest";
 import { persistToS2 } from "../protocol.js";
 
-// The proxy speaks plain HTTP/1.1, so these tests need a local S2 Lite.
+// The proxy speaks plain HTTP/1.1, so these tests need a local S2 server
+// over plain HTTP, such as S2 Lite.
 const endpoint = process.env.S2_BASIN_ENDPOINT;
 const lite =
 	!!process.env.S2_ACCESS_TOKEN &&
@@ -18,7 +20,7 @@ const lite =
 	process.env.S2_ACCOUNT_ENDPOINT === endpoint;
 const describeIf = lite ? describe : describe.skip;
 
-describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
+describeIf("persistToS2 when an append's reply is lost", () => {
 	const direct = lite
 		? new S2(S2Environment.parse() as { accessToken: string })
 		: (undefined as unknown as S2);
@@ -106,7 +108,7 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 			beforeDrop ? beforeDrop(stream) : Promise.resolve(),
 		);
 		const viaProxy = new S2({
-			accessToken: "test",
+			accessToken: process.env.S2_ACCESS_TOKEN!,
 			endpoints: { account: proxy.url, basin: proxy.url },
 		});
 		const s2 = {
@@ -194,7 +196,7 @@ describeIf("persistToS2 when an append's reply is lost (S2 Lite)", () => {
 		);
 		const { done, appended } = persist(s2, basin, ["alpha", "beta", "gamma"]);
 
-		await expect(done).rejects.toThrow();
+		await expect(done).rejects.toBeInstanceOf(SeqNumMismatchError);
 		expect(appended).toEqual([]);
 	}, 30_000);
 
