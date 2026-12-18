@@ -2,4 +2,4 @@
 "@s2-dev/resumable-stream": patch
 ---
 
-Avoid emitting a duplicate synthetic `RUN_FINISHED` chunk in `@s2-dev/resumable-stream/tanstack-ai/client` when a reconnect attempt receives HTTP 204 after a terminal chunk was already yielded, and move `yield` outside JSON-parse `try`/`catch` blocks in SSE client iterators.
+`@s2-dev/resumable-stream/tanstack-ai/client` now ends each send with exactly one terminal chunk: a reconnect that gets HTTP 204 after `RUN_FINISHED` no longer adds a second, synthetic one, and a later turn that finished during reconnect backoff still gets one, so its `sendMessage()` resolves. In both client helpers, an error thrown into the subscription iterator now propagates instead of being swallowed or triggering a reconnect.
