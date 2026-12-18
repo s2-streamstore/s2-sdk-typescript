@@ -1,10 +1,6 @@
 /**
- * S2 delivery durability for TanStack AI's resumable streams.
- *
- * Pass `s2Stream(request)` wherever TanStack takes a durability adapter:
- * `toServerSentEventsResponse(stream, { durability: { adapter } })` on the
- * `POST` and `resumeServerSentEventsResponse({ adapter })` on the `GET`. Each
- * run is one S2 stream, written by a single fenced producer.
+ * S2 storage for TanStack AI's resumable streams: {@link s2Stream}, a
+ * durability adapter, and {@link cancelRun}, the server side of `cancelUrl`.
  */
 import {
 	AppendInput,
@@ -45,45 +41,54 @@ import {
 } from "../shared.js";
 
 /**
- * A position in a run: the S2 sequence number of a chunk's last record, or
- * TanStack's `-1` (from the start) and `now` (from the tail).
+ * Where to resume a run: the S2 sequence number of a chunk's last record, or
+ * TanStack's `"-1"` (the start) or `"now"` (the end).
  */
 export type S2StreamOffset = string;
 
-/** Names a run without a `Request`, for example in a server function. */
+/** A run named without a `Request`, as in a server function. */
 export interface S2StreamInit {
+	/** The run's ID. */
 	runId: string;
-	/** The offset to resume after. Defaults to `null`, a producer. */
+	/**
+	 * Where to resume. Without one, the call produces the run.
+	 * @defaultValue `null`
+	 */
 	offset?: string | null;
 }
 
+/** Options for {@link s2Stream} and {@link cancelRun}. */
 export interface S2StreamOptions {
 	/**
-	 * The S2 client to use; the caller owns it. Defaults to one client for the
-	 * process, made from `S2_ACCESS_TOKEN` and `S2Environment`.
+	 * The S2 client to use. You own its lifecycle.
+	 * @defaultValue one client for the process, from `S2_ACCESS_TOKEN` and `S2Environment`
 	 */
 	s2?: S2;
-	/** Basin that holds the runs. Defaults to `process.env.S2_BASIN`. */
+	/**
+	 * The basin that holds the runs.
+	 * @defaultValue `process.env.S2_BASIN`
+	 */
 	basin?: string;
-	/** Prefix for each run's stream name. Defaults to `tanstack-ai/runs/`. */
+	/**
+	 * Prefix of each run's stream name, followed by the run ID.
+	 * @defaultValue `"tanstack-ai/runs/"`
+	 */
 	streamPrefix?: string;
 	/**
-	 * Aborted with TanStack's `RUN_CANCEL_REASON` when {@link cancelRun} asks
-	 * this run to stop, from any host. Pass the same controller to `chat()` and
-	 * to the response helper: the model stops, and TanStack ends the run with
-	 * its `RUN_ERROR`. Without it, a cancel does not stop the run.
+	 * Where a run is produced: aborted with TanStack's `RUN_CANCEL_REASON` when
+	 * {@link cancelRun} stops the run. Pass the same controller to `chat()` and
+	 * to the response helper. Without it, a cancel does not stop the run.
 	 */
 	abortController?: AbortController;
 	/**
-	 * How long a run may go without a new record before readers end it with a
-	 * `RUN_ERROR`. A live producer appends a heartbeat every third of this
-	 * while the model is quiet, so only a dead producer reaches it. Defaults to
-	 * 30000.
+	 * How long a run may go without a record before a reader ends it. A live
+	 * producer heartbeats every third of this while the model is quiet.
+	 * @defaultValue `30000`
 	 */
 	leaseMs?: number;
 	/**
-	 * How long a join from the start or the tail waits for the run to appear
-	 * before failing. Defaults to 1000.
+	 * How long a join waits for a run to appear.
+	 * @defaultValue `1000`
 	 */
 	firstChunkDeadlineMs?: number;
 }
@@ -410,17 +415,33 @@ interface Producer {
 }
 
 /**
- * TanStack AI delivery durability on S2. One S2 stream per run.
+ * A TanStack `StreamDurability` that stores each run in its own S2 stream.
  *
- * - The run comes from the `X-Run-Id` header or the `?runId` query, which
- *   TanStack's clients send. A `Request` that names neither throws.
- * - Offsets are S2 sequence numbers. `read` ends only at the producer's
- *   `close()`, never at a terminal chunk, as TanStack requires.
- * - The producer claims the run with a fencing token, so a second producer for
- *   the same run fails instead of writing over it.
- * - {@link cancelRun} stops a run from any host, through `abortController`.
- * - A producer that dies without `close()` is ended by its readers after
- *   `leaseMs` without a record.
+ * Pass it as `durability.adapter` where a run is produced, and as `adapter`
+ * where one is joined. It works with TanStack's SSE, NDJSON and JSON response
+ * helpers. A second producer for the same run fails instead of writing over
+ * it, and a run whose producer dies is ended by its readers after `leaseMs`.
+ *
+ * @param source - The `Request`, which carries the run ID (`X-Run-Id` or
+ *   `?runId`) and where to resume (`Last-Event-ID` or `?offset`), or a
+ *   {@link S2StreamInit}.
+ * @param options - Where runs are stored, and how they are stopped and ended.
+ * @returns The durability adapter for this run.
+ * @throws If `source` names no run, or an offset or option is invalid.
+ *
+ * @example
+ * ```ts
+ * // POST: produce the run.
+ * const abortController = new AbortController();
+ * const adapter = s2Stream(request, { abortController });
+ * return toServerSentEventsResponse(
+ *   chat({ adapter: model, messages, abortController }),
+ *   { abortController, durability: { adapter } },
+ * );
+ *
+ * // GET: join it.
+ * return resumeServerSentEventsResponse({ adapter: s2Stream(request) });
+ * ```
  */
 export function s2Stream(
 	source: Request | S2StreamInit,
@@ -980,13 +1001,26 @@ export function s2Stream(
 }
 
 /**
- * Stops a run from any host: the server side of TanStack's `cancelUrl`. It
- * records a cancel request on the run; the producer sees it within about a
+ * Stops a run from any server: the server side of TanStack's `cancelUrl`.
+ *
+ * Records a cancel request on the run. The producer sees it within about a
  * second and aborts its `abortController` with `RUN_CANCEL_REASON`, and
- * TanStack ends the run with its `RUN_ERROR`, as its own cancel does. A cancel
- * that arrives before the run starts ends it in advance, so the model never
- * runs. Returns `false` if the run had already ended, or its last chunk had;
- * a run whose last chunk was already on its way can still finish.
+ * TanStack ends the run with its `RUN_ERROR`. A cancel that arrives before the
+ * run starts ends it in advance, so the model never runs.
+ *
+ * @param runId - The run to stop.
+ * @param options - The `s2`, `basin` and `streamPrefix` the run is stored with.
+ * @returns `true` if the cancel was recorded while the run was going, `false`
+ *   if the run had already ended. A run whose last chunk was already on its
+ *   way can still finish.
+ *
+ * @example
+ * ```ts
+ * // POST /api/chat/cancel
+ * const { runId } = await request.json();
+ * await cancelRun(runId);
+ * return new Response(null, { status: 204 });
+ * ```
  */
 export async function cancelRun(
 	runId: string,

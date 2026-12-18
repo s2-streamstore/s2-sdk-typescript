@@ -1,6 +1,6 @@
 <div align="center">
   <h1>@s2-dev/resumable-stream</h1>
-  <p>Resumable streams backed by S2.</p>
+  <p>Resumable streams for AI apps, backed by <a href="https://s2.dev">S2</a>.</p>
 
   <p>
     <!-- Discord (chat) -->
@@ -10,21 +10,31 @@
   </p>
 </div>
 
+When a connection drops or a page reloads, the response picks up where it
+left off. Every stream is stored in S2, so any server instance can resume,
+replay or stop it.
+
+**Contents:** [Install](#install) · [Setup](#setup) ·
+[Generic resumer](#generic-resumer) · [AI SDK](#ai-sdk) ·
+[Anthropic](#anthropic) · [TanStack AI](#tanstack-ai) ·
+[Production notes](#production-notes)
+
 ## Install
 
 ```bash
 npm install @s2-dev/resumable-stream @s2-dev/streamstore
 ```
 
-Requires `@s2-dev/streamstore ^0.36.0`. Framework adapters use optional peer dependencies (`ai >= 5.0.0`, `@anthropic-ai/sdk`, `@tanstack/ai ^1.15.0`).
+Requires `@s2-dev/streamstore` ^0.36.0. The framework adapters use optional
+peer dependencies: `ai` >= 5.0.0, `@anthropic-ai/sdk`, and `@tanstack/ai`
+^1.15.0.
 
-## Usage
+## Setup
 
-To use this package, create an S2 [access token](https://s2.dev/docs/access-control) and a basin.
-
-1. Sign up [here](https://s2.dev/dashboard), generate an access token and set it as `S2_ACCESS_TOKEN` in your env.
-
-2. Create a basin with **Create Stream on Append** enabled and set its name as `S2_BASIN`. Set retention and delete-on-empty age so finished streams expire automatically:
+1. Create an [access token](https://s2.dev/docs/access-control) in the
+   [S2 dashboard](https://s2.dev/dashboard) and set it as `S2_ACCESS_TOKEN`.
+2. Create a basin with **Create Stream on Append** and set its name as
+   `S2_BASIN`. Retention and delete-on-empty make finished streams expire:
 
 ```bash
 s2 create-basin my-resumable-streams \
@@ -33,56 +43,33 @@ s2 create-basin my-resumable-streams \
   --delete-on-empty-min-age 1d
 ```
 
-Leave **Create Stream on Read** off when using `resumeExistingStream`, `hasExistingStream`, or the `./aisdk`, `./anthropic`, and `./tanstack-ai` adapters so probing a missing stream returns `null` / `204` instead of creating an empty stream. Enable **Create Stream on Read** only if you use `resumeStream` and want a read before the first append to create an empty stream.
+Leave **Create Stream on Read** off, so that probing a missing stream returns
+`null` or `204` instead of creating it. Turn it on only if you use
+`resumeStream` and want a read before the first append to create an empty
+stream.
 
-The incoming stream is batched and the batch size can be changed by setting `S2_BATCH_SIZE`. The maximum time to wait before flushing a batch can be tweaked by setting `S2_LINGER_DURATION_MS` to a duration in milliseconds.
+| Import | Use it for |
+| --- | --- |
+| `@s2-dev/resumable-stream` | Any text or SSE stream. A drop-in replacement for Vercel's `resumable-stream`. |
+| `@s2-dev/resumable-stream/aisdk` | The AI SDK's `useChat`. |
+| `@s2-dev/resumable-stream/anthropic` | Anthropic's `client.messages.stream()`, on the server. |
+| `@s2-dev/resumable-stream/anthropic/client` | Following an Anthropic stream from the browser. |
+| `@s2-dev/resumable-stream/tanstack-ai` | TanStack AI's built-in resumable streams. |
 
-The package exposes these entry points:
+Every entry point splits payloads larger than S2's 1 MiB record limit, such as
+10 MiB files or tool outputs, across records and reassembles them on read.
 
-- **`@s2-dev/resumable-stream`**: a drop-in replacement for Vercel's `resumable-stream` (`createResumableStreamContext` with `resumableStream`, `createNewResumableStream`, `resumeExistingStream`, `hasExistingStream`, `resumeStream`, `stopStream`, and `close`). Use for plain text or SSE streams, including the AI SDK's `consumeSseStream` pattern.
-- **`@s2-dev/resumable-stream/aisdk`**: a higher-level helper over `UIMessageChunk` streams for the AI SDK's `useChat`, with shared/session stream modes, server-side `stop`, `requestId` retry rejoin, and `readStoredChunks`. See the [AI SDK section](#ai-sdk) below.
-- **`@s2-dev/resumable-stream/anthropic`**: persists and replays raw `client.messages.stream(...)` events. See the [Anthropic section](#anthropic) below.
-- **`@s2-dev/resumable-stream/anthropic/client`**: browser helpers for subscribing to and reconnecting against the replay.
-- **`@s2-dev/resumable-stream/tanstack-ai`**: `s2Stream`, an S2 durability adapter for TanStack AI's built-in resumable streams, and `cancelRun` for its `cancelUrl`. See the [TanStack AI section](#tanstack-ai) below.
+## Generic resumer
 
-All entry points automatically split payloads larger than S2's 1 MiB per-record limit (for example, 10 MiB+ files or tool outputs) across multiple S2 records and transparently reassemble them on read.
-
-## Migrating from `resumable-stream`
-
-If you already use `resumable-stream`, swap the import for a drop-in change or switch to `@s2-dev/resumable-stream/aisdk` for `useChat`.
-
-### 1. Drop-in swap (smallest diff)
-
-Set `S2_ACCESS_TOKEN` and `S2_BASIN` (use the `s2 create-basin` flags above for automatic stream expiration, and a basin or stream-name prefix such as `chat-${id}` in place of `keyPrefix`), then swap the package import:
-
-```diff
-- import { createResumableStreamContext } from "resumable-stream";
-+ import { createResumableStreamContext } from "@s2-dev/resumable-stream";
-  import { after } from "next/server";
-
-  const streamContext = createResumableStreamContext({
-    waitUntil: after,
-+   compression: "gzip", // optional; recommended for large tool outputs / files
-  });
-```
-
-Your existing `consumeSseStream` (`createNewResumableStream`) and resume (`resumeExistingStream` / `hasExistingStream`) routes work as shown in [Using with the AI SDK's `consumeSseStream`](#using-with-the-ai-sdks-consumessestream) below.
-
-### 2. Upgrade to `@s2-dev/resumable-stream/aisdk` (recommended for `useChat`)
-
-When you are ready to simplify further, the `./aisdk` adapter removes the `activeStreamId` column from your database (`mode: "shared"` reuses one `chat-${id}` stream per chat and returns `204` automatically when idle), adds cross-instance `chat.stop()` that aborts the upstream `streamText` call via `abortSignal`, and lets retry POSTs rejoin with `requestId`. See the [AI SDK section](#ai-sdk) below.
-
-## Generic resumer (Vercel `resumable-stream` drop-in)
+The API of Vercel's
+[`resumable-stream`](https://github.com/vercel/resumable-stream), for any
+stream of text or SSE.
 
 ```ts
 import { createResumableStreamContext } from "@s2-dev/resumable-stream";
 import { after, type NextRequest } from "next/server";
 
-const streamContext = createResumableStreamContext({
-  waitUntil: after,
-  // Optional: accessToken, basin, endpoints, compression ("gzip" | "zstd"), or an existing s2 client.
-  // Defaults to S2_ACCESS_TOKEN, S2_BASIN, and S2_ACCOUNT_ENDPOINT / S2_BASIN_ENDPOINT env vars.
-});
+const streamContext = createResumableStreamContext({ waitUntil: after });
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ streamId: string }> }) {
   const { streamId } = await params;
@@ -116,9 +103,12 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ stre
 }
 ```
 
-### Using with the AI SDK's `consumeSseStream`
+### With the AI SDK's `consumeSseStream`
 
-If you already follow the [AI SDK resumable streams guide](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams), use `@s2-dev/resumable-stream` to persist the serialized SSE. Use one unique stream ID per generation. The following excerpts use AI SDK 7.
+If you follow the AI SDK's
+[resumable streams guide](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams),
+persist the serialized SSE with one unique stream ID per generation. These
+excerpts use AI SDK 7:
 
 ```ts
 // app/api/chat/route.ts
@@ -155,73 +145,89 @@ return new Response(stream.pipeThrough(new TextEncoderStream()), {
 });
 ```
 
-`createNewResumableStream` writes directly from `makeStream()` to S2 without buffering an unread tee branch in memory, and only opens an S2 reader if you consume the returned `ReadableStream`. Call `streamContext.hasExistingStream(streamId)` to probe stream state (`null`, `true`, or `"DONE"`), or `streamContext.close()` to release owned S2 connections on shutdown.
+### Migrating from `resumable-stream`
 
-`createResumableStreamContext` options:
+Swap the import. Set `S2_ACCESS_TOKEN` and `S2_BASIN`, and where you used
+`keyPrefix`, use a basin or a stream-name prefix such as `chat-${id}`:
 
-| Option | Description |
-| --- | --- |
-| `waitUntil` | Required. Keeps S2 persistence alive after the response returns: `after` from `next/server`, or `waitUntil` from `@vercel/functions` or `cloudflare:workers`. Pass `null` on long-running servers. |
-| `accessToken` | S2 access token. Defaults to `S2_ACCESS_TOKEN` (omit when passing `s2`). |
-| `basin` | S2 basin name. Defaults to `S2_BASIN`. |
-| `endpoints` | Optional endpoint overrides (e.g. for `s2-lite`). Defaults to `S2_ACCOUNT_ENDPOINT` / `S2_BASIN_ENDPOINT`. |
-| `compression` | Optional request/response compression (`"gzip"`, `"zstd"`, or `"none"`). |
-| `s2` | Existing `S2` client to reuse. The caller owns its lifecycle. |
-| `batchSize` | Max records per S2 append batch. Defaults to `S2_BATCH_SIZE` or `10`. |
-| `lingerDuration` | Max wait in ms before flushing a batch. Defaults to `S2_LINGER_DURATION_MS` or `50`. |
-| `onPersistError` | Called when background persistence fails, or when `createNewResumableStream` cannot claim its stream. Defaults to `console.error`. |
+```diff
+- import { createResumableStreamContext } from "resumable-stream";
++ import { createResumableStreamContext } from "@s2-dev/resumable-stream";
+  import { after } from "next/server";
 
-`ResumableStreamContext` methods:
+  const streamContext = createResumableStreamContext({
+    waitUntil: after,
++   compression: "gzip", // optional; for large tool outputs and files
+  });
+```
 
-| Method | Description |
-| --- | --- |
-| `createNewResumableStream(streamId, makeStream, skipCharacters?)` | Claims a new stream and persists `makeStream()` directly to S2 without `.tee()`. Returns a lazy S2 reader (opens no read session if discarded, as in AI SDK `consumeSseStream`), or `null` if the stream already exists. |
-| `resumableStream(streamId, makeStream, skipCharacters?)` | Creates a new resumable stream (without `.tee()`, returning a lazy S2 reader), resumes it if already active, or returns `null` if already completed. |
-| `resumeExistingStream(streamId, skipCharacters?)` | Resumes an active stream from S2, or returns `null` if missing or already completed. |
-| `hasExistingStream(streamId)` | Probes stream state from the tail without reading payloads: `null` (missing), `true` (active), or `"DONE"` (completed). |
-| `resumeStream(streamId, skipCharacters?)` | Tails an S2 stream from `seqNum: 0`, replaying records even after completion. |
-| `stopStream(streamId)` | Appends a terminal fence to close an active stream for readers. |
-| `close()` | Closes the underlying `S2` client if created by this context (no-op when external `s2` was passed). |
+Your `consumeSseStream` and resume routes keep working. For `useChat`, the
+[AI SDK adapter](#ai-sdk) goes further: it needs no `activeStreamId` column,
+stops a generation from any server, and lets a retried request rejoin it.
 
-A `null` result describes only stream state. S2 errors, such as authentication, missing basin, network, or 5xx errors, reject the returned promise. The exception is `createNewResumableStream`: the AI SDK does not await `consumeSseStream`, so it reports S2 errors to `onPersistError` and returns `null`.
+### API
 
-## How the generic resumer works
+#### createResumableStreamContext(options)
 
-### Creation
-1. The context claims ownership of the S2 stream by appending an initial fence command with a unique session token (`matchSeqNum: 0` for `createNewResumableStream`), preventing concurrent writer races. S2 creates the stream on first append.
-2. Both `createNewResumableStream` and `resumableStream` persist directly from `makeStream()` without `.tee()` and return a lazy reader (`highWaterMark: 0`) that only opens an S2 read session if consumed.
-3. Chunks larger than S2's 1 MiB record limit are automatically split on UTF-8 code-point boundaries into multipart records (`["part", "first" | "more" | "last"]`), batched, and flushed to S2.
-4. When the input stream completes (or errors), a terminal fence command (`end-...` / `error-...`) marks the stream done.
+Returns a `ResumableStreamContext`.
 
-### Resumption
-1. `resumeExistingStream` checks the stream tail first (`hasExistingStream`) and returns `null` if missing or done; otherwise it opens an S2 read session from `seqNum: 0`. `resumeStream` tails from `seqNum: 0` even after completion.
-2. Multipart records are transparently reassembled before enqueuing to the output stream, and optional `skipCharacters` trims leading UTF-16 code units.
-3. When a terminal fence command is encountered, the output stream closes cleanly.
+| Option | Default | Description |
+| --- | --- | --- |
+| `waitUntil` | required | Keeps persistence running after the response returns: `after` from `next/server`, or `waitUntil` from `@vercel/functions` or `cloudflare:workers`. `null` on long-running servers. |
+| `s2` | | An `S2` client to use. You own its lifecycle. |
+| `accessToken` | `S2_ACCESS_TOKEN` | Used without `s2`. |
+| `endpoints` | `S2_ACCOUNT_ENDPOINT`, `S2_BASIN_ENDPOINT` | Used without `s2`, for example with S2 Lite. |
+| `compression` | | `"gzip"`, `"zstd"` or `"none"`. Used without `s2`. |
+| `basin` | `S2_BASIN` | |
+| `batchSize` | `S2_BATCH_SIZE`, or `10` | Records per append. |
+| `lingerDuration` | `S2_LINGER_DURATION_MS`, or `50` | Longest wait before a batch is appended, in milliseconds. |
+| `onPersistError` | `console.error` | Called when background persistence fails, or when `createNewResumableStream` cannot claim its stream. |
 
-## Production notes
+#### ResumableStreamContext
 
-- **Large payloads:** chunks larger than S2's 1 MiB record limit (such as 10 MiB+ base64 files or tool outputs) are automatically split across S2 records and reassembled on replay. Pass `compression: "gzip"` or `"zstd"` (or share a configured `s2` client) to compress large payloads on the wire.
-- **Retention:** chat adapters keep each stream in `single-use`, the last two generations in `shared`, and all generations in `session`. Set basin retention to bound storage.
-- **Auth:** check that the caller owns the chat before `replay` or `stop`.
-- **Leases:** a generation idle longer than `leaseDurationMs` can be taken over. Raise it for long tool calls.
-- **Failures:** persistence errors go to `onPersistError` (default: `console.error`).
-- **Shutdown:** call `chat.close()` (or `streamContext.close()`) when shutting down to release owned S2 connections.
+| Method | Returns | Description |
+| --- | --- | --- |
+| `resumableStream(id, makeStream, skip?)` | stream or `null` | Creates the stream, or resumes it while it is active. `null` once it has completed. |
+| `createNewResumableStream(id, makeStream, skip?)` | stream or `null` | Creates the stream. `null` if it already exists. |
+| `resumeExistingStream(id, skip?)` | stream or `null` | Resumes an active stream. `null` if it is missing or completed. |
+| `hasExistingStream(id)` | `null`, `true` or `"DONE"` | Whether the stream is missing, active or completed, from its tail alone. |
+| `resumeStream(id, skip?)` | stream or `null` | Replays the stream from its start, even after it completed. |
+| `stopStream(id)` | | Ends an active stream for its readers. |
+| `close()` | | Closes the `S2` client the context created. Does nothing for your own `s2`. |
+
+`skip` drops that many leading UTF-16 code units. When they create a stream,
+`resumableStream` and `createNewResumableStream` return a reader that opens an
+S2 read only if you read it, so an unread one, as in `consumeSseStream`, costs
+nothing.
+
+A `null` result only ever describes the stream's state. S2 errors, such as a
+bad token, a missing basin, network or 5xx errors, reject the promise. The
+exception is `createNewResumableStream`, which the AI SDK does not await: it
+reports them to `onPersistError` and returns `null`.
+
+### How it works
+
+1. A new stream is claimed with a fencing token, so two writers cannot race.
+   S2 creates it on the first append.
+2. The source is appended as it arrives, without `.tee()`, with chunks over
+   1 MiB split on UTF-8 boundaries. A final fence marks the end.
+3. A resume checks the tail, reads from the start, reassembles split chunks,
+   and stops at the final fence.
 
 ## AI SDK
 
-Use `@s2-dev/resumable-stream/aisdk` with the AI SDK's stock `DefaultChatTransport`. Each chat gets a stable ID and one shared S2 stream. The POST starts an assistant response and reads it back from S2. On refresh, `useChat` requests the active response from the beginning, then follows new events. An idle chat returns HTTP 204. Keep completed messages in your application history.
+`@s2-dev/resumable-stream/aisdk` works with the AI SDK's stock
+`DefaultChatTransport`. Each chat has a stable ID and one S2 stream. The POST
+starts a response and reads it back from S2. After a reload, `useChat` asks for
+the active response from its start and follows it. An idle chat returns `204`.
+Keep finished messages in your own history.
 
-### Large tool results and files
+### Usage
 
-A **single 10 MiB tool result** works without a custom transport. The adapter splits its serialized UI event into records within [S2's 1 MiB limit](https://s2.dev/docs/platform/limits) and reassembles it before emitting the event. Readers receive the whole result once per replay. Budget memory for a complete event on the server and client. Compression is optional.
-
-If you deploy on [Vercel Functions](https://vercel.com/docs/functions/limitations#request-body-size), streamed responses are exempt from the response size limit. Requests default to 4.5 MB. By default the transport posts the full chat again on the next turn, including large tool results. [Send only the new user message](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence#sending-only-the-last-message) and load history on the server. For large user uploads, send a file reference. Keep large results out of the model prompt if they exceed its context window.
-
-### Next.js with AI SDK 7
-
-Install `@s2-dev/resumable-stream`, `@s2-dev/streamstore`, `ai`, `@ai-sdk/react` and your model provider. Set `S2_ACCESS_TOKEN` and `S2_BASIN` on the server. Enable **Create Stream on Append**. Set retention long enough to cover the generation and reconnect window.
-
-Use `mode: "shared"` when you reuse the stream name across turns. The default `single-use` mode needs a new name every turn. Choose a lease longer than the longest expected pause between model or tool events.
+With Next.js and AI SDK 7. Install `@s2-dev/resumable-stream`,
+`@s2-dev/streamstore`, `ai`, `@ai-sdk/react` and your model provider, and set
+`S2_ACCESS_TOKEN` and `S2_BASIN` on the server. Keep the basin's retention
+longer than a generation plus its reconnect window.
 
 ```ts
 // lib/s2.ts
@@ -237,7 +243,9 @@ export const chat = createResumableChat({
 });
 ```
 
-The example handles new user turns. Supply your own `requireChatAccess`, `loadMessages` and `saveMessage` helpers. Validate incoming messages against your application's schemas and store each message by ID. The history store must also support the size of your messages.
+`mode: "shared"` reuses one stream name per chat across turns; the default,
+`"single-use"`, needs a new name every turn. Choose a lease longer than the
+longest pause between model or tool events.
 
 ```ts
 // app/api/chat/route.ts
@@ -275,9 +283,17 @@ export async function POST(req: Request) {
 }
 ```
 
-On AI SDK 6, use `result.toUIMessageStream({ originalMessages: messages, generateMessageId: generateId, onFinish: ... })` in place of the standalone helper. See the [AI SDK migration guide](https://ai-sdk.dev/docs/migration-guides/migration-guide-7-0#stream-response-helpers).
-
-The function source starts only after S2 grants the claim. A retry with the same `requestId` can rejoin an active generation. Use the supplied `abortSignal` for the model so a browser disconnect leaves generation running. Next.js `after` keeps persistence alive within the function's execution time limit.
+- `requireChatAccess`, `loadMessages` and `saveMessage` are yours. Validate
+  incoming messages against your schemas, store each by ID, and make sure the
+  store holds messages of the sizes you expect.
+- The source starts only once S2 grants the claim. A retry with the same
+  `requestId` rejoins the generation in progress.
+- Pass the given `abortSignal` to the model, so that a browser disconnect
+  leaves the generation running. `after` keeps persistence alive within the
+  function's time limit.
+- On AI SDK 6, use `result.toUIMessageStream({ originalMessages, generateMessageId, onFinish })`
+  instead of the standalone helper. See the
+  [migration guide](https://ai-sdk.dev/docs/migration-guides/migration-guide-7-0#stream-response-helpers).
 
 ```ts
 // app/api/chat/[id]/stream/route.ts
@@ -294,7 +310,8 @@ export async function GET(
 }
 ```
 
-Pass the same ID on every page load, along with saved messages. Leave the partial assistant response out of the initial history so replay can rebuild it.
+On every page load, pass the same ID and the saved messages. Leave out the
+partial assistant message, so that replay can rebuild it.
 
 ```tsx
 // app/chat/[id]/chat.tsx
@@ -322,7 +339,9 @@ export function Chat({ id, messages }: { id: string; messages: UIMessage[] }) {
 }
 ```
 
-With `resume: true`, client `stop()` disconnects the reader. To end generation, add a `POST /api/chat/[id]/stop` handler using the same route params as the GET handler.
+With `resume: true`, the client's `stop()` only disconnects the reader. To end
+the generation, add a `POST /api/chat/[id]/stop` route with the same params as
+the `GET` route:
 
 ```ts
 const { id } = await params;
@@ -331,18 +350,74 @@ await chat.stop(`chat-${id}`);
 return new Response(null, { status: 204 });
 ```
 
-For reading stored chunks directly without waiting for new records (for example to inspect or reconstruct history), `readStoredChunks(stream, fromSeqNum?)` from `@s2-dev/resumable-stream/aisdk` reassembles multipart chunks and yields `{ chunk, nextSeqNum }`.
+See the
+[Bun example](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/ai-sdk-resumable-chat)
+for a text chat with a separate S2 transcript stream.
 
-See the [runnable Bun example](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/ai-sdk-resumable-chat) for a text chat with a separate S2 transcript stream.
+### Large tool results and files
+
+- A single 10 MiB tool result works with the stock transport. It is split
+  across records within [S2's limits](https://s2.dev/docs/platform/limits) and
+  reassembled before its event is emitted, once per replay. Budget memory for
+  one whole event on the server and client. Compression is optional.
+- On [Vercel Functions](https://vercel.com/docs/functions/limitations#request-body-size),
+  streamed responses are exempt from the size limit, but requests default to
+  4.5 MB, and the transport posts the whole chat each turn.
+  [Send only the new message](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence#sending-only-the-last-message)
+  and load history on the server. Send large uploads as file references.
+- Keep results larger than the model's context window out of its prompt.
+
+### API
+
+#### createResumableChat(config)
+
+Returns a `ResumableChat`. The [Anthropic](#anthropic) adapter takes the same
+config.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `waitUntil` | required | Keeps persistence running after the response returns: `after` from `next/server`, or `waitUntil` from `@vercel/functions` or `cloudflare:workers`. `null` on long-running servers. |
+| `basin` | required | |
+| `accessToken` | | Required without `s2`. |
+| `s2` | | An `S2` client to use instead. You own its lifecycle. |
+| `endpoints` | | Used without `s2`, for example with S2 Lite. |
+| `compression` | | `"gzip"`, `"zstd"` or `"none"`. Used without `s2`. |
+| `mode` | `"single-use"` | `"single-use"`: a new stream for each generation. `"shared"`: one stream reused by every generation; replay returns the one in progress. `"session"`: one stream that keeps every generation; replay follows them all. |
+| `leaseDurationMs` | `60000` | `"shared"` and `"session"`: a generation that writes nothing for this long can be taken over. |
+| `batchSize` | `10` | Chunks per append. |
+| `lingerDuration` | `50` | Longest wait before a batch is appended, in milliseconds. |
+| `onError` | `"An error occurred."` | Maps an upstream error to the message the client sees. |
+| `onPersistError` | `console.error` | Called when persisting a generation fails. |
+
+#### ResumableChat
+
+| Method | Description |
+| --- | --- |
+| `makeResumable(name, source, options?)` | Writes `source` to the stream and returns the response, or `409` if the stream is in use. `source` is an async iterable or `ReadableStream`, or a function that returns one; the function runs after the claim, with a signal that aborts on stop or takeover. |
+| `replay(name, options?)` | Streams the stored chunks as SSE. `204` without a generation in progress, unless `live` is set. |
+| `stop(name)` | Ends the generation in progress. `false` if there is none. |
+| `close()` | Closes the `S2` client the chat created. Does nothing for your own `s2`. |
+
+| `makeResumable` option | Default | Description |
+| --- | --- | --- |
+| `delivery` | `"response"` | `"response"` streams the chunks on this response. `"replay"` returns `202`, and the client reads them from `replay`. |
+| `requestId` | | ID of the request, such as the last user message's. A retry with the same ID rejoins the generation in progress instead of getting `409`. |
+
+| `replay` option | Description |
+| --- | --- |
+| `fromSeqNum` | `"session"` only. The S2 position to resume from; the client tracks it from SSE ids. |
+| `live` | `"session"` only. Keeps the response open for later generations, for other tabs. |
+
+#### readStoredChunks(stream, fromSeqNum?)
+
+Yields `{ chunk, nextSeqNum }` for the chunks stored in `stream` now, without
+waiting for new ones, with split chunks reassembled. You own `stream`.
 
 ## Anthropic
 
-The `./anthropic` subpath persists raw `client.messages.stream(...)` events to
-S2 and replays them as SSE that matches the Anthropic wire format.
-
-Demo (Bun server + vanilla-JS client): [`examples/anthropic-resumable-chat`](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/anthropic-resumable-chat).
-
-For chat apps, use `mode: "session"` and read responses from a replay route:
+`@s2-dev/resumable-stream/anthropic` stores the raw events of
+`client.messages.stream()` in S2 and replays them as SSE in Anthropic's wire
+format. For chats, use `mode: "session"` and a replay route.
 
 ```ts
 import Anthropic from "@anthropic-ai/sdk";
@@ -379,9 +454,8 @@ export async function GET(req: Request) {
 }
 ```
 
-The browser helper is a single async generator. POSTs are plain `fetch`;
-`subscribe` handles the SSE tail, cursor tracking, and auto-reconnect with
-`?from=<seqNum>` on body drop:
+In the browser, `subscribe` follows the replay. It tracks the cursor and
+reconnects with `?from=<seqNum>` when the body drops:
 
 ```ts
 import { subscribe } from "@s2-dev/resumable-stream/anthropic/client";
@@ -398,62 +472,43 @@ for await (const event of subscribe({
   url: (cursor) => `/api/chat/stream?id=${chatId}&from=${cursor ?? 0}&live=1`,
   signal: ac.signal,
 })) {
-  // Anthropic events plus the adapter's `error` envelope.
+  // Anthropic events, plus the adapter's `error` envelope.
 }
 ```
 
-The loop ends on body close followed by HTTP 204 from a reconnect, on an
-aborted `signal`, or when `reconnectBackoffMs: []` is passed and the body
-ends without 204.
+The loop ends when a reconnect gets `204`, when `signal` aborts, or, with
+reconnects off, when the body ends.
 
-Server fields:
+See the
+[demo](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/anthropic-resumable-chat),
+a Bun server with a plain JavaScript client.
 
-| Field | Description |
-| --- | --- |
-| `waitUntil` | Required. Keeps persistence running after the response returns: `after` from `next/server`, or `waitUntil` from `@vercel/functions` or `cloudflare:workers`. Pass `null` on long-running servers. |
-| `accessToken` | S2 access token (omit when passing `s2`). |
-| `s2` | Existing `S2` client to reuse instead of creating a new one. |
-| `basin` | S2 basin that stores chat streams. |
-| `endpoints` | Optional S2 endpoint overrides, commonly used with `s2-lite`. |
-| `compression` | Optional S2 request/response compression (`"gzip"`, `"zstd"`, or `"none"`). |
-| `mode` | Storage layout: `single-use`, `shared`, or `session`. Use `session` for multi-turn chats and multi-tab replay. |
-| `batchSize` | Maximum number of chunks to append to S2 at once. Defaults to `10`. |
-| `lingerDuration` | Maximum batching delay in milliseconds. Defaults to `50`. |
-| `leaseDurationMs` | `shared` and `session` mode takeover window for stale active generations. Defaults to `60000`. |
-| `onError` | Maps upstream errors to the stored/rendered error message. |
-| `onPersistError` | Called when persisting a generation fails. Defaults to `console.error`. |
+### API
 
-`makeResumable` fields:
+#### createResumableChat(config)
 
-| Field | Description |
-| --- | --- |
-| `delivery` | `response` streams on the POST response; `replay` returns `202` and expects clients to read from `replay`. Defaults to `response`. |
-| `requestId` | Id of the request, such as the last user message id. A retry with the same id rejoins the active generation instead of getting `409`. |
+Takes the same config and returns the same methods as the
+[AI SDK adapter](#createresumablechatconfig), for Anthropic events.
 
-`replay` fields:
+#### subscribe(options)
 
-| Field | Description |
-| --- | --- |
-| `fromSeqNum` | S2 cursor to resume from. The client tracks this automatically via SSE `id:`. |
-| `live` | `session` mode only. Keeps the SSE open at the tail for future turns. |
+Returns an async iterable of events.
 
-`subscribe` options:
-
-| Field | Description |
-| --- | --- |
-| `url` | Replay URL. String URLs get `?from=<cursor>` appended on reconnect; function URLs receive the cursor. |
-| `signal` | Optional abort signal. |
-| `fetch` | Optional fetch implementation override. |
-| `headers` | Static or lazy headers sent on every request. |
-| `credentials` | Fetch credentials mode. Defaults to `same-origin`. |
-| `reconnectBackoffMs` | Millisecond backoff schedule for reconnects. Pass `[]` to disable reconnect. |
+| Option | Default | Description |
+| --- | --- | --- |
+| `url` | required | The replay URL. A string gets `?from=<cursor>` on reconnect; a function receives the cursor. |
+| `signal` | | Ends the subscription. |
+| `fetch` | `fetch` | |
+| `headers` | | Headers for every request, or a function that returns them. |
+| `credentials` | `"same-origin"` | |
+| `reconnectBackoffMs` | `[0, 250, 500, 1000, 2000, 5000]` | Waits between reconnects, in milliseconds; the last repeats, and any event resets them. `[]` turns reconnects off. |
 
 ## TanStack AI
 
 TanStack AI 1.x has resumable streams built in: the server records each run
 through a durability adapter, and its stock clients reconnect on their own.
-`s2Stream` is that adapter for S2. Use it wherever TanStack takes one, in place
-of `memoryStream`.
+`s2Stream` is that adapter for S2: use it wherever TanStack takes one, in place
+of `memoryStream`. `cancelRun` is the server side of its `cancelUrl`.
 
 ```ts
 import { cancelRun, s2Stream } from "@s2-dev/resumable-stream/tanstack-ai";
@@ -471,8 +526,8 @@ const durability = {
   basin: process.env.S2_BASIN!,
 };
 
-// POST /api/chat: runs the model and records the run. On a reconnect it
-// replays the run instead, and the model is not called again.
+// POST /api/chat: runs the model and records the run. A reconnect replays
+// the run instead, without calling the model again.
 export async function POST(request: Request) {
   const abortController = new AbortController();
   const adapter = s2Stream(request, { ...durability, abortController });
@@ -490,14 +545,14 @@ export async function POST(request: Request) {
   });
 }
 
-// GET /api/chat: joins a run, for example from a second tab or after a reload.
+// GET /api/chat: joins a run, for example after a reload.
 export function GET(request: Request) {
   return resumeServerSentEventsResponse({
     adapter: s2Stream(request, durability),
   });
 }
 
-// POST /api/chat/cancel: ends the run, whichever server is producing it.
+// POST /api/chat/cancel: stops the run, on whichever server runs it.
 export async function cancel(request: Request) {
   const { runId } = await request.json();
   await cancelRun(runId, durability);
@@ -505,54 +560,89 @@ export async function cancel(request: Request) {
 }
 ```
 
-On the client, use TanStack's own connection. It sends the run id, reconnects
-with `Last-Event-ID` after a drop, and calls `cancelUrl` on `stop()`:
+On the client, use TanStack's own connection. It sends the run ID, reconnects
+with `Last-Event-ID`, and calls `cancelUrl` on `stop()`. Its persistence
+rejoins a run in progress after a reload, through the `GET` route.
 
 ```tsx
-import { fetchServerSentEvents, useChat } from "@tanstack/ai-react";
+import {
+  fetchServerSentEvents,
+  localStoragePersistence,
+  useChat,
+} from "@tanstack/ai-react";
 
 const { messages, sendMessage, stop } = useChat({
+  threadId,
   connection: fetchServerSentEvents("/api/chat", {
     cancelUrl: "/api/chat/cancel",
   }),
-  threadId,
+  persistence: localStoragePersistence(),
 });
 ```
 
-How it works:
-
-- Each run is one S2 stream, `tanstack-ai/runs/<runId>` by default
-  (`streamPrefix` changes the prefix). Offsets are S2 sequence numbers.
-- The producer claims the run with a fencing token, so a second producer for
-  the same run fails instead of writing over it. If an append's reply is lost,
-  it reads back what S2 stored before going on, so nothing is lost or written
-  twice.
-- `cancelRun` works from any server, as TanStack's own cancel does on one: it
-  records a cancel request on the run, the producer sees it within about a
-  second and aborts `abortController` with TanStack's `RUN_CANCEL_REASON`, and
-  TanStack stops the model and ends the run in the log with its `RUN_ERROR`.
-  So pass the same `abortController` to `s2Stream`, `chat()` and the response
-  helper. A cancel that arrives before the run starts ends it in advance, so
-  the model never runs.
-- A live producer heartbeats while the model is quiet. If it dies without
-  closing the run, the first read that finds nothing stored for `leaseMs`
-  (default 30 s, by S2's timestamps) ends the run exactly once: with a
-  `RUN_ERROR`, or only the close if the run had finished. This works for short
-  polls too, such as TanStack's JSON transport. A live producer writes at
-  least every two thirds of `leaseMs`, so keep server clocks synced to within
-  a third of it: a reader whose clock runs further ahead of S2's could end a
-  live run.
-- A read retries a failed S2 read from where it stopped, and a run that has
-  expired fails with "Unknown or expired" instead of waiting.
-- A join waits up to `firstChunkDeadlineMs` (default 1 s) for a run to appear.
-- Each batch of chunks reaches the client after one S2 append, or a few for a
-  batch at or over S2's 1 MiB append limit. Use a basin on the Express
-  storage class for the lowest latency.
-
-To keep the conversation across reloads, add TanStack's client persistence,
-such as `localStoragePersistence()`: a reload then rejoins a run in progress
-through the `GET` route.
-
-See
-[`examples/tanstack-ai-chat`](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/tanstack-ai-chat)
+See [`examples/tanstack-ai-chat`](https://github.com/s2-streamstore/s2-sdk-typescript/tree/main/examples/tanstack-ai-chat)
 for a complete app.
+
+### API
+
+#### s2Stream(source, options?)
+
+Returns TanStack's `StreamDurability`. Pass it as `durability.adapter` where a
+run is produced, and as `adapter` where one is joined. It works with all of
+TanStack's response helpers: SSE, NDJSON and JSON.
+
+`source` is the `Request`, which carries the run ID (`X-Run-Id` or `?runId`)
+and where to resume (`Last-Event-ID` or `?offset`). Where there is no request,
+as in a server function, pass `{ runId, offset? }`. Without an offset, the call
+produces the run.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `s2` | one client from the environment | The `S2` client to use. You own its lifecycle. |
+| `basin` | `S2_BASIN` | |
+| `streamPrefix` | `"tanstack-ai/runs/"` | Each run's stream is this prefix plus its run ID. |
+| `abortController` | | Where a run is produced: aborted with `RUN_CANCEL_REASON` when `cancelRun` stops the run. Pass the same one to `chat()` and the response helper. |
+| `leaseMs` | `30000` | How long a run may go without a record before a reader ends it. |
+| `firstChunkDeadlineMs` | `1000` | How long a join waits for a run to appear. |
+
+#### cancelRun(runId, options?)
+
+Stops a run from any server. Takes `s2Stream`'s `s2`, `basin` and
+`streamPrefix`. Resolves to `true` if it recorded the cancel while the run was
+going, and `false` if the run had already ended. A run whose last chunk was
+already on its way can still finish. A cancel that arrives before its run
+starts ends the run in advance, so the model never runs.
+
+### How it works
+
+- Each run is one S2 stream. Its offsets are S2 sequence numbers.
+- The producer claims the run with a fencing token, so a second producer
+  fails. After a lost reply it reads back what S2 stored, so nothing is lost
+  or written twice.
+- `cancelRun` records a cancel request. The producer sees it within about a
+  second and aborts with `RUN_CANCEL_REASON`, and TanStack ends the run with
+  its `RUN_ERROR`, as its own cancel does on one server.
+- The producer heartbeats while the model is quiet. If it dies, the first read
+  that finds nothing new for `leaseMs`, by S2's timestamps, ends the run once:
+  with a `RUN_ERROR`, or just the close if the run had finished. Short JSON
+  polls do this too. Keep server clocks within a third of `leaseMs` of S2's.
+- Reads ride out S2 outages. A run whose records expired fails with "Unknown
+  or expired".
+- Each batch of chunks takes one S2 append, or a few at 1 MiB and over. Use
+  the Express storage class for the lowest latency.
+
+## Production notes
+
+- **Auth:** check that the caller owns the chat or run before a replay, stop
+  or cancel.
+- **Retention:** chat streams keep one generation in `"single-use"`, the last
+  two in `"shared"`, and all of them in `"session"`. Basin retention bounds
+  what is stored.
+- **Compression:** set `compression: "gzip"` or `"zstd"`, or pass a configured
+  `s2` client, to compress large payloads on the wire.
+- **Shutdown:** call `close()` to release the S2 connections the package
+  opened.
+
+## License
+
+MIT
