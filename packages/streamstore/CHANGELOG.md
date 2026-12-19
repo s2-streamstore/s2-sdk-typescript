@@ -1,5 +1,12 @@
 # @s2-dev/streamstore
 
+## 0.36.1
+
+### Patch Changes
+
+- 4e9c818: Expose `reconnects()` on `ReadSession` and `ReadBatchSession` to count underlying stream reconnections after the initial connection. Use it in `@s2-dev/resumable-stream` to verify the opening claim fence (or stream incarnation in `session` mode) on read-session reconnects so delete-and-recreate cannot leak records from a new incarnation or hang at its tail, and anchor `readLastFence` backward scans to explicit `seqNum` windows so concurrent trims or appends cannot cause `tailOffset` drift or overflow.
+- 1d0e42c: On Node.js and Bun 1.3.11+, send unary calls to HTTPS endpoints over the client's HTTP/2 connections, shared with sessions, instead of opening an HTTP/1.1 connection per concurrent request through fetch. The SDK uses fetch when a server does not offer HTTP/2 or `globalThis.fetch` has been replaced. Add a client-level `forceTransport` option (`"fetch"` or `"s2s"`) that applies to unary calls and sessions.
+
 ## 0.36.0
 
 ### Minor Changes
