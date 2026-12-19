@@ -461,10 +461,41 @@ async function hasRecordAt(
 	return batch?.records[0]?.seqNum === seqNum;
 }
 
+async function hasClaimAt(
+	stream: S2Stream,
+	claimSeqNum: number,
+	claimToken: string,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	if (typeof stream.read !== "function") return true;
+	const batch = await stream
+		.read(
+			{
+				start: { from: { seqNum: claimSeqNum } },
+				stop: { limits: { count: 1 }, waitSecs: 0 },
+			},
+			{ as: "string", signal },
+		)
+		.catch((error: unknown) => {
+			if (isMissingStreamError(error) || error instanceof ReadUnwrittenError) {
+				return null;
+			}
+			throw error;
+		});
+	const first = batch?.records[0];
+	return (
+		first !== undefined &&
+		first.seqNum === claimSeqNum &&
+		isFenceRecord(first) &&
+		first.body === claimToken
+	);
+}
+
 async function reapIfStale(
 	stream: S2Stream,
 	{
 		claimSeqNum,
+		claimToken,
 		activeToken,
 		next,
 		leaseDurationMs,
@@ -474,6 +505,7 @@ async function reapIfStale(
 		signal,
 	}: {
 		claimSeqNum: number;
+		claimToken?: string;
 		activeToken: string;
 		next: number;
 		leaseDurationMs: number;
@@ -494,6 +526,20 @@ async function reapIfStale(
 		throw error;
 	}
 	if (tail.seqNum === 0 || tail.seqNum < next) return "expired";
+	// Verify our opening claim fence is still intact at `claimSeqNum`: if the
+	// stream was trimmed past it or deleted and recreated, fail closed instead
+	// of hanging at a new incarnation's tail (SPEC R3, I5, I6, D4).
+	if (claimToken !== undefined) {
+		try {
+			if (!(await hasClaimAt(stream, claimSeqNum, claimToken, signal))) {
+				return "expired";
+			}
+		} catch (error) {
+			if (signal?.aborted) return "open";
+			if (error instanceof S2Error && error.isRetryable()) return "open";
+			throw error;
+		}
+	}
 	// If tail moved past `next` while we are idle, verify `next` is still
 	// readable: if records at `next` expired after a reconnect, S2 clamped our
 	// read session to tail and will never deliver `next` (SPEC R3, I5, I6).
@@ -589,6 +635,7 @@ export async function* consumeGenerationSession(
 	let observedAt = now();
 	let checkedAfterCaughtUp = false;
 	let terminated = false;
+	let seenReconnects = opened.session.reconnects?.() ?? 0;
 
 	let pending: ReturnType<typeof opened.reader.read> | undefined;
 	try {
@@ -616,6 +663,7 @@ export async function* consumeGenerationSession(
 			if (result === TIMED_OUT) {
 				const status = await reapIfStale(stream, {
 					claimSeqNum: opened.claimSeqNum,
+					claimToken: opened.claimToken,
 					activeToken,
 					next,
 					leaseDurationMs: leaseDurationMs!,
@@ -635,6 +683,24 @@ export async function* consumeGenerationSession(
 
 			pending = undefined;
 			if (result.done) return;
+
+			// If the underlying read session reconnected, verify the opening claim
+			// fence is still intact at `claimSeqNum` before accepting any record
+			// from the new connection. A stream deleted and recreated resets seqNums
+			// to 0, so reconnecting by seqNum alone could deliver records from a new
+			// incarnation (SPEC A5, I5, D4).
+			const currentReconnects = opened.session.reconnects?.() ?? 0;
+			if (currentReconnects !== seenReconnects) {
+				seenReconnects = currentReconnects;
+				const intact = await hasClaimAt(
+					stream,
+					opened.claimSeqNum,
+					opened.claimToken,
+					opened.abort.signal,
+				);
+				if (opened.abort.signal.aborted) return;
+				if (!intact) throw expiredError();
+			}
 
 			const record = result.value;
 			observedAt = now();
@@ -1131,9 +1197,23 @@ export async function readLastFence(
 		let count = 0;
 		let firstSeqNum: number | undefined;
 		let nextSeqNum = tailNextSeqNum;
+		const startSeqNum =
+			prevFirstSeqNum !== undefined
+				? Math.max(0, prevFirstSeqNum - window)
+				: undefined;
+		const stop =
+			startSeqNum !== undefined && prevFirstSeqNum !== undefined
+				? { limits: { count: prevFirstSeqNum - startSeqNum }, waitSecs: 0 }
+				: { waitSecs: 0 };
 		try {
 			const session = await stream.readSession(
-				{ start: { from: { tailOffset: window } }, stop: { waitSecs: 0 } },
+				{
+					start:
+						startSeqNum !== undefined
+							? { from: { seqNum: startSeqNum }, clamp: true }
+							: { from: { tailOffset: window } },
+					stop,
+				},
 				{ as: "string" },
 			);
 			try {
@@ -1167,15 +1247,14 @@ export async function readLastFence(
 		if (
 			firstSeqNum === undefined ||
 			firstSeqNum === 0 ||
-			firstSeqNum === prevFirstSeqNum ||
+			(startSeqNum !== undefined &&
+				(startSeqNum === 0 || firstSeqNum > startSeqNum)) ||
+			(prevFirstSeqNum !== undefined && firstSeqNum >= prevFirstSeqNum) ||
 			(prevFirstSeqNum === undefined && count < window)
 		) {
 			return { fence: null, nextSeqNum };
 		}
-		prevFirstSeqNum =
-			prevFirstSeqNum === undefined
-				? firstSeqNum
-				: Math.min(prevFirstSeqNum, firstSeqNum);
+		prevFirstSeqNum = firstSeqNum;
 	}
 }
 
@@ -1286,6 +1365,7 @@ export async function* tailStringRecords(
 		abort.signal.addEventListener("abort", cancelReader, { once: true });
 		if (abort.signal.aborted) cancelReader();
 		let pending: ReturnType<typeof reader.read> | undefined;
+		let seenReconnects = session.reconnects?.() ?? 0;
 		try {
 			while (!abort.signal.aborted) {
 				pending ??= reader.read();
@@ -1315,6 +1395,18 @@ export async function* tailStringRecords(
 				}
 				pending = undefined;
 				if (result.done) return;
+				const currentReconnects = session.reconnects?.() ?? 0;
+				if (currentReconnects !== seenReconnects) {
+					seenReconnects = currentReconnects;
+					if (incarnation !== undefined) {
+						const currentIncarnation = await readStreamIncarnation(
+							stream,
+							abort.signal,
+						);
+						if (abort.signal.aborted) return;
+						if (currentIncarnation !== incarnation) return;
+					}
+				}
 				delivered = true;
 				const record = result.value;
 				next = record.seqNum + 1;

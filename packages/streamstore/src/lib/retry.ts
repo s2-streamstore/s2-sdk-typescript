@@ -683,6 +683,8 @@ abstract class BaseRetryReadSession<
 	private tail?: API.StreamPosition;
 	private failure?: S2Error;
 	private retries = 0;
+	private openedOnce = false;
+	private reconnectCount = 0;
 	private madeProgress = false;
 	private fetchedRecords = false;
 	private reducedWait = false;
@@ -828,6 +830,8 @@ abstract class BaseRetryReadSession<
 					void opened.cancel().catch(() => {});
 					return;
 				}
+				if (this.openedOnce) this.reconnectCount += 1;
+				this.openedOnce = true;
 				this.reader = opened.getReader();
 			} catch (error) {
 				if (this.isOpen()) await this.retryAfter(s2Error(error));
@@ -984,6 +988,9 @@ abstract class BaseRetryReadSession<
 		return this.tracker.caughtUp().catch((error) => {
 			throw attachErrorContext(error, this.op, 1);
 		});
+	}
+	reconnects() {
+		return this.reconnectCount;
 	}
 
 	async [Symbol.asyncDispose]() {
