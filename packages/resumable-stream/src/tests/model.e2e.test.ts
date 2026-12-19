@@ -19,9 +19,9 @@ import {
 } from "./model/drivers.js";
 import { startTestProxy, type TestProxy } from "./model/proxy.js";
 
-// Runs against a local plain-HTTP S2 Lite server.
 const endpoint = process.env.S2_BASIN_ENDPOINT;
 const lite =
+	!!process.env.S2_LITE &&
 	!!process.env.S2_ACCESS_TOKEN &&
 	endpoint?.startsWith("http://") &&
 	process.env.S2_ACCOUNT_ENDPOINT === endpoint;
