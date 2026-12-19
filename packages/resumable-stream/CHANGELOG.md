@@ -1,5 +1,41 @@
 # @s2-dev/resumable-stream
 
+## 6.0.0
+
+### Major Changes
+
+- fab31c4: Bring all `@s2-dev/resumable-stream` entry points into full compliance with the protocol specification (`SPEC.md`).
+
+  - **Safe claims across all integrations:** Recognize claims whose acknowledgment was lost instead of treating the self-token retry conflict as another writer; resend ambiguous claims once and throw if still unresolved; re-observe on concurrent conflicts or mid-claim deletion; reclaim expired streams (including trim-only streams) over S2's retained fencing token.
+  - **Writer liveness, stop cancellation, and foreign-record resilience:** Idle writers across generic, chat, and TanStack AI integrations now poll for remote stops/takeovers with abortable requests, cancel idle sources immediately on `stopStream` / `stop` / `cancelRun`, heartbeat every `leaseDurationMs / 3` so live idle writers are not reaped, and skip interleaved foreign trim/cancel records without failing the generation. Generic `stopStream` is now conditional on the active generation's claim token (no-op when idle or missing).
+  - **Demand-driven readers, reaping, and read retries:** Unify single-generation readers on a pull-based state machine (`{ highWaterMark: 0 }`) with `AbortSignal` cancellation, unbounded read retries, strict claim/contiguity verification, and automatic reaping of abandoned generations after `leaseDurationMs`.
+  - **Server-assigned timestamps & bare conflict recovery:** Never set client timestamps on S2 fence records; reconcile bare `412` conflicts (such as silent `POST` retries under `fetch`) by reading stored records back before failing.
+  - **Session incarnation cursors:** Chat `session` mode SSE `id:` cursors now encode `<incarnation>:<nextSeqNum>` so reconnects after delete-and-recreate automatically restart from `0` instead of skipping into a new incarnation.
+  - **Breaking:**
+    - Remove the `createResumableStream` and `readableStreamToAsyncIterable` exports from `@s2-dev/resumable-stream`; use `createResumableStreamContext` instead (eliminating the per-call `S2` client leak).
+    - Rename `S2StreamOptions.leaseMs` to `leaseDurationMs` in `@s2-dev/resumable-stream/tanstack-ai` so all integrations share one option name.
+    - Change `SubscribeOptions.url` callback argument in `@s2-dev/resumable-stream/anthropic/client` from `number | undefined` to `string | undefined` for opaque incarnation cursors.
+
+- 02bf4aa: **Breaking:** `@s2-dev/resumable-stream/tanstack-ai` now targets TanStack AI 1.x (`@tanstack/ai ^1.15.0`) and plugs into its built-in resumable streams instead of replacing them.
+
+  - New `s2Stream(request, options)`: an S2 durability adapter for `toServerSentEventsResponse(stream, { durability: { adapter } })` and `resumeServerSentEventsResponse({ adapter })`. Each run is one S2 stream, written by a single fenced producer. Use TanStack's stock clients, such as `fetchServerSentEvents`, which reconnect with `Last-Event-ID` and join runs on their own.
+  - New `cancelRun(runId, options)` for TanStack's `cancelUrl`: it stops a run from any server, even one that has not started yet. The producer aborts its `abortController` with TanStack's `RUN_CANCEL_REASON`, and TanStack ends the run with its `RUN_ERROR`.
+  - A producer heartbeats while the model is quiet. If it dies without closing its run, the first read that finds nothing stored for `leaseMs` ends the run exactly once.
+  - Removed: `createResumableChat` and `readStoredChunks` from `./tanstack-ai`, and the `./tanstack-ai/client` entry point (`createConnection`); use TanStack's stock clients. The `@tanstack/ai-client` peer dependency is gone.
+
+### Minor Changes
+
+- 43fdc52: Fix: `resumableStream` and `resumeStream` now reject on S2 errors (such as authentication, missing basin, network, and 5xx errors) instead of logging them and returning `null`, so a route no longer answers an outage with HTTP 204. `null` from these methods now means only an expected stream state (already completed, or stream not found), matching `hasExistingStream`, `resumeExistingStream`, and the chat adapters. `createNewResumableStream` still returns `null` on S2 errors, because the AI SDK does not await `consumeSseStream`; it now reports them to `onPersistError` (default `console.error`).
+
+### Patch Changes
+
+- 02bf4aa: In `@s2-dev/resumable-stream/anthropic/client`, an error thrown into the `subscribe()` iterator now propagates instead of being swallowed or triggering a reconnect.
+- c04e961: In `shared` chats, a claim and the trim of older generations are one atomic append, so a failed trim can't leave the stream fenced without a writer, and each turn saves a round trip.
+- 34f9ba7: Treat `stream_deletion_pending` (HTTP 409) as a missing stream on read probes (`hasExistingStream`, `resumeExistingStream`, `resumeStream`, `chat.replay`, `readStoredChunks`) instead of throwing while explicit or retention-triggered stream deletion completes.
+- c77d877: Recover when a connection drops after S2 stores an append but before its reply arrives, including on the terminal fence, instead of ending the generation with an error or leaving readers waiting for a terminal fence. Only appends the SDK reports as indefinite are recovered; a definite sequence-number mismatch still fails.
+- b81cd59: Return HTTP 200 response headers immediately from `chat.replay()` in `single-use` and `shared` modes when a generation is active, instead of blocking before sending headers until the first data chunk arrives.
+- 4e9c818: Expose `reconnects()` on `ReadSession` and `ReadBatchSession` to count underlying stream reconnections after the initial connection. Use it in `@s2-dev/resumable-stream` to verify the opening claim fence (or stream incarnation in `session` mode) on read-session reconnects so delete-and-recreate cannot leak records from a new incarnation or hang at its tail, and anchor `readLastFence` backward scans to explicit `seqNum` windows so concurrent trims or appends cannot cause `tailOffset` drift or overflow.
+
 ## 5.0.0
 
 ### Major Changes

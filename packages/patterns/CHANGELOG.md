@@ -1,5 +1,11 @@
 # @s2-dev/streamstore-patterns
 
+## 2.1.6
+
+### Patch Changes
+
+- e694f32: Drop the `nanoid` dependency. `SerializingAppendSession` now generates its writer ID with `crypto.getRandomValues`, keeping the same 12-character length and entropy.
+
 ## 2.1.5
 
 ### Patch Changes
