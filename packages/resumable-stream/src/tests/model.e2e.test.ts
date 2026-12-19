@@ -261,14 +261,8 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 		const handle = direct.basin(basin).stream(s2Name);
 		try {
 			const { tail } = await handle.checkTail();
-			const ack = await handle.append(
-				AppendInput.create([AppendRecord.trim(tail.seqNum + 1)]),
-			);
-			if (ack.start.seqNum >= tail.seqNum + 1) {
-				await handle.append(
-					AppendInput.create([AppendRecord.trim(ack.end.seqNum + 1)]),
-				);
-			}
+			let trimmedUpTo = tail.seqNum + 1;
+			await handle.append(AppendInput.create([AppendRecord.trim(trimmedUpTo)]));
 			await vi.waitFor(
 				async () => {
 					const records = await handle
@@ -291,6 +285,17 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 								r.headers[0]![1] === "trim"
 							),
 					);
+					if (nonTrims.length > 0) {
+						// A concurrent reap or terminal fence can land at or after the
+						// initial trim point; advance the trim past it instead of polling.
+						const needed = nonTrims[nonTrims.length - 1]!.seqNum + 1;
+						if (needed > trimmedUpTo) {
+							trimmedUpTo = needed;
+							await handle.append(
+								AppendInput.create([AppendRecord.trim(trimmedUpTo)]),
+							);
+						}
+					}
 					expect(nonTrims).toEqual([]);
 				},
 				{ timeout: 5_000, interval: 25 },
