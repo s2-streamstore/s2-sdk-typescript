@@ -120,6 +120,30 @@ function matches(req: CapturedRequest, match: RequestMatch): boolean {
 	return true;
 }
 
+interface BunServerLike {
+	readonly port: number;
+	requestIP(req: Request): { address: string; port: number } | null;
+	stop(closeActiveConnections?: boolean): void;
+}
+
+interface BunGlobalLike {
+	serve(options: {
+		port: number;
+		hostname: string;
+		idleTimeout?: number;
+		fetch: (
+			req: Request,
+			server: BunServerLike,
+		) => Response | Promise<Response>;
+	}): BunServerLike;
+}
+
+interface ActiveRead {
+	relayPort: number | undefined;
+	abortUpstream: () => void;
+	abortClient: () => void;
+}
+
 /**
  * Starts a programmable HTTP/1.1 proxy in front of a local s2-lite server.
  * Supports lost acknowledgments, silent POST resends (bare 412s), deterministic
@@ -134,201 +158,473 @@ export async function startTestProxy(
 	const requests: CapturedRequest[] = [];
 	const openSockets = new Set<Socket>();
 	const relayClients = new Set<Socket>();
-	const activeReads = new Set<{
-		client: Socket;
-		upstream: http.ClientRequest;
-		relayPort: number | undefined;
-	}>();
+	const relaySockets = new Map<number, { client: Socket; peer: Socket }>();
+	const activeReads = new Set<ActiveRead>();
 	const clients: S2[] = [];
 	const heldReleasers = new Set<() => void>();
 
-	const forwardOnce = (
-		captured: CapturedRequest,
-		onReply: (reply: http.IncomingMessage) => void,
-		onError: (err: Error) => void,
-	): http.ClientRequest => {
-		const headers = { ...captured.headers, connection: "close" };
-		const out = http.request(
-			{
-				host: upstream.hostname,
-				port: upstream.port || 80,
-				method: captured.method,
-				path: captured.url,
-				headers,
-				agent: false,
-			},
-			onReply,
-		);
-		out.on("error", onError);
-		if (captured.body.length > 0) out.end(captured.body);
-		else out.end();
-		return out;
+	const destroyRelay = (relayPort: number | undefined) => {
+		if (relayPort === undefined) return;
+		const pair = relaySockets.get(relayPort);
+		if (!pair) return;
+		relaySockets.delete(relayPort);
+		pair.client.destroy();
+		pair.peer.destroy();
 	};
 
-	const pipeForward = (
-		captured: CapturedRequest,
-		req: http.IncomingMessage,
-		res: http.ServerResponse,
-	) => {
-		let entry:
-			| {
-					client: Socket;
-					upstream: http.ClientRequest;
-					relayPort: number | undefined;
-			  }
-			| undefined;
-		const cleanup = () => {
-			if (entry) activeReads.delete(entry);
-		};
-		const out = forwardOnce(
-			captured,
-			(reply) => {
-				if (res.writableEnded || req.socket.destroyed) {
-					reply.resume();
+	const bunRuntime = (globalThis as unknown as { Bun?: BunGlobalLike }).Bun;
+
+	let serverPort: number;
+	let closeBackend: () => Promise<void>;
+
+	if (bunRuntime) {
+		// Bun < 1.4.0's `node:http` `ServerResponse` occasionally drops/stalls
+		// asynchronous chunked SSE writes under load (~0.5%). Using `Bun.serve` +
+		// `fetch` avoids the `node:http` polyfill while the TCP relay below still
+		// provides exact socket-level fault injection (`dropAck` / `cutActiveReads`).
+		const forwardHeaders = (req: Request): Headers => {
+			const headers = new Headers();
+			req.headers.forEach((value, key) => {
+				const lower = key.toLowerCase();
+				if (
+					lower === "host" ||
+					lower === "connection" ||
+					lower === "accept-encoding"
+				) {
 					return;
 				}
-				res.writeHead(reply.statusCode ?? 502, reply.headers);
-				if (captured.isSse) {
-					res.flushHeaders?.();
-					reply.on("data", (chunk: Buffer) => {
-						if (!res.writableEnded && !req.socket.destroyed) {
-							res.write(chunk);
+				headers.set(key, value);
+			});
+			return headers;
+		};
+
+		const copyResponseHeaders = (up: Response): Headers => {
+			const headers = new Headers();
+			up.headers.forEach((value, key) => {
+				const lower = key.toLowerCase();
+				if (
+					lower === "connection" ||
+					lower === "transfer-encoding" ||
+					lower === "content-encoding" ||
+					lower === "content-length"
+				) {
+					return;
+				}
+				headers.set(key, value);
+			});
+			return headers;
+		};
+
+		const dropClient = (
+			relayPort: number | undefined,
+			signal: AbortSignal,
+		): Promise<Response> => {
+			destroyRelay(relayPort);
+			// Wait for the destroyed peer socket to abort `req.signal` so no dummy
+			// response bytes can race ahead of socket teardown.
+			return new Promise<Response>((resolve) => {
+				if (signal.aborted) {
+					resolve(new Response(null, { status: 499 }));
+					return;
+				}
+				const finish = () => {
+					clearTimeout(timer);
+					resolve(new Response(null, { status: 499 }));
+				};
+				const timer = setTimeout(finish, 200);
+				signal.addEventListener("abort", finish, { once: true });
+			});
+		};
+
+		const forwardFetch = async (
+			req: Request,
+			captured: CapturedRequest,
+			signal: AbortSignal,
+		): Promise<Response> => {
+			const method = captured.method;
+			const target = `${upstream.origin}${captured.url}`;
+			return await fetch(target, {
+				method,
+				headers: forwardHeaders(req),
+				body:
+					method === "GET" || method === "HEAD" || captured.body.length === 0
+						? undefined
+						: new Uint8Array(captured.body),
+				signal,
+			});
+		};
+
+		const pipeForwardBun = async (
+			req: Request,
+			captured: CapturedRequest,
+			relayPort: number | undefined,
+		): Promise<Response> => {
+			const ac = new AbortController();
+			const onReqAbort = () => ac.abort();
+			if (req.signal.aborted) ac.abort();
+			else req.signal.addEventListener("abort", onReqAbort, { once: true });
+
+			let entry: ActiveRead | undefined;
+			let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+			const cleanup = () => {
+				req.signal.removeEventListener("abort", onReqAbort);
+				if (entry) activeReads.delete(entry);
+			};
+			if (captured.isSse) {
+				entry = {
+					relayPort,
+					abortUpstream: () => {
+						ac.abort();
+						void reader?.cancel().catch(() => {});
+					},
+					abortClient: () => destroyRelay(relayPort),
+				};
+				activeReads.add(entry);
+			}
+
+			let up: Response;
+			try {
+				up = await forwardFetch(req, captured, ac.signal);
+			} catch {
+				cleanup();
+				return await dropClient(relayPort, req.signal);
+			}
+
+			const responseHeaders = copyResponseHeaders(up);
+			if (!captured.isSse || up.status !== 200 || !up.body) {
+				try {
+					const buf = await up.arrayBuffer();
+					cleanup();
+					return new Response(buf, {
+						status: up.status,
+						headers: responseHeaders,
+					});
+				} catch {
+					cleanup();
+					return await dropClient(relayPort, req.signal);
+				}
+			}
+
+			if (ac.signal.aborted) {
+				cleanup();
+				await up.body.cancel().catch(() => {});
+				return await dropClient(relayPort, req.signal);
+			}
+			const bodyReader = up.body.getReader();
+			reader = bodyReader;
+			const body = new ReadableStream<Uint8Array>({
+				async pull(controller) {
+					try {
+						const { done, value } = await bodyReader.read();
+						if (done) {
+							cleanup();
+							controller.close();
+							return;
 						}
-					});
-					reply.on("end", () => {
+						controller.enqueue(value);
+					} catch (err) {
 						cleanup();
-						if (!res.writableEnded) res.end();
+						if (!ac.signal.aborted) controller.error(err);
+						else controller.close();
+					}
+				},
+				async cancel() {
+					cleanup();
+					ac.abort();
+					await bodyReader.cancel().catch(() => {});
+				},
+			});
+			return new Response(body, {
+				status: up.status,
+				headers: responseHeaders,
+			});
+		};
+
+		const bunServer = bunRuntime.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			idleTimeout: 0,
+			async fetch(req, server) {
+				const relayPort = server.requestIP(req)?.port;
+				const url = new URL(req.url);
+				const body =
+					req.method === "GET" || req.method === "HEAD"
+						? Buffer.alloc(0)
+						: Buffer.from(await req.arrayBuffer());
+				const headers: http.IncomingHttpHeaders = {};
+				req.headers.forEach((value, key) => {
+					headers[key.toLowerCase()] = value;
+				});
+				const accept = String(headers.accept ?? "");
+				const captured: CapturedRequest = {
+					method: req.method,
+					url: `${url.pathname}${url.search}`,
+					headers,
+					body,
+					isSse: accept.includes("text/event-stream"),
+				};
+				requests.push(captured);
+
+				const ruleIndex = rules.findIndex((r) => matches(captured, r.match));
+				if (ruleIndex === -1) {
+					return await pipeForwardBun(req, captured, relayPort);
+				}
+				const rule = rules.splice(ruleIndex, 1)[0]!;
+
+				if (rule.kind === "fail") {
+					rule.resolve(captured);
+					return new Response(JSON.stringify(rule.body), {
+						status: rule.status,
+						headers: { "content-type": "application/json" },
 					});
-					reply.on("close", cleanup);
-				} else {
-					reply.pipe(res);
-					reply.on("end", cleanup);
-					reply.on("close", cleanup);
+				}
+
+				if (rule.kind === "hold") {
+					rule.resolveArrived(captured);
+					const decision = await rule.action;
+					if (decision === "drop") {
+						return await dropClient(relayPort, req.signal);
+					}
+					return await pipeForwardBun(req, captured, relayPort);
+				}
+
+				if (rule.kind === "dropAck") {
+					try {
+						const up = await forwardFetch(req, captured, req.signal);
+						const buf = await up.arrayBuffer();
+						if (up.status >= 200 && up.status < 300) {
+							rule.resolve(captured);
+							return await dropClient(relayPort, req.signal);
+						}
+						return new Response(buf, {
+							status: up.status,
+							headers: copyResponseHeaders(up),
+						});
+					} catch {
+						return await dropClient(relayPort, req.signal);
+					}
+				}
+
+				// resendAppend: commit once, discard 2xx, resend identical POST, return 2nd reply.
+				try {
+					const up = await forwardFetch(req, captured, req.signal);
+					const buf = await up.arrayBuffer();
+					if (up.status < 200 || up.status >= 300) {
+						return new Response(buf, {
+							status: up.status,
+							headers: copyResponseHeaders(up),
+						});
+					}
+					rule.resolve(captured);
+					return await pipeForwardBun(req, captured, relayPort);
+				} catch {
+					return await dropClient(relayPort, req.signal);
 				}
 			},
-			() => {
-				cleanup();
-				if (!req.socket.destroyed) req.socket.destroy();
-			},
-		);
-		if (captured.isSse) {
-			entry = {
-				client: req.socket,
-				upstream: out,
-				relayPort: req.socket.remotePort,
+		});
+		serverPort = bunServer.port;
+		closeBackend = async () => {
+			bunServer.stop(true);
+		};
+	} else {
+		const forwardOnce = (
+			captured: CapturedRequest,
+			onReply: (reply: http.IncomingMessage) => void,
+			onError: (err: Error) => void,
+		): http.ClientRequest => {
+			const headers = captured.isSse
+				? { ...captured.headers, connection: "close" }
+				: captured.headers;
+			const out = http.request(
+				{
+					host: upstream.hostname,
+					port: upstream.port || 80,
+					method: captured.method,
+					path: captured.url,
+					headers,
+					...(captured.isSse ? { agent: false } : {}),
+				},
+				onReply,
+			);
+			out.on("error", onError);
+			if (captured.body.length > 0) out.end(captured.body);
+			else out.end();
+			return out;
+		};
+
+		const pipeForward = (
+			captured: CapturedRequest,
+			req: http.IncomingMessage,
+			res: http.ServerResponse,
+		) => {
+			let entry: ActiveRead | undefined;
+			const cleanup = () => {
+				if (entry) activeReads.delete(entry);
 			};
-			activeReads.add(entry);
-			res.on("close", () => {
-				cleanup();
-				if (!res.writableEnded) out.destroy();
-			});
-		}
-	};
-
-	const server = http.createServer((req, res) => {
-		const parts: Buffer[] = [];
-		req.on("data", (chunk: Buffer) => parts.push(chunk));
-		req.on("end", () => {
-			const accept = String(req.headers.accept ?? "");
-			const captured: CapturedRequest = {
-				method: req.method ?? "GET",
-				url: req.url ?? "/",
-				headers: { ...req.headers },
-				body: Buffer.concat(parts),
-				isSse: accept.includes("text/event-stream"),
-			};
-			requests.push(captured);
-
-			const ruleIndex = rules.findIndex((r) => matches(captured, r.match));
-			if (ruleIndex === -1) {
-				pipeForward(captured, req, res);
-				return;
-			}
-			const rule = rules.splice(ruleIndex, 1)[0]!;
-
-			if (rule.kind === "fail") {
-				rule.resolve(captured);
-				const payload = JSON.stringify(rule.body);
-				res.writeHead(rule.status, {
-					"content-type": "application/json",
-					"content-length": Buffer.byteLength(payload),
-				});
-				res.end(payload);
-				return;
-			}
-
-			if (rule.kind === "hold") {
-				rule.resolveArrived(captured);
-				void rule.action.then((decision) => {
-					if (decision === "drop") {
-						if (!req.socket.destroyed) req.socket.destroy();
+			const out = forwardOnce(
+				captured,
+				(reply) => {
+					if (res.writableEnded || req.socket.destroyed) {
+						reply.resume();
 						return;
 					}
-					pipeForward(captured, req, res);
+					const { connection: _connection, ...responseHeaders } = reply.headers;
+					res.writeHead(reply.statusCode ?? 502, responseHeaders);
+					if (captured.isSse) {
+						res.flushHeaders?.();
+						reply.on("data", (chunk: Buffer) => {
+							if (!res.writableEnded && !req.socket.destroyed) {
+								res.write(chunk);
+							}
+						});
+						reply.on("end", () => {
+							cleanup();
+							if (!res.writableEnded) res.end();
+						});
+						reply.on("close", () => {
+							cleanup();
+							if (!res.writableEnded && !req.socket.destroyed) {
+								req.socket.destroy();
+							}
+						});
+					} else {
+						reply.pipe(res);
+						reply.on("end", cleanup);
+						reply.on("close", cleanup);
+					}
+				},
+				() => {
+					cleanup();
+					if (!req.socket.destroyed) req.socket.destroy();
+				},
+			);
+			if (captured.isSse) {
+				entry = {
+					relayPort: req.socket.remotePort,
+					abortUpstream: () => out.destroy(),
+					abortClient: () => {
+						if (!req.socket.destroyed) req.socket.destroy();
+					},
+				};
+				activeReads.add(entry);
+				res.on("close", () => {
+					cleanup();
+					if (!res.writableEnded) out.destroy();
 				});
-				return;
 			}
+		};
 
-			if (rule.kind === "dropAck") {
+		const server = http.createServer((req, res) => {
+			const parts: Buffer[] = [];
+			req.on("data", (chunk: Buffer) => parts.push(chunk));
+			req.on("end", () => {
+				const accept = String(req.headers.accept ?? "");
+				const captured: CapturedRequest = {
+					method: req.method ?? "GET",
+					url: req.url ?? "/",
+					headers: { ...req.headers },
+					body: Buffer.concat(parts),
+					isSse: accept.includes("text/event-stream"),
+				};
+				requests.push(captured);
+
+				const ruleIndex = rules.findIndex((r) => matches(captured, r.match));
+				if (ruleIndex === -1) {
+					pipeForward(captured, req, res);
+					return;
+				}
+				const rule = rules.splice(ruleIndex, 1)[0]!;
+
+				if (rule.kind === "fail") {
+					rule.resolve(captured);
+					const payload = JSON.stringify(rule.body);
+					res.writeHead(rule.status, {
+						"content-type": "application/json",
+						"content-length": Buffer.byteLength(payload),
+					});
+					res.end(payload);
+					return;
+				}
+
+				if (rule.kind === "hold") {
+					rule.resolveArrived(captured);
+					void rule.action.then((decision) => {
+						if (decision === "drop") {
+							if (!req.socket.destroyed) req.socket.destroy();
+							return;
+						}
+						pipeForward(captured, req, res);
+					});
+					return;
+				}
+
+				if (rule.kind === "dropAck") {
+					forwardOnce(
+						captured,
+						(reply) => {
+							const ok =
+								(reply.statusCode ?? 500) >= 200 &&
+								(reply.statusCode ?? 500) < 300;
+							if (ok) {
+								reply.resume();
+								reply.on("end", () => {
+									rule.resolve(captured);
+									if (!req.socket.destroyed) req.socket.destroy();
+								});
+								return;
+							}
+							res.writeHead(reply.statusCode ?? 502, reply.headers);
+							reply.pipe(res);
+						},
+						() => {
+							if (!req.socket.destroyed) req.socket.destroy();
+						},
+					);
+					return;
+				}
+
+				// resendAppend: commit once, discard 2xx, resend identical POST, return 2nd reply.
 				forwardOnce(
 					captured,
 					(reply) => {
 						const ok =
 							(reply.statusCode ?? 500) >= 200 &&
 							(reply.statusCode ?? 500) < 300;
-						if (ok) {
-							reply.resume();
-							reply.on("end", () => {
-								rule.resolve(captured);
-								if (!req.socket.destroyed) req.socket.destroy();
-							});
+						if (!ok) {
+							res.writeHead(reply.statusCode ?? 502, reply.headers);
+							reply.pipe(res);
 							return;
 						}
-						res.writeHead(reply.statusCode ?? 502, reply.headers);
-						reply.pipe(res);
+						reply.resume();
+						reply.on("end", () => {
+							rule.resolve(captured);
+							pipeForward(captured, req, res);
+						});
 					},
 					() => {
 						if (!req.socket.destroyed) req.socket.destroy();
 					},
 				);
-				return;
-			}
-
-			// resendAppend: commit once, discard 2xx, resend identical POST, return 2nd reply.
-			forwardOnce(
-				captured,
-				(reply) => {
-					const ok =
-						(reply.statusCode ?? 500) >= 200 && (reply.statusCode ?? 500) < 300;
-					if (!ok) {
-						res.writeHead(reply.statusCode ?? 502, reply.headers);
-						reply.pipe(res);
-						return;
-					}
-					reply.resume();
-					reply.on("end", () => {
-						rule.resolve(captured);
-						pipeForward(captured, req, res);
-					});
-				},
-				() => {
-					if (!req.socket.destroyed) req.socket.destroy();
-				},
-			);
+			});
 		});
-	});
 
-	server.on("connection", (socket) => {
-		openSockets.add(socket);
-		socket.on("close", () => openSockets.delete(socket));
-	});
+		server.keepAliveTimeout = 60_000;
+		server.on("connection", (socket) => {
+			openSockets.add(socket);
+			socket.on("close", () => openSockets.delete(socket));
+		});
 
-	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-	const serverPort = (server.address() as AddressInfo).port;
+		await new Promise<void>((resolve) =>
+			server.listen(0, "127.0.0.1", resolve),
+		);
+		serverPort = (server.address() as AddressInfo).port;
+		closeBackend = () =>
+			new Promise<void>((resolve) => server.close(() => resolve()));
+	}
 
 	// Connect clients through a TCP relay so `activeReads` notices client
-	// disconnects on Bun < 1.4.0, where `node:http` never emits `"close"` on a
-	// response whose client disconnected.
+	// disconnects promptly and `dropAck` / `cutActiveReads` can tear down the
+	// raw TCP socket on both Node.js and Bun.
 	const relay = createNetServer((client) => {
 		const peer = connect(serverPort, "127.0.0.1");
 		client.setNoDelay(true);
@@ -338,22 +634,29 @@ export async function startTestProxy(
 		let relayPort: number | undefined;
 		peer.on("connect", () => {
 			relayPort = peer.localPort;
+			if (relayPort !== undefined) {
+				relaySockets.set(relayPort, { client, peer });
+			}
 		});
 		client.on("error", () => {});
 		peer.on("error", () => {});
 		client.on("close", () => {
 			relayClients.delete(client);
 			if (relayPort !== undefined) {
+				relaySockets.delete(relayPort);
 				for (const entry of [...activeReads]) {
 					if (entry.relayPort === relayPort) {
 						activeReads.delete(entry);
-						entry.upstream.destroy();
+						entry.abortUpstream();
 					}
 				}
 			}
 			peer.destroy();
 		});
-		peer.on("close", () => client.destroy());
+		peer.on("close", () => {
+			if (relayPort !== undefined) relaySockets.delete(relayPort);
+			client.destroy();
+		});
 		client.pipe(peer);
 		peer.pipe(client);
 	});
@@ -483,8 +786,8 @@ export async function startTestProxy(
 			let count = 0;
 			for (const entry of [...activeReads]) {
 				activeReads.delete(entry);
-				entry.upstream.destroy();
-				entry.client.destroy();
+				entry.abortUpstream();
+				entry.abortClient();
 				count += 1;
 			}
 			return count;
@@ -499,8 +802,8 @@ export async function startTestProxy(
 			rules.length = 0;
 			for (const release of [...heldReleasers]) release();
 			for (const entry of [...activeReads]) {
-				entry.upstream.destroy();
-				entry.client.destroy();
+				entry.abortUpstream();
+				entry.abortClient();
 			}
 			activeReads.clear();
 			for (const client of clients) {
@@ -509,12 +812,12 @@ export async function startTestProxy(
 			for (const socket of relayClients) {
 				socket.destroy();
 			}
+			relaySockets.clear();
 			for (const socket of openSockets) {
 				socket.destroy();
 			}
-			await new Promise<void>((resolve) =>
-				relay.close(() => server.close(() => resolve())),
-			);
+			await new Promise<void>((resolve) => relay.close(() => resolve()));
+			await closeBackend();
 		},
 	};
 }

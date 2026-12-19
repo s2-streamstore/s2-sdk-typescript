@@ -1102,4 +1102,40 @@ describe("ReadSession (unit)", () => {
 
 		expect(results).toHaveLength(3);
 	});
+
+	it("tracks underlying stream reconnects via reconnects()", async () => {
+		let attempt = 0;
+		const session = await RetryReadSession.create(
+			async () => {
+				attempt += 1;
+				if (attempt === 1) {
+					return new FakeReadSession({
+						records: [{ seq_num: 0, timestamp: 1, body: "first" }],
+						errorAfterRecords: 1,
+						error: new ServerError({ message: "dropped", status: 503 }),
+					});
+				}
+				return new FakeReadSession({
+					records: [{ seq_num: 1, timestamp: 2, body: "second" }],
+				});
+			},
+			{ wait: 0 },
+			{ minBaseDelayMillis: 1, maxBaseDelayMillis: 1, maxAttempts: 3 },
+		);
+
+		const reader = session.getReader();
+		const r1 = await reader.read();
+		expect(r1.done).toBe(false);
+		expect(r1.value?.body).toBe("first");
+		expect(session.reconnects()).toBe(0);
+
+		const r2 = await reader.read();
+		expect(r2.done).toBe(false);
+		expect(r2.value?.body).toBe("second");
+		expect(session.reconnects()).toBe(1);
+
+		const r3 = await reader.read();
+		expect(r3.done).toBe(true);
+		reader.releaseLock();
+	});
 });

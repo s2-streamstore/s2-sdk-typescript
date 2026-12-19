@@ -426,6 +426,72 @@ describe("claimStream: shared", () => {
 		});
 		expect(handle.readSessionCalls).toBe(2);
 	});
+
+	it("readLastFence terminates promptly when concurrent trims advance past prevFirstSeqNum", async () => {
+		const { readLastFence } = await import("../shared.js");
+		const ts = 10_000_000;
+		const records: ReadRecord<"string">[] = [
+			readRecord({ seqNum: 5, body: "chunk-5", timestamp: ts }),
+		];
+		const handle = new (class extends MockStreamHandle {
+			override async readSession(input?: {
+				start?: { from?: { seqNum?: number; tailOffset?: number } };
+			}) {
+				// Simulate a concurrent trim advancing the earliest readable record past seqNum 5.
+				this.records = [
+					readRecord({ seqNum: 8, body: "chunk-8", timestamp: ts }),
+				];
+				return super.readSession(input);
+			}
+		})(records);
+
+		const result = await readLastFence(handle as any);
+		expect(result).toEqual({ fence: null, nextSeqNum: 6 });
+		expect(handle.readSessionCalls).toBe(1);
+	});
+
+	it("readLastFence still finds the opening fence despite concurrent appends at the tail", async () => {
+		const { readLastFence } = await import("../shared.js");
+		const ts = 10_000_000;
+		const records: ReadRecord<"string">[] = [
+			readRecord({
+				seqNum: 0,
+				body: "holder-active",
+				headers: [["", "fence"]],
+				timestamp: ts,
+			}),
+			...Array.from({ length: 80 }, (_, i) =>
+				readRecord({ seqNum: i + 1, body: `chunk-${i}`, timestamp: ts }),
+			),
+		];
+		const handle = new (class extends MockStreamHandle {
+			override async readSession(input?: {
+				start?: { from?: { seqNum?: number; tailOffset?: number } };
+			}) {
+				// Rapidly append 200 more records at the tail before the backward scan runs.
+				if (this.readSessionCalls === 0) {
+					const base = this.records.length;
+					for (let i = 0; i < 200; i++) {
+						this.records.push(
+							readRecord({
+								seqNum: base + i,
+								body: `later-${i}`,
+								timestamp: ts,
+							}),
+						);
+					}
+				}
+				return super.readSession(input);
+			}
+		})(records);
+
+		const result = await readLastFence(handle as any);
+		expect(result).toEqual({
+			fence: { seqNum: 0, body: "holder-active", active: true },
+			nextSeqNum: 81,
+		});
+		expect(handle.readSessionCalls).toBe(2);
+	});
 });
 
 const takeoverError = () => AppendRecord.string({ body: "error" });

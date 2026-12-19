@@ -252,6 +252,11 @@ export interface ReadSession<Format extends "string" | "bytes" = "string">
 	 * Rejects with the read error or {@link SessionClosedError} if the session ends first.
 	 */
 	caughtUp(): Promise<Types.StreamPosition>;
+	/**
+	 * Number of times the session has opened a new underlying stream after the
+	 * initial connection (for example after a dropped connection or server drain).
+	 */
+	reconnects?(): number;
 }
 
 /**
@@ -320,6 +325,11 @@ export interface ReadBatchSession<Format extends "string" | "bytes" = "string">
 	 * Rejects with the read error or {@link SessionClosedError} if the session ends first.
 	 */
 	caughtUp(): Promise<Types.StreamPosition>;
+	/**
+	 * Number of times the session has opened a new underlying stream after the
+	 * initial connection (for example after a dropped connection or server drain).
+	 */
+	reconnects?(): number;
 }
 
 export type AppendSessionOptions = Types.AppendSessionOptions;

@@ -261,14 +261,8 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 		const handle = direct.basin(basin).stream(s2Name);
 		try {
 			const { tail } = await handle.checkTail();
-			const ack = await handle.append(
-				AppendInput.create([AppendRecord.trim(tail.seqNum + 1)]),
-			);
-			if (ack.start.seqNum >= tail.seqNum + 1) {
-				await handle.append(
-					AppendInput.create([AppendRecord.trim(ack.end.seqNum + 1)]),
-				);
-			}
+			let trimmedUpTo = tail.seqNum + 1;
+			await handle.append(AppendInput.create([AppendRecord.trim(trimmedUpTo)]));
 			await vi.waitFor(
 				async () => {
 					const records = await handle
@@ -291,6 +285,17 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 								r.headers[0]![1] === "trim"
 							),
 					);
+					if (nonTrims.length > 0) {
+						// A concurrent reap or terminal fence can land at or after the
+						// initial trim point; advance the trim past it instead of polling.
+						const needed = nonTrims[nonTrims.length - 1]!.seqNum + 1;
+						if (needed > trimmedUpTo) {
+							trimmedUpTo = needed;
+							await handle.append(
+								AppendInput.create([AppendRecord.trim(trimmedUpTo)]),
+							);
+						}
+					}
 					expect(nonTrims).toEqual([]);
 				},
 				{ timeout: 5_000, interval: 25 },
@@ -301,12 +306,34 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 	}
 
 	async function deleteStream(basin: string, s2Name: string): Promise<void> {
-		await direct.basin(basin).streams.delete({ stream: s2Name });
+		const requestDelete = async () => {
+			await direct
+				.basin(basin)
+				.streams.delete({ stream: s2Name })
+				.catch((err: unknown) => {
+					if (
+						err instanceof ServerError &&
+						(err.hasErrorCode("stream_not_found") ||
+							err.hasErrorCode("stream_deletion_pending") ||
+							err.status === 404)
+					) {
+						return;
+					}
+					throw err;
+				});
+		};
+		await requestDelete();
 		await vi.waitFor(
 			async () => {
 				const handle = direct.basin(basin).stream(s2Name);
 				try {
-					await handle.checkTail();
+					const { tail } = await handle.checkTail();
+					// On a createStreamOnAppend basin, a concurrent reader's conditional
+					// reap POST can fail with 412 while still auto-creating an empty
+					// stream right after deletion; delete it again if so.
+					if (tail.seqNum === 0) {
+						await requestDelete();
+					}
 					throw new Error("still exists");
 				} catch (err) {
 					if (
@@ -507,7 +534,7 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 		}, 15_000);
 
 		it("reclaims expired streams (except TanStack runs) and fails closed on expired readers", async () => {
-			const { basin, driver } = await setupHarness(factory);
+			const { basin, proxy, driver } = await setupHarness(factory);
 			try {
 				const streamId = "expiry-reclaim";
 				const s2Name = driver.s2StreamName(streamId);
@@ -562,6 +589,43 @@ describeIf(`resumable-stream protocol model (seed ${SEED})`, () => {
 							expect(chunks[0]!.payload).toBe("new-gen");
 						}
 					}
+				}
+
+				// Delete-and-recreate while a single-generation reader's socket is cut
+				// must fail closed on reconnect instead of leaking the new incarnation (A5, I5, D4).
+				if (driver.layout !== "run" && driver.layout !== "session") {
+					const recId = "recreate-after-cut";
+					const recS2Name = driver.s2StreamName(recId);
+					const g1 = await driver.startWriter(recId, 10, {
+						delivery: "replay",
+					});
+					expect(g1.status).toBe("claimed");
+					if (g1.status !== "claimed") return;
+					const readerG1 = await driver.openReader(
+						recId,
+						driver.layout === "single" ? "resume" : "replay",
+						{ targetGenId: 10 },
+					);
+					expect(readerG1).not.toBeNull();
+					proxy.cutActiveReads();
+					await g1.writer.emit(0, "incarnation-1");
+					await g1.writer.finish();
+					await deleteStream(basin, recS2Name);
+
+					const g2 = await driver.startWriter(recId, 11, {
+						delivery: "replay",
+					});
+					expect(g2.status).toBe("claimed");
+					if (g2.status !== "claimed") return;
+					await g2.writer.emit(0, "incarnation-2");
+					await g2.writer.finish();
+
+					const items = await readerG1!.drain(5_000);
+					const leaked = items.filter(
+						(i) => i.kind === "chunk" && i.genId !== 10,
+					);
+					expect(leaked).toEqual([]);
+					await readerG1!.cancel();
 				}
 			} finally {
 				await driver.close();
