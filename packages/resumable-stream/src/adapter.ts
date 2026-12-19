@@ -1,40 +1,37 @@
 import {
 	AppendInput,
 	AppendRecord,
-	FencingTokenMismatchError,
 	randomToken,
 	S2,
 	type S2Compression,
 	type S2Endpoints,
 	type S2EndpointsInit,
-	S2Error,
 	type S2Stream,
-	SeqNumMismatchError,
 } from "@s2-dev/streamstore";
 import {
 	appendFenceCommand,
 	dataRecords,
-	isFenceRecord,
 	persistToS2,
 	stoppingGenerationStart,
 	terminalFenceToken,
 } from "./protocol.js";
 import {
-	claimSessionGeneration,
-	claimSharedGeneration,
+	claimStream,
+	incarnationIdForToken,
 	isExpectedTakeover,
-	isFencingOrSeqConflict,
 	isFencingTakeover,
 	readAvailableDataRecords,
+	readGenerationRecords,
 	readLastFence,
 	readSessionReplayState,
+	readStreamIncarnation,
 	replayActiveGenerationStringRecords,
 	replaySessionStringRecords,
 	type SseOptions,
 	type TailedStringRecord,
 	tailAsSse,
-	tailGenerationStringRecords,
 	tailStringRecords,
+	toAbortableAsyncIterable,
 } from "./shared.js";
 
 export type { SseFrame } from "./shared.js";
@@ -42,7 +39,6 @@ export type { SseFrame } from "./shared.js";
 const DEFAULT_BATCH_SIZE = 10;
 const DEFAULT_LINGER_DURATION = 50;
 const DEFAULT_LEASE_DURATION_MS = 60 * 1000;
-const STOP_POLL_MS = 1000;
 
 export const DEFAULT_ERROR_TEXT = "An error occurred.";
 const STREAM_IN_USE_TEXT = "Stream already in use";
@@ -72,8 +68,9 @@ interface ResumableChatBaseConfig {
 	 */
 	mode?: ResumableChatMode;
 	/**
-	 * Applies to `shared` and `session`. If an active generation hasn't written
-	 * a record for this many milliseconds, the next claim takes it over.
+	 * Idle duration (ms) before readers reap an abandoned generation and, in
+	 * `shared` / `session` (or expired streams), claims can take over. Active
+	 * writers heartbeat every `leaseDurationMs / 3` while idle.
 	 * Defaults to 60000.
 	 */
 	leaseDurationMs?: number;
@@ -137,10 +134,13 @@ export interface MakeResumableOptions {
 /** Options for `replay`. */
 export interface ReplayOptions {
 	/**
-	 * Sequence number to start reading from. Only meaningful for
-	 * `mode: "session"`, where replay tails a long-lived log.
+	 * Resume cursor from an SSE `id:` (a non-negative integer sequence number,
+	 * or an opaque `<incarnation>:<seqNum>` string in `mode: "session"`).
+	 * In `single-use` / `shared` modes, skips chunks before this position within
+	 * the active generation; in `session` mode, a cursor from a deleted and
+	 * recreated stream restarts from `0`.
 	 */
-	fromSeqNum?: number;
+	fromSeqNum?: number | string;
 	/**
 	 * Only applies to `mode: "session"`. Keep the response open at the tail so
 	 * future records from later generations are delivered to other tabs.
@@ -253,47 +253,6 @@ async function replayResponse(
 	);
 }
 
-async function* sourceChunks<T>(
-	source: AsyncIterable<T> | ReadableStream<T>,
-	signal: AbortSignal,
-): AsyncIterable<T> {
-	if (!("getReader" in source)) {
-		yield* source;
-		return;
-	}
-	// Even streams that implement AsyncIterable need an owned reader to
-	// interrupt a pending read when a remote stop arrives during a tool call.
-	const reader = source.getReader();
-	const cancel = () => {
-		void reader.cancel(signal.reason).catch(() => {});
-	};
-	signal.addEventListener("abort", cancel, { once: true });
-	try {
-		while (!signal.aborted) {
-			const { done, value } = await reader.read();
-			if (done) return;
-			yield value;
-		}
-	} finally {
-		signal.removeEventListener("abort", cancel);
-		cancel();
-		reader.releaseLock();
-	}
-}
-
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-	if (ms <= 0 || signal.aborted) return Promise.resolve();
-	return new Promise<void>((resolve) => {
-		const finish = () => {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", finish);
-			resolve();
-		};
-		const timer = setTimeout(finish, ms);
-		signal.addEventListener("abort", finish, { once: true });
-	});
-}
-
 export function createChat<T>(
 	config: ResumableChatConfig,
 	adapter: ChatAdapter<T>,
@@ -320,11 +279,14 @@ export function createChat<T>(
 		((err: unknown) =>
 			console.error("[resumable-stream] Persist failed:", err));
 
-	const isShared = mode === "shared" || mode === "session";
 	const isSession = mode === "session";
 	const toBody = (chunk: T): string =>
 		JSON.stringify(
 			adapter.prepareForStorage ? adapter.prepareForStorage(chunk) : chunk,
+		);
+	const reapErrorRecords = () =>
+		dataRecords(
+			toBody(adapter.makeErrorChunk(new Error("Generation lease expired"))),
 		);
 	const streamResponse = (
 		handle: S2Stream,
@@ -332,12 +294,19 @@ export function createChat<T>(
 		prime = false,
 	): Response | Promise<Response> => {
 		const readAbort = new AbortController();
-		const records = closeHandleWhenDone(handle, source(readAbort.signal));
+		let started = false;
+		const records = closeHandleWhenDone(
+			handle,
+			(async function* () {
+				started = true;
+				yield* source(readAbort.signal);
+			})(),
+		);
 		const respond = prime ? replayResponse : tailAsSse;
 		return respond(records, adapter, async () => {
 			readAbort.abort();
 			// A generator cancelled before its first pull never enters finally.
-			await handle.close();
+			if (!started) await handle.close();
 		});
 	};
 
@@ -374,8 +343,21 @@ export function createChat<T>(
 							headers: { "Cache-Control": "no-store" },
 						});
 					}
+					const incarnation = isSession
+						? await readStreamIncarnation(rejoinHandle)
+						: undefined;
 					const response = await streamResponse(rejoinHandle, (signal) =>
-						tailGenerationStringRecords(rejoinHandle, fence.seqNum + 1, signal),
+						readGenerationRecords(rejoinHandle, {
+							claimSeqNum: fence.seqNum,
+							claimToken: fence.body,
+							streamName,
+							onForeignClaim: "end",
+							onErrorFence: "end",
+							leaseDurationMs,
+							reapErrorRecords,
+							incarnation,
+							signal,
+						}),
 					);
 					streaming = true;
 					return response;
@@ -386,104 +368,35 @@ export function createChat<T>(
 
 			let claimed = false;
 			try {
-				if (isSession) {
-					const claim = await claimSessionGeneration({
-						stream: handle,
-						fencingToken,
-						leaseDurationMs,
-						// The recovery batch must fit atomically, regardless of onError.
-						takeoverError: () =>
-							AppendRecord.string({
-								body: toBody(
-									adapter.makeErrorChunk(new Error("Generation lease expired")),
-								),
-							}),
-					});
-					if (!claim) {
-						return inUse();
-					}
-					generationStartSeqNum = claim.fromSeqNum;
-					matchSeqNumStart = claim.matchSeqNumStart;
-				} else if (isShared) {
-					const claim = await claimSharedGeneration({
-						stream: handle,
-						fencingToken,
-						leaseDurationMs,
-					});
-					if (!claim) {
-						return inUse();
-					}
-					generationStartSeqNum = claim.fromSeqNum;
-					matchSeqNumStart = claim.matchSeqNumStart;
-				} else {
-					// Single-use: matchSeqNum=0 only succeeds against an empty stream.
-					const ack = await appendFenceCommand(handle, "", fencingToken, {
-						matchSeqNum: 0,
-					});
-					generationStartSeqNum = ack.start.seqNum;
-					matchSeqNumStart = ack.end.seqNum;
-				}
+				const claim = await claimStream(handle, {
+					layout: mode === "single-use" ? "single" : mode,
+					token: fencingToken,
+					leaseDurationMs,
+					// The recovery batch must fit atomically, regardless of onError.
+					takeoverError: () =>
+						AppendRecord.string({
+							body: toBody(
+								adapter.makeErrorChunk(new Error("Generation lease expired")),
+							),
+						}),
+				});
+				if (!claim) return inUse();
+				generationStartSeqNum = claim.fromSeqNum;
+				matchSeqNumStart = claim.matchSeqNumStart;
 				claimed = true;
-			} catch (err) {
-				if (isFencingOrSeqConflict(err)) {
-					return inUse();
-				}
-				throw err;
 			} finally {
 				if (!claimed) await handle.close();
 			}
 
 			const abort = new AbortController();
-			const watchAbort = new AbortController();
-			let lastWrite = Date.now();
-			let finishing = false;
-			// Records after our own durable appends can only be a stop or takeover.
-			let from = matchSeqNumStart;
-			const watchForStop = async () => {
-				const watchHandle = s2.basin(basin).stream(streamName);
-				try {
-					while (
-						!finishing &&
-						!abort.signal.aborted &&
-						!watchAbort.signal.aborted
-					) {
-						await sleepAbortable(STOP_POLL_MS, watchAbort.signal);
-						if (
-							finishing ||
-							watchAbort.signal.aborted ||
-							Date.now() - lastWrite < STOP_POLL_MS
-						) {
-							continue;
-						}
-						if (typeof watchHandle.checkTail === "function") {
-							const tail = await watchHandle.checkTail().catch(() => undefined);
-							if (tail && tail.tail.seqNum <= from) continue;
-						}
-						const batch = await watchHandle
-							.read(
-								{ start: { from: { seqNum: from } }, stop: { waitSecs: 0 } },
-								{ as: "string" },
-							)
-							.catch(() => undefined);
-						const records = batch?.records ?? [];
-						if (records.length === 0) continue;
-						from = records.at(-1)!.seqNum + 1;
-						if (records.some(isFenceRecord) && !finishing) abort.abort();
-					}
-				} finally {
-					await watchHandle.close();
-				}
-			};
-			const watchPromise =
-				typeof source === "function" || "getReader" in source
-					? watchForStop()
-					: Promise.resolve();
 
 			async function* sourceRecords(): AsyncIterable<AppendRecord> {
 				const chunks =
 					typeof source === "function" ? await source(abort.signal) : source;
-				for await (const chunk of sourceChunks(chunks, abort.signal)) {
-					lastWrite = Date.now();
+				for await (const chunk of toAbortableAsyncIterable(
+					chunks,
+					abort.signal,
+				)) {
 					yield* dataRecords(toBody(chunk));
 				}
 			}
@@ -494,19 +407,14 @@ export function createChat<T>(
 				stream: streamName,
 				source: sourceRecords(),
 				abortSource: () => abort.abort(),
-				onAppended: (seqNum) => {
-					lastWrite = Date.now();
-					from = Math.max(from, seqNum + 1);
-				},
 				fencingToken,
 				batchSize,
 				lingerDuration,
 				matchSeqNumStart,
+				leaseDurationMs,
 				toRecord: (record) => record,
-				finalRecords: (sourceError) => {
-					finishing = true;
-					watchAbort.abort();
-					return sourceError === undefined
+				finalRecords: (sourceError) =>
+					sourceError === undefined
 						? [
 								AppendRecord.fence(
 									terminalFenceToken("end", generationStartSeqNum),
@@ -517,21 +425,14 @@ export function createChat<T>(
 								AppendRecord.fence(
 									terminalFenceToken("error", generationStartSeqNum),
 								),
-							];
-				},
-			})
-				.catch((err) => {
-					if (isExpectedTakeover(err)) {
-						abort.abort();
-						return;
-					}
-					onPersistError(err);
-				})
-				.finally(async () => {
-					finishing = true;
-					watchAbort.abort();
-					await watchPromise;
-				});
+							],
+			}).catch((err) => {
+				if (isExpectedTakeover(err)) {
+					abort.abort();
+					return;
+				}
+				onPersistError(err);
+			});
 
 			config.waitUntil?.(persisted);
 
@@ -544,7 +445,24 @@ export function createChat<T>(
 			}
 
 			return streamResponse(handle, (signal) =>
-				tailGenerationStringRecords(handle, matchSeqNumStart, signal),
+				(async function* () {
+					const incarnation = isSession
+						? generationStartSeqNum === 0
+							? await incarnationIdForToken(fencingToken)
+							: await readStreamIncarnation(handle, signal)
+						: undefined;
+					yield* readGenerationRecords(handle, {
+						claimSeqNum: generationStartSeqNum,
+						claimToken: fencingToken,
+						streamName,
+						onForeignClaim: "end",
+						onErrorFence: "end",
+						leaseDurationMs,
+						reapErrorRecords,
+						incarnation,
+						signal,
+					});
+				})(),
 			);
 		},
 
@@ -557,7 +475,10 @@ export function createChat<T>(
 			if (isSession) {
 				if (options?.live) {
 					return streamResponse(handle, (signal) =>
-						tailStringRecords(handle, options.fromSeqNum, signal),
+						tailStringRecords(handle, options.fromSeqNum, signal, {
+							leaseDurationMs,
+							reapErrorRecords,
+						}),
 					);
 				}
 				const state = await readSessionReplayState(handle).catch(
@@ -574,6 +495,7 @@ export function createChat<T>(
 							options?.fromSeqNum,
 							state,
 							signal,
+							{ leaseDurationMs, reapErrorRecords },
 						),
 					!state.hasActiveGeneration,
 				);
@@ -597,6 +519,7 @@ export function createChat<T>(
 					options?.fromSeqNum,
 					signal,
 					state,
+					{ leaseDurationMs, reapErrorRecords },
 				),
 			);
 		},

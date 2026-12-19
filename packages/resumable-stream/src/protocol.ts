@@ -4,6 +4,8 @@ import {
 	AppendRecord,
 	FencingTokenMismatchError,
 	IndefiniteAppendError,
+	isCommandRecord,
+	MAX_APPEND_RECORDS,
 	type Producer,
 	type ReadRecord,
 	ReadUnwrittenError,
@@ -13,11 +15,15 @@ import {
 	S2Error,
 	type S2Stream,
 	SeqNumMismatchError,
-	SessionClosedError,
+	ServerError,
 	utf8ByteLength,
 } from "@s2-dev/streamstore";
 
 const PART_HEADER = "part";
+export const HEARTBEAT_HEADER = "s2-heartbeat";
+export const CANCEL_HEADER = "s2-cancel";
+const STOP_POLL_MAX_MS = 1_000;
+const MAX_RECOVERY_ATTEMPTS = 32;
 const MAX_PLAIN_BODY_BYTES = AppendRecord.maxBodyBytes();
 const MAX_PART_BODY_BYTES = AppendRecord.maxBodyBytes([[PART_HEADER, "first"]]);
 // FetchTransport sends string-only batches as JSON, where escapes (\", \\, \u001b)
@@ -30,21 +36,13 @@ const textEncoder = new TextEncoder();
 export function isFenceRecord(
 	record: Pick<ReadRecord<"string">, "headers">,
 ): boolean {
-	return (
-		record.headers?.length === 1 &&
-		record.headers[0]![0] === "" &&
-		record.headers[0]![1] === "fence"
-	);
+	return isCommandRecord(record) && record.headers[0]![1] === "fence";
 }
 
 export function isTrimRecord(
 	record: Pick<ReadRecord<"string">, "headers">,
 ): boolean {
-	return (
-		record.headers?.length === 1 &&
-		record.headers[0]![0] === "" &&
-		record.headers[0]![1] === "trim"
-	);
+	return isCommandRecord(record) && record.headers[0]![1] === "trim";
 }
 
 export function isTerminalFence(
@@ -92,7 +90,7 @@ export async function appendFenceCommand(
 	options?: { matchSeqNum?: number },
 ): Promise<AppendAck> {
 	return await stream.append(
-		AppendInput.create([AppendRecord.fence(newToken, Date.now())], {
+		AppendInput.create([AppendRecord.fence(newToken)], {
 			fencingToken: currentToken ?? undefined,
 			matchSeqNum: options?.matchSeqNum,
 		}),
@@ -207,7 +205,13 @@ export interface PersistToS2Options<T> {
 	toRecord: (value: T) => AppendRecord;
 	finalRecords: (sourceError: unknown) => ReadonlyArray<AppendRecord>;
 	matchSeqNumStart?: number;
-	/** Called when an append fails while the source is still running. */
+	/**
+	 * Idle lease duration (ms). When set, an idle writer polls for remote stops
+	 * or takeovers every `min(1000, leaseDurationMs / 3)` and appends an
+	 * `s2-heartbeat` record once idle for `leaseDurationMs / 3`.
+	 */
+	leaseDurationMs?: number;
+	/** Called when an append fails or a remote stop/takeover fences the writer. */
 	abortSource?: () => void;
 	/** Called with a source record's sequence number once it is durable. */
 	onAppended?: (seqNum: number) => void;
@@ -222,15 +226,17 @@ type TrackedRecord = {
 	fenceToken: string | undefined;
 };
 
-function fenceTokenOf(record: AppendRecord): string | undefined {
-	const header = record.headers?.[0];
+/** The token a fence record sets, or `undefined` for any other record. */
+export function fenceTokenOf(record: AppendRecord): string | undefined {
 	return typeof record.body === "string" &&
-		record.headers?.length === 1 &&
-		header?.[0] === "" &&
-		header[1] === "fence"
+		isCommandRecord(record) &&
+		record.headers?.[0]?.[1] === "fence"
 		? record.body
 		: undefined;
 }
+
+const TRIM_HEADER_VALUE = textEncoder.encode("trim");
+const CANCEL_HEADER_NAME = textEncoder.encode(CANCEL_HEADER);
 
 function bytesOf(value: string | Uint8Array): Uint8Array {
 	return typeof value === "string" ? textEncoder.encode(value) : value;
@@ -238,6 +244,100 @@ function bytesOf(value: string | Uint8Array): Uint8Array {
 
 function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
 	return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+function isForeignBytesRecord(record: ReadRecord<"bytes">): boolean {
+	if (record.headers.length !== 1) return false;
+	const [name, value] = record.headers[0]!;
+	// Trim command: ["", "trim"].
+	if (isCommandRecord(record) && equalBytes(value, TRIM_HEADER_VALUE)) {
+		return true;
+	}
+	// Empty-body cancel request: ["s2-cancel", ""].
+	if (
+		record.body.length === 0 &&
+		value.length === 0 &&
+		equalBytes(name, CANCEL_HEADER_NAME)
+	) {
+		return true;
+	}
+	return false;
+}
+
+/** A write failed because another writer fenced the stream: a stop or a takeover. */
+export function isFencingTakeover(error: unknown): boolean {
+	return (
+		error instanceof S2Error &&
+		error.rootCause() instanceof FencingTokenMismatchError
+	);
+}
+
+/** A fencing takeover, alone or among the failures of a batch. */
+export function isExpectedTakeover(error: unknown): boolean {
+	return (
+		isFencingTakeover(error) ||
+		(error instanceof AggregateError && error.errors.some(isFencingTakeover))
+	);
+}
+
+/** A conditional write lost a race: its fencing token or sequence number moved. */
+export function isFencingOrSeqConflict(error: unknown): boolean {
+	const root = error instanceof S2Error ? error.rootCause() : error;
+	return (
+		root instanceof FencingTokenMismatchError ||
+		root instanceof SeqNumMismatchError
+	);
+}
+
+export function isMissingStreamError(error: unknown): boolean {
+	if (!(error instanceof ServerError)) return false;
+	return (
+		error.hasErrorCode("stream_not_found") ||
+		error.hasErrorCode("stream_deletion_pending") ||
+		(error.status === 404 && error.code === undefined)
+	);
+}
+
+export function sleepAbortable(
+	ms: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (ms <= 0 || signal?.aborted) return Promise.resolve();
+	return new Promise<void>((resolve) => {
+		const finish = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", finish);
+			resolve();
+		};
+		const timer = setTimeout(finish, ms);
+		(timer as { unref?: () => void }).unref?.();
+		signal?.addEventListener("abort", finish, { once: true });
+	});
+}
+
+export const TIMED_OUT: unique symbol = Symbol("timeout");
+
+/** Races `pending` against a `waitMs` timer that cancels cleanly on settle or `signal` abort. */
+export async function raceWithTimeout<T>(
+	pending: Promise<T>,
+	waitMs: number,
+	signal?: AbortSignal,
+): Promise<T | typeof TIMED_OUT> {
+	const timer = new AbortController();
+	const forward = () => timer.abort();
+	signal?.addEventListener("abort", forward, { once: true });
+	if (signal?.aborted) forward();
+	try {
+		return await Promise.race([
+			pending,
+			sleepAbortable(waitMs, timer.signal).then(
+				(): typeof TIMED_OUT => TIMED_OUT,
+			),
+		]);
+	} finally {
+		timer.abort();
+		signal?.removeEventListener("abort", forward);
+	}
 }
 
 function isSameRecord(
@@ -268,24 +368,24 @@ function combineErrors(errors: ReadonlyArray<unknown>): unknown | undefined {
 }
 
 /**
- * The final attempt's error when a failed append may still have landed in an
- * earlier attempt. A definite error, such as a bare {@link SeqNumMismatchError},
- * means nothing landed and another writer moved the stream.
+ * The conflict an append failed on, if any: the final attempt of an indefinite
+ * append, or a bare one, which a re-send the SDK never saw leaves, as with
+ * Bun's fetch. Either can follow an earlier attempt that landed.
  */
-function indefiniteFinalError(failure: unknown): S2Error | undefined {
+function appendConflict(
+	failure: unknown,
+): SeqNumMismatchError | FencingTokenMismatchError | undefined {
 	if (failure instanceof AggregateError) {
 		for (const error of failure.errors) {
-			const found = indefiniteFinalError(error);
+			const found = appendConflict(error);
 			if (found) return found;
 		}
 		return undefined;
 	}
-	let error = failure;
-	while (error instanceof SessionClosedError && error.failure) {
-		error = error.failure;
-	}
-	return error instanceof IndefiniteAppendError
-		? error.finalAttemptError
+	const root = failure instanceof S2Error ? failure.rootCause() : undefined;
+	return root instanceof SeqNumMismatchError ||
+		root instanceof FencingTokenMismatchError
+		? root
 		: undefined;
 }
 
@@ -341,7 +441,10 @@ export async function appendExactly(
 		const ack = await stream.append(AppendInput.create([...records], options));
 		return ack.end.seqNum;
 	} catch (error) {
-		const indefinite = indefiniteFinalError(error);
+		const indefinite =
+			error instanceof IndefiniteAppendError
+				? error.finalAttemptError
+				: undefined;
 		// A conflict that matches what this append would have left can be its
 		// own earlier attempt, re-sent by the SDK or below it: Bun's fetch
 		// re-sends a POST whose keep-alive connection reset, and the SDK never
@@ -387,6 +490,7 @@ export async function persistToS2<T>({
 	toRecord,
 	finalRecords,
 	matchSeqNumStart,
+	leaseDurationMs,
 	abortSource,
 	onAppended,
 }: PersistToS2Options<T>): Promise<void> {
@@ -405,11 +509,15 @@ export async function persistToS2<T>({
 	const startSeqNum = matchSeqNumStart ?? 1;
 	let ackedNextSeqNum = startSeqNum;
 	let nextSeqNum = startSeqNum;
+	let checkedSeqNum = startSeqNum;
 	const unacked: TrackedRecord[] = [];
 	let producer: Producer | undefined;
 	let finished = false;
+	let finishing = false;
 	let backgroundRecoveryError: unknown | undefined;
 	let opChain: Promise<void> = Promise.resolve();
+	let lastWriteAt = Date.now();
+	const watchAbort = new AbortController();
 
 	const serialized = <R>(fn: () => Promise<R>): Promise<R> => {
 		const next = opChain.then(fn, fn);
@@ -423,6 +531,7 @@ export async function persistToS2<T>({
 	const advanceAcked = (upToSeqNum: number, notify: boolean) => {
 		if (upToSeqNum <= ackedNextSeqNum) return;
 		ackedNextSeqNum = upToSeqNum;
+		checkedSeqNum = Math.max(checkedSeqNum, upToSeqNum);
 		while (unacked.length > 0 && unacked[0]!.seqNum < ackedNextSeqNum) {
 			const entry = unacked.shift()!;
 			if (notify && entry.isSource && !entry.notified) {
@@ -433,15 +542,16 @@ export async function persistToS2<T>({
 	};
 
 	/**
-	 * Where our records would end if an append that may have landed did, or
-	 * undefined when the failure rules that out. Another writer can also move
-	 * the stream, so recovery checks the stored records before trusting this.
+	 * Target sequence number to reconcile up to when a conflict may reflect
+	 * our own earlier append or interleaved foreign records (trims/cancels),
+	 * or `undefined` when the failure rules recovery out.
 	 */
 	const landedUpTo = (error: unknown): number | undefined => {
-		const final = indefiniteFinalError(error);
+		const final = appendConflict(error);
 		if (final instanceof SeqNumMismatchError) {
 			const assignable = final.assignableSeqNum;
-			return assignable > ackedNextSeqNum && assignable <= nextSeqNum
+			return assignable > ackedNextSeqNum &&
+				assignable - ackedNextSeqNum <= unacked.length + MAX_APPEND_RECORDS
 				? assignable
 				: undefined;
 		}
@@ -485,6 +595,7 @@ export async function persistToS2<T>({
 	) => {
 		ticket.ack().then(
 			(ack) => {
+				lastWriteAt = Date.now();
 				if (entry.isSource && !entry.notified) {
 					entry.notified = true;
 					onAppended?.(ack.seqNum);
@@ -496,6 +607,7 @@ export async function persistToS2<T>({
 				if (owner !== producer || recovering === owner) return;
 				if (landedUpTo(err) === undefined) {
 					// A failed append must stop an idle source, not wait for its next chunk.
+					watchAbort.abort();
 					abortSource?.();
 					return;
 				}
@@ -513,21 +625,81 @@ export async function persistToS2<T>({
 					await recoverFromAmbiguousAppend(err);
 				}).catch((recoveryErr) => {
 					backgroundRecoveryError ??= recoveryErr;
+					watchAbort.abort();
 					abortSource?.();
 				});
 			},
 		);
 	};
 
-	/** Whether every record before `upTo` that S2 has not confirmed is ours. */
-	const storedAsSent = async (upTo: number): Promise<boolean> => {
-		const expected = unacked.filter((entry) => entry.seqNum < upTo);
-		if (expected.length === 0) return true;
-		return await storedRecordsMatch(
-			handle,
-			expected[0]!.seqNum,
-			expected.map((entry) => entry.record),
-		);
+	/**
+	 * Reads `[ackedNextSeqNum, targetSeqNum)` byte-for-byte, crediting any
+	 * matching prefix of `unacked` and skipping interleaved foreign records
+	 * (trims and empty-body cancel requests). Returns false on any gap or
+	 * unexpected record from another writer.
+	 */
+	const reconcileStoredRecords = async (
+		targetSeqNum: number,
+	): Promise<boolean> => {
+		const count = targetSeqNum - ackedNextSeqNum;
+		if (count <= 0) return true;
+
+		const stored: ReadRecord<"bytes">[] = [];
+		let readFrom = ackedNextSeqNum;
+		while (readFrom < targetSeqNum) {
+			let batch: ReadonlyArray<ReadRecord<"bytes">>;
+			try {
+				({ records: batch } = await handle.read(
+					{
+						start: { from: { seqNum: readFrom } },
+						stop: { limits: { count: targetSeqNum - readFrom }, waitSecs: 0 },
+					},
+					{ as: "bytes" },
+				));
+			} catch (err) {
+				if (err instanceof ReadUnwrittenError) return false;
+				throw err;
+			}
+			if (batch.length === 0) return false;
+			for (const rec of batch) {
+				if (rec.seqNum !== readFrom) return false;
+				stored.push(rec);
+				readFrom += 1;
+				if (readFrom >= targetSeqNum) break;
+			}
+		}
+
+		// Verify every stored record is either the next unacked record of ours or a foreign record.
+		let matched = 0;
+		const matchedSeqNums: number[] = [];
+		for (const rec of stored) {
+			const nextUnacked = unacked[matched];
+			if (nextUnacked && isSameRecord(rec, nextUnacked.record)) {
+				matchedSeqNums.push(rec.seqNum);
+				matched += 1;
+			} else if (isForeignBytesRecord(rec)) {
+				continue;
+			} else {
+				return false;
+			}
+		}
+
+		// Commit reconciliation state only after the entire range is verified.
+		for (let i = 0; i < matched; i += 1) {
+			const entry = unacked.shift()!;
+			if (entry.isSource && !entry.notified) {
+				entry.notified = true;
+				onAppended?.(matchedSeqNums[i]!);
+			}
+		}
+		ackedNextSeqNum = targetSeqNum;
+		checkedSeqNum = Math.max(checkedSeqNum, targetSeqNum);
+		for (let i = 0; i < unacked.length; i += 1) {
+			unacked[i]!.seqNum = targetSeqNum + i;
+		}
+		nextSeqNum = targetSeqNum + unacked.length;
+		lastWriteAt = Date.now();
+		return true;
 	};
 
 	const recoverFromAmbiguousAppend = async (
@@ -538,15 +710,14 @@ export async function persistToS2<T>({
 		if (landed === undefined) return false;
 
 		await closeProducer();
-		while (true) {
-			if (!(await storedAsSent(landed))) {
+		for (let attempt = 0; attempt < MAX_RECOVERY_ATTEMPTS; attempt += 1) {
+			if (!(await reconcileStoredRecords(landed))) {
 				// Not an S2Error, so callers never mistake it for a takeover.
 				throw new Error(
 					"[resumable-stream] Another writer appended to the stream while an append's outcome was unknown.",
 					{ cause },
 				);
 			}
-			advanceAcked(landed, true);
 			if (unacked.length === 0) return true;
 
 			const nextProducer = await openProducer(ackedNextSeqNum);
@@ -570,24 +741,31 @@ export async function persistToS2<T>({
 			const replayCloseErr = await closeProducer();
 			const nextLanded = landedUpTo(replayErr) ?? landedUpTo(replayCloseErr);
 			cause = combineErrors([replayErr, replayCloseErr]);
-			if (nextLanded === undefined) throw cause;
+			if (nextLanded === undefined || nextLanded <= ackedNextSeqNum) {
+				throw cause;
+			}
 			landed = nextLanded;
 		}
+		throw cause;
 	};
 
 	const submitRecord = (
 		record: AppendRecord,
 		isSource: boolean,
+		guard?: () => boolean,
 	): Promise<void> =>
 		serialized(async () => {
+			if (guard && !guard()) return;
 			if (backgroundRecoveryError !== undefined) {
 				throw backgroundRecoveryError;
 			}
 			while (true) {
+				if (guard && !guard()) return;
 				producer ??= await openProducer(ackedNextSeqNum);
 				const current = producer;
 				try {
 					const ticket = await current.submit(record);
+					lastWriteAt = Date.now();
 					const entry: TrackedRecord = {
 						seqNum: nextSeqNum++,
 						record,
@@ -605,6 +783,96 @@ export async function persistToS2<T>({
 			}
 		});
 
+	const runIdleWatcher = async (leaseMs: number): Promise<void> => {
+		const heartbeatMs = leaseMs / 3;
+		const pollMs = Math.min(STOP_POLL_MAX_MS, heartbeatMs);
+		let lastPollAt = lastWriteAt;
+		while (!finishing && !watchAbort.signal.aborted) {
+			const now = Date.now();
+			const nextPollAt = Math.max(lastWriteAt, lastPollAt) + pollMs;
+			const nextHeartbeatAt = lastWriteAt + heartbeatMs;
+			const waitMs = Math.max(1, Math.min(nextPollAt, nextHeartbeatAt) - now);
+			await sleepAbortable(waitMs, watchAbort.signal);
+			if (finishing || watchAbort.signal.aborted) return;
+
+			const ts = Date.now();
+			// Poll for remote stop/takeover fences while idle (SPEC 6.2, I12).
+			if (ts - Math.max(lastWriteAt, lastPollAt) >= pollMs) {
+				lastPollAt = ts;
+				let shouldRead = true;
+				if (typeof handle.checkTail === "function") {
+					const tail = await handle
+						.checkTail({ signal: watchAbort.signal })
+						.catch((err: unknown) =>
+							isMissingStreamError(err) ? ("missing" as const) : undefined,
+						);
+					if (finishing || watchAbort.signal.aborted) return;
+					if (tail === "missing") {
+						abortSource?.();
+						return;
+					}
+					if (tail && tail.tail.seqNum <= checkedSeqNum) {
+						shouldRead = false;
+					}
+				}
+				if (shouldRead && typeof handle.read === "function") {
+					const batch = await handle
+						.read(
+							{
+								start: { from: { seqNum: checkedSeqNum } },
+								stop: { waitSecs: 0 },
+							},
+							{ as: "string", signal: watchAbort.signal },
+						)
+						.catch((err: unknown) =>
+							isMissingStreamError(err) ? ("missing" as const) : undefined,
+						);
+					if (finishing || watchAbort.signal.aborted) return;
+					if (batch === "missing") {
+						abortSource?.();
+						return;
+					}
+					const records = batch?.records ?? [];
+					if (records.length > 0) {
+						checkedSeqNum = Math.max(checkedSeqNum, records.at(-1)!.seqNum + 1);
+						if (records.some(isFenceRecord) && !finishing) {
+							abortSource?.();
+							return;
+						}
+					}
+				}
+			}
+
+			// Append a heartbeat once idle for lease / 3 so the tail stays fresh (SPEC 6.2, 6.6, I8).
+			if (
+				!finishing &&
+				!watchAbort.signal.aborted &&
+				Date.now() - lastWriteAt >= heartbeatMs
+			) {
+				try {
+					await submitRecord(
+						AppendRecord.string({
+							body: "",
+							headers: [[HEARTBEAT_HEADER, ""]],
+						}),
+						false,
+						() => !finishing && !watchAbort.signal.aborted,
+					);
+				} catch (err) {
+					if (finishing || watchAbort.signal.aborted) return;
+					if (isExpectedTakeover(err)) {
+						abortSource?.();
+						return;
+					}
+					backgroundRecoveryError ??= err;
+					abortSource?.();
+					return;
+				}
+			}
+		}
+	};
+
+	let watchPromise: Promise<void> = Promise.resolve();
 	try {
 		try {
 			producer = await openProducer(startSeqNum);
@@ -613,14 +881,23 @@ export async function persistToS2<T>({
 			throw err;
 		}
 
+		if (leaseDurationMs !== undefined && leaseDurationMs > 0) {
+			watchPromise = runIdleWatcher(leaseDurationMs);
+		}
+
 		let sourceError: unknown | undefined;
 		try {
 			for await (const value of source) {
+				lastWriteAt = Date.now();
 				await submitRecord(toRecord(value), true);
 			}
 		} catch (err) {
 			sourceError = err;
 		}
+
+		finishing = true;
+		watchAbort.abort();
+		await watchPromise;
 
 		let finalizationError: unknown | undefined;
 		try {
@@ -660,7 +937,10 @@ export async function persistToS2<T>({
 			throw failure;
 		}
 	} finally {
+		finishing = true;
 		finished = true;
+		watchAbort.abort();
+		await watchPromise;
 		await opChain;
 		await handle.close();
 	}

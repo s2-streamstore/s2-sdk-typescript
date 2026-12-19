@@ -1,6 +1,5 @@
 import type {
-	ReadBatch,
-	ReadRecord,
+	ReadStart,
 	S2Compression,
 	S2Endpoints,
 	S2EndpointsInit,
@@ -8,17 +7,13 @@ import type {
 } from "@s2-dev/streamstore";
 import {
 	AppendRecord,
-	FencingTokenMismatchError,
 	ReadUnwrittenError,
 	randomToken,
 	S2,
 	S2Environment,
-	S2Error,
-	SeqNumMismatchError,
 } from "@s2-dev/streamstore";
 import {
 	appendFenceCommand,
-	createPartAssembler,
 	dataRecords,
 	isFenceRecord,
 	isTerminalFence,
@@ -27,9 +22,15 @@ import {
 	terminalFenceToken,
 } from "./protocol.js";
 import {
+	claimStream,
+	consumeGenerationSession,
 	isExpectedTakeover,
-	isFencingOrSeqConflict,
 	isMissingStreamError,
+	openGenerationSession,
+	readGenerationRecords,
+	readLastFence,
+	type TailedStringRecord,
+	toAbortableAsyncIterable,
 } from "./shared.js";
 
 interface S2Config {
@@ -51,6 +52,11 @@ interface S2Config {
 	 * Defaults to 50 if not set.
 	 */
 	readonly lingerDuration: number;
+	/**
+	 * Duration (in milliseconds) a generation may remain idle before it is
+	 * considered abandoned.
+	 */
+	readonly leaseDurationMs: number;
 	/**
 	 * Optional endpoint overrides (e.g. for s2-lite).
 	 * Populated from S2_ACCOUNT_ENDPOINT / S2_BASIN_ENDPOINT env vars.
@@ -75,6 +81,13 @@ interface CreateResumableStreamContextBaseOptions {
 	batchSize?: number;
 	/** Maximum time to wait before flushing a batch (ms). Defaults to `S2_LINGER_DURATION_MS` or 50. */
 	lingerDuration?: number;
+	/**
+	 * Duration (in milliseconds) a generation may remain idle before readers
+	 * reap it (and, once its records expire, claims can reclaim the stream).
+	 * Live writers heartbeat every `leaseDurationMs / 3` while idle.
+	 * Defaults to 60000.
+	 */
+	leaseDurationMs?: number;
 	/**
 	 * Called when background persistence fails, or when
 	 * `createNewResumableStream` cannot claim its stream. Defaults to `console.error`.
@@ -106,8 +119,8 @@ export type CreateResumableStreamContextOptions =
 interface CreateResumableStreamContext {
 	waitUntil: ((promise: Promise<unknown>) => void) | null;
 	onPersistError?: (error: unknown) => void;
-	s2?: S2;
-	config?: S2Config;
+	s2: S2;
+	config: S2Config;
 }
 
 /**
@@ -183,7 +196,9 @@ export interface ResumableStreamContext {
 		skipCharacters?: number,
 	) => Promise<ReadableStream<string> | null>;
 	/**
-	 * Stops a stream by its ID.
+	 * Stops the active generation and cancels its writer's source.
+	 * No-op if no generation is active.
+	 *
 	 * @param streamId - Unique identifier for the stream to stop.
 	 */
 	stopStream: (streamId: string) => Promise<void>;
@@ -193,6 +208,8 @@ export interface ResumableStreamContext {
 	 */
 	close: () => Promise<void>;
 }
+
+const DEFAULT_LEASE_DURATION_MS = 60_000;
 
 function generateFencingToken(): string {
 	return randomToken(6);
@@ -204,7 +221,6 @@ function getEnv(): Record<string, string | undefined> | undefined {
 
 function getS2Config(options?: CreateResumableStreamContextOptions): S2Config {
 	const env = getEnv();
-	const accessToken = options?.accessToken ?? env?.S2_ACCESS_TOKEN;
 	const basin = options?.basin ?? env?.S2_BASIN;
 	const batchSize =
 		options?.batchSize ?? Number.parseInt(env?.S2_BATCH_SIZE ?? "10", 10);
@@ -212,6 +228,8 @@ function getS2Config(options?: CreateResumableStreamContextOptions): S2Config {
 		options?.lingerDuration ??
 		Number.parseInt(env?.S2_LINGER_DURATION_MS ?? "50", 10);
 
+	const parsedEnv = options?.s2 ? undefined : S2Environment.parse();
+	const accessToken = options?.accessToken ?? parsedEnv?.accessToken;
 	if (!options?.s2 && !accessToken) {
 		throw new Error("S2_ACCESS_TOKEN is not set");
 	}
@@ -219,12 +237,13 @@ function getS2Config(options?: CreateResumableStreamContextOptions): S2Config {
 
 	const endpoints = options?.s2
 		? undefined
-		: (options?.endpoints ?? S2Environment.parse().endpoints);
+		: (options?.endpoints ?? parsedEnv?.endpoints);
 	return {
 		accessToken,
 		basin,
 		batchSize,
 		lingerDuration,
+		leaseDurationMs: options?.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS,
 		endpoints,
 		compression: options?.compression,
 	};
@@ -252,13 +271,14 @@ async function appendErrorFenceBestEffort(
 	basin: string,
 	streamId: string,
 	sessionFencingToken: string,
+	generationStart: number,
 ): Promise<void> {
 	const handle = s2.basin(basin).stream(streamId);
 	try {
 		await appendFenceCommand(
 			handle,
 			sessionFencingToken,
-			terminalFenceToken("error", 0),
+			terminalFenceToken("error", generationStart),
 		);
 	} catch {
 		// Best-effort cleanup so later resumers don't tail-follow forever.
@@ -275,92 +295,48 @@ async function* chunkedStringRecords(
 	}
 }
 
-function createLazyTailStream(
-	s2: S2,
-	basin: string,
+function recordsToReadableStream(
 	streamId: string,
-	fromSeqNum: number,
+	getIterator: () => AsyncIterator<TailedStringRecord>,
+	onAbort: (reason?: unknown) => void,
+	onClose: (reason?: unknown) => Promise<void>,
 	skipCharacters?: number,
-	options?: {
-		onClose?: () => void;
-		getError?: () => { value: unknown } | undefined;
-	},
 ): ReadableStream<string> {
 	let remainingSkip =
 		skipCharacters !== undefined && skipCharacters > 0 ? skipCharacters : 0;
-	let handle: S2Stream | undefined;
-	let reader: ReadableStreamDefaultReader<ReadRecord<"string">> | undefined;
-	let sessionDone = false;
+	let iterator: AsyncIterator<TailedStringRecord> | undefined;
 	let cancelled = false;
 	let cleanupPromise: Promise<void> | undefined;
-	const assembler = createPartAssembler();
 
 	const cleanup = (reason?: unknown) => {
 		cleanupPromise ??= (async () => {
+			onAbort(reason);
 			try {
-				if (reader && !sessionDone) {
-					await reader.cancel(reason).catch(() => {});
-				}
+				await Promise.resolve(iterator?.return?.()).catch(() => {});
 			} finally {
-				reader?.releaseLock();
-				await handle?.close?.();
-				options?.onClose?.();
+				await onClose(reason);
 			}
 		})();
 		return cleanupPromise;
 	};
 
-	// highWaterMark: 0 ensures pull() is never triggered if the caller discards
-	// the returned stream (as Vercel AI SDK's consumeSseStream does).
+	// highWaterMark: 0 ensures pull() runs strictly on demand and never opens
+	// an S2 read session if the caller discards the stream unread (SPEC R10).
 	return new ReadableStream<string>(
 		{
 			async pull(controller) {
 				try {
-					if (!reader) {
-						handle = s2.basin(basin).stream(streamId);
-						const session = await handle.readSession(
-							{ start: { from: { seqNum: fromSeqNum } } },
-							{ as: "string" },
-						);
-						if (cancelled) {
-							await session.cancel().catch(() => {});
-							await cleanup();
-							return;
-						}
-						reader = session.getReader();
-					}
-
+					iterator ??= getIterator();
 					while (true) {
 						if (cancelled) return;
-						const { done, value: record } = await reader.read();
+						const next = await iterator.next();
 						if (cancelled) return;
-						if (done) {
-							sessionDone = true;
-							controller.close();
+						if (next.done) {
 							await cleanup();
+							if (!cancelled) controller.close();
 							return;
 						}
-						if (isFenceRecord(record)) {
-							assembler.reset();
-							if (isTerminalFence(record)) {
-								if (record.body.startsWith("error-")) {
-									const failure = options?.getError?.();
-									controller.error(
-										failure
-											? failure.value
-											: new Error("Stream ended with an error"),
-									);
-								} else {
-									controller.close();
-								}
-								await cleanup();
-								return;
-							}
-							continue;
-						}
-						if (isTrimRecord(record) || !record.body) continue;
-						let body = assembler.push(record);
-						if (body === undefined) continue;
+						let body = next.value.body;
 						if (remainingSkip > 0) {
 							if (body.length <= remainingSkip) {
 								remainingSkip -= body.length;
@@ -373,12 +349,11 @@ function createLazyTailStream(
 						return;
 					}
 				} catch (error: unknown) {
-					sessionDone = true;
+					await cleanup();
 					if (!cancelled) {
 						debugLog("Error processing stream:", streamId, error);
 						controller.error(error);
 					}
-					await cleanup();
 				}
 			},
 			async cancel(reason) {
@@ -390,6 +365,51 @@ function createLazyTailStream(
 	);
 }
 
+/**
+ * Reads one generation, from the claim at `fromSeqNum - 1` that carries
+ * `claimToken` (SPEC 6.5 R1–R10, 6.6). Opens no S2 read session until first pulled.
+ */
+function createLazyTailStream(
+	s2: S2,
+	basin: string,
+	streamId: string,
+	fromSeqNum: number,
+	claimToken: string,
+	skipCharacters?: number,
+	options?: {
+		leaseDurationMs?: number;
+		getError?: () => { value: unknown } | undefined;
+	},
+): ReadableStream<string> {
+	let handle: S2Stream | undefined;
+	const readAbort = new AbortController();
+	return recordsToReadableStream(
+		streamId,
+		() => {
+			handle = s2.basin(basin).stream(streamId);
+			return readGenerationRecords(handle, {
+				claimSeqNum: fromSeqNum - 1,
+				claimToken,
+				streamName: streamId,
+				onForeignClaim: "error",
+				onErrorFence: "throw",
+				getError: options?.getError,
+				leaseDurationMs: options?.leaseDurationMs,
+				signal: readAbort.signal,
+			})[Symbol.asyncIterator]();
+		},
+		(reason) => readAbort.abort(reason),
+		async () => {
+			await handle?.close?.();
+		},
+		skipCharacters,
+	);
+}
+
+/**
+ * Creates a context for persisting and resuming text/SSE streams on S2
+ * (compatible with Vercel's `resumable-stream` API).
+ */
 export function createResumableStreamContext(
 	options: CreateResumableStreamContextOptions,
 ): ResumableStreamContext {
@@ -437,9 +457,15 @@ export function createResumableStreamContext(
 			);
 		},
 		resumeExistingStream: async (streamId: string, skipCharacters?: number) => {
-			const state = await checkExistingStream(s2, config.basin, streamId);
-			if (state !== true) return null;
-			return await resumeStream(streamId, skipCharacters, s2, config);
+			const generation = await readGeneration(s2, config.basin, streamId);
+			if (!generation || generation.done) return null;
+			return await resumeStream(
+				streamId,
+				skipCharacters,
+				s2,
+				config,
+				generation,
+			);
 		},
 		hasExistingStream: async (streamId: string) => {
 			return await checkExistingStream(s2, config.basin, streamId);
@@ -470,10 +496,16 @@ async function checkExistingStream(
 			},
 			{ as: "string" },
 		);
-		if (!lastBatch.records || lastBatch.records.length === 0) {
-			return null;
+		if (!lastBatch.records || lastBatch.records.length === 0) return null;
+		const lastRecord = lastBatch.records[0]!;
+		if (isTrimRecord(lastRecord)) {
+			const { fence } = await readLastFence(handle);
+			if (!fence) return null;
+			return fence.active ? true : "DONE";
 		}
-		return isStreamDone(lastBatch) ? "DONE" : true;
+		return isFenceRecord(lastRecord) && isTerminalFence(lastRecord)
+			? "DONE"
+			: true;
 	} catch (error: unknown) {
 		if (error instanceof ReadUnwrittenError || isMissingStreamError(error)) {
 			return null;
@@ -482,6 +514,142 @@ async function checkExistingStream(
 	} finally {
 		await handle.close?.();
 	}
+}
+
+/** A generic stream's generation: where its claim is, the claim's token, and whether it ended. */
+interface Generation {
+	seqNum: number;
+	token: string;
+	done: boolean;
+}
+
+/** Reads the generation a generic stream holds, or `null` if missing or its claim expired. */
+async function readGeneration(
+	s2: S2,
+	basin: string,
+	streamId: string,
+): Promise<Generation | null> {
+	const handle = s2.basin(basin).stream(streamId);
+	const readOne = (start: ReadStart) =>
+		handle
+			.read(
+				{ start, stop: { limits: { count: 1 }, waitSecs: 0 } },
+				{ as: "string" },
+			)
+			.then(
+				(batch) => batch.records[0],
+				(error: unknown) => {
+					if (
+						error instanceof ReadUnwrittenError ||
+						isMissingStreamError(error)
+					) {
+						return undefined;
+					}
+					throw error;
+				},
+			);
+	try {
+		const first = await readOne({ from: { seqNum: 0 }, clamp: true });
+		const last = first && (await readOne({ from: { tailOffset: 1 } }));
+		if (!first || !last) return null;
+		// Fail closed if the claim fence itself expired or only trims remain (R7).
+		if (!isFenceRecord(first) || isTerminalFence(first)) return null;
+		let done = isFenceRecord(last) && isTerminalFence(last);
+		if (isTrimRecord(last)) {
+			const { fence } = await readLastFence(handle);
+			if (!fence) return null;
+			done = !fence.active;
+		}
+		return {
+			seqNum: first.seqNum,
+			token: first.body,
+			done,
+		};
+	} finally {
+		await handle.close?.();
+	}
+}
+
+async function startClaimedStream(
+	ctx: CreateResumableStreamContext,
+	streamId: string,
+	matchSeqNumStart: number,
+	sessionFencingToken: string,
+	makeStream: () => ReadableStream<string>,
+	skipCharacters?: number,
+): Promise<ReadableStream<string>> {
+	const { s2, config } = ctx;
+	const { basin, batchSize, lingerDuration } = config;
+
+	// Created only after the claim commits; persist directly without `.tee()`
+	// and write an error fence if makeStream() throws so readers do not hang.
+	let inputStream: ReadableStream<string>;
+	try {
+		inputStream = makeStream();
+		if (!inputStream || typeof inputStream.getReader !== "function") {
+			throw new TypeError("makeStream() must return a ReadableStream");
+		}
+	} catch (error) {
+		await appendErrorFenceBestEffort(
+			s2,
+			basin,
+			streamId,
+			sessionFencingToken,
+			matchSeqNumStart - 1,
+		);
+		throw error;
+	}
+
+	let persistFailure: { value: unknown } | undefined;
+	const abort = new AbortController();
+	const persistPromise = persistToS2({
+		s2,
+		basin,
+		stream: streamId,
+		source: chunkedStringRecords(
+			toAbortableAsyncIterable(inputStream, abort.signal),
+		),
+		abortSource: () => abort.abort(),
+		fencingToken: sessionFencingToken,
+		batchSize,
+		lingerDuration,
+		matchSeqNumStart,
+		leaseDurationMs: config.leaseDurationMs,
+		toRecord: (record) => record,
+		finalRecords: (sourceError) => {
+			if (sourceError !== undefined && persistFailure === undefined) {
+				persistFailure = { value: sourceError };
+			}
+			return [
+				AppendRecord.fence(
+					terminalFenceToken(
+						sourceError !== undefined ? "error" : "end",
+						matchSeqNumStart - 1,
+					),
+				),
+			];
+		},
+	}).catch((error) => {
+		if (isExpectedTakeover(error)) {
+			abort.abort();
+			return;
+		}
+		reportPersistError(ctx, streamId, error);
+	});
+
+	ctx.waitUntil?.(persistPromise);
+	return createLazyTailStream(
+		s2,
+		basin,
+		streamId,
+		matchSeqNumStart,
+		sessionFencingToken,
+		skipCharacters,
+		{
+			leaseDurationMs: config.leaseDurationMs,
+			getError: () => persistFailure,
+		},
+	);
 }
 
 async function createNewStream(
@@ -492,22 +660,23 @@ async function createNewStream(
 	streamId: string,
 	skipCharacters?: number,
 ): Promise<ReadableStream<string> | null> {
-	const { basin, batchSize, lingerDuration } = config;
 	const sessionFencingToken = `session-${generateFencingToken()}`;
 	let handle: S2Stream | undefined;
 	let matchSeqNumStart = 1;
 	try {
 		// Inside the try: basin() and stream() throw ValidationError synchronously.
-		handle = s2.basin(basin).stream(streamId);
-		const ack = await appendFenceCommand(handle, "", sessionFencingToken, {
-			matchSeqNum: 0,
+		handle = s2.basin(config.basin).stream(streamId);
+		const claim = await claimStream(handle, {
+			layout: "single",
+			token: sessionFencingToken,
+			leaseDurationMs: config.leaseDurationMs,
 		});
-		matchSeqNumStart = ack.end.seqNum;
-	} catch (error: unknown) {
-		if (isFencingOrSeqConflict(error)) {
-			debugLog("Stream already exists:", streamId, error);
+		if (!claim) {
+			debugLog("Stream already exists:", streamId);
 			return null;
 		}
+		matchSeqNumStart = claim.matchSeqNumStart;
+	} catch (error: unknown) {
 		// The AI SDK calls `consumeSseStream` without awaiting it, so a rejection
 		// here would be unhandled. Report the error and return null instead.
 		reportPersistError(ctx, streamId, error);
@@ -516,326 +685,109 @@ async function createNewStream(
 		await handle?.close?.();
 	}
 
-	let inputStream: ReadableStream<string>;
-	try {
-		inputStream = makeStream();
-		if (!inputStream || typeof inputStream.getReader !== "function") {
-			throw new TypeError("makeStream() must return a ReadableStream");
-		}
-	} catch (error) {
-		await appendErrorFenceBestEffort(s2, basin, streamId, sessionFencingToken);
-		throw error;
-	}
-
-	let persistFailure: { value: unknown } | undefined;
-	const persistPromise = persistToS2({
-		s2,
-		basin,
-		stream: streamId,
-		source: chunkedStringRecords(readableStreamToAsyncIterable(inputStream)),
-		fencingToken: sessionFencingToken,
-		batchSize,
-		lingerDuration,
-		matchSeqNumStart,
-		toRecord: (record) => record,
-		finalRecords: (sourceError) => {
-			if (sourceError !== undefined && persistFailure === undefined) {
-				persistFailure = { value: sourceError };
-			}
-			return [
-				AppendRecord.fence(
-					terminalFenceToken(sourceError !== undefined ? "error" : "end", 0),
-				),
-			];
-		},
-	}).catch((error) => {
-		reportPersistError(ctx, streamId, error);
-	});
-
-	ctx.waitUntil?.(persistPromise);
-	return createLazyTailStream(
-		s2,
-		basin,
+	return await startClaimedStream(
+		ctx,
 		streamId,
 		matchSeqNumStart,
+		sessionFencingToken,
+		makeStream,
 		skipCharacters,
-		{ getError: () => persistFailure },
 	);
 }
 
-export async function createResumableStream(
+async function createResumableStream(
 	ctx: CreateResumableStreamContext,
 	makeStream: () => ReadableStream<string>,
 	streamId: string,
 	skipCharacters?: number,
 ): Promise<ReadableStream<string> | null> {
-	const config = ctx.config ?? getS2Config();
-	const { basin, batchSize, lingerDuration } = config;
-	const ownedS2 = ctx.s2
-		? undefined
-		: new S2({
-				accessToken: config.accessToken!,
-				endpoints: config.endpoints,
-				compression: config.compression,
-			});
-	const s2 = ctx.s2 ?? ownedS2!;
+	const { s2, config } = ctx;
+	const { basin } = config;
 	const sessionFencingToken = `session-${generateFencingToken()}`;
 
-	const checkHandle = s2.basin(basin).stream(streamId);
-	try {
-		const lastRecord = await checkHandle.read({
-			start: { from: { tailOffset: 1 } },
-			stop: { limits: { count: 1 } },
-		});
-
-		if (isStreamDone(lastRecord)) {
-			debugLog("Stream already ended, not resuming:", streamId);
-			await ownedS2?.close();
-			return null;
-		}
-	} catch (error: unknown) {
-		if (error instanceof ReadUnwrittenError || isMissingStreamError(error)) {
-			debugLog("Got ReadUnwrittenError:", error);
-		} else {
-			await ownedS2?.close();
-			throw error;
-		}
-	} finally {
-		await checkHandle.close?.();
-	}
-
-	// in case of multiple writers, only one with the given fencing token will succeed
+	// Of several writers, only one claims the stream; the others resume it.
 	let matchSeqNumStart = 1;
 	const claimHandle = s2.basin(basin).stream(streamId);
 	try {
-		const ack = await appendFenceCommand(claimHandle, "", sessionFencingToken);
-		matchSeqNumStart = ack.end.seqNum;
-	} catch (error: unknown) {
-		if (isFencingOrSeqConflict(error)) {
-			debugLog(
-				"Stream already exists, resuming existing stream:",
+		const claim = await claimStream(claimHandle, {
+			layout: "single",
+			token: sessionFencingToken,
+			leaseDurationMs: config.leaseDurationMs,
+		});
+		if (!claim) {
+			debugLog("Stream already exists, resuming existing stream:", streamId);
+			const generation = await readGeneration(s2, basin, streamId);
+			if (!generation || generation.done) return null;
+			return await resumeStream(
 				streamId,
-				error,
+				skipCharacters,
+				s2,
+				config,
+				generation,
 			);
-			return await resumeStream(streamId, skipCharacters, s2, config, ownedS2);
 		}
-		await ownedS2?.close();
-		throw error;
+		matchSeqNumStart = claim.matchSeqNumStart;
 	} finally {
 		await claimHandle.close?.();
 	}
 
-	// Created only after validation; persist directly to S2 without `.tee()`
-	// and release the fence if makeStream() throws so readers do not hang.
-	let inputStream: ReadableStream<string>;
-	try {
-		inputStream = makeStream();
-		if (!inputStream || typeof inputStream.getReader !== "function") {
-			throw new TypeError("makeStream() must return a ReadableStream");
-		}
-	} catch (error) {
-		await appendErrorFenceBestEffort(s2, basin, streamId, sessionFencingToken);
-		await ownedS2?.close();
-		throw error;
-	}
-
-	let persistDone = false;
-	let readerDone = false;
-	let persistFailure: { value: unknown } | undefined;
-	const closeOwnedIfDone = () => {
-		if (ownedS2 && persistDone && readerDone) {
-			ownedS2.close();
-		}
-	};
-
-	const persistStream = async () => {
-		try {
-			await persistToS2({
-				s2,
-				basin,
-				stream: streamId,
-				source: chunkedStringRecords(
-					readableStreamToAsyncIterable(inputStream),
-				),
-				fencingToken: sessionFencingToken,
-				batchSize,
-				lingerDuration,
-				matchSeqNumStart,
-				toRecord: (record) => record,
-				finalRecords: (sourceError) => {
-					if (sourceError !== undefined && persistFailure === undefined) {
-						persistFailure = { value: sourceError };
-					}
-					return [
-						AppendRecord.fence(
-							terminalFenceToken(
-								sourceError !== undefined ? "error" : "end",
-								0,
-							),
-						),
-					];
-				},
-			});
-		} catch (error) {
-			reportPersistError(ctx, streamId, error);
-		} finally {
-			persistDone = true;
-			closeOwnedIfDone();
-		}
-	};
-
-	const persistPromise = persistStream();
-	ctx.waitUntil?.(persistPromise);
-
-	return createLazyTailStream(
-		s2,
-		basin,
+	return await startClaimedStream(
+		ctx,
 		streamId,
 		matchSeqNumStart,
+		sessionFencingToken,
+		makeStream,
 		skipCharacters,
-		{
-			getError: () => persistFailure,
-			onClose: ownedS2
-				? () => {
-						readerDone = true;
-						closeOwnedIfDone();
-					}
-				: undefined,
-		},
 	);
 }
 
+/**
+ * Reads one generation: `generation`, from its claim, or else the one the
+ * stream starts with (SPEC 6.5 R1–R10, 6.6). Returns `null` if missing or its
+ * claim expired, then pulls subsequent records on demand with backpressure.
+ */
 async function resumeStream(
 	streamId: string,
-	skipCharacters?: number,
-	sharedS2?: S2,
-	sharedConfig?: S2Config,
-	ownedS2ToClose?: S2,
+	skipCharacters: number | undefined,
+	s2: S2,
+	config: S2Config,
+	generation?: Generation,
 ): Promise<ReadableStream<string> | null> {
-	const config = sharedConfig ?? getS2Config();
-	const ownedS2 =
-		ownedS2ToClose ??
-		(sharedS2
-			? undefined
-			: new S2({
-					accessToken: config.accessToken!,
-					endpoints: config.endpoints,
-					compression: config.compression,
-				}));
-	const s2 = sharedS2 ?? ownedS2!;
+	const fromSeqNum = generation?.seqNum ?? 0;
 	debugLog("Resuming stream:", streamId);
 	const handle = s2.basin(config.basin).stream(streamId);
+	const readAbort = new AbortController();
 
 	try {
-		const session = await handle.readSession(
-			{
-				start: { from: { seqNum: 0 } },
-			},
-			{ as: "string" },
-		);
-		const reader = session.getReader();
-		// A missing stream must resolve to null before we return a response.
-		const first = reader.read();
-		first.catch(() => {});
-		if (session.caughtUp) {
-			const caughtUp = session.caughtUp();
-			caughtUp.catch(() => {});
-			try {
-				await Promise.race([first, caughtUp]);
-			} catch (error) {
-				await reader.cancel().catch(() => {});
-				reader.releaseLock();
-				throw error;
-			}
-		}
-		let cancelled = false;
-		let sessionDone = false;
-		let cleanupPromise: Promise<void> | undefined;
-		let remainingSkip =
-			skipCharacters !== undefined && skipCharacters > 0 ? skipCharacters : 0;
-		const assembler = createPartAssembler();
-		const cleanup = (reason?: unknown) => {
-			cleanupPromise ??= (async () => {
-				try {
-					if (!sessionDone) await reader.cancel(reason);
-				} finally {
-					reader.releaseLock();
-					await handle.close?.();
-					await ownedS2?.close();
-				}
-			})();
-			return cleanupPromise;
-		};
-
-		return new ReadableStream({
-			async start(controller) {
-				try {
-					for (let next = first; ; next = reader.read()) {
-						const { done, value: record } = await next;
-						if (done) {
-							sessionDone = true;
-							break;
-						}
-						if (cancelled) break;
-						if (isFenceRecord(record)) {
-							assembler.reset();
-							if (isTerminalFence(record)) break;
-							continue;
-						}
-						if (isTrimRecord(record)) continue;
-						if (!record.body) continue;
-
-						let body = assembler.push(record);
-						if (body === undefined) continue;
-						if (remainingSkip > 0) {
-							if (body.length <= remainingSkip) {
-								remainingSkip -= body.length;
-								continue;
-							}
-							body = body.slice(remainingSkip);
-							remainingSkip = 0;
-						}
-
-						try {
-							controller.enqueue(body);
-						} catch (error: unknown) {
-							if (
-								error instanceof Error &&
-								"code" in error &&
-								(error as NodeJS.ErrnoException).code === "ERR_INVALID_STATE"
-							) {
-								debugLog(
-									"Likely page refresh caused stream closure:",
-									streamId,
-								);
-								return;
-							}
-							throw error;
-						}
-					}
-
-					if (!cancelled) {
-						debugLog("Closing stream due to completion:", streamId);
-						controller.close();
-					}
-				} catch (error: unknown) {
-					sessionDone = true;
-					if (!cancelled) {
-						debugLog("Error processing stream:", streamId, error);
-						controller.error(error);
-					}
-				} finally {
-					await cleanup();
-				}
-			},
-			async cancel(reason) {
-				cancelled = true;
-				await cleanup(reason);
-			},
+		const opened = await openGenerationSession(handle, {
+			fromSeqNum,
+			expectedClaimSeqNum: generation?.seqNum,
+			expectedClaimToken: generation?.token,
+			signal: readAbort.signal,
 		});
+		if (!opened) {
+			debugLog("Stream not found or generation expired:", streamId);
+			await handle.close?.();
+			return null;
+		}
+		return recordsToReadableStream(
+			streamId,
+			() =>
+				consumeGenerationSession(handle, opened, {
+					streamName: streamId,
+					onForeignClaim: "error",
+					onErrorFence: "throw",
+					leaseDurationMs: config.leaseDurationMs,
+				})[Symbol.asyncIterator](),
+			(reason) => readAbort.abort(reason),
+			async (reason) => {
+				await opened.cleanup(reason);
+				await handle.close?.();
+			},
+			skipCharacters,
+		);
 	} catch (error: unknown) {
 		await handle.close?.();
-		await ownedS2?.close();
 		if (isMissingStreamError(error)) {
 			debugLog("Stream not found:", streamId);
 			return null;
@@ -844,70 +796,34 @@ async function resumeStream(
 	}
 }
 
-// appends a fence command with the previous fencing token as null
-// (overriding the previous fencing token)
+// Appends a terminal end- fence conditional on the active generation's claim token (SPEC 6.4).
 async function stopStream(
 	streamId: string,
-	sharedS2?: S2,
-	sharedConfig?: S2Config,
+	s2: S2,
+	config: S2Config,
 ): Promise<void> {
-	const config = sharedConfig ?? getS2Config();
-	const ownedS2 = sharedS2
-		? undefined
-		: new S2({
-				accessToken: config.accessToken!,
-				endpoints: config.endpoints,
-				compression: config.compression,
-			});
-	const s2 = sharedS2 ?? ownedS2!;
 	debugLog("Stopping stream:", streamId);
 	const handle = s2.basin(config.basin).stream(streamId);
 
 	try {
-		await appendFenceCommand(handle, null, terminalFenceToken("end"));
+		const { fence } = await readLastFence(handle);
+		if (!fence?.active) return;
+		await appendFenceCommand(
+			handle,
+			fence.body,
+			terminalFenceToken("end", fence.seqNum),
+		);
 	} catch (error) {
+		if (isExpectedTakeover(error)) return;
 		debugLog("Error stopping stream:", error);
 		throw error;
 	} finally {
 		await handle.close?.();
-		await ownedS2?.close();
-	}
-}
-
-function isStreamDone(readBatch: ReadBatch): boolean {
-	if (!readBatch.records || readBatch.records.length === 0) {
-		return false;
-	}
-
-	const lastRecord = readBatch.records[0];
-	if (!isFenceRecord(lastRecord)) {
-		return false;
-	}
-
-	return isTerminalFence(lastRecord);
-}
-
-/** @internal */
-export async function* readableStreamToAsyncIterable(
-	stream: ReadableStream<string>,
-): AsyncIterable<string> {
-	const reader = stream.getReader();
-	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) return;
-			yield value;
-		}
-	} finally {
-		// Cancel so the other tee branch's cancel() can resolve.
-		reader.cancel().catch(() => {});
-		reader.releaseLock();
 	}
 }
 
 function debugLog(...messages: unknown[]) {
-	const env = getEnv();
-	if (env?.DEBUG || env?.NODE_ENV === "test") {
+	if (getEnv()?.DEBUG) {
 		console.log(...messages);
 	}
 }

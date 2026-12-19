@@ -291,148 +291,156 @@ describe("persistToS2", () => {
 		expect(finalRecordsError).toBeInstanceOf(Error);
 	});
 
-	it("recovers from appends that landed before their retry failed, mid-stream and on the terminal fence, without dropping, duplicating or stalling records", async () => {
-		const committed: AppendRecordType[] = [];
-		const appendedSeqs: number[] = [];
-		const abortSource = vi.fn();
-		let nextSeq = 1;
-		let droppedMidBatch = false;
-		let droppedFinalBatch = false;
-		let releaseGammaAck!: () => void;
-		const gammaCommitted = new Promise<void>((resolve) => {
-			releaseGammaAck = resolve;
-		});
-		let rejectBetaAck: ((err: unknown) => void) | undefined;
+	it.each([
+		["the SDK's retry", (error: Error) => new IndefiniteAppendError(error)],
+		// Bun's fetch can re-send a request without the SDK seeing it.
+		["a re-send the SDK never saw", (error: Error) => error],
+	])(
+		"recovers from appends that landed before %s failed, mid-stream and on the terminal fence, without dropping, duplicating or stalling records",
+		async (_, wrap) => {
+			const committed: AppendRecordType[] = [];
+			const appendedSeqs: number[] = [];
+			const abortSource = vi.fn();
+			let nextSeq = 1;
+			let droppedMidBatch = false;
+			let droppedFinalBatch = false;
+			let releaseGammaAck!: () => void;
+			const gammaCommitted = new Promise<void>((resolve) => {
+				releaseGammaAck = resolve;
+			});
+			let rejectBetaAck: ((err: unknown) => void) | undefined;
 
-		const handle = {
-			producer: openTestProducer,
-			async appendSession() {
-				return {
-					readable: new ReadableStream<AppendAck>(),
-					writable: new WritableStream<AppendInput>(),
-					acks: () => new ReadableStream<AppendAck>(),
-					state: testSessionState,
-					async submit(input: AppendInput) {
-						if (
-							input.matchSeqNum !== undefined &&
-							input.matchSeqNum !== nextSeq
-						) {
-							throw new SeqNumMismatchError({
-								message: "already committed",
-								assignableSeqNum: nextSeq,
-							});
-						}
-						const firstBody = toText(input.records[0]!.body);
+			const handle = {
+				producer: openTestProducer,
+				async appendSession() {
+					return {
+						readable: new ReadableStream<AppendAck>(),
+						writable: new WritableStream<AppendInput>(),
+						acks: () => new ReadableStream<AppendAck>(),
+						state: testSessionState,
+						async submit(input: AppendInput) {
+							if (
+								input.matchSeqNum !== undefined &&
+								input.matchSeqNum !== nextSeq
+							) {
+								throw new SeqNumMismatchError({
+									message: "already committed",
+									assignableSeqNum: nextSeq,
+								});
+							}
+							const firstBody = toText(input.records[0]!.body);
 
-						// Simulate a pipelined session where "beta" commits on S2 before
-						// a connection drop rejects its ack with SeqNumMismatchError while
-						// "gamma" is already queued behind it and the source is idle.
-						if (!droppedMidBatch && firstBody === "beta") {
-							droppedMidBatch = true;
+							// Simulate a pipelined session where "beta" commits on S2 before
+							// a connection drop rejects its ack with SeqNumMismatchError while
+							// "gamma" is already queued behind it and the source is idle.
+							if (!droppedMidBatch && firstBody === "beta") {
+								droppedMidBatch = true;
+								committed.push(...input.records);
+								nextSeq += input.records.length;
+								const ackPromise = new Promise<AppendAck>((_, reject) => {
+									rejectBetaAck = reject;
+								});
+								return {
+									ack: () => ackPromise,
+									bytes: 0,
+									numRecords: input.records.length,
+								};
+							}
+							if (droppedMidBatch && rejectBetaAck && firstBody === "gamma") {
+								const fail = rejectBetaAck;
+								rejectBetaAck = undefined;
+								// The retry of "beta" sees its own commit, which fails the session.
+								const err = wrap(
+									new SeqNumMismatchError({
+										message: "retry saw already-committed batch",
+										assignableSeqNum: nextSeq,
+									}),
+								);
+								queueMicrotask(() => fail(err));
+								return {
+									ack: () => Promise.reject(new SessionClosedError(err)),
+									bytes: 0,
+									numRecords: input.records.length,
+								};
+							}
+
+							const start = nextSeq;
 							committed.push(...input.records);
 							nextSeq += input.records.length;
-							const ackPromise = new Promise<AppendAck>((_, reject) => {
-								rejectBetaAck = reject;
-							});
+							if (firstBody === "gamma") releaseGammaAck();
+
+							if (!droppedFinalBatch && firstBody === "end-token") {
+								droppedFinalBatch = true;
+								// The fence landed and set its token, so the retry fails the
+								// token check before the seq num check.
+								const err = wrap(
+									new FencingTokenMismatchError({
+										message: "retry saw already-committed terminal fence",
+										currentFencingToken: "end-token",
+									}),
+								);
+								return {
+									ack: () => Promise.reject(err),
+									bytes: 0,
+									numRecords: input.records.length,
+								};
+							}
+
+							const ack = makeAck(start, nextSeq);
 							return {
-								ack: () => ackPromise,
+								ack: async () => ack,
 								bytes: 0,
 								numRecords: input.records.length,
 							};
-						}
-						if (droppedMidBatch && rejectBetaAck && firstBody === "gamma") {
-							const fail = rejectBetaAck;
-							rejectBetaAck = undefined;
-							// The retry of "beta" sees its own commit, which fails the session.
-							const err = new IndefiniteAppendError(
-								new SeqNumMismatchError({
-									message: "retry saw already-committed batch",
-									assignableSeqNum: nextSeq,
-								}),
-							);
-							queueMicrotask(() => fail(err));
-							return {
-								ack: () => Promise.reject(new SessionClosedError(err)),
-								bytes: 0,
-								numRecords: input.records.length,
-							};
-						}
+						},
+						async close() {},
+						async [Symbol.asyncDispose]() {},
+					};
+				},
+				read: readStored(committed),
+				async append() {
+					throw new Error("direct fallback append should not be needed");
+				},
+				async close() {},
+			};
 
-						const start = nextSeq;
-						committed.push(...input.records);
-						nextSeq += input.records.length;
-						if (firstBody === "gamma") releaseGammaAck();
+			async function* sourceWithIdleWait() {
+				yield "alpha";
+				yield "beta";
+				yield "gamma";
+				// Pause like a model waiting on a client tool result: "gamma" must
+				// flush via background recovery before the source yields again.
+				await gammaCommitted;
+				yield "delta";
+			}
 
-						if (!droppedFinalBatch && firstBody === "end-token") {
-							droppedFinalBatch = true;
-							// The fence landed and set its token, so the retry fails the
-							// token check before the seq num check.
-							const err = new IndefiniteAppendError(
-								new FencingTokenMismatchError({
-									message: "retry saw already-committed terminal fence",
-									currentFencingToken: "end-token",
-								}),
-							);
-							return {
-								ack: () => Promise.reject(err),
-								bytes: 0,
-								numRecords: input.records.length,
-							};
-						}
+			await persistToS2({
+				s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
+				basin: "test-basin",
+				stream: "test-stream",
+				source: sourceWithIdleWait(),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				toRecord: (value) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-token")],
+				abortSource,
+				onAppended: (seqNum) => appendedSeqs.push(seqNum),
+			});
 
-						const ack = makeAck(start, nextSeq);
-						return {
-							ack: async () => ack,
-							bytes: 0,
-							numRecords: input.records.length,
-						};
-					},
-					async close() {},
-					async [Symbol.asyncDispose]() {},
-				};
-			},
-			read: readStored(committed),
-			async append() {
-				throw new Error("direct fallback append should not be needed");
-			},
-			async close() {},
-		};
-
-		async function* sourceWithIdleWait() {
-			yield "alpha";
-			yield "beta";
-			yield "gamma";
-			// Pause like a model waiting on a client tool result: "gamma" must
-			// flush via background recovery before the source yields again.
-			await gammaCommitted;
-			yield "delta";
-		}
-
-		await persistToS2({
-			s2: makeFakeS2(handle as unknown as RecordingStreamHandle),
-			basin: "test-basin",
-			stream: "test-stream",
-			source: sourceWithIdleWait(),
-			fencingToken: "session-1",
-			batchSize: 1,
-			lingerDuration: 0,
-			matchSeqNumStart: 1,
-			toRecord: (value) => AppendRecord.string({ body: value }),
-			finalRecords: () => [AppendRecord.fence("end-token")],
-			abortSource,
-			onAppended: (seqNum) => appendedSeqs.push(seqNum),
-		});
-
-		expect(abortSource).not.toHaveBeenCalled();
-		expect(summarizeRecords(committed)).toEqual([
-			{ body: "alpha", headers: [] },
-			{ body: "beta", headers: [] },
-			{ body: "gamma", headers: [] },
-			{ body: "delta", headers: [] },
-			{ body: "end-token", headers: [["", "fence"]] },
-		]);
-		expect(appendedSeqs).toEqual([1, 2, 3, 4]);
-	}, 3_000);
+			expect(abortSource).not.toHaveBeenCalled();
+			expect(summarizeRecords(committed)).toEqual([
+				{ body: "alpha", headers: [] },
+				{ body: "beta", headers: [] },
+				{ body: "gamma", headers: [] },
+				{ body: "delta", headers: [] },
+				{ body: "end-token", headers: [["", "fence"]] },
+			]);
+			expect(appendedSeqs).toEqual([1, 2, 3, 4]);
+		},
+		3_000,
+	);
 
 	it("does not count a definite SeqNumMismatchError as its own landed records", async () => {
 		// Another writer's trim took seq 1 without changing the fencing token.
@@ -487,7 +495,10 @@ describe("persistToS2", () => {
 					async submit(input: AppendInput) {
 						const body = toText(input.records[0]!.body);
 						if (body === "alpha") {
-							stored.push(...input.records, AppendRecord.trim(0));
+							stored.push(
+								...input.records,
+								AppendRecord.string({ body: "rogue-writer" }),
+							);
 							return {
 								ack: () =>
 									new Promise<AppendAck>((_, reject) => {
@@ -1005,11 +1016,11 @@ describe("Vercel resumable-stream drop-in context", () => {
 			expect(await ctx.hasExistingStream("broken")).toBe("DONE");
 			expect(await ctx.resumeExistingStream("broken")).toBeNull();
 
-			// resumeStream must close cleanly at the error fence instead of hanging.
+			// resumeStream must fail with an error on an error- fence instead of hanging (SPEC R5).
 			const resumed = await ctx.resumeStream("broken");
 			expect(resumed).not.toBeNull();
 			const reader = resumed!.getReader();
-			expect(await reader.read()).toEqual({ done: true, value: undefined });
+			await expect(reader.read()).rejects.toThrow("Stream ended with an error");
 		}
 	}, 3_000);
 
@@ -1278,4 +1289,144 @@ describe("Vercel resumable-stream drop-in context", () => {
 			await s2.close();
 		}
 	}, 3_000);
+
+	it("applies backpressure in resumeStream and aborts readSession on cancel (SPEC R10 / I11)", async () => {
+		const records: ReadRecord<"string">[] = [
+			{ seqNum: 0, body: "session-1", headers: [["", "fence"]], timestamp: 0 },
+			...Array.from({ length: 20 }, (_, i) => ({
+				seqNum: i + 1,
+				body: `chunk-${i}`,
+				headers: [] as ReadonlyArray<readonly [string, string]>,
+				timestamp: 0,
+			})),
+			{
+				seqNum: 21,
+				body: "end-0-abcd",
+				headers: [["", "fence"]],
+				timestamp: 0,
+			},
+		];
+		let pulled = 0;
+		let readSignal: AbortSignal | undefined;
+		const fakeHandle = {
+			async readSession(_input?: unknown, options?: { signal?: AbortSignal }) {
+				readSignal = options?.signal;
+				let index = 0;
+				return new ReadableStream<ReadRecord<"string">>(
+					{
+						pull(controller) {
+							if (index < records.length) {
+								pulled += 1;
+								controller.enqueue(records[index++]!);
+							} else {
+								controller.close();
+							}
+						},
+					},
+					{ highWaterMark: 0 },
+				);
+			},
+			async close() {},
+		};
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2: { basin: () => ({ stream: () => fakeHandle }) } as unknown as S2,
+			basin: "test-basin",
+		});
+
+		const stream = await ctx.resumeStream("bp-stream");
+		expect(stream).not.toBeNull();
+		const reader = stream!.getReader();
+
+		expect(await reader.read()).toEqual({ done: false, value: "chunk-0" });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		// Only the opening fence and first data record should have been pulled.
+		expect(pulled).toBe(2);
+
+		await reader.cancel("client disconnected");
+		expect(readSignal?.aborted).toBe(true);
+		reader.releaseLock();
+	}, 3_000);
+
+	it("aborts in-flight idle watcher checkTail/read polls immediately when persistence finishes", async () => {
+		for (const pendingMethod of ["checkTail", "read"] as const) {
+			let pollStarted!: () => void;
+			const started = new Promise<void>((resolve) => {
+				pollStarted = resolve;
+			});
+			let releaseSource!: () => void;
+			const sourceDone = new Promise<void>((resolve) => {
+				releaseSource = resolve;
+			});
+			const waitForAbort = (signal?: AbortSignal) =>
+				new Promise<never>((_, reject) => {
+					pollStarted();
+					const onAbort = () => reject(new Error("aborted"));
+					if (signal?.aborted) onAbort();
+					else signal?.addEventListener("abort", onAbort, { once: true });
+				});
+
+			const handleClose = vi.fn(async () => {});
+			const fakeHandle = {
+				async checkTail(options?: { signal?: AbortSignal }) {
+					if (pendingMethod === "checkTail") {
+						return waitForAbort(options?.signal);
+					}
+					return { tail: { seqNum: 5, timestamp: Date.now() } };
+				},
+				async read(_input?: unknown, options?: { signal?: AbortSignal }) {
+					if (pendingMethod === "read") {
+						return waitForAbort(options?.signal);
+					}
+					return { records: [] };
+				},
+				producer: openTestProducer,
+				async appendSession() {
+					let seq = 1;
+					return {
+						readable: new ReadableStream<AppendAck>(),
+						writable: new WritableStream<AppendInput>(),
+						acks: () => new ReadableStream<AppendAck>(),
+						state: testSessionState,
+						async submit(input: AppendInput) {
+							const start = seq;
+							seq += input.records.length;
+							const ack = makeAck(start, seq);
+							return {
+								ack: async () => ack,
+								bytes: 0,
+								numRecords: input.records.length,
+							};
+						},
+						async close() {},
+						async [Symbol.asyncDispose]() {},
+					};
+				},
+				close: handleClose,
+			};
+
+			const persist = persistToS2({
+				s2: { basin: () => ({ stream: () => fakeHandle }) } as unknown as S2,
+				basin: "test-basin",
+				stream: "s1",
+				source: (async function* () {
+					await sourceDone;
+				})(),
+				fencingToken: "session-1",
+				batchSize: 1,
+				lingerDuration: 0,
+				matchSeqNumStart: 1,
+				leaseDurationMs: 60,
+				toRecord: (value: string) => AppendRecord.string({ body: value }),
+				finalRecords: () => [AppendRecord.fence("end-0-abcd")],
+			});
+
+			await started;
+			expect(handleClose).not.toHaveBeenCalled();
+
+			releaseSource();
+			await persist;
+			expect(handleClose).toHaveBeenCalledOnce();
+		}
+	}, 2_000);
 });

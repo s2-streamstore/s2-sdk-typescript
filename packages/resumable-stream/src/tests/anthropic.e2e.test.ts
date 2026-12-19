@@ -76,7 +76,7 @@ async function* throwingIterable<T>(
 interface ParsedSseFrame {
 	event?: string;
 	data: unknown;
-	id?: number;
+	id?: string;
 }
 
 async function readAnthropicSse(res: Response): Promise<ParsedSseFrame[]> {
@@ -96,7 +96,7 @@ async function readAnthropicSse(res: Response): Promise<ParsedSseFrame[]> {
 					frame.data = payload;
 				}
 			} else if (line.startsWith("id: ")) {
-				frame.id = Number.parseInt(line.slice("id: ".length), 10);
+				frame.id = line.slice("id: ".length);
 			}
 		}
 		if (frame.data !== undefined) frames.push(frame);
@@ -215,12 +215,10 @@ describeIf("resumable-stream/anthropic", () => {
 				expect(frames[i]?.data).toEqual(events[i]);
 			}
 			// ids monotonic and start at >0 (record 0 is the opening fence).
-			const ids = frames.map((f) => f.id);
-			expect(
-				ids.every((id) => Number.isInteger(id) && (id as number) > 0),
-			).toBe(true);
+			const ids = frames.map((f) => Number(f.id));
+			expect(ids.every((id) => Number.isInteger(id) && id > 0)).toBe(true);
 			for (let i = 1; i < ids.length; i += 1) {
-				expect((ids[i] as number) > (ids[i - 1] as number)).toBe(true);
+				expect(ids[i]! > ids[i - 1]!).toBe(true);
 			}
 		},
 		TEST_TIMEOUT_MS,
@@ -304,7 +302,8 @@ describeIf("resumable-stream/anthropic", () => {
 
 			const splitIdx = 3;
 			const cursor = liveFrames[splitIdx]?.id;
-			expect(typeof cursor).toBe("number");
+			expect(cursor).toMatch(/^[0-9a-f]{16}:\d+$/);
+			const cursorSeq = Number(cursor!.split(":")[1]);
 
 			// Session-mode replay tails forever; abort once we've seen the rest.
 			const ac = new AbortController();
@@ -330,7 +329,7 @@ describeIf("resumable-stream/anthropic", () => {
 								frame.data = JSON.parse(line.slice(6));
 							} catch {}
 						} else if (line.startsWith("id: ")) {
-							frame.id = Number.parseInt(line.slice(4), 10);
+							frame.id = line.slice(4);
 						}
 					}
 					if (frame.data !== undefined) tailFrames.push(frame);
@@ -344,7 +343,9 @@ describeIf("resumable-stream/anthropic", () => {
 
 			expect(tailFrames).toHaveLength(expectedTailCount);
 			for (const f of tailFrames) {
-				expect((f.id as number) > (cursor as number)).toBe(true);
+				expect(f.id).toMatch(/^[0-9a-f]{16}:\d+$/);
+				expect(f.id!.split(":")[0]).toBe(cursor!.split(":")[0]);
+				expect(Number(f.id!.split(":")[1]) > cursorSeq).toBe(true);
 			}
 
 			// Head + tail recombines to the full event sequence verbatim.

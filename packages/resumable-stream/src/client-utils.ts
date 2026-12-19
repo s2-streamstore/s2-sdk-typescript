@@ -48,12 +48,12 @@ export function setUrlSearchParam(
 }
 
 export function resolveCursorUrl(
-	url: string | ((cursor?: number) => string),
-	cursor: number | undefined,
+	url: string | ((cursor?: string) => string),
+	cursor: string | undefined,
 ): string {
 	if (typeof url === "function") return url(cursor);
 	if (cursor === undefined) return url;
-	return setUrlSearchParam(url, "from", String(cursor));
+	return setUrlSearchParam(url, "from", cursor);
 }
 
 function decodeBytesToText(): TransformStream<Uint8Array, string> {
@@ -150,9 +150,10 @@ export function isPermanentError(err: unknown): boolean {
 export interface SubscribeOptions {
 	/**
 	 * SSE URL. A string gets `?from=<cursor>` appended on reconnect; a function
-	 * receives the cursor and returns the full URL.
+	 * receives the opaque cursor string (e.g. `"<incarnation>:<seqNum>"` or
+	 * `"<seqNum>"`) and returns the full URL.
 	 */
-	url: string | ((cursor?: number) => string);
+	url: string | ((cursor?: string) => string);
 	/** Abort the subscription. */
 	signal?: AbortSignal;
 	/** Fetch implementation override. */
@@ -170,6 +171,7 @@ export interface SubscribeOptions {
 }
 
 const DEFAULT_BACKOFF_MS = [0, 250, 500, 1000, 2000, 5000] as const;
+const VALID_CURSOR_RE = /^(?:[0-9a-f]+:)?\d+$/;
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 	if (ms <= 0 || signal.aborted) return Promise.resolve();
@@ -198,7 +200,7 @@ export async function* subscribeSse<T>(
 	const credentials = options.credentials ?? "same-origin";
 	const backoffMs = options.reconnectBackoffMs ?? DEFAULT_BACKOFF_MS;
 	const signal = options.signal ?? new AbortController().signal;
-	let cursor: number | undefined;
+	let cursor: string | undefined;
 
 	let attempt = 0;
 	let needsReconnect = false;
@@ -248,10 +250,9 @@ export async function* subscribeSse<T>(
 		let atYield = false;
 		try {
 			for await (const frame of pipeSseFrames(response.body, signal)) {
-				if (frame.id) {
-					const parsed = Number.parseInt(frame.id, 10);
-					// Not only forward: the server restarts a stale cursor from 0.
-					if (Number.isSafeInteger(parsed) && parsed >= 0) cursor = parsed;
+				if (frame.id && VALID_CURSOR_RE.test(frame.id)) {
+					// Not only forward: the server restarts a stale cursor from 0 or a new incarnation.
+					cursor = frame.id;
 				}
 				if (!frame.data) continue;
 				attempt = 0;

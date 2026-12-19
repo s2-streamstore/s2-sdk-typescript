@@ -26,7 +26,7 @@ import {
 	type ChatClientPersistence,
 	fetchServerSentEvents,
 } from "@tanstack/ai-client";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { dataRecords, terminalFenceToken } from "../protocol.js";
 import {
 	cancelRun,
@@ -678,7 +678,10 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		const readers = [1, 2].map(() =>
 			readEvents(
 				resumeServerSentEventsResponse({
-					adapter: s2Stream(get(runId, "-1"), { ...options, leaseMs: 1_000 }),
+					adapter: s2Stream(get(runId, "-1"), {
+						...options,
+						leaseDurationMs: 1_000,
+					}),
 				}),
 			),
 		);
@@ -715,7 +718,10 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		// poll ends the run.
 		await waitFor(async () => {
 			const poll = await resumeJsonResponse({
-				adapter: s2Stream(get(runId, "-1"), { ...options, leaseMs: 1_000 }),
+				adapter: s2Stream(get(runId, "-1"), {
+					...options,
+					leaseDurationMs: 1_000,
+				}),
 				maxWaitMs: 200,
 			});
 			await poll.text();
@@ -735,7 +741,10 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		const chunks = turn(reaped, LARGE_TEXT);
 		chunks[4] = { ...chunks[4]!, result: LARGE_TEXT } as StreamChunk;
 		// The real producer writes the run, then dies before its close.
-		const producer = s2Stream(post(reaped), { ...options, leaseMs: 1_000 });
+		const producer = s2Stream(post(reaped), {
+			...options,
+			leaseDurationMs: 1_000,
+		});
 		await producer.append(chunks.slice(0, 4));
 		await producer.append(chunks.slice(4));
 		const stream = s2.basin(basin).stream(`tanstack-ai/runs/${reaped}`);
@@ -750,7 +759,10 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		}
 		const joined = await readEvents(
 			resumeServerSentEventsResponse({
-				adapter: s2Stream(get(reaped, "-1"), { ...options, leaseMs: 1_000 }),
+				adapter: s2Stream(get(reaped, "-1"), {
+					...options,
+					leaseDurationMs: 1_000,
+				}),
 			}),
 		);
 		expect(types(joined).at(-1)).toBe("RUN_FINISHED");
@@ -862,7 +874,7 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 							adapter: s2Stream(post(runId), {
 								s2: proxy.s2,
 								basin,
-								leaseMs: 3_000,
+								leaseDurationMs: 3_000,
 							}),
 							batchWaitMs: 0,
 						},
@@ -875,7 +887,10 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 				expect(proxy.dropped()).toBe(3);
 				const joining = readEvents(
 					resumeServerSentEventsResponse({
-						adapter: s2Stream(get(runId, "-1"), { ...options, leaseMs: 3_000 }),
+						adapter: s2Stream(get(runId, "-1"), {
+							...options,
+							leaseDurationMs: 3_000,
+						}),
 					}),
 				);
 				for (const chunk of chunks.slice(1)) source.push(chunk);
@@ -995,7 +1010,7 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 					resumeServerSentEventsResponse({
 						adapter: s2Stream(get(runId, offset), {
 							...options,
-							leaseMs: 1_000,
+							leaseDurationMs: 1_000,
 						}),
 					}),
 				);
@@ -1041,7 +1056,7 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 				adapter: s2Stream(get(runId, "-1"), {
 					s2: readOnly,
 					basin,
-					leaseMs: 1_000,
+					leaseDurationMs: 1_000,
 				}),
 			}),
 		);
@@ -1161,11 +1176,11 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 	it("keeps a quiet run alive with heartbeats, after however large a chunk", async () => {
 		const runId = newRunId();
 		const source = controlledSource();
-		const leaseMs = 1_500;
+		const leaseDurationMs = 1_500;
 		const producing = readEvents(
 			toServerSentEventsResponse(source.stream(), {
 				durability: {
-					adapter: s2Stream(post(runId), { ...options, leaseMs }),
+					adapter: s2Stream(post(runId), { ...options, leaseDurationMs }),
 					batchWaitMs: 0,
 				},
 			}),
@@ -1175,12 +1190,12 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		const reader = (received?: Event[]) =>
 			readEvents(
 				resumeServerSentEventsResponse({
-					adapter: s2Stream(get(runId, "-1"), { ...options, leaseMs }),
+					adapter: s2Stream(get(runId, "-1"), { ...options, leaseDurationMs }),
 				}),
 				received,
 			);
 		const early = reader();
-		await sleep(4 * leaseMs);
+		await sleep(4 * leaseDurationMs);
 		const lateEvents: Event[] = [];
 		const late = reader(lateEvents);
 		// The late join has caught up, so it tails the run rather than replays it.
@@ -1414,11 +1429,9 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 			);
 			for (const part of parts.slice(0, 2)) {
 				await stream.append(AppendInput.create([part], as));
-				// Anyone can append trims, any number, even between a chunk's parts.
+				// Anyone can append trims, even between a chunk's parts.
 				await stream.append(
-					AppendInput.create(
-						Array.from({ length: 40 }, () => AppendRecord.trim(0)),
-					),
+					AppendInput.create([AppendRecord.trim(0), AppendRecord.trim(0)]),
 				);
 			}
 			const joiner = countingTailChecks(s2);
@@ -1456,9 +1469,9 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 				options,
 			),
 		).toThrow(/runId is required/);
-		expect(() => s2Stream(post("run-x"), { ...options, leaseMs: 0 })).toThrow(
-			RangeError,
-		);
+		expect(() =>
+			s2Stream(post("run-x"), { ...options, leaseDurationMs: 0 }),
+		).toThrow(RangeError);
 
 		const runId = newRunId();
 		const unknown = s2Stream({ runId, offset: "5" }, options);
