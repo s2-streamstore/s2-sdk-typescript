@@ -540,6 +540,46 @@ describe("Http2ConnectionPool", () => {
 		},
 		TEST_TIMEOUT_MS,
 	);
+
+	// Detail bug_1832b1c6: pings ran on a fixed tick, so a connection that
+	// died while idle was not probed until up to a full interval after reuse.
+	it(
+		"pings a connection reused after a long idle at once",
+		async () => {
+			const server = await newServer();
+			const proxy = await startProxy(server.origin);
+			const keepAliveIntervalMillis = 1_000;
+			const pool = new Http2ConnectionPool({
+				keepAliveIntervalMillis,
+				keepAliveTimeoutMillis: 50,
+			});
+
+			try {
+				pool.attach(proxy.origin);
+				const { stream: first } = await pool.request(proxy.origin, GET_HEADERS);
+				first.close();
+				// Idle for longer than the interval, and just past its tick, so
+				// the next tick is most of an interval away.
+				await sleep(keepAliveIntervalMillis + 50);
+				proxy.blackhole();
+
+				const reusedAt = performance.now();
+				const { stream } = await pool.request(proxy.origin, GET_HEADERS);
+				await expect(
+					new Promise<Error>((resolve) => {
+						stream.on("error", resolve);
+					}),
+				).resolves.toMatchObject({ name: "ConnectionLostError" });
+				expect(performance.now() - reusedAt).toBeLessThan(
+					keepAliveIntervalMillis / 2,
+				);
+				await pool.detach(proxy.origin);
+			} finally {
+				await proxy.close();
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
 });
 
 describe("S2STransport http2 settings", () => {

@@ -121,6 +121,8 @@ interface PooledConnection {
 	idleTimer?: NodeJS.Timeout;
 	idleSince?: number;
 	limit: number;
+	/** Sends a keep-alive ping now, unless one is already unanswered. */
+	ping?: () => void;
 }
 
 interface Endpoint {
@@ -383,9 +385,15 @@ export class Http2ConnectionPool {
 			throw err;
 		}
 		clearTimeout(connection.idleTimer);
+		// Nothing was heard from the connection while it was idle. Past the
+		// keep-alive interval, check it now rather than at the next tick.
+		const probe =
+			connection.idleSince !== undefined &&
+			performance.now() - connection.idleSince >= this.keepAliveIntervalMillis;
 		connection.idleSince = undefined;
 		connection.session.ref?.();
 		connection.activeStreams++;
+		if (probe) connection.ping?.();
 		stream.once("close", () => {
 			connection.activeStreams--;
 			if (connection.dead && connection.activeStreams === 0)
@@ -530,7 +538,7 @@ export class Http2ConnectionPool {
 	private startKeepAlive(connection: PooledConnection): void {
 		const { session } = connection;
 		let pending: NodeJS.Timeout | undefined;
-		const interval = setInterval(() => {
+		const ping = () => {
 			if (pending || connection.activeStreams === 0) {
 				return;
 			}
@@ -553,7 +561,9 @@ export class Http2ConnectionPool {
 				// Not available in every runtime, or the session is closing.
 				settle();
 			}
-		}, this.keepAliveIntervalMillis);
+		};
+		connection.ping = ping;
+		const interval = setInterval(ping, this.keepAliveIntervalMillis);
 		interval.unref?.();
 		session.once("close", () => {
 			clearInterval(interval);
