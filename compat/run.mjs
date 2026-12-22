@@ -5,7 +5,8 @@
 //   bun run build:core && node compat/run.mjs [fixture ...]
 //
 // Fixtures that talk to a server read S2_ACCESS_TOKEN, S2_ACCOUNT_ENDPOINT and
-// S2_BASIN_ENDPOINT, and are meant for a local s2-lite.
+// S2_BASIN_ENDPOINT, and are meant for a local s2-lite. With S2_BASIN they run
+// in that basin instead of creating one.
 
 import { spawnSync } from "node:child_process";
 import {
