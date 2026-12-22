@@ -24,6 +24,7 @@ import {
 	AppendRecord,
 	AppendSession,
 	BatchSubmitTicket,
+	ReadRecord,
 	ReadSession,
 	ValidationError,
 } from "@s2-dev/streamstore";
@@ -89,14 +90,19 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 				const writer = self.writer ?? self.session.writable.getWriter();
 				self.writer = writer;
 
-				if (self.matchSeqNum !== undefined) {
+				// One record per batch, as in submit(): the records of a large
+				// message together exceed the batch size limit.
+				for (const record of records) {
 					const current = self.matchSeqNum;
-					self.matchSeqNum = current + records.length;
+					if (current !== undefined) {
+						self.matchSeqNum = current + 1;
+					}
 					await writer.write(
-						AppendInput.create(records, { matchSeqNum: current }),
+						AppendInput.create(
+							[record],
+							current !== undefined ? { matchSeqNum: current } : {},
+						),
 					);
-				} else {
-					await writer.write(AppendInput.create(records));
 				}
 			},
 			close: async () => {
@@ -200,14 +206,19 @@ export class DeserializingReadSession<Message> extends ReadableStream<Message> {
 		deserialize: (payload: Uint8Array) => Message,
 		options?: DeserializingReadSessionOptions,
 	) {
-		super({
-			start: async (controller) => {
-				const reader = session.getReader();
-				const assembler = new FrameAssembler({
-					maxFrameBytes: options?.maxFrameBytes,
-				});
-				const dedupe = new DedupeFilter();
+		let reader: ReadableStreamDefaultReader<ReadRecord<"bytes">>;
+		const assembler = new FrameAssembler({
+			maxFrameBytes: options?.maxFrameBytes,
+		});
+		const dedupe = new DedupeFilter();
 
+		super({
+			start: () => {
+				reader = session.getReader();
+			},
+			// Reads only until a message completes, so the read session is
+			// consumed no faster than this stream.
+			pull: async (controller) => {
 				try {
 					while (true) {
 						const { done, value: record } = await reader.read();
@@ -219,29 +230,31 @@ export class DeserializingReadSession<Message> extends ReadableStream<Message> {
 
 						if (
 							options?.enableDedupe !== false &&
-							!dedupe.shouldAccept(record!.headers as any)
+							!dedupe.shouldAccept(record.headers as any)
 						) {
 							continue;
 						}
 
 						const frames: CompletedFrame[] = assembler.push({
-							headers: (record!.headers ?? []) as any,
-							body: record!.body ?? undefined,
+							headers: (record.headers ?? []) as any,
+							body: record.body ?? undefined,
 						});
-
 						for (const frame of frames) {
-							const message = deserialize(frame.payload);
-							controller.enqueue(message);
+							controller.enqueue(deserialize(frame.payload));
+						}
+						if (frames.length > 0) {
+							return;
 						}
 					}
 				} catch (e) {
 					controller.error(e);
-					reader.releaseLock();
-					await session.cancel(e);
+					await reader.cancel(e).catch(() => {});
 				}
 			},
-			cancel: async () => {
-				await session.cancel();
+			// Through the reader: the session is locked to it, so
+			// session.cancel() would reject.
+			cancel: async (reason) => {
+				await reader.cancel(reason);
 			},
 		});
 	}
