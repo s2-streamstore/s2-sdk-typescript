@@ -40,10 +40,14 @@ async function smokeTransport(sdk, basin, transport) {
 
 async function smokeStream(sdk, basin, name, transport) {
 	const { AppendInput, AppendRecord, S2Error } = sdk;
-	const stream = basin.stream(
-		name,
-		transport ? { forceTransport: transport } : undefined,
-	);
+	// The stream exists and is not encrypted, so the key and the config change
+	// nothing. They are here for their headers: in a browser, S2 must allow
+	// each header the SDK can send.
+	const stream = basin.stream(name, {
+		...(transport ? { forceTransport: transport } : {}),
+		encryptionKey: new Uint8Array(32).fill(1),
+		streamConfig: { storageClass: "standard" },
+	});
 
 	// Unary append and read keep text, arbitrary bytes and headers intact.
 	const ack = await stream.append(
