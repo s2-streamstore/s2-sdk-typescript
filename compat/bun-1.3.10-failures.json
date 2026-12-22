@@ -18,6 +18,12 @@
 		"reason": "Bun below 1.4.0: ClientHttp2Session.destroy(err) closes open streams without emitting 'error' on them"
 	},
 	{
+		"file": "h2-pool.test.ts",
+		"test": "pings a connection reused after a long idle at once",
+		"error": "Error\n    at task (",
+		"reason": "Bun below 1.4.0: ClientHttp2Session.destroy(err) closes open streams without emitting 'error' on them"
+	},
+	{
 		"file": "s2sHttp2ResetGoaway.test.ts",
 		"test": "retries pipelined non-idempotent batches under 'noSideEffects' on goaway_unprocessed",
 		"error": "Connection lost: ERR_HTTP2_STREAM_ERROR",
