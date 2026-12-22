@@ -241,6 +241,44 @@ jobs:
         if: failure()
         run: cat /tmp/s2-lite.log
 
+  # s2-lite accepts any request header in a CORS preflight; S2 has a list. Only
+  # a browser talking to S2 itself shows a header the SDK sends that S2 does not
+  # allow. Skipped for pull requests from forks, which have no secrets.
+  browser-cloud:
+    name: Browsers against S2
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    # Playwright 1.56 cannot install browsers on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: true
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: latest
+
+      - name: Setup Node
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install browsers
+        run: bunx playwright@1.56.1 install --with-deps chromium firefox webkit
+
+      - name: Run the browser fixture
+        env:
+          S2_ACCESS_TOKEN: ${{ secrets.S2_ACCESS_TOKEN }}
+          S2_BASIN: ${{ secrets.S2_BASIN }}
+          S2_ACCOUNT_ENDPOINT: a.s2.dev
+          S2_BASIN_ENDPOINT: "{basin}.b.s2.dev"
+        run: bun run test:compat browser
+
   s2-lite-integration:
     name: S2-lite Integration
     needs: build-s2-lite

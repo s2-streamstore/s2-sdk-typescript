@@ -28,6 +28,10 @@ unit tests run. CI runs all of them against a local s2-lite.
 | `workers` | The smoke test in workerd (Cloudflare Workers), without and with `nodejs_compat` |
 | `nextjs` | The smoke test in a Next.js Node.js route and an Edge route (Vercel Edge) |
 
+- **Browsers against S2.** The `browser` fixture runs a second time against S2
+  itself, in the basin named by `S2_BASIN`. s2-lite accepts any request header
+  in a CORS preflight and S2 has a list, so only this run fails when the SDK
+  sends a header that S2 does not allow from a browser.
 - **Network faults.** `packages/streamstore/src/tests/faults.e2e.test.ts` puts a
   proxy between the SDK and s2-lite that resets, stalls and cuts connections
   and sends HTTP/2 GOAWAY, while a writer and a reader run. It then checks what
@@ -45,6 +49,7 @@ export S2_ACCESS_TOKEN=test S2_ACCOUNT_ENDPOINT=http://localhost:8080 S2_BASIN_E
 
 bun run test:compat                       # every fixture
 bun run test:compat node-cjs browser      # some fixtures
+S2_BASIN=my-basin bun run test:compat     # in an existing basin, instead of creating one
 S2_LITE=1 bun run test
 ```
 
