@@ -926,15 +926,15 @@ class S2SAppendSession implements TransportAppendSession {
 		};
 
 		this.stalledHttpErrorFn = () => {
-			if (
-				this.closed ||
-				this.terminalError ||
-				responseCode === undefined ||
-				responseCode < 300
-			) {
+			if (this.closed || this.terminalError) {
 				return undefined;
 			}
+			// The connection may be dead: one that died while idle got no
+			// keep-alive ping to notice. Retry on another one.
 			poison();
+			if (responseCode === undefined || responseCode < 300) {
+				return undefined;
+			}
 			const error = errorBody.parse(responseCode, responseHeaders, true);
 			handleServerError(error);
 			if (!stream.closed) {

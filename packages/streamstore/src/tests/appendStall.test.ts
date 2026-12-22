@@ -27,7 +27,9 @@ interface StallServer {
 }
 
 /** HTTP/2 server that accepts append streams but never acks. */
-async function startH2StallServer(): Promise<StallServer> {
+async function startH2StallServer(): Promise<
+	StallServer & { sessionCount: () => number }
+> {
 	let appends = 0;
 	const server = await serveHttp2((stream) => {
 		appends++;
@@ -86,6 +88,9 @@ describe("append session with a stalled server", () => {
 			});
 			try {
 				await exercise(transport, server);
+				// A connection that goes silent after the response headers is
+				// not reused: each attempt dials its own.
+				expect(server.sessionCount()).toBe(MAX_ATTEMPTS);
 			} finally {
 				await server.close().catch(() => {});
 				await transport.close().catch(() => {});

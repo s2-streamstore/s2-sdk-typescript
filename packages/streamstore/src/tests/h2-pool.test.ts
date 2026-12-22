@@ -5,7 +5,14 @@ import { S2 } from "../index.js";
 import * as Redacted from "../lib/redacted.js";
 import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import { Http2ConnectionPool } from "../lib/stream/transport/s2s/pool.js";
-import { serveHttp2, sleep, waitFor, withinDeadline } from "./helpers.js";
+import { AppendInput, AppendRecord } from "../types.js";
+import {
+	s2sAckFrame,
+	serveHttp2,
+	sleep,
+	waitFor,
+	withinDeadline,
+} from "./helpers.js";
 
 const TEST_TIMEOUT_MS = 15_000;
 
@@ -57,7 +64,7 @@ const GET_HEADERS = { ":method": "GET", ":path": "/" };
 
 interface BlackholeProxy {
 	origin: string;
-	/** Silently drop all traffic from now on, in both directions. */
+	/** Silently drop all traffic on the connections open now, in both directions. */
 	blackhole: () => void;
 	clients: () => number;
 	close: () => Promise<void>;
@@ -67,11 +74,11 @@ interface BlackholeProxy {
 async function startProxy(target: string): Promise<BlackholeProxy> {
 	const { hostname, port } = new URL(target);
 	const sockets = new Set<net.Socket>();
-	let dropping = false;
+	const dropping = new WeakSet<net.Socket>();
 	let clients = 0;
 	const pipe = (from: net.Socket, to: net.Socket) => {
 		from.on("data", (chunk) => {
-			if (!dropping) to.write(chunk);
+			if (!dropping.has(from)) to.write(chunk);
 		});
 	};
 	const server = net.createServer((client) => {
@@ -94,7 +101,7 @@ async function startProxy(target: string): Promise<BlackholeProxy> {
 		origin: `http://127.0.0.1:${proxyPort}`,
 		clients: () => clients,
 		blackhole: () => {
-			dropping = true;
+			for (const socket of sockets) dropping.add(socket);
 		},
 		close: () =>
 			new Promise<void>((resolve) => {
@@ -577,6 +584,55 @@ describe("S2STransport http2 settings", () => {
 				await waitFor(() => server.openSessions().size === 0);
 			} finally {
 				await server.close().catch(() => {});
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+});
+
+describe("S2STransport on a connection that died while idle", () => {
+	// Detail bug_1832b1c6: an idle pooled connection gets no keep-alive pings,
+	// so one that died silently was reused, and every retry of an append
+	// stalled on it until the attempts ran out.
+	it(
+		"retries an append on a new connection",
+		async () => {
+			const server = await serveHttp2((stream) => {
+				stream.respond({ ":status": 200 });
+				stream.once("data", () => stream.write(s2sAckFrame(0, 1)));
+			});
+			const proxy = await startProxy(server.origin);
+			const transport = new S2STransport({
+				baseUrl: `${proxy.origin}/v1`,
+				accessToken: Redacted.make("test-token"),
+				retry: {
+					maxAttempts: 3,
+					minBaseDelayMillis: 1,
+					maxBaseDelayMillis: 1,
+					requestTimeoutMillis: 200,
+					appendRetryPolicy: "all",
+				},
+			});
+			const append = async () => {
+				const session = await transport.makeAppendSession("events");
+				const ticket = await session.submit(
+					AppendInput.create([AppendRecord.string({ body: "a" })]),
+				);
+				await withinDeadline(ticket.ack(), 5_000);
+				await session.close();
+			};
+
+			try {
+				await append();
+				await waitFor(() => server.open() === 0);
+				proxy.blackhole();
+
+				await append();
+				expect(server.sessionCount()).toBe(2);
+			} finally {
+				await transport.close().catch(() => {});
+				await proxy.close();
+				await server.close();
 			}
 		},
 		TEST_TIMEOUT_MS,
