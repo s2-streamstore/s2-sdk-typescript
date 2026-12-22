@@ -249,12 +249,17 @@ export class DeserializingReadSession<Message> extends ReadableStream<Message> {
 				} catch (e) {
 					controller.error(e);
 					await reader.cancel(e).catch(() => {});
+					reader.releaseLock();
 				}
 			},
 			// Through the reader: the session is locked to it, so
 			// session.cancel() would reject.
 			cancel: async (reason) => {
-				await reader.cancel(reason);
+				try {
+					await reader.cancel(reason);
+				} finally {
+					reader.releaseLock();
+				}
 			},
 		});
 	}
