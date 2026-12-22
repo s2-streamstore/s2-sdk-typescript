@@ -26,9 +26,20 @@ async function withTimeout(promise, what, ms = 30_000) {
 }
 
 async function smokeTransport(sdk, basin, transport) {
-	const { AppendInput, AppendRecord, S2Error } = sdk;
 	const name = `smoke-${transport ?? "default"}-${Math.random().toString(36).slice(2, 10)}`;
 	await basin.streams.create({ stream: name });
+	try {
+		await smokeStream(sdk, basin, name, transport);
+	} catch (error) {
+		// The basin may outlive this run, so don't leave the stream in it.
+		await basin.streams.delete({ stream: name }).catch(() => {});
+		throw error;
+	}
+	await basin.streams.delete({ stream: name });
+}
+
+async function smokeStream(sdk, basin, name, transport) {
+	const { AppendInput, AppendRecord, S2Error } = sdk;
 	const stream = basin.stream(
 		name,
 		transport ? { forceTransport: transport } : undefined,
@@ -125,7 +136,6 @@ async function smokeTransport(sdk, basin, transport) {
 
 	await withTimeout(missing.close(), "stream close");
 	await withTimeout(stream.close(), "stream close");
-	await basin.streams.delete({ stream: name });
 }
 
 /**
@@ -133,6 +143,7 @@ async function smokeTransport(sdk, basin, transport) {
  * @param options.accessToken
  * @param options.account account endpoint
  * @param options.basin basin endpoint
+ * @param options.basinName an existing basin to run in; one is created and deleted when unset
  * @param options.transports transports to run over; `"auto"` leaves the choice to the SDK
  */
 export async function smoke(sdk, options) {
@@ -140,9 +151,7 @@ export async function smoke(sdk, options) {
 		accessToken: options.accessToken,
 		endpoints: { account: options.account, basin: options.basin },
 	});
-	const basinName = `compat-${Math.random().toString(36).slice(2, 12)}`;
-	await s2.basins.create({ basin: basinName });
-	try {
+	const run = async (basinName) => {
 		const basin = s2.basin(basinName);
 		for (const transport of options.transports ?? ["auto"]) {
 			try {
@@ -157,6 +166,15 @@ export async function smoke(sdk, options) {
 				});
 			}
 		}
+	};
+	if (options.basinName) {
+		await run(options.basinName);
+		return "ok";
+	}
+	const basinName = `compat-${Math.random().toString(36).slice(2, 12)}`;
+	await s2.basins.create({ basin: basinName });
+	try {
+		await run(basinName);
 	} catch (error) {
 		// Report the failure itself, not a cleanup error that follows from it.
 		await s2.basins.delete({ basin: basinName }).catch(() => {});
@@ -177,6 +195,8 @@ export function optionsFromEnv(env) {
 		accessToken: env.S2_ACCESS_TOKEN ?? "test",
 		account: env.S2_ACCOUNT_ENDPOINT,
 		basin: env.S2_BASIN_ENDPOINT,
+		// s2-lite starts empty, so a run against it has no basin to name.
+		basinName: env.S2_BASIN || undefined,
 		transports,
 	};
 }
