@@ -929,16 +929,12 @@ class S2SAppendSession implements TransportAppendSession {
 			if (this.closed || this.terminalError) {
 				return undefined;
 			}
-			if (responseCode === undefined) {
-				// No response at all: the connection may have died while idle,
-				// where no keep-alive ping would notice. Retry on another one.
-				poison();
-				return undefined;
-			}
-			if (responseCode < 300) {
-				return undefined;
-			}
+			// The connection may be dead: one that died while idle got no
+			// keep-alive ping to notice. Retry on another one.
 			poison();
+			if (responseCode === undefined || responseCode < 300) {
+				return undefined;
+			}
 			const error = errorBody.parse(responseCode, responseHeaders, true);
 			handleServerError(error);
 			if (!stream.closed) {
