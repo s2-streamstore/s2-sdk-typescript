@@ -1036,6 +1036,14 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 			const stream = s2.basin(basin).stream(`tanstack-ai/runs/${runId}`);
 			try {
 				await stream.append(AppendInput.create([AppendRecord.trim(3)]));
+				// The trim is applied shortly after its append is acknowledged.
+				await waitFor(async () => {
+					const { records } = await stream.read({
+						start: { from: { seqNum: 0 }, clamp: true },
+						stop: { limits: { count: 1 } },
+					});
+					return records[0]!.seqNum >= 3;
+				});
 			} finally {
 				await stream.close();
 			}
