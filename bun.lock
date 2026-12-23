@@ -33,7 +33,7 @@
     },
     "packages/patterns": {
       "name": "@s2-dev/streamstore-patterns",
-      "version": "2.1.5",
+      "version": "2.1.6",
       "devDependencies": {
         "@ai-sdk/openai": "^2.0.68",
         "@msgpack/msgpack": "^3.1.2",
@@ -46,7 +46,7 @@
     },
     "packages/resumable-stream": {
       "name": "@s2-dev/resumable-stream",
-      "version": "5.0.0",
+      "version": "6.0.0",
       "dependencies": {
         "eventsource-parser": "^3.0.8",
       },
@@ -57,20 +57,18 @@
       "peerDependencies": {
         "@anthropic-ai/sdk": "*",
         "@s2-dev/streamstore": "^0.36.0",
-        "@tanstack/ai": "*",
-        "@tanstack/ai-client": "*",
+        "@tanstack/ai": "^1.15.0",
         "ai": ">=5.0.0",
       },
       "optionalPeers": [
         "@anthropic-ai/sdk",
         "@tanstack/ai",
-        "@tanstack/ai-client",
         "ai",
       ],
     },
     "packages/streamstore": {
       "name": "@s2-dev/streamstore",
-      "version": "0.36.0",
+      "version": "0.36.1",
       "dependencies": {
         "@protobuf-ts/runtime": "^2.11.1",
         "debug": "^4.4.3",
