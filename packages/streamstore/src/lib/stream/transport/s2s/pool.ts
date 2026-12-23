@@ -260,10 +260,15 @@ export class Http2ConnectionPool {
 		await Promise.all(
 			endpoint.connections.map((connection) => {
 				const { session } = connection;
+				// Keeps a stream that ends after this from unref'ing the session.
+				connection.dead = true;
 				if (session.closed || session.destroyed) {
 					return undefined;
 				}
 				return new Promise<void>((resolve) => {
+					// Node exits rather than wait on an unref'd session, which
+					// would leave the caller's `await` unsettled.
+					session.ref?.();
 					session.close(() => resolve());
 				});
 			}),
