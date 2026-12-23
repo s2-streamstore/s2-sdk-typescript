@@ -79,7 +79,7 @@ export async function requestHttp2(
 		throw error;
 	}
 
-	const { stream, poison, isUnprocessedByGoaway } = pooled;
+	const { stream, poison, isUnprocessedByGoaway, isConnectionLost } = pooled;
 	const cancel = () => {
 		// The connection may be dead, so a retry must not reuse it.
 		if (signal.reason instanceof TimeoutError) poison();
@@ -151,7 +151,7 @@ export async function requestHttp2(
 							if (
 								stream.rstCode ||
 								stream.aborted ||
-								stream.destroyed ||
+								isConnectionLost() ||
 								isUnprocessedByGoaway()
 							) {
 								finishWithError();

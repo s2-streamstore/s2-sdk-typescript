@@ -161,6 +161,11 @@ export interface PooledStream {
 	 * server performed no processing on this stream.
 	 */
 	isUnprocessedByGoaway: () => boolean;
+	/**
+	 * Returns true if the stream was destroyed along with its connection. Older
+	 * Bun also destroys streams that end normally, so check both.
+	 */
+	isConnectionLost: () => boolean;
 }
 
 export class Http2ConnectionPool {
@@ -360,6 +365,7 @@ export class Http2ConnectionPool {
 			stream,
 			poison: () => this.evict(key, connection),
 			isUnprocessedByGoaway,
+			isConnectionLost: () => stream.destroyed && connection.session.destroyed,
 		};
 	}
 
