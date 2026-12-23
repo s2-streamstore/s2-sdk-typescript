@@ -1,1 +1,1 @@
-{ "private": true, "type": "module", "scripts": { "test": "node main.mjs" } }
+{ "private": true, "type": "module", "scripts": { "test": "node main.mjs && node close.mjs" } }
