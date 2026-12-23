@@ -24,6 +24,8 @@ import {
 	AppendRecord,
 	AppendSession,
 	BatchSubmitTicket,
+	MAX_APPEND_BYTES,
+	MAX_APPEND_RECORDS,
 	ReadRecord,
 	ReadSession,
 	ValidationError,
@@ -62,6 +64,31 @@ function randomWriterId(): string {
 	return btoa(String.fromCharCode(...bytes));
 }
 
+/**
+ * Split records, in order, into as few batches as the append limits allow.
+ *
+ * Not the SDK's `batchRecords`: that needs 0.35.0, and this package's peer
+ * range allows older versions.
+ */
+function* splitBatches(records: AppendRecord[]): Generator<AppendRecord[]> {
+	let batch: AppendRecord[] = [];
+	let bytes = 0;
+	for (const record of records) {
+		if (
+			batch.length > 0 &&
+			(batch.length === MAX_APPEND_RECORDS ||
+				bytes + record.meteredBytes > MAX_APPEND_BYTES)
+		) {
+			yield batch;
+			batch = [];
+			bytes = 0;
+		}
+		batch.push(record);
+		bytes += record.meteredBytes;
+	}
+	if (batch.length > 0) yield batch;
+}
+
 // TODO: rework to use the Producer API
 export class SerializingAppendSession<Message> extends WritableStream<Message> {
 	private readonly session: AppendSession;
@@ -90,16 +117,16 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 				const writer = self.writer ?? self.session.writable.getWriter();
 				self.writer = writer;
 
-				// One record per batch, as in submit(): the records of a large
-				// message together exceed the batch size limit.
-				for (const record of records) {
+				// A large message exceeds the batch size limit. One that fits is
+				// a single batch, so it is appended whole or not at all.
+				for (const batch of splitBatches(records)) {
 					const current = self.matchSeqNum;
 					if (current !== undefined) {
-						self.matchSeqNum = current + 1;
+						self.matchSeqNum = current + batch.length;
 					}
 					await writer.write(
 						AppendInput.create(
-							[record],
+							batch,
 							current !== undefined ? { matchSeqNum: current } : {},
 						),
 					);

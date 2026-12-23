@@ -365,13 +365,14 @@ describe("serialization patterns", () => {
 	});
 
 	// Detail bug_b426f8e1: write() put every record of a message in one batch,
-	// which is over the batch limit once the message needs a second record.
-	it("writes a message larger than one record through the stream interface", async () => {
+	// which fails once the message is over the batch limit. One batch per
+	// record would work, but is about 10x slower with small chunks.
+	it("writes a message larger than one batch in as few batches as fit", async () => {
 		const fakeSession = new FakeAppendSession();
 		const session = new SerializingAppendSession<Uint8Array>(
 			fakeSession as any,
 			(m) => m,
-			{ matchSeqNum: 5 },
+			{ matchSeqNum: 5, chunkSize: 400 * 1024 },
 		);
 		const payload = new Uint8Array(MAX_RECORD_BYTES * 2 + 1).fill(7);
 
@@ -382,7 +383,10 @@ describe("serialization patterns", () => {
 			},
 		}).pipeTo(session);
 
-		expect(fakeSession.submitted.map((s) => s.matchSeqNum)).toEqual([5, 6, 7]);
+		// Six records, of which two fit in a batch.
+		expect(fakeSession.submitted.map((s) => s.matchSeqNum)).toEqual([
+			5, 5, 7, 7, 9, 9,
+		]);
 		const assembler = new FrameAssembler();
 		const frames = fakeSession.submitted.flatMap((s) =>
 			assembler.push({
