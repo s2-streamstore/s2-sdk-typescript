@@ -4,7 +4,7 @@ This guide covers upgrading from 0.25 or later to the latest release. See the [c
 
 Requires Node.js 20+ or Bun 1.4+. Deno is no longer supported.
 
-## Changes TypeScript won't catch
+## Behavior changes
 
 | Change | What to do |
 |---|---|
