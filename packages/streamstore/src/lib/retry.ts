@@ -88,6 +88,7 @@ function hasErrorCode(err: unknown, code: string): boolean {
 /** Type for ReadableStream with optional async iterator support. */
 type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 	[Symbol.asyncIterator]?: () => AsyncIterableIterator<T>;
+	values?: (options?: { preventCancel?: boolean }) => AsyncIterableIterator<T>;
 };
 
 /**
@@ -1018,15 +1019,28 @@ abstract class BaseRetryReadSession<
 		if (this.locked) this.finish(abortedError());
 		else if (this.isOpen()) await this.cancel("disposed");
 	}
+	// A failure errors the stream at once, and cancelling an errored stream
+	// rejects with it. Closing a session that has already ended does nothing
+	// (R9), so cleanup can't throw. Reads still report the failure.
+	override cancel(reason?: unknown): Promise<void> {
+		if (this.failure && !this.locked) return Promise.resolve();
+		return super.cancel(reason);
+	}
+	values(options?: { preventCancel?: boolean }): AsyncIterableIterator<Item> {
+		const proto =
+			ReadableStream.prototype as ReadableStreamWithAsyncIterator<Item>;
+		return this.closeQuietly(proto.values!.call(this, options));
+	}
 	[Symbol.asyncIterator](): AsyncIterableIterator<Item> {
-		const iterator = this.iterate();
-		const leave = iterator.return?.bind(iterator);
-		if (leave) {
-			// An abort errors the stream at once, so cancelling it on the way out of a
-			// loop rejects with that failure. The caller has stopped reading, and
-			// next() still reports the failure to one who has not.
+		return this.closeQuietly(this.iterate());
+	}
+	private closeQuietly(
+		iterator: AsyncIterableIterator<Item>,
+	): AsyncIterableIterator<Item> {
+		const close = iterator.return?.bind(iterator);
+		if (close) {
 			iterator.return = (value) =>
-				leave(value).catch((error) => {
+				close(value).catch((error) => {
 					if (error !== this.failure) throw error;
 					return { done: true, value };
 				});
