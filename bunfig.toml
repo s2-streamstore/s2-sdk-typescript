@@ -1,3 +1,3 @@
 [install]
-# Wait 3 days before taking a new npm version. Urgent fix: bun add <package>@<version> --minimum-release-age 0
+# Wait 3 days before taking a new npm package version. Urgent fix: bun add <package>@<version> --minimum-release-age 0
 minimumReleaseAge = 259200
