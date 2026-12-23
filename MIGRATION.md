@@ -15,7 +15,7 @@ Requires Node.js 20+ or Bun 1.4+. Deno is no longer supported.
 | `stream.close()` ends sessions opened from that handle. | Finish reading and appending first. |
 | Canceling an ack reader drains accepted writes instead of aborting. | Abort the writable or the signal to stop at once. |
 | Deleting a missing resource succeeds. | Don't rely on a not-found error. |
-| Invalid inputs throw `ValidationError` before any request, instead of being rounded or clamped. | Omit `count` and `bytes` for an unbounded read. `count: 0` throws. |
+| Invalid inputs throw `ValidationError` before any request, instead of being rounded or clamped. | Pass whole numbers in range. `count: 2.7` and `waitSecs: -1` used to be accepted. For an unbounded read session, omit `count` and `bytes`. |
 | Retention policies, metrics, network settings and token scopes can be `{ unknown: "tag" }`. | Add a case for it to exhaustive checks. |
 
 ## Renames and removals
@@ -59,11 +59,11 @@ const producer = await stream.producer({
 
 ## Reading
 
-Errors such as a missing stream surface from the loop, and so does aborting the `signal`:
+Errors such as a missing stream surface from the loop, and so does aborting the `signal`. If the signal has already aborted, `readSession()` itself throws, so keep both in the `try`:
 
 ```ts
-const session = await stream.readSession({ start: { from: { seqNum: 0 } } }, { signal });
 try {
+	const session = await stream.readSession({ start: { from: { seqNum: 0 } } }, { signal });
 	for await (const record of session) {
 		// ...
 	}
@@ -72,7 +72,14 @@ try {
 }
 ```
 
-To read up to the current tail and stop, iterate `session.untilCaughtUp()` instead of breaking on `isCaughtUp()`.
+To read up to the current tail, iterate `session.untilCaughtUp()` instead of breaking on `isCaughtUp()`, which can wait forever on an empty stream. Unlike `break`, it leaves the session open, so cancel it when you're done:
+
+```ts
+for await (const record of session.untilCaughtUp()) {
+	// ...
+}
+await session.cancel();
+```
 
 ## Timestamps
 
@@ -88,11 +95,11 @@ for await (const record of session) {
 
 This applies to values you read too: `record.timestamp`, and the `timestamp` of a tail or an acknowledged position. Remove `.getTime()` and wrap in `new Date()` where you need a `Date`.
 
-TypeScript reports each of these. In plain JavaScript, passing a `Date` throws `ValidationError`.
+TypeScript reports `.getTime()` calls, comparisons with a `Date` and `Date` inputs. It doesn't report `JSON.stringify(record)`, `String(record.timestamp)` or template literals, which now produce milliseconds instead of a date string. In plain JavaScript, passing a `Date` throws `ValidationError`.
 
 `createdAt` and `deletedAt` on basins and streams, and `expiresAt` on tokens, are still `Date`.
 
-Token expiry takes a `Date`. Metrics ranges take a `Date` or integer Unix seconds.
+Token expiry takes a `Date`. Metrics ranges take a `Date` or integer Unix seconds. Numbers used to be milliseconds; TypeScript doesn't report these, but they now throw `ValidationError`.
 
 ## Errors
 
@@ -108,7 +115,7 @@ Check error classes instead of synthetic codes. Only `ServerError` and its subcl
 | Code `SESSION_CLOSED` | `SessionClosedError` (see `failure`) |
 | Code `REQUEST_TIMEOUT` | `TimeoutError` |
 
-`S2Error` no longer has `origin`. An error that didn't come from the server is any `S2Error` that isn't a `ServerError`.
+`S2Error` no longer has `origin`. `SessionClosedError` and `IndefiniteAppendError` can wrap a `ServerError`, so check the class of `rootCause()` to tell whether the server caused the failure.
 
 `SeqNumMismatchError` and `FencingTokenMismatchError` have no `code`. Match on the class.
 
@@ -119,12 +126,14 @@ if (error.origin === "sdk") return "client";
 if (error.status === 404) return "not-found";
 
 // After
-if (error instanceof AbortedError) return "aborted";
-if (!(error instanceof ServerError)) return "client";
-if (error.status === 404) return "not-found";
+if (!(error instanceof S2Error)) throw error;
+const root = error.rootCause();
+if (root instanceof AbortedError) return "aborted";
+if (!(root instanceof ServerError)) return "client";
+if (root.status === 404) return "not-found";
 ```
 
-Use `isRetryable()`, `hasNoSideEffects()` and `rootCause()` on any `S2Error`.
+Use `isRetryable()`, `hasNoSideEffects()` and `rootCause()` on any `S2Error`. To decide whether to retry, call the first two on the error you caught, not on its root cause.
 
 ## Duplicate appends
 
