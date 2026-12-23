@@ -1022,6 +1022,46 @@ describeIf("s2Stream (TanStack AI durability on S2)", () => {
 		},
 	);
 
+	// Detail bug_4ea2d34c: a read into a trimmed prefix replayed only what was
+	// left, as if it were the whole run.
+	it.skipIf(!process.env.S2_LITE)(
+		"fails a read that would skip expired records",
+		async () => {
+			const runId = newRunId();
+			await readEvents(
+				toServerSentEventsResponse(fromChunks(turn(runId, "partly gone")), {
+					durability: { adapter: s2Stream(post(runId), options) },
+				}),
+			);
+			const stream = s2.basin(basin).stream(`tanstack-ai/runs/${runId}`);
+			try {
+				await stream.append(AppendInput.create([AppendRecord.trim(3)]));
+				// The trim is applied shortly after its append is acknowledged.
+				await waitFor(async () => {
+					const { records } = await stream.read({
+						start: { from: { seqNum: 0 }, clamp: true },
+						stop: { limits: { count: 1 } },
+					});
+					return records[0]!.seqNum >= 3;
+				});
+			} finally {
+				await stream.close();
+			}
+			for (const offset of ["-1", "1"]) {
+				const events = await readEvents(
+					resumeServerSentEventsResponse({
+						adapter: s2Stream(get(runId, offset), options),
+					}),
+				);
+				expect(events).toHaveLength(1);
+				expect(events[0]!.chunk).toMatchObject({
+					type: "RUN_ERROR",
+					message: expect.stringMatching(/Unknown or expired/),
+				});
+			}
+		},
+	);
+
 	it("ends a reader that may not end a dead run with its error, not a wait", async () => {
 		const runId = newRunId();
 		await writeAbandonedRun(

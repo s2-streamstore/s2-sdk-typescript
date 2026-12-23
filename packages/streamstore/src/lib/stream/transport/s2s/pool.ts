@@ -121,6 +121,11 @@ interface PooledConnection {
 	idleTimer?: NodeJS.Timeout;
 	idleSince?: number;
 	limit: number;
+	/** Sends a keep-alive ping now, unless one is already unanswered. */
+	ping?: () => void;
+	/** A ping came due while the connection was idle, and was not sent. */
+	skippedPing: boolean;
+	reusePingTimer?: NodeJS.Timeout;
 }
 
 interface Endpoint {
@@ -383,6 +388,19 @@ export class Http2ConnectionPool {
 			throw err;
 		}
 		clearTimeout(connection.idleTimer);
+		if (connection.skippedPing && connection.idleSince !== undefined) {
+			// Nothing was heard from the connection while it was idle, and the
+			// next keep-alive tick can be a whole interval away. Ping when the
+			// interval since it went idle is up, which may be now (C13b).
+			connection.skippedPing = false;
+			const idleMillis = performance.now() - connection.idleSince;
+			clearTimeout(connection.reusePingTimer);
+			connection.reusePingTimer = setTimeout(
+				() => connection.ping?.(),
+				Math.max(0, this.keepAliveIntervalMillis - idleMillis),
+			);
+			connection.reusePingTimer.unref?.();
+		}
 		connection.idleSince = undefined;
 		connection.session.ref?.();
 		connection.activeStreams++;
@@ -434,6 +452,7 @@ export class Http2ConnectionPool {
 			session,
 			activeStreams: 0,
 			dead: false,
+			skippedPing: false,
 		};
 
 		const connectPromise = new Promise<PooledConnection>((resolve, reject) => {
@@ -530,8 +549,10 @@ export class Http2ConnectionPool {
 	private startKeepAlive(connection: PooledConnection): void {
 		const { session } = connection;
 		let pending: NodeJS.Timeout | undefined;
-		const interval = setInterval(() => {
-			if (pending || connection.activeStreams === 0) {
+		const ping = () => {
+			if (pending) return;
+			if (connection.activeStreams === 0) {
+				connection.skippedPing = true;
 				return;
 			}
 			pending = setTimeout(() => {
@@ -553,10 +574,13 @@ export class Http2ConnectionPool {
 				// Not available in every runtime, or the session is closing.
 				settle();
 			}
-		}, this.keepAliveIntervalMillis);
+		};
+		connection.ping = ping;
+		const interval = setInterval(ping, this.keepAliveIntervalMillis);
 		interval.unref?.();
 		session.once("close", () => {
 			clearInterval(interval);
+			clearTimeout(connection.reusePingTimer);
 			clearTimeout(pending);
 		});
 	}

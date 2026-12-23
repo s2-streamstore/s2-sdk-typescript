@@ -30,6 +30,14 @@ class FakeAppendSession {
 	submitted: { record: AppendRecord; matchSeqNum?: number }[] = [];
 	private nextSeqNum = 0;
 
+	readonly writable = new WritableStream<AppendInput>({
+		write: async (input) => {
+			await this.submit(input);
+		},
+	});
+
+	async close(): Promise<void> {}
+
 	async submit(input: AppendInput): Promise<any> {
 		const batch = Array.isArray(input.records)
 			? input.records
@@ -100,6 +108,11 @@ function toByteHeaders(
 		},
 	);
 }
+
+// The read sources below wait a task per record and end after this many, so
+// a reader that does not stop fails its test instead of running on.
+const SOURCE_RECORDS = 200;
+const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -349,6 +362,104 @@ describe("serialization patterns", () => {
 		await expect(writer.write("way too large")).rejects.toThrow(FrameSizeError);
 		// Unlike submit(), the stream interface stays errored for later writes.
 		await expect(writer.write("ok")).rejects.toThrow(FrameSizeError);
+	});
+
+	// Detail bug_b426f8e1: write() put every record of a message in one batch,
+	// which fails once the message is over the batch limit. One batch per
+	// record would work, but is about 10x slower with small chunks.
+	it("writes a message larger than one batch in as few batches as fit", async () => {
+		const fakeSession = new FakeAppendSession();
+		const session = new SerializingAppendSession<Uint8Array>(
+			fakeSession as any,
+			(m) => m,
+			{ matchSeqNum: 5, chunkSize: 400 * 1024 },
+		);
+		const payload = new Uint8Array(MAX_RECORD_BYTES * 2 + 1).fill(7);
+
+		await new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(payload);
+				controller.close();
+			},
+		}).pipeTo(session);
+
+		// Six records, of which two fit in a batch.
+		expect(fakeSession.submitted.map((s) => s.matchSeqNum)).toEqual([
+			5, 5, 7, 7, 9, 9,
+		]);
+		const assembler = new FrameAssembler();
+		const frames = fakeSession.submitted.flatMap((s) =>
+			assembler.push({
+				headers: (s.record.headers ?? []) as any,
+				body: s.record.body as Uint8Array,
+			}),
+		);
+		expect(frames.length).toBe(1);
+		// Not toEqual: on arrays this size it runs out of memory.
+		expect(Buffer.compare(frames[0]!.payload, payload)).toBe(0);
+	});
+
+	// Detail bug_2d2b7682: cancel() went to the session, which its own reader
+	// had locked, so it threw and left the session open.
+	it("cancels the read session when a consumer stops early", async () => {
+		let cancelled = false;
+		let sent = 0;
+		const source = new ReadableStream<any>({
+			async pull(controller) {
+				await nextTask();
+				if ((sent += 1) > SOURCE_RECORDS) return controller.close();
+				controller.enqueue({
+					headers: makeFrameHeaders(1, 1),
+					body: new Uint8Array([1]),
+				});
+			},
+			cancel() {
+				cancelled = true;
+			},
+		});
+		const deserializing = new DeserializingReadSession<number>(
+			source as any,
+			(bytes) => bytes[0]!,
+		);
+
+		for await (const message of deserializing) {
+			expect(message).toBe(1);
+			break;
+		}
+		expect(cancelled).toBe(true);
+	});
+
+	// Detail bug_bbdd03c6: the session read records as fast as they
+	// came, so a slow consumer of a long stream buffered all of it.
+	it("reads no further than the consumer has asked for", async () => {
+		let produced = 0;
+		const source = new ReadableStream<any>(
+			{
+				async pull(controller) {
+					await nextTask();
+					if (produced >= SOURCE_RECORDS) return controller.close();
+					produced += 1;
+					controller.enqueue({
+						headers: makeFrameHeaders(1, 1),
+						body: new Uint8Array([1]),
+					});
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const deserializing = new DeserializingReadSession<number>(
+			source as any,
+			(bytes) => bytes[0]!,
+		);
+
+		const reader = deserializing.getReader();
+		await reader.read();
+		// Any reading ahead would happen in these turns.
+		for (let i = 0; i < 50; i += 1) {
+			await nextTask();
+		}
+		expect(produced).toBeLessThanOrEqual(2);
+		await reader.cancel();
 	});
 
 	it("DeserializingReadSession errors on oversized frames instead of dropping them", async () => {

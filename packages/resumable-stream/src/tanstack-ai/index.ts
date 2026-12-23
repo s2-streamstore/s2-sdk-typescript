@@ -805,6 +805,11 @@ export function s2Stream(
 					pending = undefined;
 					if (result.done) return;
 					const record = result.value;
+					// A gap means records before this one are gone. Losing only
+					// the claim, record 0, loses nothing a reader is given.
+					if (record.seqNum !== next && !(next === 0 && record.seqNum === 1)) {
+						throw unknownRun();
+					}
 					next = record.seqNum + 1;
 					observedAt = Date.now();
 					if (isFenceRecord(record)) {
