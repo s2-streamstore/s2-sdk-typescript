@@ -75,15 +75,19 @@ they depend on timing.
   `AsyncDisposable`, which needs the `esnext.disposable` lib added in
   TypeScript 5.2. This combination is not checked.
 - **Bun below 1.4.0:** unsupported; `engines` declares Bun 1.4.0 or newer.
-  The Bun 1.3.10 job stays to show what breaks there. Three unit tests fail.
-  Two fail because Bun before 1.4.0 has no
+  The Bun 1.3.10 job stays to show what breaks there; several unit tests are
+  known failures. Two fail because Bun before 1.4.0 has no
   `WritableStreamDefaultController.signal`: aborting the `writable` of an
   append session or a producer waits for the blocked write instead of ending
-  at once. One (`h2-pool.test.ts`: unanswered keep-alive pings) fails because
-  Bun's `ClientHttp2Session.destroy(error)` closes open streams with
+  at once. Two (`h2-pool.test.ts`: unanswered keep-alive pings, and the ping
+  on a reused connection) fail because Bun's
+  `ClientHttp2Session.destroy(error)` closes open streams with
   `rstCode = 0` without emitting `"error"` on them, which also affects `s2s`
   users on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as clean EOF
-  instead of retrying).
+  instead of retrying). Two (`s2sHttp2ResetGoaway.test.ts`: GOAWAY
+  `lastStreamID`) fail because Bun's `ClientHttp2Session` `"goaway"` event
+  reports the client's highest stream ID instead of the peer GOAWAY frame's
+  `lastStreamID`.
 - **Bun below 1.3.14, duplicate appends and repeated reads:** `fetch`
   silently resends requests sent on a reused keep-alive connection when the
   socket drops before the response finishes, even for `POST` (duplicating
