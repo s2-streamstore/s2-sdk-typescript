@@ -87,7 +87,12 @@ try {
 		};
 		writeFileSync(join(dir, "package.json"), JSON.stringify(manifest, null, 2));
 		// Only the fixture's own test may fail in a known way, not its setup.
-		mustRun("bun", ["install", "--no-save"], dir);
+		// The temp project does not see the root bunfig.toml, so repeat its 3-day wait.
+		mustRun(
+			"bun",
+			["install", "--no-save", "--minimum-release-age", "259200"],
+			dir,
+		);
 		const { ok, output } = run("bun", ["run", "test"], dir);
 		const known = KNOWN_FAILURES[name];
 		if (!known) {
