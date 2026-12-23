@@ -83,7 +83,8 @@ they depend on timing.
   `WritableStreamDefaultController.signal`: aborting the `writable` of an
   append session or a producer waits for the blocked write instead of ending
   at once. Two (`h2-pool.test.ts`: unanswered keep-alive pings, and the ping
-  on a reused connection) fail because Bun's `ClientHttp2Session.destroy(error)` closes open streams with
+  on a reused connection) fail because Bun's
+  `ClientHttp2Session.destroy(error)` closes open streams with
   `rstCode = 0` without emitting `"error"` on them, which also affects `s2s`
   users on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as clean EOF
   instead of retrying). Two (`s2sHttp2ResetGoaway.test.ts`: GOAWAY
