@@ -388,6 +388,39 @@ describe.each(TRANSPORTS)(
 );
 
 /**
+ * An abort errors the session at once, so leaving the loop then cancels a
+ * stream that has already failed. The caller is done reading, so the loop must
+ * end quietly rather than throw the abort it asked for.
+ */
+describe.each(TRANSPORTS)(
+	"leaving a %s read loop after aborting",
+	(transport) => {
+		it.each(["readSession", "readBatchSession"] as const)(
+			"ends %s quietly and releases the session",
+			async (open) => {
+				const server = await startSessionServer(transport);
+				const stream = streamOn(server, transport);
+				const controller = new AbortController();
+				const session = await stream[open](FROM_START, {
+					signal: controller.signal,
+				});
+				const reading = (async () => {
+					for await (const _ of session) {
+						controller.abort();
+						return "left";
+					}
+				})();
+
+				await expect(withinDeadline(reading)).resolves.toBe("left");
+				expect(session.locked).toBe(false);
+				await waitFor(() => server.open() === 0);
+			},
+			TEST_TIMEOUT_MS,
+		);
+	},
+);
+
+/**
  * Issue #142: a read session left its listener on the caller's signal after
  * it ended, so a long-lived signal shared by many sessions collected them.
  */

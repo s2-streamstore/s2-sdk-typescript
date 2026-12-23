@@ -1018,8 +1018,23 @@ abstract class BaseRetryReadSession<
 		if (this.locked) this.finish(abortedError());
 		else if (this.isOpen()) await this.cancel("disposed");
 	}
-	// Polyfill for older browsers / Node.js environments
 	[Symbol.asyncIterator](): AsyncIterableIterator<Item> {
+		const iterator = this.iterate();
+		const leave = iterator.return?.bind(iterator);
+		if (leave) {
+			// An abort errors the stream at once, so cancelling it on the way out of a
+			// loop rejects with that failure. The caller has stopped reading, and
+			// next() still reports the failure to one who has not.
+			iterator.return = (value) =>
+				leave(value).catch((error) => {
+					if (error !== this.failure) throw error;
+					return { done: true, value };
+				});
+		}
+		return iterator;
+	}
+	// Polyfill for older browsers / Node.js environments
+	private iterate(): AsyncIterableIterator<Item> {
 		const proto =
 			ReadableStream.prototype as ReadableStreamWithAsyncIterator<Item>;
 		const fn = proto[Symbol.asyncIterator];
@@ -1058,8 +1073,9 @@ abstract class BaseRetryReadSession<
 					await reader.cancel("done");
 				} catch (err) {
 					if (!hasErrorCode(err, "ERR_INVALID_STATE")) throw err;
+				} finally {
+					reader.releaseLock();
 				}
-				reader.releaseLock();
 				return { done: true, value: undefined };
 			},
 			[Symbol.asyncIterator]() {
