@@ -123,6 +123,9 @@ interface PooledConnection {
 	limit: number;
 	/** Sends a keep-alive ping now, unless one is already unanswered. */
 	ping?: () => void;
+	/** A ping came due while the connection was idle, and was not sent. */
+	skippedPing: boolean;
+	reusePingTimer?: NodeJS.Timeout;
 }
 
 interface Endpoint {
@@ -385,15 +388,22 @@ export class Http2ConnectionPool {
 			throw err;
 		}
 		clearTimeout(connection.idleTimer);
-		// Nothing was heard from the connection while it was idle. Past the
-		// keep-alive interval, check it now rather than at the next tick.
-		const probe =
-			connection.idleSince !== undefined &&
-			performance.now() - connection.idleSince >= this.keepAliveIntervalMillis;
+		if (connection.skippedPing && connection.idleSince !== undefined) {
+			// Nothing was heard from the connection while it was idle, and the
+			// next keep-alive tick can be a whole interval away. Ping when the
+			// interval since it went idle is up, which may be now (C13b).
+			connection.skippedPing = false;
+			const idleMillis = performance.now() - connection.idleSince;
+			clearTimeout(connection.reusePingTimer);
+			connection.reusePingTimer = setTimeout(
+				() => connection.ping?.(),
+				Math.max(0, this.keepAliveIntervalMillis - idleMillis),
+			);
+			connection.reusePingTimer.unref?.();
+		}
 		connection.idleSince = undefined;
 		connection.session.ref?.();
 		connection.activeStreams++;
-		if (probe) connection.ping?.();
 		stream.once("close", () => {
 			connection.activeStreams--;
 			if (connection.dead && connection.activeStreams === 0)
@@ -442,6 +452,7 @@ export class Http2ConnectionPool {
 			session,
 			activeStreams: 0,
 			dead: false,
+			skippedPing: false,
 		};
 
 		const connectPromise = new Promise<PooledConnection>((resolve, reject) => {
@@ -539,7 +550,9 @@ export class Http2ConnectionPool {
 		const { session } = connection;
 		let pending: NodeJS.Timeout | undefined;
 		const ping = () => {
-			if (pending || connection.activeStreams === 0) {
+			if (pending) return;
+			if (connection.activeStreams === 0) {
+				connection.skippedPing = true;
 				return;
 			}
 			pending = setTimeout(() => {
@@ -567,6 +580,7 @@ export class Http2ConnectionPool {
 		interval.unref?.();
 		session.once("close", () => {
 			clearInterval(interval);
+			clearTimeout(connection.reusePingTimer);
 			clearTimeout(pending);
 		});
 	}

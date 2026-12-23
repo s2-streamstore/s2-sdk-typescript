@@ -19,7 +19,7 @@
 	},
 	{
 		"file": "h2-pool.test.ts",
-		"test": "pings a connection reused after a long idle at once",
+		"test": "pings a reused connection within the interval since it went idle",
 		"error": "Error\n    at task (",
 		"reason": "Bun below 1.4.0: ClientHttp2Session.destroy(err) closes open streams without emitting 'error' on them"
 	},

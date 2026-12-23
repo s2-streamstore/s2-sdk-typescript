@@ -542,9 +542,9 @@ describe("Http2ConnectionPool", () => {
 	);
 
 	// Detail bug_1832b1c6: pings ran on a fixed tick, so a connection that
-	// died while idle was not probed until up to a full interval after reuse.
+	// died while idle was not pinged until up to a full interval after reuse.
 	it(
-		"pings a connection reused after a long idle at once",
+		"pings a reused connection within the interval since it went idle",
 		async () => {
 			const server = await newServer();
 			const proxy = await startProxy(server.origin);
@@ -557,10 +557,12 @@ describe("Http2ConnectionPool", () => {
 			try {
 				pool.attach(proxy.origin);
 				const { stream: first } = await pool.request(proxy.origin, GET_HEADERS);
+				// Reuse the connection just after a tick that found it idle: the
+				// next tick is most of an interval away, but the interval since
+				// it went idle is nearly up.
+				await sleep(keepAliveIntervalMillis * 0.3);
 				first.close();
-				// Idle for longer than the interval, and just past its tick, so
-				// the next tick is most of an interval away.
-				await sleep(keepAliveIntervalMillis + 50);
+				await sleep(keepAliveIntervalMillis * 0.8);
 				proxy.blackhole();
 
 				const reusedAt = performance.now();
