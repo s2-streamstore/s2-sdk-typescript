@@ -613,6 +613,15 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 			};
 			active.on("error", finish);
 			active.on("end", () => {
+				// A lost connection can end the readable side without END_STREAM.
+				if (active.destroyed) {
+					finish(
+						new ConnectionLostError(
+							"Connection lost before the response finished",
+						),
+					);
+					return;
+				}
 				// A reset can end the readable side without a later close event.
 				if (
 					active.rstCode ||

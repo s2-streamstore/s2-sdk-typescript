@@ -62,6 +62,9 @@ export function http2StreamError(
 	}
 	if (cause !== undefined) {
 		const normalized = s2Error(cause);
+		// The connection was established, so the request may have been sent.
+		if (normalized instanceof ConnectError)
+			return new ConnectionLostError(normalized.message, { cause });
 		if (normalized.isRetryable() || stream.rstCode === NGHTTP2_NO_ERROR) {
 			return normalized;
 		}

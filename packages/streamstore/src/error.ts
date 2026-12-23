@@ -996,6 +996,14 @@ type ErrorWithCode = Error & {
 	cause?: unknown;
 };
 
+/** Whether a socket error came from reading or writing, not from connecting. */
+function lostEstablishedConnection(error: unknown): boolean {
+	for (let e: any = error, i = 0; e && i < 5; e = e.cause, i++) {
+		if (typeof e.syscall === "string") return e.syscall !== "connect";
+	}
+	return false;
+}
+
 const PRE_CONNECT_CODES = new Set([
 	"ECONNREFUSED",
 	"ConnectionRefused", // Older Bun fetch
@@ -1071,6 +1079,14 @@ export function s2Error(error: unknown, source?: "transport"): S2Error {
 	}
 
 	const code = getErrorCode(error);
+	if (
+		(code === "ENETUNREACH" || code === "EHOSTUNREACH") &&
+		lostEstablishedConnection(error)
+	) {
+		return new ConnectionLostError(`Connection lost: ${code}`, {
+			cause: error,
+		});
+	}
 	if (code && PRE_CONNECT_CODES.has(code)) {
 		return new ConnectError(`Connection failed: ${code}`, { cause: error });
 	}

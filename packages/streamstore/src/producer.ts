@@ -157,7 +157,7 @@ export interface Producer extends AsyncDisposable {
 	/**
 	 * Close the Producer gracefully.
 	 *
-	 * Rejects submissions that have yet to be accepted. Waits for
+	 * Rejects submissions still waiting for capacity. Waits for
 	 * accepted records to be acknowledged and reports any failure. Use
 	 * writer.close() to drain queued writes first.
 	 */
@@ -507,14 +507,16 @@ export class ProducerImpl implements Producer {
 		}
 	}
 
-	private rejectCapacityWaiters(): void {
+	private rejectCapacityWaiters(keepReserved = false): void {
 		const reject = (waiter: CapacityWaiter) => {
 			waiter.detach?.();
 			waiter.reject(appendSessionClosedError(this.terminalError ?? undefined));
 		};
 		for (const waiter of this.capacityWaiters) reject(waiter);
-		for (const waiter of this.reservations.values()) reject(waiter);
 		this.capacityWaiters.clear();
+		// close() still writes records that already had capacity.
+		if (keepReserved) return;
+		for (const waiter of this.reservations.values()) reject(waiter);
 		this.reservations.clear();
 		this.reservedBytes = 0;
 	}
@@ -542,7 +544,7 @@ export class ProducerImpl implements Producer {
 
 		const bytes = record.meteredBytes;
 		if (this.terminalError) throw this.submissionError(this.terminalError);
-		if (this.aborted || this.closePromise) throw producerClosedError();
+		if (this.aborted) throw producerClosedError();
 		this.#batcher.validateNext(record);
 
 		// Create the ack promise (resolved later by pump)
@@ -652,13 +654,13 @@ export class ProducerImpl implements Producer {
 	/**
 	 * Close the Producer gracefully.
 	 *
-	 * Rejects submissions that have yet to be accepted. Waits for
+	 * Rejects submissions still waiting for capacity. Waits for
 	 * accepted records to be acknowledged and reports any failure. Use
 	 * writer.close() to drain queued writes first.
 	 */
 	async close(): Promise<void> {
 		if (!this.closePromise) {
-			this.rejectCapacityWaiters();
+			this.rejectCapacityWaiters(true);
 			this.closePromise = (this.operationChain ?? Promise.resolve())
 				.then(() => this.closeInternal())
 				.then(

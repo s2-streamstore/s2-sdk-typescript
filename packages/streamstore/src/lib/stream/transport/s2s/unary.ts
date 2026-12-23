@@ -3,7 +3,7 @@
  */
 
 import type { OutgoingHttpHeaders } from "node:http";
-import { ProtocolError } from "../../../../error.js";
+import { ProtocolError, TimeoutError } from "../../../../error.js";
 import type { ClientLifecycle } from "../../../lifecycle.js";
 import type { Http2Settings } from "../../types.js";
 import {
@@ -19,7 +19,6 @@ const CONNECTION_HEADERS = new Set([
 	"connection",
 	"host",
 	"keep-alive",
-	"proxy-connection",
 	"te",
 	"transfer-encoding",
 	"upgrade",
@@ -82,6 +81,8 @@ export async function requestHttp2(
 
 	const { stream, poison, isUnprocessedByGoaway } = pooled;
 	const cancel = () => {
+		// The connection may be dead, so a retry must not reuse it.
+		if (signal.reason instanceof TimeoutError) poison();
 		if (!stream.closed) stream.close(NGHTTP2_CANCEL);
 	};
 	if (signal.aborted) {
@@ -147,7 +148,12 @@ export async function requestHttp2(
 						stream.once("end", () => {
 							if (done) return;
 							// A TCP drop or reset can emit "end" without END_STREAM.
-							if (stream.rstCode || stream.aborted || isUnprocessedByGoaway()) {
+							if (
+								stream.rstCode ||
+								stream.aborted ||
+								stream.destroyed ||
+								isUnprocessedByGoaway()
+							) {
 								finishWithError();
 								return;
 							}
