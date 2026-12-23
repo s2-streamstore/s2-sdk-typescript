@@ -10,6 +10,8 @@ This package is the core client for S2's [REST API](https://s2.dev/docs/rest/pro
 npm install @s2-dev/streamstore
 ```
 
+Upgrading from an older version? See the [migration guide](https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/MIGRATION.md).
+
 ## Quick start
 
 Set `S2_ACCESS_TOKEN` to a token from the [S2 console](https://s2.dev/dashboard) before running this example.
