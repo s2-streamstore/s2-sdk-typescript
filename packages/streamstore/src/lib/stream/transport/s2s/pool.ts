@@ -62,6 +62,9 @@ export function http2StreamError(
 	}
 	if (cause !== undefined) {
 		const normalized = s2Error(cause);
+		// The connection was established, so the request may have been sent.
+		if (normalized instanceof ConnectError)
+			return new ConnectionLostError(normalized.message, { cause });
 		if (normalized.isRetryable() || stream.rstCode === NGHTTP2_NO_ERROR) {
 			return normalized;
 		}
@@ -158,6 +161,11 @@ export interface PooledStream {
 	 * server performed no processing on this stream.
 	 */
 	isUnprocessedByGoaway: () => boolean;
+	/**
+	 * Returns true if the stream was destroyed along with its connection. Older
+	 * Bun also destroys streams that end normally, so check both.
+	 */
+	isConnectionLost: () => boolean;
 }
 
 export class Http2ConnectionPool {
@@ -357,6 +365,7 @@ export class Http2ConnectionPool {
 			stream,
 			poison: () => this.evict(key, connection),
 			isUnprocessedByGoaway,
+			isConnectionLost: () => stream.destroyed && connection.session.destroyed,
 		};
 	}
 

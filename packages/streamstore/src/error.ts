@@ -39,9 +39,24 @@ export const ERROR_CODES = {
 		retryable: false,
 		noSideEffects: true,
 	},
+	basin_export_conflict: {
+		status: 409,
+		retryable: false,
+		noSideEffects: true,
+	},
+	basin_import_pending: {
+		status: 409,
+		retryable: false,
+		noSideEffects: true,
+	},
 	basin_not_found: { status: 404, retryable: false, noSideEffects: true },
 	client_hangup: { status: 499, retryable: false, noSideEffects: false },
 	decryption_failed: { status: 400, retryable: false, noSideEffects: true },
+	export_not_found: {
+		status: 404,
+		retryable: false,
+		noSideEffects: true,
+	},
 	hot_server: { status: 502, retryable: true, noSideEffects: true },
 	invalid: { status: 422, retryable: false, noSideEffects: true },
 	network_policy_denied: { status: 403, retryable: false, noSideEffects: true },
@@ -996,6 +1011,14 @@ type ErrorWithCode = Error & {
 	cause?: unknown;
 };
 
+/** Whether a socket error came from reading or writing, not from connecting. */
+function lostEstablishedConnection(error: unknown): boolean {
+	for (let e: any = error, i = 0; e && i < 5; e = e.cause, i++) {
+		if (typeof e.syscall === "string") return e.syscall !== "connect";
+	}
+	return false;
+}
+
 const PRE_CONNECT_CODES = new Set([
 	"ECONNREFUSED",
 	"ConnectionRefused", // Older Bun fetch
@@ -1071,6 +1094,14 @@ export function s2Error(error: unknown, source?: "transport"): S2Error {
 	}
 
 	const code = getErrorCode(error);
+	if (
+		(code === "ENETUNREACH" || code === "EHOSTUNREACH") &&
+		lostEstablishedConnection(error)
+	) {
+		return new ConnectionLostError(`Connection lost: ${code}`, {
+			cause: error,
+		});
+	}
 	if (code && PRE_CONNECT_CODES.has(code)) {
 		return new ConnectError(`Connection failed: ${code}`, { cause: error });
 	}

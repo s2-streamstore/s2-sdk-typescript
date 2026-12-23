@@ -175,6 +175,27 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	});
 }
 
+/**
+ * Like `scheduleTimeout`, but lets a response already waiting in the socket win
+ * when a blocked event loop delays the timer.
+ */
+function scheduleExpiry(expire: () => void, millis: number): () => void {
+	let cancelDeferred: (() => void) | undefined;
+	const cancelTimer = scheduleTimeout(() => {
+		if (typeof setImmediate === "function") {
+			const immediate = setImmediate(expire);
+			cancelDeferred = () => clearImmediate(immediate);
+		} else {
+			const timer = setTimeout(expire, 0);
+			cancelDeferred = () => clearTimeout(timer);
+		}
+	}, millis);
+	return () => {
+		cancelTimer();
+		cancelDeferred?.();
+	};
+}
+
 type AttemptTimeout = {
 	signal: AbortSignal;
 	abortPromise: Promise<never>;
@@ -242,7 +263,7 @@ export function createAttemptTimeout(
 	const startTimer = () => {
 		if (settled || controller.signal.aborted || !Number.isFinite(timeoutMillis))
 			return;
-		cancelTimer = scheduleTimeout(
+		cancelTimer = scheduleExpiry(
 			() => {
 				if (settled || callerSignal?.aborted) return;
 				timedOut = true;
@@ -1817,7 +1838,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 			const resetTimer = () => {
 				cancelTimer?.();
 				const started = performance.now();
-				cancelTimer = scheduleTimeout(
+				cancelTimer = scheduleExpiry(
 					() =>
 						finish({
 							kind: "timeout",

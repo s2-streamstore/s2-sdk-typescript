@@ -23,7 +23,6 @@ import {
 	AppendInput,
 	AppendRecord,
 	AppendSession,
-	BatchSubmitTicket,
 	MAX_APPEND_BYTES,
 	MAX_APPEND_RECORDS,
 	ReadRecord,
@@ -189,23 +188,18 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 	}
 
 	async submit(message: Message): Promise<MessageRange> {
-		const records = this.toRecords(message);
-		const tickets: BatchSubmitTicket[] = [];
-		for (const record of records) {
-			const currentMatchSeqNum = this.matchSeqNum;
-			if (this.matchSeqNum !== undefined) {
-				this.matchSeqNum = this.matchSeqNum + 1;
-			}
-			tickets.push(
-				await this.session.submit(
-					AppendInput.create([record], {
-						...(currentMatchSeqNum !== undefined
-							? { matchSeqNum: currentMatchSeqNum }
-							: {}),
-					}),
+		// Queue every chunk before waiting, so overlapping calls can't interleave.
+		const submissions = this.toRecords(message).map((record) => {
+			const matchSeqNum = this.matchSeqNum;
+			if (matchSeqNum !== undefined) this.matchSeqNum = matchSeqNum + 1;
+			return this.session.submit(
+				AppendInput.create(
+					[record],
+					matchSeqNum !== undefined ? { matchSeqNum } : {},
 				),
 			);
-		}
+		});
+		const tickets = await Promise.all(submissions);
 
 		const durable = await Promise.all(tickets.map((ticket) => ticket.ack()));
 		const start = durable[0]!.start.seqNum;
