@@ -8,14 +8,15 @@ Requires Node.js 20+ or Bun 1.4+. Deno is no longer supported.
 
 | Change | What to do |
 |---|---|
-| Endpoints can't include a path. `new S2()` throws for `https://host/v1`. | Pass the origin only. The SDK adds `/v1`. |
-| Each `S2` client owns its connections. | Share one client instead of creating one per request. Call `s2.close()` when finished. |
-| `readSession()` sends its first request on the first read. | Handle errors around the loop, not only around `await readSession()`. |
+| Custom `endpoints` must set both `account` and `basin` with the same scheme and no path. `new S2()` throws for `https://host/v1`. | Pass both origins only. The SDK adds `/v1`. |
+| `new S2()` validates `accessToken` (must be non-empty, valid in an HTTP header, with no trailing whitespace). | Trim tokens and pass a non-empty placeholder for unauthenticated servers such as S2 Lite. |
+| Each `S2` client owns its connections, including HTTP/2 pools used by sessions and HTTPS unary calls on Node.js and Bun. | Share one client instead of creating one per request. Call `s2.close()` when finished. |
+| `readSession()` sends its first request on the first read. | Handle errors around the loop, not only around `await readSession()`, and don't treat `await readSession()` resolving as connected. |
 | Aborting a read's `signal` makes its loop throw `AbortedError`. | Catch it where you abort. |
 | `stream.close()` ends sessions opened from that handle. | Finish reading and appending first. |
 | Canceling an ack reader drains accepted writes instead of aborting. | Abort the writable or the signal to stop at once. |
 | Deleting a missing resource succeeds. | Don't rely on a not-found error. |
-| Invalid inputs throw `ValidationError` before any request, instead of being rounded or clamped. | Pass whole numbers in range. `count: 2.7` and `waitSecs: -1` used to be accepted. For an unbounded read session, omit `count` and `bytes`. |
+| Invalid inputs throw `ValidationError` before any request, instead of being rounded or clamped. | Pass whole numbers in range (`count: 2.7` and `waitSecs: -1` used to be accepted) and valid basin and stream names. For an unbounded read session, omit `count` and `bytes`. |
 | Retention policies, metrics, network settings and token scopes can be `{ unknown: "tag" }`. | Add a case for it to exhaustive checks. |
 
 ## Renames and removals
@@ -55,7 +56,7 @@ const producer = await stream.producer({
 - `Producer` is exported as a type only. Use `import type { Producer }`.
 - `maxUnackedBytes` must be at least 1 MiB and twice `maxBatchBytes`. For a 1 MiB limit, set `maxBatchBytes` to 512 KiB or less.
 - Await `submit()` or `writer.write()` before `flush()` or `close()`. Use `writer.close()` to drain queued writes.
-- Access `readable` or `acks()` before writing if you need every acknowledgement.
+- Access `readable` or `acks()` before writing if you need every acknowledgement. Writers that only use tickets no longer need to drain `readable` to avoid buffering.
 
 ## Reading
 
@@ -71,6 +72,8 @@ try {
 	if (!(error instanceof AbortedError)) throw error;
 }
 ```
+
+Because `readSession()` does not send a request until iteration starts, `await readSession()` resolving no longer means the server accepted the read. Wait until the loop delivers a record (or observe `session.caughtUp()` while iterating, handling rejection) before clearing reconnect or error state.
 
 To read up to the current tail, iterate `session.untilCaughtUp()` instead of breaking on `isCaughtUp()`, which can wait forever on an empty stream. Unlike `break`, it leaves the session open, so cancel it when you're done:
 
@@ -133,7 +136,9 @@ if (!(root instanceof ServerError)) return "client";
 if (root.status === 404) return "not-found";
 ```
 
-Use `isRetryable()`, `hasNoSideEffects()` and `rootCause()` on any `S2Error`. To decide whether to retry, call the first two on the error you caught, not on its root cause.
+Use `isRetryable()`, `hasNoSideEffects()` and `rootCause()` on any `S2Error`. To decide whether to retry, call the first two on the error you caught, not on its root cause. On `ServerError`, you can match recognized server codes with `hasErrorCode("stream_not_found")`.
+
+In tests and mocks, `new S2Error()` now takes `(message, options?)` instead of an options object; use `new ServerError({ status, message, code })` for server errors. Exhausted retries rethrow the last attempt's error directly (with `after N attempts` in `message`) instead of a `"Max attempts (N) exhausted"` error.
 
 ## Duplicate appends
 
