@@ -20,6 +20,7 @@ import {
 import { scheduleTimeout } from "../internal/timer.js";
 import { CLIENT_CLOSE_ABORT, type ClientLifecycle } from "./lifecycle.js";
 import { DEFAULT_RETRY_CONFIG } from "./retry.js";
+import { unaryHttp2Settings } from "./stream/http2-settings.js";
 import {
 	canSetUserAgentHeader,
 	DEFAULT_USER_AGENT,
@@ -505,7 +506,11 @@ export function createApiClient(
 	// Runtimes with usable HTTP/2 send unary calls over the client's pool when they can.
 	const unaryHttp2: UnaryHttp2 | undefined =
 		supportsHttp2() && lifecycle && forceTransport !== "fetch"
-			? { lifecycle, settings: http2, force: forceTransport }
+			? {
+					lifecycle,
+					settings: unaryHttp2Settings(http2),
+					force: forceTransport,
+				}
 			: undefined;
 	const onSend =
 		(compression !== "none" && detectRuntime() === "node") || unaryHttp2

@@ -12,7 +12,6 @@ if (!basinName) {
 
 const streamName = process.env.S2_STREAM ?? "docs/h2-flow-control";
 
-// snippet-region h2-flow-control start
 // Larger flow-control windows let the server keep more read data in flight,
 // which helps saturate high-throughput reads over high-latency links.
 const s2 = new S2({
@@ -25,7 +24,6 @@ const s2 = new S2({
 		connectionWindowSize: 64 * 1024 * 1024,
 	},
 });
-// snippet-region h2-flow-control end
 
 const basin = s2.basin(basinName);
 await basin.streams.create({ stream: streamName }).catch((error: unknown) => {

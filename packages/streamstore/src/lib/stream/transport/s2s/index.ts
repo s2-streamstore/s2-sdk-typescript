@@ -52,6 +52,7 @@ import {
 	resolveStreamConfig,
 	streamConfigHeaders,
 } from "../../../stream-config.js";
+import { sessionHttp2Settings } from "../../http2-settings.js";
 import { OpenSessions } from "../../open-sessions.js";
 import { DEFAULT_USER_AGENT } from "../../runtime.js";
 import type {
@@ -259,7 +260,10 @@ export function readQueryString(args: ReadArgs<any> | undefined): string {
 }
 
 /** Opens an HTTP/2 stream to the transport's endpoint. */
-type OpenH2Stream = (headers: OutgoingHttpHeaders) => Promise<PooledStream>;
+type OpenH2Stream = (
+	headers: OutgoingHttpHeaders,
+	signal?: AbortSignal,
+) => Promise<PooledStream>;
 
 export class S2STransport implements SessionTransport {
 	private readonly transportConfig: TransportConfig;
@@ -276,8 +280,11 @@ export class S2STransport implements SessionTransport {
 		this.pool = clientPool(config.lifecycle);
 		const { streamConfig: rawStreamConfig, ...restConfig } = config;
 		const streamConfig = resolveStreamConfig(rawStreamConfig);
-		this.transportConfig =
-			streamConfig !== undefined ? { ...restConfig, streamConfig } : restConfig;
+		this.transportConfig = {
+			...restConfig,
+			...(streamConfig !== undefined && { streamConfig }),
+			http2: sessionHttp2Settings(config.http2),
+		};
 		this.compression = config.compression ?? "none";
 		this.endpointOrigin = new URL(config.baseUrl).origin;
 	}
@@ -297,7 +304,7 @@ export class S2STransport implements SessionTransport {
 					this.transportConfig.baseUrl,
 					this.transportConfig.accessToken,
 					stream,
-					(headers) => this.openH2Stream(headers),
+					(headers, signal) => this.openH2Stream(headers, signal),
 					this.transportConfig.basinName,
 					this.transportConfig.encryptionKey,
 					this.transportConfig.streamConfig,
@@ -803,6 +810,7 @@ class S2SAppendSession implements TransportAppendSession {
 		batchSize: number;
 	}>();
 	private initPromise?: Promise<void>;
+	private readonly abortController = new AbortController();
 	private reconnectAdvised = false;
 	private reconnectDeclined = false;
 	private rejecting = false;
@@ -858,7 +866,7 @@ class S2SAppendSession implements TransportAppendSession {
 		const url = new URL(this.baseUrl);
 
 		const path = recordsPath(url, this.streamName);
-		const { stream, poison, isUnprocessedByGoaway } = await this.openH2Stream({
+		const headers: OutgoingHttpHeaders = {
 			":method": "POST",
 			":path": path,
 			":scheme": url.protocol.slice(0, -1),
@@ -876,7 +884,11 @@ class S2SAppendSession implements TransportAppendSession {
 					}
 				: {}),
 			...streamConfigHeaders(this.streamConfig),
-		});
+		};
+		const { stream, poison, isUnprocessedByGoaway } = await this.openH2Stream(
+			headers,
+			this.abortController.signal,
+		);
 
 		this.http2Stream = stream;
 		this.onTimeoutReset?.();
@@ -1193,6 +1205,7 @@ class S2SAppendSession implements TransportAppendSession {
 	async close(options?: { cancel?: boolean }): Promise<CloseResult> {
 		try {
 			this.closed = true;
+			this.abortController.abort();
 
 			// Wait for any in-flight lazy initialization to finish. Otherwise a
 			// concurrent initializeStream() can open and assign the HTTP/2 stream

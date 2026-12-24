@@ -432,35 +432,7 @@ const stream = basin.stream(streamName, {
 > [!IMPORTANT]
 > HTTP/2 library use, required for `s2s`, is enabled by default on Node.js and Bun >= 1.3.11. Older Bun versions default to HTTP/1.1 due to `node:http2` bugs ([#113](https://github.com/s2-streamstore/s2-sdk-typescript/issues/113)), but `s2s` can be forced using the mechanism described above.
 
-### HTTP/2 flow control
-
-Each client pools HTTP/2 connections by endpoint. A connection carries up to
-50 sessions, or fewer if the server advertises a lower limit. The SDK closes
-idle connections after 90 seconds.
-
-The stream receive window defaults to 10 MiB. The connection window defaults
-to 50 stream windows, capped at 2³¹ − 1 bytes. A smaller connection window
-reduces the number of sessions sharing that connection so a paused reader
-cannot block other sessions.
-
-<!-- snippet:start h2-flow-control -->
-```ts
-// Larger flow-control windows let the server keep more read data in flight,
-// which helps saturate high-throughput reads over high-latency links.
-const s2 = new S2({
-	...S2Environment.parse(),
-	accessToken,
-	http2: {
-		// Per read session (HTTP/2 stream); S2 read batches are up to 1 MiB.
-		initialStreamWindowSize: 32 * 1024 * 1024,
-		// Room for two concurrent sessions per connection.
-		connectionWindowSize: 64 * 1024 * 1024,
-	},
-});
-```
-<!-- snippet:end h2-flow-control -->
-
-These settings have no effect on the `fetch` transport.
+To speed up large reads over high-latency links, raise the client's `http2` flow-control windows, as in [this example](examples/h2-flow-control.ts).
 
 ## Patterns
 

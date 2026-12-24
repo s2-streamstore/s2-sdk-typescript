@@ -360,7 +360,8 @@ export type SessionTransports = "fetch" | "s2s";
  * HTTP/2 flow-control settings for the s2s transport.
  *
  * Only applies where sessions run over `s2s` (HTTP/2); the fetch transport
- * ignores these. Each client owns a separate pool per endpoint.
+ * ignores these. Each client owns a separate pool per endpoint. On Bun before
+ * 1.5, each session has its own connection, and unary calls ignore these.
  */
 export interface Http2Settings {
 	/**

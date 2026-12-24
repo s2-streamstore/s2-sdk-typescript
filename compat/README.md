@@ -5,8 +5,9 @@ unit tests run. CI runs all of them against a local s2-lite.
 
 ## What runs
 
-- **Runtimes.** The full test suite runs on Node 20, 22, 24 and 26 and on Bun (latest, and
-  the unsupported 1.3.10 with a list of expected failures).
+- **Runtimes.** The full test suite runs on Node 20, 22, 24 and 26 and on Bun (latest,
+  1.4.0 as the oldest supported, and the unsupported 1.3.10 with a list of
+  expected failures).
   The session e2e suites run over both `fetch` and `s2s` themselves and create
   their own basin under `S2_LITE`. The e2e tests that leave the transport to
   the SDK run a second time over `fetch` (`S2_TEST_TRANSPORT=fetch`). Unit
