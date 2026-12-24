@@ -164,6 +164,9 @@ it("keeps existing siblings usable but cannot derive a new handle after close", 
 		await stream.close();
 		expect(() => stream.withStreamConfig({})).toThrow(ClientClosedError);
 		expect(() => stream.withEncryptionKey("YQ==")).toThrow(ClientClosedError);
+		expect(() => stream.withAccessToken("other-token")).toThrow(
+			ClientClosedError,
+		);
 		await expect(sibling.checkTail()).resolves.toMatchObject({
 			tail: { seqNum: 1 },
 		});

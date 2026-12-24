@@ -17,6 +17,8 @@ import {
 	fromAPITailResponse,
 	toAPIReadQuery,
 } from "./internal/mappers.js";
+import { resolveAccessToken } from "./lib/access-token.js";
+import { cloneApiClientWithAuth, createApiClient } from "./lib/client.js";
 import {
 	type EncryptionKeyInput,
 	resolveEncryptionKey,
@@ -171,6 +173,44 @@ export class S2Stream {
 				...configHeaders,
 			},
 		};
+	}
+
+	/**
+	 * Return a new stream handle authenticating with `accessToken` while sharing
+	 * the parent client's connection pool and `close()` lifecycle.
+	 *
+	 * Preserves all other settings on this handle, including `encryptionKey` and
+	 * `streamConfig`. Parent handles, sibling handles, and already-opened
+	 * sessions keep their own access tokens.
+	 *
+	 * @throws {ValidationError} If `accessToken` is empty or invalid in an HTTP header.
+	 * @throws {ClientClosedError} If the stream or client is closed.
+	 */
+	public withAccessToken(accessToken: string): S2Stream {
+		const token = resolveAccessToken(accessToken);
+		this.ensureOpen(this.opScope("withAccessToken", true));
+		const nextTransportConfig: TransportConfig = {
+			...this.transportConfig,
+			accessToken: token,
+		};
+		const headers: Record<string, string> = {};
+		if (nextTransportConfig.basinName) {
+			headers["s2-basin"] = nextTransportConfig.basinName;
+		}
+		const client =
+			cloneApiClientWithAuth(this.client, () => Redacted.value(token)) ??
+			createApiClient(
+				nextTransportConfig.baseUrl,
+				() => Redacted.value(token),
+				headers,
+				nextTransportConfig,
+			);
+		return new S2Stream(
+			this.name,
+			client,
+			nextTransportConfig,
+			this.retryConfig,
+		);
 	}
 
 	/**

@@ -211,7 +211,7 @@ export {
 // Streaming Types
 // =============================================================================
 
-export type { StreamOptions } from "./basin.js";
+export type { BasinOptions, StreamOptions } from "./basin.js";
 export type {
 	AppendSessionState,
 	ProducerState,
