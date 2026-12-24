@@ -1,5 +1,11 @@
 # @s2-dev/streamstore-patterns
 
+## 2.1.8
+
+### Patch Changes
+
+- b0467d0: Leaving a `DeserializingReadSession` loop early no longer throws when the read session has failed or been aborted in the meantime. Reading still reports the failure.
+
 ## 2.1.7
 
 ### Patch Changes

@@ -1,5 +1,15 @@
 # @s2-dev/streamstore
 
+## 0.36.3
+
+### Patch Changes
+
+- b0467d0: Closing a read session that has already failed or been aborted now succeeds, whether by leaving its `for await` loop with `break` or `return`, or by calling `cancel()` on the session or its reader. Since 0.34.0 this threw `AbortedError` after an abort, which could replace the caller's own error in a `finally` block. Reading still reports the failure.
+
+  In browsers without native stream iteration, calling `next()` or `return()` on a session iterator that has already finished no longer throws.
+
+- b6aaf39: Fix `await stream.close()` never settling when it is the last thing a Node script does over the s2s transport: Node exited with code 13 ("unsettled top-level await") because the HTTP/2 connection being closed did not keep the event loop alive.
+
 ## 0.36.2
 
 ### Patch Changes
