@@ -74,7 +74,7 @@ for (const record of batch.records) {
 ```
 <!-- snippet:end quick-start -->
 
-`S2.fromEnv()` reads `S2_ACCESS_TOKEN`. To use custom endpoints, set both `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT` with the same scheme and no path. `new S2({ accessToken })` ignores environment variables.
+`S2.fromEnv()` reads `S2_ACCESS_TOKEN`. To use custom endpoints, set both `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT` with the same scheme and no path. `new S2({ accessToken })` ignores environment variables. For a single-host deployment such as `s2-lite`, pass `endpoints: S2Endpoints.single("http://localhost:8080")`.
 
 > Tip: snippets look for `S2_ACCESS_TOKEN`, `S2_BASIN`, and `S2_STREAM` so you can run them with `npx tsx examples/<file>.ts`.
 

@@ -110,36 +110,47 @@ it("keeps nested management settings and a lazy list's original filters", async 
 	expect(new URL(requests[2]!.url).searchParams.get("prefix")).toBe("before");
 });
 
-it("closes active calls even if fetch ignores cancellation and rejects new requests locally", async () => {
-	const sdk = client();
-	const stream = sdk.basin("test-basin").stream("events");
-	const list = sdk.basins.listAll();
-	const requests: Request[] = [];
-	vi.stubGlobal("fetch", (request: Request) => {
-		requests.push(request);
-		return new Promise(() => {});
-	});
-	const pending = Promise.allSettled([
-		sdk.locations.list(),
-		stream.checkTail(),
-	]);
-	await waitFor(() => requests.length === 2);
-	sdk.close();
-	for (const result of await withinDeadline(pending)) {
-		expect(result).toMatchObject({
-			status: "rejected",
-			reason: { name: "AbortedError" },
+it.each([
+	["close", (sdk: S2) => sdk.close()],
+	[
+		"Symbol.dispose",
+		(sdk: Disposable) => {
+			sdk[Symbol.dispose]();
+		},
+	],
+])(
+	"closes active calls via %s even if fetch ignores cancellation and rejects new requests locally",
+	async (_name, close) => {
+		const sdk = client();
+		const stream = sdk.basin("test-basin").stream("events");
+		const list = sdk.basins.listAll();
+		const requests: Request[] = [];
+		vi.stubGlobal("fetch", (request: Request) => {
+			requests.push(request);
+			return new Promise(() => {});
 		});
-	}
-	expect(requests.every((r) => r.signal.aborted)).toBe(true);
-	await expect(list[Symbol.asyncIterator]().next()).rejects.toMatchObject({
-		name: "ClientClosedError",
-	});
-	await expect(stream.checkTail()).rejects.toMatchObject({
-		name: "ClientClosedError",
-	});
-	expect(requests).toHaveLength(2);
-});
+		const pending = Promise.allSettled([
+			sdk.locations.list(),
+			stream.checkTail(),
+		]);
+		await waitFor(() => requests.length === 2);
+		close(sdk);
+		for (const result of await withinDeadline(pending)) {
+			expect(result).toMatchObject({
+				status: "rejected",
+				reason: { name: "AbortedError" },
+			});
+		}
+		expect(requests.every((r) => r.signal.aborted)).toBe(true);
+		await expect(list[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+			name: "ClientClosedError",
+		});
+		await expect(stream.checkTail()).rejects.toMatchObject({
+			name: "ClientClosedError",
+		});
+		expect(requests).toHaveLength(2);
+	},
+);
 
 // NEW-72
 it("keeps existing siblings usable but cannot derive a new handle after close", async () => {

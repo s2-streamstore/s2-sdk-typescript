@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
-import { S2, type S2EndpointsInit, ValidationError } from "../index.js";
+import {
+	S2,
+	S2Endpoints,
+	type S2EndpointsInit,
+	ValidationError,
+} from "../index.js";
 
 afterEach(() => {
 	vi.unstubAllEnvs();
@@ -73,20 +78,54 @@ it.each(endpoints)(
 
 // Issues #167 and #178
 it("rejects paths and credentials without printing secrets", () => {
-	for (const account of [
-		"host?key=secret",
-		"host/api#secret",
-		"https://user:secret@host",
-		"host/secret",
-	]) {
-		expect(
-			() =>
-				new S2({ accessToken: "token", endpoints: { account, basin: "host" } }),
-		).toThrow(
-			expect.objectContaining({
-				name: "ValidationError",
-				message: expect.not.stringContaining("secret"),
-			}),
-		);
+	for (const [account, isPath] of [
+		["host?key=secret", false],
+		["host/api#secret", false],
+		["https://user:secret@host", false],
+		["https://example.com/?key=secret", false],
+		["host/secret", true],
+		["https://example.com/v1", true],
+		["http://localhost:8080/v1/", true],
+	] as const) {
+		let error: unknown;
+		try {
+			new S2({ accessToken: "token", endpoints: { account, basin: "host" } });
+		} catch (caught) {
+			error = caught;
+		}
+		expect(error).toBeInstanceOf(ValidationError);
+		const message = (error as ValidationError).message;
+		expect(message).not.toContain("secret");
+		if (isPath) expect(message).toMatch(/path.*\/v1/i);
+		else expect(message).not.toMatch(/path/i);
+	}
+});
+
+// spec: r1 C3
+it("routes account and basin calls through S2Endpoints.single with s2-basin", async () => {
+	const requests: Request[] = [];
+	vi.stubGlobal("fetch", async (request: Request) => {
+		requests.push(request);
+		return Response.json({ basins: [], streams: [], has_more: false });
+	});
+	const client = new S2({
+		accessToken: "token",
+		endpoints: S2Endpoints.single("http://localhost:8080"),
+	});
+	await client.basins.list();
+	await client.basin("my-basin-1").streams.list();
+	expect(
+		requests.map((r) => [
+			r.url,
+			r.headers.get("authorization"),
+			r.headers.get("s2-basin"),
+		]),
+	).toEqual([
+		["http://localhost:8080/v1/basins", "Bearer token", null],
+		["http://localhost:8080/v1/streams", "Bearer token", "my-basin-1"],
+	]);
+
+	for (const invalid of ["{basin}.b.s2.dev", "http://localhost:8080/v1", ""]) {
+		expect(() => S2Endpoints.single(invalid)).toThrow(ValidationError);
 	}
 });

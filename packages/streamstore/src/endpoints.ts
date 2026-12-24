@@ -4,6 +4,8 @@ const DEFAULTS = { account: "a.s2.dev", basin: "{basin}.b.s2.dev" };
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const MIN_BASIN_PREFIX_LENGTH = 8 + 1; // Shortest basin name and its dot.
 const IPV4 = /^\d+\.\d+\.\d+\.\d+$/;
+const INVALID_ENDPOINT =
+	"Expected an HTTP or HTTPS endpoint with a host and optional port";
 
 export type S2EndpointsInit = {
 	/** Account host with an optional scheme and port. */
@@ -25,14 +27,12 @@ export class EndpointTemplate {
 		// Check the original spelling before URL can discard paths or rewrite short IPv4 addresses.
 		const match =
 			typeof endpoint === "string" &&
-			/^(?:(https?):\/\/)?(\{basin\}\.)?(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::(\d+))?\/?$/i.exec(
+			/^(?:(https?):\/\/)?(\{basin\}\.)?(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::(\d+))?(?:\/([^\s?#]*))?$/i.exec(
 				endpoint,
 			);
-		if (!match)
-			throw new ValidationError(
-				"Expected an HTTP or HTTPS endpoint with a host and optional port",
-			);
-		const [, scheme = "https", prefix = "", host = "", port = ""] = match;
+		if (!match) throw new ValidationError(INVALID_ENDPOINT);
+		const [, scheme = "https", prefix = "", host = "", port = "", path = ""] =
+			match;
 		if (port && (Number(port) < 1 || Number(port) > 65535))
 			throw new ValidationError("Endpoint port must be between 1 and 65535");
 		this.hasBasinPlaceholder = prefix !== "";
@@ -63,6 +63,12 @@ export class EndpointTemplate {
 		if (!ipv6 && url.hostname !== host.toLowerCase()) {
 			throw new ValidationError("Invalid endpoint host");
 		}
+		if (path) {
+			// Never echo the raw endpoint or path so URL secrets cannot leak (issues #167, #178).
+			throw new ValidationError(
+				"Endpoint cannot include a path; pass the origin only (the SDK adds /v1)",
+			);
+		}
 		this.raw = endpoint;
 		this.hostTemplate = prefix + url.hostname;
 		this.port = url.port;
@@ -91,7 +97,10 @@ export class S2Endpoints {
 		if (!account || !basin)
 			throw new ValidationError("Provide both account and basin endpoints");
 		this.account = new EndpointTemplate({ endpoint: account });
-		this.basin = new EndpointTemplate({ endpoint: basin });
+		this.basin =
+			basin === account
+				? this.account
+				: new EndpointTemplate({ endpoint: basin });
 		if (this.account.hasBasinPlaceholder)
 			throw new ValidationError("Only the basin endpoint can contain {basin}");
 		if (this.account.scheme !== this.basin.scheme)
@@ -100,6 +109,17 @@ export class S2Endpoints {
 			);
 		this.includeBasinHeader = !this.basin.hasBasinPlaceholder;
 		Object.freeze(this);
+	}
+
+	/**
+	 * Use one direct endpoint for both account and basin requests.
+	 *
+	 * Sends the basin name in the `s2-basin` header and rejects `{basin}.`
+	 * placeholders. Useful for single-host deployments such as `s2-lite`.
+	 */
+	static single(endpoint: string): S2Endpoints {
+		if (!endpoint) throw new ValidationError(INVALID_ENDPOINT);
+		return new S2Endpoints({ account: endpoint, basin: endpoint });
 	}
 
 	accountBaseUrl(): string {

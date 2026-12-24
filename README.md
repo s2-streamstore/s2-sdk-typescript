@@ -117,7 +117,7 @@ for (const record of batch.records) {
 ```
 <!-- snippet:end quick-start -->
 
-`S2.fromEnv()` reads `S2_ACCESS_TOKEN`. To use custom endpoints, set both `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT` with the same scheme and no path. `new S2({ accessToken })` ignores environment variables.
+`S2.fromEnv()` reads `S2_ACCESS_TOKEN`. To use custom endpoints, set both `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT` with the same scheme and no path. `new S2({ accessToken })` ignores environment variables. For a single-host deployment such as `s2-lite`, pass `endpoints: S2Endpoints.single("http://localhost:8080")`.
 
 ## Development
 
@@ -338,7 +338,7 @@ Canceling the acknowledgment reader closes the session or producer and waits for
 
 `stream.close()` ends every session opened from that handle, then releases its connection: read sessions throw `AbortedError`, and append sessions finish their inflight appends, as `appendSession.close()` does.
 
-Call `s2.close()` to abort active requests and sessions, including append sessions
+Call `s2.close()` (or `using s2 = new S2(...)`) to abort active requests and sessions, including append sessions
 that are still draining. It returns immediately. Later requests on the client
 or any of its handles fail with `ClientClosedError`. To finish pending writes,
 await `appendSession.close()` or `producer.close()` first. If you write through
