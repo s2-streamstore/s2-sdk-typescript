@@ -47,13 +47,7 @@ function mustRun(cmd, args, cwd) {
 // Fixtures whose `test` script fails today, with the reason and the text the
 // failure prints. A fixture listed here must fail in that way: the run fails
 // when it passes (remove the entry) or fails with something else.
-const KNOWN_FAILURES = {
-	"bundler-esbuild": {
-		reason:
-			'esbuild cannot resolve the SDK\'s `import("node:http2")` when bundling for a browser',
-		output: /Could not resolve "node:http2"/,
-	},
-};
+const KNOWN_FAILURES = {};
 
 const work = mkdtempSync(join(tmpdir(), "s2-compat-"));
 let failed = [];

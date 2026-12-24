@@ -104,15 +104,16 @@ function endpointKey(origin: string, settings: ResolvedHttp2Settings): string {
 
 type Http2Module = typeof import("node:http2");
 
+const nodeHttp2Specifier = "node:http2";
 let http2ModulePromise: Promise<Http2Module> | undefined;
 async function loadHttp2(): Promise<Http2Module> {
-	// Hint bundlers to skip bundling node:http2 while keeping the specifier static for type inference.
+	// Keep the specifier indirect so browser bundlers don't try to resolve node:http2.
 	if (!http2ModulePromise) {
 		http2ModulePromise = import(
 			/* webpackIgnore: true */
 			/* @vite-ignore */
-			"node:http2"
-		);
+			nodeHttp2Specifier
+		) as Promise<Http2Module>;
 	}
 	return http2ModulePromise;
 }
