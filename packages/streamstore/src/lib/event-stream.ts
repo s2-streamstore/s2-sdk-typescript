@@ -120,7 +120,7 @@ export class EventStream<T>
 			}
 		}
 		const reader = this.getReader();
-		const iterator: AsyncIterableIterator<T> = {
+		const iterator: AsyncIterableIterator<T> & Partial<AsyncDisposable> = {
 			next: async () => {
 				const r = await reader.read();
 				if (r.done) {
@@ -151,6 +151,11 @@ export class EventStream<T>
 				return this;
 			},
 		};
+		if (typeof Symbol.asyncDispose === "symbol") {
+			iterator[Symbol.asyncDispose] = async () => {
+				await iterator.return?.();
+			};
+		}
 		return iterator as unknown as StreamAsyncIterator<T>;
 	}
 }

@@ -61,6 +61,12 @@ type ReadableStreamNativeAsyncIterator<T> = ReadableStream<T> extends {
 	? I
 	: never;
 
+type ReadableStreamNativeValuesIterator<T> = ReadableStream<T> extends {
+	values(...args: any[]): infer I;
+}
+	? I
+	: never;
+
 /**
  * Async iterator type for `ReadableStream` subclasses and interfaces.
  * Matches the ambient `ReadableStream[Symbol.asyncIterator]()` return type when
@@ -71,6 +77,15 @@ export type StreamAsyncIterator<T> =
 	typeof Symbol.asyncIterator extends keyof ReadableStream<any>
 		? ReadableStreamNativeAsyncIterator<T>
 		: AsyncIterableIterator<T>;
+
+/**
+ * Return type for `ReadableStream.prototype.values` overrides.
+ * Matches the ambient `ReadableStream.values()` return type when present,
+ * falling back to `AsyncIterableIterator<T>` on older DOM libs.
+ */
+export type StreamValuesIterator<T> = "values" extends keyof ReadableStream<any>
+	? ReadableStreamNativeValuesIterator<T>
+	: AsyncIterableIterator<T>;
 
 /**
  * Adds `AsyncIterable<T>` only when the ambient `ReadableStream` does not

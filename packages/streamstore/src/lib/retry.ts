@@ -65,6 +65,7 @@ import type {
 	ReadRecord,
 	ReadSession as ReadSessionType,
 	StreamAsyncIterator,
+	StreamValuesIterator,
 	TransportAppendSession,
 	TransportReadEvent,
 	TransportReadSession,
@@ -1025,19 +1026,19 @@ abstract class BaseRetryReadSession<
 		reader.cancel = (reason) => this.closeQuietly(cancel(reason));
 		return reader;
 	}
-	values(options?: { preventCancel?: boolean }): StreamAsyncIterator<Item> {
+	values(options?: { preventCancel?: boolean }): StreamValuesIterator<Item> {
 		const iterator = this.iterate(options);
 		const close = iterator.return?.bind(iterator);
 		if (close) {
 			iterator.return = async (value) =>
 				(await this.closeQuietly(close(value))) ?? { done: true, value };
 		}
-		return iterator as unknown as StreamAsyncIterator<Item>;
+		return iterator as unknown as StreamValuesIterator<Item>;
 	}
 	[Symbol.asyncIterator](options?: {
 		preventCancel?: boolean;
 	}): StreamAsyncIterator<Item> {
-		return this.values(options);
+		return this.values(options) as unknown as StreamAsyncIterator<Item>;
 	}
 	// A failure errors the stream, and cancelling an errored stream rejects with
 	// it. Only reads report the failure (R9), so that cleanup can't throw it over
@@ -1077,7 +1078,7 @@ abstract class BaseRetryReadSession<
 			}
 			return { done: true as const, value };
 		};
-		return {
+		const iterator: AsyncIterableIterator<Item> & Partial<AsyncDisposable> = {
 			next: async () => {
 				if (finished) return { done: true, value: undefined };
 				const r = await reader.read().catch((error) => {
@@ -1096,6 +1097,12 @@ abstract class BaseRetryReadSession<
 				return this;
 			},
 		};
+		if (typeof Symbol.asyncDispose === "symbol") {
+			iterator[Symbol.asyncDispose] = async () => {
+				await iterator.return?.();
+			};
+		}
+		return iterator;
 	}
 }
 export class RetryReadSession<Format extends "string" | "bytes" = "string">

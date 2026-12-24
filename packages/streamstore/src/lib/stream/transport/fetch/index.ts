@@ -299,7 +299,8 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			}
 		}
 		const reader = this.getReader();
-		const iterator: AsyncIterableIterator<TransportReadEvent<Format>> = {
+		const iterator: AsyncIterableIterator<TransportReadEvent<Format>> &
+			Partial<AsyncDisposable> = {
 			next: async () => {
 				const r = await reader.read();
 				if (r.done) return { done: true, value: undefined };
@@ -327,6 +328,11 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 				return this;
 			},
 		};
+		if (typeof Symbol.asyncDispose === "symbol") {
+			iterator[Symbol.asyncDispose] = async () => {
+				await iterator.return?.();
+			};
+		}
 		return iterator as unknown as StreamAsyncIterator<
 			TransportReadEvent<Format>
 		>;

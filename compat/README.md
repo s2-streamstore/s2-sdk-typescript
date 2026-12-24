@@ -23,7 +23,7 @@ unit tests run. CI runs all of them against a local s2-lite.
 |---|---|
 | `node-esm`, `node-cjs` | `import` and `require` of the built package on Node |
 | `bun` | The package on Bun |
-| `types` | The published types compile under TypeScript 5.0, 5.9 and 7.0: the ESM and CommonJS declarations with `node16` resolution, `bundler` resolution without `@types/node`, and `node10` |
+| `types` | The published types compile under TypeScript 5.0, 5.9 and 7.0: the ESM and CommonJS declarations with `node16` resolution (with and without `dom`), `bundler` resolution without `@types/node`, and `node10` |
 | `bundler-esbuild`, `bundler-vite`, `bundler-webpack` | A browser bundle builds with default settings |
 | `browser` | The smoke test in Chromium, Firefox and WebKit |
 | `workers` | The smoke test in workerd (Cloudflare Workers), without and with `nodejs_compat` |
