@@ -284,53 +284,60 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 
 	// Implement AsyncIterable (for await...of support)
 	[Symbol.asyncIterator](): StreamAsyncIterator<TransportReadEvent<Format>> {
+		let iterator:
+			| (AsyncIterableIterator<TransportReadEvent<Format>> &
+					Partial<AsyncDisposable>)
+			| undefined;
 		const proto = ReadableStream.prototype as ReadableStreamWithAsyncIterator<
 			TransportReadEvent<Format>
 		>;
 		const fn = proto[Symbol.asyncIterator];
 		if (typeof fn === "function") {
 			try {
-				return fn.call(this) as unknown as StreamAsyncIterator<
-					TransportReadEvent<Format>
-				>;
+				iterator = fn.call(this);
 			} catch {
 				// Native method may throw "Illegal invocation" when called on subclass
 				// Fall through to manual implementation
 			}
 		}
-		const reader = this.getReader();
-		const iterator: AsyncIterableIterator<TransportReadEvent<Format>> &
-			Partial<AsyncDisposable> = {
-			next: async () => {
-				const r = await reader.read();
-				if (r.done) return { done: true, value: undefined };
-				return { done: false, value: r.value };
-			},
-			return: async (value?: any) => {
-				try {
-					await reader.cancel();
-				} catch (err: any) {
-					if (err?.code !== "ERR_INVALID_STATE") throw err;
-				}
-				reader.releaseLock();
-				return { done: true, value };
-			},
-			throw: async (e?: any) => {
-				try {
-					await reader.cancel(e);
-				} catch (err: any) {
-					if (err?.code !== "ERR_INVALID_STATE") throw err;
-				}
-				reader.releaseLock();
-				throw e;
-			},
-			[Symbol.asyncIterator]() {
-				return this;
-			},
-		};
-		if (typeof Symbol.asyncDispose === "symbol") {
-			iterator[Symbol.asyncDispose] = async () => {
-				await iterator.return?.();
+		if (!iterator) {
+			const reader = this.getReader();
+			iterator = {
+				next: async () => {
+					const r = await reader.read();
+					if (r.done) return { done: true, value: undefined };
+					return { done: false, value: r.value };
+				},
+				return: async (value?: any) => {
+					try {
+						await reader.cancel();
+					} catch (err: any) {
+						if (err?.code !== "ERR_INVALID_STATE") throw err;
+					}
+					reader.releaseLock();
+					return { done: true, value };
+				},
+				throw: async (e?: any) => {
+					try {
+						await reader.cancel(e);
+					} catch (err: any) {
+						if (err?.code !== "ERR_INVALID_STATE") throw err;
+					}
+					reader.releaseLock();
+					throw e;
+				},
+				[Symbol.asyncIterator]() {
+					return this;
+				},
+			};
+		}
+		if (
+			typeof Symbol.asyncDispose === "symbol" &&
+			typeof iterator[Symbol.asyncDispose] !== "function"
+		) {
+			const target = iterator;
+			target[Symbol.asyncDispose] = async () => {
+				await target.return?.();
 			};
 		}
 		return iterator as unknown as StreamAsyncIterator<

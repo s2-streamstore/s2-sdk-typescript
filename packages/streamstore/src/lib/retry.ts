@@ -1033,6 +1033,16 @@ abstract class BaseRetryReadSession<
 			iterator.return = async (value) =>
 				(await this.closeQuietly(close(value))) ?? { done: true, value };
 		}
+		if (
+			typeof Symbol.asyncDispose === "symbol" &&
+			typeof (iterator as Partial<AsyncDisposable>)[Symbol.asyncDispose] !==
+				"function"
+		) {
+			(iterator as Partial<AsyncDisposable>)[Symbol.asyncDispose] =
+				async () => {
+					await iterator.return?.();
+				};
+		}
 		return iterator as unknown as StreamValuesIterator<Item>;
 	}
 	[Symbol.asyncIterator](options?: {
@@ -1078,7 +1088,7 @@ abstract class BaseRetryReadSession<
 			}
 			return { done: true as const, value };
 		};
-		const iterator: AsyncIterableIterator<Item> & Partial<AsyncDisposable> = {
+		return {
 			next: async () => {
 				if (finished) return { done: true, value: undefined };
 				const r = await reader.read().catch((error) => {
@@ -1097,12 +1107,6 @@ abstract class BaseRetryReadSession<
 				return this;
 			},
 		};
-		if (typeof Symbol.asyncDispose === "symbol") {
-			iterator[Symbol.asyncDispose] = async () => {
-				await iterator.return?.();
-			};
-		}
-		return iterator;
 	}
 }
 export class RetryReadSession<Format extends "string" | "bytes" = "string">
