@@ -9,9 +9,11 @@
 
 import type { OutgoingHttpHeaders } from "node:http";
 import type { ClientHttp2Session, ClientHttp2Stream } from "node:http2";
+import type { Socket } from "node:net";
 import createDebug from "debug";
 import {
 	AbortedError,
+	abortedError,
 	ClientClosedError,
 	ConnectError,
 	ConnectionLostError,
@@ -98,6 +100,7 @@ const DEFAULT_CONNECTION_TIMEOUT_MS = 3000;
 // Matches the Rust SDK's `http2_keep_alive_interval` / `_timeout`.
 const DEFAULT_KEEP_ALIVE_INTERVAL_MS = 20_000;
 const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 10_000;
+const DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS = 5_000;
 
 function endpointKey(origin: string, settings: ResolvedHttp2Settings): string {
 	return `${origin}|isw=${settings.initialStreamWindowSize}|cw=${settings.connectionWindowSize}`;
@@ -115,6 +118,7 @@ async function loadHttp2(): Promise<Http2Module> {
 
 interface PooledConnection {
 	session: ClientHttp2Session;
+	socket?: Socket;
 	activeStreams: number;
 	dead: boolean;
 	goawayLastStreamId?: number;
@@ -128,10 +132,16 @@ interface PooledConnection {
 	reusePingTimer?: NodeJS.Timeout;
 }
 
+interface PendingDial {
+	promise: Promise<PooledConnection>;
+	controller: AbortController;
+	waiters: number;
+}
+
 interface Endpoint {
 	refCount: number;
 	connections: PooledConnection[];
-	pending?: Promise<PooledConnection>;
+	pending?: PendingDial;
 	connecting: Set<ClientHttp2Session>;
 	origin: string;
 	settings: ResolvedHttp2Settings;
@@ -169,18 +179,20 @@ export interface PooledStream {
 export class Http2ConnectionPool {
 	private destroyed = false;
 	// Includes sessions still connecting or draining after GOAWAY.
-	private readonly sessions = new Set<ClientHttp2Session>();
+	private readonly sessions = new Map<ClientHttp2Session, Socket | undefined>();
 	private readonly idleTimeoutMillis: number;
 	private readonly endpoints = new Map<string, Endpoint>();
 	private readonly maxStreamsPerConnection: number;
 	private readonly keepAliveIntervalMillis: number;
 	private readonly keepAliveTimeoutMillis: number;
+	private readonly gracefulCloseTimeoutMillis: number;
 
 	constructor(options?: {
 		maxConcurrentStreamsPerConnection?: number;
 		idleTimeoutMillis?: number;
 		keepAliveIntervalMillis?: number;
 		keepAliveTimeoutMillis?: number;
+		gracefulCloseTimeoutMillis?: number;
 	}) {
 		this.idleTimeoutMillis = options?.idleTimeoutMillis ?? 90_000;
 		this.maxStreamsPerConnection =
@@ -189,12 +201,17 @@ export class Http2ConnectionPool {
 			options?.keepAliveIntervalMillis ?? DEFAULT_KEEP_ALIVE_INTERVAL_MS;
 		this.keepAliveTimeoutMillis =
 			options?.keepAliveTimeoutMillis ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+		this.gracefulCloseTimeoutMillis =
+			options?.gracefulCloseTimeoutMillis ?? DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS;
 	}
 
 	destroy(): void {
 		this.destroyed = true;
 		this.endpoints.clear();
-		for (const session of this.sessions) session.destroy();
+		for (const [session, socket] of this.sessions) {
+			session.destroy();
+			socket?.destroy();
+		}
 		this.sessions.clear();
 	}
 
@@ -244,7 +261,7 @@ export class Http2ConnectionPool {
 
 	/**
 	 * The inverse of `attach`. When the last user detaches, all connections
-	 * to the endpoint are closed gracefully.
+	 * to the endpoint are closed, by force if their streams do not end in time.
 	 */
 	async detach(origin: string, http2?: Http2Settings): Promise<void> {
 		const key = endpointKey(origin, resolveHttp2Settings(http2));
@@ -268,17 +285,25 @@ export class Http2ConnectionPool {
 		);
 		await Promise.all(
 			endpoint.connections.map((connection) => {
-				const { session } = connection;
+				const { session, socket } = connection;
 				// Keeps a stream that ends after this from unref'ing the session.
 				connection.dead = true;
-				if (session.closed || session.destroyed) {
-					return undefined;
-				}
+				if (session.destroyed) return undefined;
 				return new Promise<void>((resolve) => {
-					// Node exits rather than wait on an unref'd session, which
-					// would leave the caller's `await` unsettled.
-					session.ref?.();
-					session.close(() => resolve());
+					const timer = setTimeout(() => {
+						debug("graceful close timed out, destroying HTTP/2 connection");
+						session.destroy();
+						socket?.destroy();
+						resolve();
+					}, this.gracefulCloseTimeoutMillis);
+					session.once("close", () => {
+						clearTimeout(timer);
+						resolve();
+					});
+					// Bun before 1.5 can wedge `session.close()` after a stream reset, so
+					// only wait on it while streams are open.
+					if (connection.activeStreams > 0) session.close();
+					else this.destroySession(connection);
 				});
 			}),
 		);
@@ -301,8 +326,9 @@ export class Http2ConnectionPool {
 			);
 		let failures = 0;
 		while (failures < 3) {
-			if (options?.signal?.aborted)
-				throw new AbortedError("HTTP/2 request cancelled");
+			if (options?.signal?.aborted) {
+				throw abortedError("HTTP/2 request cancelled", options.signal.reason);
+			}
 			if (this.destroyed) throw new ClientClosedError();
 			if (this.endpoints.get(key) !== endpoint)
 				throw new AbortedError("HTTP/2 transport closed");
@@ -344,13 +370,11 @@ export class Http2ConnectionPool {
 			};
 			// Wait for peer SETTINGS before assigning streams. Each waiter takes
 			// a slot synchronously, so a low peer limit cannot be oversubscribed.
-			// Callers that cannot share a connection dial in parallel, and only
-			// they can cancel a dial.
+			// Callers that cannot share a connection dial in parallel; shared
+			// dials cancel once every caller waiting on them has aborted.
 			const connection = await (endpoint.streamsPerConnection === 1
 				? dial(options?.signal)
-				: (endpoint.pending ??= dial().finally(() => {
-						endpoint.pending = undefined;
-					})));
+				: this.awaitSharedDial(endpoint, dial, options?.signal));
 			if (connection.dead || connection.limit === 0) {
 				if (!connection.dead && connection.activeStreams === 0) {
 					this.evict(key, connection);
@@ -362,6 +386,42 @@ export class Http2ConnectionPool {
 			`No HTTP/2 connection to ${origin} accepted a new stream`,
 			{ noSideEffects: true },
 		);
+	}
+
+	private async awaitSharedDial(
+		endpoint: Endpoint,
+		dial: (signal?: AbortSignal) => Promise<PooledConnection>,
+		signal?: AbortSignal,
+	): Promise<PooledConnection> {
+		let pending = endpoint.pending;
+		if (!pending) {
+			const controller = new AbortController();
+			const created: PendingDial = {
+				controller,
+				waiters: 0,
+				promise: dial(controller.signal).finally(() => {
+					if (endpoint.pending === created) endpoint.pending = undefined;
+				}),
+			};
+			endpoint.pending = pending = created;
+		}
+		pending.waiters++;
+		let removeAbortListener: (() => void) | undefined;
+		const aborted = new Promise<never>((_, reject) => {
+			if (!signal) return;
+			removeAbortListener = onAbort(signal, () =>
+				reject(abortedError("HTTP/2 request cancelled", signal.reason)),
+			);
+		});
+		try {
+			return await Promise.race([pending.promise, aborted]);
+		} finally {
+			removeAbortListener?.();
+			if (--pending.waiters === 0 && endpoint.pending === pending) {
+				endpoint.pending = undefined;
+				pending.controller.abort();
+			}
+		}
 	}
 
 	private pooledStream(
@@ -452,8 +512,9 @@ export class Http2ConnectionPool {
 		const http2 = await loadHttp2();
 		if (this.destroyed) throw new ClientClosedError();
 		if (!endpoint.refCount) throw new AbortedError("HTTP/2 transport closed");
-		if (options?.signal?.aborted)
-			throw new AbortedError("HTTP/2 request cancelled");
+		if (options?.signal?.aborted) {
+			throw abortedError("HTTP/2 request cancelled", options.signal.reason);
+		}
 		const windowSize = settings.connectionWindowSize;
 		let limit = endpoint.streamsPerConnection;
 		const session = http2.connect(origin, {
@@ -472,7 +533,7 @@ export class Http2ConnectionPool {
 		});
 
 		endpoint.connecting.add(session);
-		this.sessions.add(session);
+		this.sessions.set(session, undefined);
 		session.once("close", () => {
 			endpoint.connecting.delete(session);
 			this.sessions.delete(session);
@@ -496,7 +557,9 @@ export class Http2ConnectionPool {
 				);
 			});
 			session.once("remoteSettings", () => resolve(connection));
-			session.once("connect", () => {
+			session.once("connect", (_session, socket) => {
+				connection.socket = socket;
+				if (this.sessions.has(session)) this.sessions.set(session, socket);
 				if (session.destroyed) return;
 				// Without ALPN `h2`, the server would only fail later with a protocol error.
 				const alpn = session.alpnProtocol;
@@ -568,7 +631,9 @@ export class Http2ConnectionPool {
 		const abortPromise = new Promise<never>((_, reject) => {
 			if (!options?.signal) return;
 			removeAbortListener = onAbort(options.signal, () => {
-				reject(new AbortedError("HTTP/2 request cancelled"));
+				reject(
+					abortedError("HTTP/2 request cancelled", options.signal?.reason),
+				);
 				session.destroy();
 			});
 		});
@@ -588,7 +653,7 @@ export class Http2ConnectionPool {
 	 * stalling until TCP gives up and the pool stops handing it out.
 	 */
 	private startKeepAlive(connection: PooledConnection): void {
-		const { session } = connection;
+		const { session, socket } = connection;
 		let pending: NodeJS.Timeout | undefined;
 		const ping = () => {
 			if (pending) return;
@@ -603,6 +668,7 @@ export class Http2ConnectionPool {
 						`HTTP/2 keep-alive ping timed out after ${this.keepAliveTimeoutMillis}ms`,
 					),
 				);
+				socket?.destroy();
 			}, this.keepAliveTimeoutMillis);
 			pending.unref?.();
 			const settle = () => {
@@ -641,10 +707,15 @@ export class Http2ConnectionPool {
 			return;
 		}
 		// Closing sooner can refuse sibling streams that Node has not flushed yet.
-		const { session } = connection;
-		if (!session.closed && !session.destroyed) {
-			session.close();
-		}
+		this.destroySession(connection);
+	}
+
+	/** End the session and release its socket without waiting for the peer. */
+	private destroySession(connection: PooledConnection): void {
+		connection.session.destroy();
+		// Otherwise the socket stays open until the peer closes its side.
+		connection.socket?.destroySoon();
+		connection.socket = undefined;
 	}
 }
 

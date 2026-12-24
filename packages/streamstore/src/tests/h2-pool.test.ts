@@ -66,32 +66,50 @@ interface BlackholeProxy {
 	origin: string;
 	/** Silently drop all traffic on the connections open now, in both directions. */
 	blackhole: () => void;
+	/** Buffer server-to-client traffic until `releaseResponses()` is called. */
+	holdResponses: () => void;
+	/** Forward buffered server-to-client traffic and resume normal forwarding. */
+	releaseResponses: () => void;
+	/** Number of server-to-client chunks currently buffered by `holdResponses()`. */
+	heldResponses: () => number;
 	clients: () => number;
+	/** Write to every client: one whose socket is closed resets the connection. */
+	poke: () => void;
 	close: () => Promise<void>;
 }
 
-/** TCP proxy in front of `target` that can stop forwarding without closing. */
+/** TCP proxy in front of `target` that can drop or hold forwarding. */
 async function startProxy(target: string): Promise<BlackholeProxy> {
 	const { hostname, port } = new URL(target);
 	const sockets = new Set<net.Socket>();
 	const dropping = new WeakSet<net.Socket>();
-	let clients = 0;
-	const pipe = (from: net.Socket, to: net.Socket) => {
-		from.on("data", (chunk) => {
-			if (!dropping.has(from)) to.write(chunk);
+	const held: Array<{ to: net.Socket; chunk: Buffer | string }> = [];
+	let holdingResponses = false;
+	const clients = new Set<net.Socket>();
+	// A blackholed peer never answers the client's FIN.
+	const server = net.createServer({ allowHalfOpen: true }, (client) => {
+		clients.add(client);
+		client.on("close", () => clients.delete(client));
+		client.on("end", () => {
+			if (!dropping.has(client)) client.end();
 		});
-	};
-	const server = net.createServer((client) => {
-		clients++;
-		client.on("close", () => clients--);
 		const upstream = net.connect(Number(port), hostname);
 		for (const socket of [client, upstream]) {
 			sockets.add(socket);
 			socket.on("error", () => {});
 			socket.on("close", () => sockets.delete(socket));
 		}
-		pipe(client, upstream);
-		pipe(upstream, client);
+		client.on("data", (chunk) => {
+			if (!dropping.has(client) && !upstream.destroyed) upstream.write(chunk);
+		});
+		upstream.on("data", (chunk) => {
+			if (dropping.has(upstream) || client.destroyed) return;
+			if (holdingResponses) {
+				held.push({ to: client, chunk });
+				return;
+			}
+			client.write(chunk);
+		});
 	});
 	await new Promise<void>((resolve) => {
 		server.listen(0, "127.0.0.1", resolve);
@@ -99,10 +117,23 @@ async function startProxy(target: string): Promise<BlackholeProxy> {
 	const proxyPort = (server.address() as AddressInfo).port;
 	return {
 		origin: `http://127.0.0.1:${proxyPort}`,
-		clients: () => clients,
+		clients: () => clients.size,
+		poke: () => {
+			for (const client of clients) client.write("x");
+		},
 		blackhole: () => {
 			for (const socket of sockets) dropping.add(socket);
 		},
+		holdResponses: () => {
+			holdingResponses = true;
+		},
+		releaseResponses: () => {
+			holdingResponses = false;
+			for (const { to, chunk } of held.splice(0)) {
+				if (!to.destroyed) to.write(chunk);
+			}
+		},
+		heldResponses: () => held.length,
 		close: () =>
 			new Promise<void>((resolve) => {
 				for (const socket of sockets) socket.destroy();
@@ -132,7 +163,10 @@ async function startSilentServer() {
 	return {
 		origin: `http://127.0.0.1:${port}`,
 		sockets,
-		close: () => server.close(),
+		close: () => {
+			for (const socket of sockets) socket.destroy();
+			server.close();
+		},
 	};
 }
 
@@ -630,6 +664,136 @@ describe("Http2ConnectionPool", () => {
 		},
 		TEST_TIMEOUT_MS,
 	);
+
+	it(
+		// Detail bug_f79162f7: shared dials ignored caller AbortSignals.
+		"keeps a shared dial until its last waiter aborts",
+		async () => {
+			const server = await startSilentServer();
+			const pool = new Http2ConnectionPool();
+			pool.attach(server.origin);
+			try {
+				const waiters = ["first", "second"].map((name) => {
+					const aborter = new AbortController();
+					const reason = new Error(name);
+					const request = pool.request(server.origin, GET_HEADERS, {
+						signal: aborter.signal,
+						connectionTimeoutMillis: 30_000,
+					});
+					const settled = expect(withinDeadline(request)).rejects.toMatchObject(
+						{ name: "AbortedError", cause: reason },
+					);
+					return { abort: () => aborter.abort(reason), settled };
+				});
+				await waitFor(() => server.sockets.size === 1);
+				// The second only fails with its own reason if the dial outlived the first.
+				for (const { abort, settled } of waiters) {
+					abort();
+					await settled;
+				}
+				await waitFor(() => server.sockets.size === 0, 2_000);
+			} finally {
+				pool.destroy();
+				server.close();
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		// Detail bug_d5a5e7be: detach() awaited session.close(cb) with no
+		// timeout or socket destroy fallback.
+		"falls back to session.destroy() when graceful close stalls during detach",
+		async () => {
+			const server = await newServer();
+			const proxy = await startProxy(server.origin);
+			const pool = new Http2ConnectionPool({
+				gracefulCloseTimeoutMillis: 50,
+			});
+			pool.attach(proxy.origin);
+			try {
+				const { stream } = await pool.request(proxy.origin, GET_HEADERS);
+				stream.on("error", () => {});
+				await waitFor(() => server.sessionCount() === 1);
+
+				proxy.blackhole();
+				stream.end();
+
+				await withinDeadline(pool.detach(proxy.origin), 2_000);
+				expect(stream.destroyed).toBe(true);
+				await waitFor(() => {
+					proxy.poke();
+					return proxy.clients() === 0;
+				}, 2_000);
+			} finally {
+				pool.destroy();
+				await proxy.close();
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.each(["detach", "evict"] as const)(
+		// Detail bug_d5a5e7be: idle connections must destroy without waiting on
+		// session.close() (which also avoids Bun 1.4.x's post-RST wedge, guarded
+		// by CI's Bun 1.4.0 job).
+		"destroys a wedged pooled session after stream reset during %s",
+		async (mode) => {
+			let requests = 0;
+			const server = await newServer((stream) => {
+				requests++;
+				stream.on("error", () => {});
+				if (requests === 2) {
+					stream.write("late-frame");
+				} else {
+					stream.end("ok");
+				}
+			});
+			const proxy = await startProxy(server.origin);
+			const pool = new Http2ConnectionPool();
+			pool.attach(proxy.origin);
+			const completeStream = async () => {
+				const { stream } = await pool.request(proxy.origin, GET_HEADERS);
+				stream.end();
+				stream.resume();
+				await waitFor(() => stream.closed);
+			};
+			try {
+				// Warm up a pooled connection so subsequent streams reuse it.
+				await completeStream();
+
+				// Hold the server's response so the client resets stream 2 before
+				// receiving any response byte, then release the late frame.
+				proxy.holdResponses();
+				const reset = await pool.request(proxy.origin, GET_HEADERS);
+				reset.stream.on("error", () => {});
+				reset.stream.end();
+				await waitFor(() => proxy.heldResponses() > 0);
+				reset.stream.close(0x8);
+				await waitFor(() => reset.stream.closed);
+				proxy.releaseResponses();
+
+				// Completing a third stream on the same connection ensures by TCP
+				// ordering that the client already processed stream 2's late frame.
+				await completeStream();
+
+				if (mode === "detach") {
+					proxy.blackhole();
+					await withinDeadline(pool.detach(proxy.origin), 2_000);
+				} else {
+					reset.poison();
+				}
+				await waitFor(() => {
+					if (mode === "detach") proxy.poke();
+					return proxy.clients() === 0;
+				}, 2_000);
+			} finally {
+				pool.destroy();
+				await proxy.close();
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
 });
 
 describe("S2STransport http2 settings", () => {
@@ -817,40 +981,71 @@ it.each(["client", "stream"])(
 	},
 );
 
-it.each(["read", "append"])(
-	"aborting a %s session cancels its own connection attempt",
-	async (kind) => {
+it.each([
+	{ kind: "read" as const, mode: "dedicated", http2: ONE_STREAM_WINDOWS },
+	{ kind: "append" as const, mode: "dedicated", http2: ONE_STREAM_WINDOWS },
+	{ kind: "read" as const, mode: "default" },
+	{ kind: "append" as const, mode: "default" },
+	{ kind: "unary" as const, mode: "default" },
+])(
+	// Detail bug_f79162f7: aborting during connect cancels the underlying dial
+	// (default settings share connections on Node/Bun >= 1.5 and for unary calls;
+	// Bun < 1.5 uses dedicated connections for sessions).
+	"aborting a $kind call cancels its $mode connection attempt",
+	async ({ kind, http2 }) => {
 		const server = await startSilentServer();
 		const client = new S2({
 			accessToken: "test",
 			endpoints: { account: server.origin, basin: server.origin },
 			connectionTimeoutMillis: 30_000,
-			http2: ONE_STREAM_WINDOWS,
+			forceTransport: "s2s",
+			http2,
 		});
+		const reason = new Error(`abort-${kind}`);
 		const aborter = new AbortController();
 		const options = { signal: aborter.signal };
 		try {
-			const stream = client
-				.basin("test-basin")
-				.stream("events", { forceTransport: "s2s" });
-			const pending =
+			const stream = client.basin("test-basin").stream("events");
+			let appendSession:
+				| Awaited<ReturnType<typeof stream.appendSession>>
+				| undefined;
+			const pending: Promise<unknown> =
 				kind === "read"
 					? stream
 							.readSession({}, options)
 							.then((session) => session.getReader().read())
-					: stream
-							.appendSession({}, options)
-							.then((session) =>
-								session.submit(
-									AppendInput.create([AppendRecord.string({ body: "x" })]),
-								),
-							)
-							.then((ticket) => ticket.ack());
-			const result = expect(pending).rejects.toThrow();
+					: kind === "append"
+						? stream.appendSession({}, options).then((session) => {
+								appendSession = session;
+								return session
+									.submit(
+										AppendInput.create([AppendRecord.string({ body: "x" })]),
+									)
+									.then((ticket) => ticket.ack());
+							})
+						: stream.checkTail(options);
+			const expected =
+				kind === "append"
+					? {
+							name: "SessionClosedError",
+							failure: { name: "AbortedError", cause: reason },
+						}
+					: { name: "AbortedError", cause: reason };
+			const result = expect(withinDeadline(pending)).rejects.toMatchObject(
+				expected,
+			);
 			await waitFor(() => server.sockets.size === 1);
-			aborter.abort();
-			await withinDeadline(result);
-			await waitFor(() => server.sockets.size === 0);
+			aborter.abort(reason);
+			await result;
+			if (appendSession) {
+				await expect(
+					withinDeadline(appendSession.close()),
+				).rejects.toMatchObject({
+					name: "AbortedError",
+					cause: reason,
+				});
+			}
+			await waitFor(() => server.sockets.size === 0, 2_000);
 		} finally {
 			client.close();
 			server.close();
