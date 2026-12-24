@@ -98,7 +98,7 @@ function validateCompression(compression: S2Compression): void {
  *
  * - Authenticates with an access token and exposes account-scoped helpers for basins, streams, access tokens and metrics.
  */
-export class S2 {
+export class S2 implements Disposable {
 	private readonly accessToken: Redacted.Redacted;
 	private readonly client: Client;
 	private readonly lifecycle = new ClientLifecycle();
@@ -188,6 +188,10 @@ export class S2 {
 	/** Abort outstanding calls and sessions and release this client's connections. */
 	public close(): void {
 		this.lifecycle.close();
+	}
+
+	[Symbol.dispose](): void {
+		this.close();
 	}
 
 	/**

@@ -134,7 +134,8 @@ export type S2ClientOptions = {
 	/**
 	 * Endpoint configuration for the S2 environment.
 	 *
-	 * Provide both hosts with the same scheme and no path. The SDK adds `/v1`.
+	 * Provide both hosts with the same scheme and no path (or use
+	 * {@link S2Endpoints.single} for a single-host server). The SDK adds `/v1`.
 	 * Defaults to `a.s2.dev` and `{basin}.b.s2.dev` over HTTPS.
 	 */
 	endpoints?: S2Endpoints | S2EndpointsInit;

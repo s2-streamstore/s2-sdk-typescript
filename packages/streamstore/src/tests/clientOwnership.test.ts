@@ -141,6 +141,29 @@ it("closes active calls even if fetch ignores cancellation and rejects new reque
 	expect(requests).toHaveLength(2);
 });
 
+it("closes active calls and rejects later requests when disposed via Symbol.dispose", async () => {
+	const sdk = client();
+	const disposable: Disposable = sdk;
+	const stream = sdk.basin("test-basin").stream("events");
+	const requests: Request[] = [];
+	vi.stubGlobal("fetch", (request: Request) => {
+		requests.push(request);
+		return new Promise(() => {});
+	});
+	const pending = stream.checkTail();
+	await waitFor(() => requests.length === 1);
+	disposable[Symbol.dispose]();
+	disposable[Symbol.dispose]();
+	await expect(withinDeadline(pending)).rejects.toMatchObject({
+		name: "AbortedError",
+	});
+	expect(requests[0]?.signal.aborted).toBe(true);
+	await expect(stream.checkTail()).rejects.toMatchObject({
+		name: "ClientClosedError",
+	});
+	expect(requests).toHaveLength(1);
+});
+
 // NEW-72
 it("keeps existing siblings usable but cannot derive a new handle after close", async () => {
 	const sdk = client();

@@ -8,9 +8,9 @@ Requires Node.js 20+ or Bun 1.4+. Deno is no longer supported.
 
 | Change | What to do |
 |---|---|
-| Custom `endpoints` must set both `account` and `basin` with the same scheme and no path. `new S2()` throws for `https://host/v1`. | Pass both origins only. The SDK adds `/v1`. |
+| Custom `endpoints` must set both `account` and `basin` with the same scheme and no path. `new S2()` throws for `https://host/v1`. | Pass both origins only, or use `S2Endpoints.single("http://localhost:8080")` for a single-host server such as S2 Lite. The SDK adds `/v1`. |
 | `new S2()` validates `accessToken` (must be non-empty, valid in an HTTP header, with no trailing whitespace). | Trim tokens and pass a non-empty placeholder for unauthenticated servers such as S2 Lite. |
-| Each `S2` client owns its connections, including HTTP/2 pools used by sessions and HTTPS unary calls on Node.js and Bun. | Share one client instead of creating one per request. Call `s2.close()` when finished. |
+| Each `S2` client owns its connections, including HTTP/2 pools used by sessions and HTTPS unary calls on Node.js and Bun. | Share one client instead of creating one per request. Call `s2.close()` (or use `using`) when finished. |
 | `readSession()` sends its first request on the first read. | Handle errors around the loop, not only around `await readSession()`, and don't treat `await readSession()` resolving as connected. |
 | Aborting a read's `signal` makes its loop throw `AbortedError`. | Catch it where you abort. |
 | `stream.close()` ends sessions opened from that handle. | Finish reading and appending first. |
