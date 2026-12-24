@@ -228,61 +228,69 @@ export class DeserializingReadSession<Message> extends ReadableStream<Message> {
 		options?: DeserializingReadSessionOptions,
 	) {
 		let reader: ReadableStreamDefaultReader<ReadRecord<"bytes">>;
+		let first: ReturnType<typeof reader.read> | undefined;
 		const assembler = new FrameAssembler({
 			maxFrameBytes: options?.maxFrameBytes,
 		});
 		const dedupe = new DedupeFilter();
 
-		super({
-			start: () => {
-				reader = session.getReader();
-			},
-			// Reads only until a message completes, so the read session is
-			// consumed no faster than this stream.
-			pull: async (controller) => {
-				try {
-					while (true) {
-						const { done, value: record } = await reader.read();
-						if (done) {
-							reader.releaseLock();
-							controller.close();
-							return;
-						}
+		super(
+			{
+				// Starts the request now, so that a session opened at the tail sees
+				// messages written before the first read.
+				start: () => {
+					reader = session.getReader();
+					first = reader.read();
+					first.catch(() => {});
+				},
+				// Reads only until a message completes, so the read session is
+				// consumed no faster than this stream.
+				pull: async (controller) => {
+					try {
+						while (true) {
+							const { done, value: record } = await (first ?? reader.read());
+							first = undefined;
+							if (done) {
+								reader.releaseLock();
+								controller.close();
+								return;
+							}
 
-						if (
-							options?.enableDedupe !== false &&
-							!dedupe.shouldAccept(record.headers as any)
-						) {
-							continue;
-						}
+							if (
+								options?.enableDedupe !== false &&
+								!dedupe.shouldAccept(record.headers as any)
+							) {
+								continue;
+							}
 
-						const frames: CompletedFrame[] = assembler.push({
-							headers: (record.headers ?? []) as any,
-							body: record.body ?? undefined,
-						});
-						for (const frame of frames) {
-							controller.enqueue(deserialize(frame.payload));
+							const frames: CompletedFrame[] = assembler.push({
+								headers: (record.headers ?? []) as any,
+								body: record.body ?? undefined,
+							});
+							for (const frame of frames) {
+								controller.enqueue(deserialize(frame.payload));
+							}
+							if (frames.length > 0) {
+								return;
+							}
 						}
-						if (frames.length > 0) {
-							return;
-						}
+					} catch (e) {
+						controller.error(e);
+						await reader.cancel(e).catch(() => {});
+						reader.releaseLock();
 					}
-				} catch (e) {
-					controller.error(e);
-					await reader.cancel(e).catch(() => {});
+				},
+				// Through the reader: the session is locked to it, so
+				// session.cancel() would reject. Only reading reports a failure.
+				cancel: async (reason) => {
+					await reader.cancel(reason).catch(() => {});
 					reader.releaseLock();
-				}
+				},
 			},
-			// Through the reader: the session is locked to it, so
-			// session.cancel() would reject.
-			cancel: async (reason) => {
-				try {
-					await reader.cancel(reason);
-				} finally {
-					reader.releaseLock();
-				}
-			},
-		});
+			// Reading ahead could fail this stream while its consumer is still
+			// handling a message, and leaving their loop would then throw.
+			{ highWaterMark: 0 },
+		);
 	}
 }
 

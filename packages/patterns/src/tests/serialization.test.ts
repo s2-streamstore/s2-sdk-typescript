@@ -462,6 +462,37 @@ describe("serialization patterns", () => {
 		await reader.cancel();
 	});
 
+	it("lets a consumer leave its loop after the read session has failed", async () => {
+		let source: ReadableStreamDefaultController<any> | undefined;
+		const session = new ReadableStream<any>(
+			{
+				pull(controller) {
+					source = controller;
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const deserializing = new DeserializingReadSession<number>(
+			session as any,
+			(bytes) => bytes[0]!,
+		);
+		// Reading starts before the consumer does, so a session opened at the tail
+		// sees messages written in between.
+		await nextTask();
+		if (!source) throw new Error("reading has not started");
+		source.enqueue({
+			headers: makeFrameHeaders(1, 1),
+			body: new Uint8Array([1]),
+		});
+
+		for await (const message of deserializing) {
+			expect(message).toBe(1);
+			source.error(new Error("aborted"));
+			await nextTask();
+			break;
+		}
+	});
+
 	it("DeserializingReadSession errors on oversized frames instead of dropping them", async () => {
 		const readStream = new ReadableStream<any>({
 			start(controller) {
