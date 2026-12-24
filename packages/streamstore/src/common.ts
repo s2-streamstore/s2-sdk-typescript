@@ -176,8 +176,9 @@ export type S2ClientOptions = {
 	http2?: Http2Settings;
 	/**
 	 * Transport for unary calls and sessions: `"s2s"` for HTTP/2 (Node.js and
-	 * Bun) or `"fetch"`. A stream's own `forceTransport` overrides this for its
-	 * sessions.
+	 * Bun 1.4.0+) or `"fetch"`. A stream's own `forceTransport` overrides this
+	 * for its sessions. On Bun below 1.4.0, unary calls always use `fetch`, and
+	 * `"s2s"` only forces sessions.
 	 *
 	 * By default, Node.js and Bun 1.4.0+ send unary calls to HTTPS endpoints
 	 * over the client's HTTP/2 connections, and use fetch when the server does

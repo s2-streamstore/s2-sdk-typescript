@@ -427,10 +427,10 @@ const stream = basin.stream(streamName, {
 ```
 <!-- snippet:end force-transport -->
 
-... or rely on environment auto-detection to specify the transport, as is the default behavior. Set `forceTransport` on the client to apply it to every unary call and session, such as `"fetch"` to keep all traffic on `fetch`.
+... or rely on environment auto-detection to specify the transport, as is the default behavior. Set `forceTransport` on the client to apply it to every unary call and session on Node.js and Bun 1.4.0+, such as `"fetch"` to keep all traffic on `fetch`.
 
 > [!IMPORTANT]
-> HTTP/2 library use, required for `s2s`, is enabled by default on Node.js and Bun >= 1.4.0. Older Bun versions default to `fetch` due to `node:http2` bugs ([#113](https://github.com/s2-streamstore/s2-sdk-typescript/issues/113)), though `s2s` sessions can still be forced using the mechanism described above.
+> HTTP/2 library use, required for `s2s`, is enabled by default on Node.js and Bun >= 1.4.0. Older Bun versions default to `fetch` due to `node:http2` bugs ([#113](https://github.com/s2-streamstore/s2-sdk-typescript/issues/113)); unary calls always use `fetch` there, though `s2s` sessions can still be forced using the mechanism described above.
 
 To speed up large reads over high-latency links, raise the client's `http2` flow-control windows, as in [this example](examples/h2-flow-control.ts).
 
