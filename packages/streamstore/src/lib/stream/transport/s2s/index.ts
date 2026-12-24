@@ -1,9 +1,4 @@
-/**
- * S2S HTTP/2 transport for Node.js
- * Uses the s2s binary protocol over HTTP/2 for efficient streaming
- *
- * This file should only be imported in Node.js environments
- */
+/** S2S HTTP/2 transport. */
 
 import type { OutgoingHttpHeaders } from "node:http";
 import type { ClientHttp2Stream } from "node:http2";

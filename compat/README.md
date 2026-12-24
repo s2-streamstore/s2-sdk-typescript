@@ -83,12 +83,12 @@ they depend on timing.
   at once. Two (`h2-pool.test.ts`: unanswered keep-alive pings, and the ping
   on a reused connection) fail because Bun's
   `ClientHttp2Session.destroy(error)` closes open streams with
-  `rstCode = 0` without emitting `"error"` on them, which also affects `s2s`
-  users on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as clean EOF
-  instead of retrying). Two (`s2sHttp2ResetGoaway.test.ts`: GOAWAY
-  `lastStreamID`) fail because Bun's `ClientHttp2Session` `"goaway"` event
-  reports the client's highest stream ID instead of the peer GOAWAY frame's
-  `lastStreamID`.
+  `rstCode = 0` without emitting `"error"` on them (which would end a
+  blackholed read session as clean EOF instead of retrying if `s2s` is forced).
+  Two (`s2sHttp2ResetGoaway.test.ts`: GOAWAY `lastStreamID`) fail because
+  Bun's `ClientHttp2Session` `"goaway"` event reports the client's highest
+  stream ID instead of the peer GOAWAY frame's `lastStreamID`. Because of
+  these `node:http2` bugs, Bun below 1.4.0 defaults to `fetch`.
 - **Bun below 1.3.14, duplicate appends and repeated reads:** `fetch`
   silently resends requests sent on a reused keep-alive connection when the
   socket drops before the response finishes, even for `POST` (duplicating

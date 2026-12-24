@@ -5,7 +5,11 @@ import { describe, expect, it } from "vitest";
 import { ConnectionLostError, ProtocolError, ServerError } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
-import { detectRuntime, supportsHttp2 } from "../lib/stream/runtime.js";
+import {
+	detectRuntime,
+	refillsHttp2StreamsLate,
+	supportsHttp2,
+} from "../lib/stream/runtime.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import { cleanupAfterEach, serveHttp2, withinDeadline } from "./helpers.js";
 
@@ -89,9 +93,6 @@ async function startDropRelay(targetOrigin: string) {
 	};
 }
 
-const sessionsUseOwnConnection =
-	detectRuntime() === "bun" && Bun.semver.satisfies(Bun.version, "<1.5.0");
-
 // Runtimes without usable HTTP/2 send unary calls with fetch.
 describe.skipIf(!supportsHttp2())("unary calls over HTTP/2", () => {
 	// spec: r1 C13
@@ -118,7 +119,7 @@ describe.skipIf(!supportsHttp2())("unary calls over HTTP/2", () => {
 		}
 
 		expect(tails.map((t) => t.tail.seqNum)).toEqual(Array(20).fill(5));
-		expect(server.sessionCount()).toBe(sessionsUseOwnConnection ? 2 : 1);
+		expect(server.sessionCount()).toBe(refillsHttp2StreamsLate() ? 2 : 1);
 	});
 
 	it("receive a response larger than the configured stream window", async () => {

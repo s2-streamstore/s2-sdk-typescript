@@ -93,9 +93,9 @@ jobs:
           - { runtime: bun, version: "1.4.0" }
           # Unsupported: `engines` declares Bun 1.4.0 or newer. Kept to show
           # what breaks on old Bun, which Bun still installs the SDK on; see
-          # compat/README.md. Bun below 1.3.11 has no usable HTTP/2, so the SDK
-          # always uses `fetch` there. Only the failures listed in
-          # `known-failures` are accepted.
+          # compat/README.md. Bun below 1.4.0 defaults to `fetch` because of
+          # `node:http2` bugs. Only the failures listed in `known-failures` are
+          # accepted.
           - { runtime: bun, version: "1.3.10", known-failures: compat/bun-1.3.10-failures.json }
     env:
       S2_LITE: "1"

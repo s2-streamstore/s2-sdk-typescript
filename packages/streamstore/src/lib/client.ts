@@ -34,11 +34,7 @@ import {
 	decodingSteps,
 	decompressFrameBody,
 } from "./stream/transport/s2s/compression.js";
-import type {
-	Http2Settings,
-	SessionTransports,
-	TransportConfig,
-} from "./stream/types.js";
+import type { Http2Settings, TransportConfig } from "./stream/types.js";
 
 // A replaced global fetch (a mock, polyfill, or instrumentation) keeps unary calls on fetch.
 const nativeFetch = globalThis.fetch;
@@ -50,12 +46,12 @@ let unaryHttp2Module:
 
 type UnaryHttp2 = {
 	lifecycle: ClientLifecycle;
-	settings?: Http2Settings;
-	force?: SessionTransports;
+	settings: Http2Settings;
+	forced: boolean;
 };
 
 function prefersHttp2(url: string, http2: UnaryHttp2): boolean {
-	if (http2.force) return http2.force === "s2s";
+	if (http2.forced) return true;
 	return (
 		url.startsWith("https:") &&
 		globalThis.fetch === nativeFetch &&
@@ -427,7 +423,7 @@ async function fetchReportingAborts(
 				lifecycle: http2.lifecycle,
 				http2: http2.settings,
 				connectionTimeoutMillis,
-				fallback: http2.force !== "s2s",
+				fallback: !http2.forced,
 				onSend,
 			});
 			if (result) {
@@ -509,7 +505,7 @@ export function createApiClient(
 			? {
 					lifecycle,
 					settings: unaryHttp2Settings(http2),
-					force: forceTransport,
+					forced: forceTransport === "s2s",
 				}
 			: undefined;
 	const onSend =
