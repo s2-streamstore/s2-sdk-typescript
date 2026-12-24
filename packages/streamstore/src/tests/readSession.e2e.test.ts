@@ -194,4 +194,31 @@ describeIf("ReadSession Integration Tests", () => {
 			expect(session.nextReadPosition()?.seqNum).toBe(3);
 		},
 	);
+
+	// Over s2s, Bun before 1.5 freezes once the stream window is used up.
+	it("should read past the HTTP/2 stream window over the default transport", async () => {
+		const client = new S2({
+			...(S2Environment.parse() as S2ClientOptions),
+			http2: { initialStreamWindowSize: 65_535 },
+		});
+		const name = `integration-test-window-${crypto.randomUUID()}`;
+		await client.basin(basinName).streams.create({ stream: name });
+		const stream = client.basin(basinName).stream(name);
+		const body = "x".repeat(100_000);
+		await stream.append(
+			AppendInput.create(
+				Array.from({ length: 8 }, () => AppendRecord.string({ body })),
+			),
+		);
+
+		let received = 0;
+		for await (const record of await stream.readSession({
+			start: { from: { seqNum: 0 } },
+			stop: { limits: { count: 8 } },
+		})) {
+			received += record.body.length;
+		}
+		expect(received).toBe(8 * body.length);
+		await client.close();
+	}, 15_000);
 });

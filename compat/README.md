@@ -5,8 +5,9 @@ unit tests run. CI runs all of them against a local s2-lite.
 
 ## What runs
 
-- **Runtimes.** The full test suite runs on Node 20, 22, 24 and 26 and on Bun (latest, and
-  the unsupported 1.3.10 with a list of expected failures).
+- **Runtimes.** The full test suite runs on Node 20, 22, 24 and 26 and on Bun (latest,
+  1.4.0 as the oldest supported, and the unsupported 1.3.10 with a list of
+  expected failures).
   The session e2e suites run over both `fetch` and `s2s` themselves and create
   their own basin under `S2_LITE`. The e2e tests that leave the transport to
   the SDK run a second time over `fetch` (`S2_TEST_TRANSPORT=fetch`). Unit
@@ -82,9 +83,9 @@ they depend on timing.
   at once. Two (`h2-pool.test.ts`: unanswered keep-alive pings, and the ping
   on a reused connection) fail because Bun's
   `ClientHttp2Session.destroy(error)` closes open streams with
-  `rstCode = 0` without emitting `"error"` on them, which also affects `s2s`
-  users on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as clean EOF
-  instead of retrying). Two (`s2sHttp2ResetGoaway.test.ts`: GOAWAY
+  `rstCode = 0` without emitting `"error"` on them, which also affects users
+  who force `s2s` on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as
+  clean EOF instead of retrying). Two (`s2sHttp2ResetGoaway.test.ts`: GOAWAY
   `lastStreamID`) fail because Bun's `ClientHttp2Session` `"goaway"` event
   reports the client's highest stream ID instead of the peer GOAWAY frame's
   `lastStreamID`.

@@ -179,7 +179,7 @@ export type S2ClientOptions = {
 	 * Bun) or `"fetch"`. A stream's own `forceTransport` overrides this for its
 	 * sessions.
 	 *
-	 * By default, Node.js and Bun 1.3.11+ send unary calls to HTTPS endpoints
+	 * By default, Node.js and Bun 1.5+ send unary calls to HTTPS endpoints
 	 * over the client's HTTP/2 connections, and use fetch when the server does
 	 * not offer HTTP/2 or `globalThis.fetch` has been replaced. Other runtimes
 	 * use fetch.
