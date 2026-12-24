@@ -37,9 +37,9 @@
     "@s2-dev/streamstore": ">=0.21.0"
   },
   "devDependencies": {
-    "@ai-sdk/openai": "^2.0.68",
-    "@msgpack/msgpack": "^3.1.2",
-    "ai": "^5.0.95",
+    "@ai-sdk/openai": "^3.0.150",
+    "@msgpack/msgpack": "^3.1.3",
+    "ai": "^6.0.352",
     "debug": "^4.4.3"
   }
 }
