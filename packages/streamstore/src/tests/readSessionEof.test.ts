@@ -1,4 +1,3 @@
-import { create, toBinary } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import {
 	ConnectionLostError,
@@ -15,6 +14,7 @@ import type { SessionTransports } from "../lib/stream/types.js";
 import { AppendInput, AppendRecord, type ReadInput } from "../types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	serveHttp1,
 	serveHttp2,
 	withinDeadline,
@@ -26,18 +26,15 @@ const s2sBatch = (seqNums: number[], tail: number) =>
 	Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: toBinary(
-				Proto.ReadBatchSchema,
-				create(Proto.ReadBatchSchema, {
-					records: seqNums.map((n) => ({
-						seqNum: BigInt(n),
-						timestamp: BigInt(1000 + n),
-						headers: [],
-						body: new TextEncoder().encode(`r-${n}`),
-					})),
-					tail: { seqNum: BigInt(tail), timestamp: BigInt(1000 + tail) },
-				}),
-			),
+			body: encodeProto(Proto.ReadBatchSchema, {
+				records: seqNums.map((n) => ({
+					seqNum: BigInt(n),
+					timestamp: BigInt(1000 + n),
+					headers: [],
+					body: new TextEncoder().encode(`r-${n}`),
+				})),
+				tail: { seqNum: BigInt(tail), timestamp: BigInt(1000 + tail) },
+			}),
 		}),
 	);
 

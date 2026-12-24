@@ -1,5 +1,4 @@
 import { inspect } from "node:util";
-import { create, toBinary } from "@bufbuild/protobuf";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClientClosedError, S2Error, ValidationError } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
@@ -12,6 +11,7 @@ import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	s2sAckFrame,
 	serveHttp2,
 	withinDeadline,
@@ -201,31 +201,25 @@ describe.skipIf(!supportsHttp2())("access token overrides over HTTP/2", () => {
 			Buffer.from(
 				frameMessage({
 					terminal: false,
-					body: toBinary(
-						Proto.ReadBatchSchema,
-						create(Proto.ReadBatchSchema, {
-							records: [
-								{
-									seqNum: BigInt(seqNum),
-									timestamp: 1n,
-									headers: [],
-									body: new TextEncoder().encode(`rec-${seqNum}`),
-								},
-							],
-							tail: { seqNum: BigInt(seqNum + 1), timestamp: 1n },
-						}),
-					),
+					body: encodeProto(Proto.ReadBatchSchema, {
+						records: [
+							{
+								seqNum: BigInt(seqNum),
+								timestamp: 1n,
+								headers: [],
+								body: new TextEncoder().encode(`rec-${seqNum}`),
+							},
+						],
+						tail: { seqNum: BigInt(seqNum + 1), timestamp: 1n },
+					}),
 				}),
 			);
 		const unaryAppendAck = Buffer.from(
-			toBinary(
-				Proto.AppendAckSchema,
-				create(Proto.AppendAckSchema, {
-					start: { seqNum: 0n, timestamp: 1n },
-					end: { seqNum: 1n, timestamp: 1n },
-					tail: { seqNum: 1n, timestamp: 1n },
-				}),
-			),
+			encodeProto(Proto.AppendAckSchema, {
+				start: { seqNum: 0n, timestamp: 1n },
+				end: { seqNum: 1n, timestamp: 1n },
+				tail: { seqNum: 1n, timestamp: 1n },
+			}),
 		);
 
 		const server = await serveHttp2((stream, headers) => {

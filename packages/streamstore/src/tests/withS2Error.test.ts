@@ -120,8 +120,8 @@ describe("withS2Error transport error routing", () => {
 
 /**
  * Detail bug_d38cd0d0: malformed HTTP 200 protobuf bodies on unary fetch
- * read/append escaped as raw protobuf-ts exceptions instead of non-retryable
- * ProtocolError values.
+ * read/append escaped as raw protobuf codec exceptions instead of
+ * non-retryable ProtocolError values.
  */
 describe("malformed protobuf 200 responses (bug_d38cd0d0)", () => {
 	const cleanup = cleanupAfterEach();

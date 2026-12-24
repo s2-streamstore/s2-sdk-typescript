@@ -5,13 +5,13 @@ import {
 	zstdCompressSync,
 	zstdDecompressSync,
 } from "node:zlib";
-import { create, toBinary } from "@bufbuild/protobuf";
 import { expect, it } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
 import { AppendInput, AppendRecord, S2, type S2Compression } from "../index.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	s2sAckFrame,
 	serveHttp1,
 	serveHttp2,
@@ -175,20 +175,17 @@ it("checks compression for each HTTP/2 session even after another client loaded 
 				terminal: false,
 				compression: "gzip",
 				body: gzipSync(
-					toBinary(
-						Proto.ReadBatchSchema,
-						create(Proto.ReadBatchSchema, {
-							records: [
-								{
-									seqNum: 0n,
-									timestamp: 1n,
-									headers: [],
-									body: new Uint8Array(),
-								},
-							],
-							tail: { seqNum: 1n, timestamp: 1n },
-						}),
-					),
+					encodeProto(Proto.ReadBatchSchema, {
+						records: [
+							{
+								seqNum: 0n,
+								timestamp: 1n,
+								headers: [],
+								body: new Uint8Array(),
+							},
+						],
+						tail: { seqNum: 1n, timestamp: 1n },
+					}),
 				),
 			}),
 		);
@@ -227,19 +224,16 @@ it.skipIf(typeof zstdCompressSync !== "function")(
 	async () => {
 		// Put the second record in a separate zstd block.
 		const encode = (seqNum: bigint, size: number) =>
-			toBinary(
-				Proto.ReadBatchSchema,
-				create(Proto.ReadBatchSchema, {
-					records: [
-						{
-							seqNum,
-							timestamp: 1n,
-							headers: [],
-							body: Buffer.alloc(size, 65),
-						},
-					],
-				}),
-			);
+			encodeProto(Proto.ReadBatchSchema, {
+				records: [
+					{
+						seqNum,
+						timestamp: 1n,
+						headers: [],
+						body: Buffer.alloc(size, 65),
+					},
+				],
+			});
 		const block = 128 * 1024;
 		const first = encode(0n, 2 * block - encode(0n, block).length);
 		const full = zstdCompressSync(Buffer.concat([first, encode(1n, 64000)]));

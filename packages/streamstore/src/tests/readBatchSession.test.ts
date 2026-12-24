@@ -1,5 +1,4 @@
 import { getEventListeners } from "node:events";
-import { create, toBinary } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
@@ -16,6 +15,7 @@ import type {
 import type { ReadBatch } from "../types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	type LocalServer,
 	serveHttp1,
 	serveHttp2,
@@ -55,48 +55,40 @@ function s2sEventFrame(event: WireEvent): Buffer {
 		return Buffer.from(
 			frameMessage({
 				terminal: false,
-				body: toBinary(
-					Proto.ReadBatchSchema,
-					create(Proto.ReadBatchSchema, {
-						records: [],
-						tail: {
-							seqNum: BigInt(event.tail.seqNum),
-							timestamp: BigInt(
-								event.tail.timestamp ?? 1000 + event.tail.seqNum,
-							),
-						},
-					}),
-				),
+				body: encodeProto(Proto.ReadBatchSchema, {
+					records: [],
+					tail: {
+						seqNum: BigInt(event.tail.seqNum),
+						timestamp: BigInt(event.tail.timestamp ?? 1000 + event.tail.seqNum),
+					},
+				}),
 			}),
 		);
 	}
 	return Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: toBinary(
-				Proto.ReadBatchSchema,
-				create(Proto.ReadBatchSchema, {
-					records: event.records.map((rec) => ({
-						seqNum: BigInt(rec.seqNum),
-						timestamp: BigInt(rec.timestamp ?? 1000 + rec.seqNum),
-						headers: (rec.headers ?? []).map(([name, value]) => ({
-							name: encoder.encode(name),
-							value: encoder.encode(value),
-						})),
-						body: encoder.encode(rec.body ?? `r-${rec.seqNum}`),
+			body: encodeProto(Proto.ReadBatchSchema, {
+				records: event.records.map((rec) => ({
+					seqNum: BigInt(rec.seqNum),
+					timestamp: BigInt(rec.timestamp ?? 1000 + rec.seqNum),
+					headers: (rec.headers ?? []).map(([name, value]) => ({
+						name: encoder.encode(name),
+						value: encoder.encode(value),
 					})),
-					...(event.tail !== undefined
-						? {
-								tail: {
-									seqNum: BigInt(event.tail.seqNum),
-									timestamp: BigInt(
-										event.tail.timestamp ?? 1000 + event.tail.seqNum,
-									),
-								},
-							}
-						: {}),
-				}),
-			),
+					body: encoder.encode(rec.body ?? `r-${rec.seqNum}`),
+				})),
+				...(event.tail !== undefined
+					? {
+							tail: {
+								seqNum: BigInt(event.tail.seqNum),
+								timestamp: BigInt(
+									event.tail.timestamp ?? 1000 + event.tail.seqNum,
+								),
+							},
+						}
+					: {}),
+			}),
 		}),
 	);
 }

@@ -72,6 +72,11 @@ const fromProtoPosition = (
 	};
 };
 
+// @bufbuild/protobuf reuses one shared empty Uint8Array singleton; return a fresh
+// empty instance so transferring a record's buffer cannot affect other reads.
+const ownBytes = (value?: Uint8Array): Uint8Array =>
+	value && value.length > 0 ? value : new Uint8Array();
+
 const fromProtoSequencedRecord = (
 	record: Proto.SequencedRecord,
 ): ReadBatch<"bytes">["records"][number] => {
@@ -83,9 +88,13 @@ const fromProtoSequencedRecord = (
 		),
 		headers:
 			record.headers?.map(
-				(header) => [header.name, header.value] as [Uint8Array, Uint8Array],
+				(header) =>
+					[ownBytes(header.name), ownBytes(header.value)] as [
+						Uint8Array,
+						Uint8Array,
+					],
 			) ?? [],
-		body: record.body,
+		body: ownBytes(record.body),
 	};
 };
 
@@ -116,12 +125,9 @@ export function convertProtoRecord<
 			),
 			headers: record.headers?.map(
 				(h) =>
-					[h.name ?? new Uint8Array(), h.value ?? new Uint8Array()] as [
-						Uint8Array,
-						Uint8Array,
-					],
+					[ownBytes(h.name), ownBytes(h.value)] as [Uint8Array, Uint8Array],
 			),
-			body: record.body,
+			body: record.body ? ownBytes(record.body) : undefined,
 		} as ReadRecord<Format>;
 	}
 	const headerEntries = record.headers?.map(

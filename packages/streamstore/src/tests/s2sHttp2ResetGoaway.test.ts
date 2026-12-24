@@ -1,6 +1,6 @@
 import { constants as h2Constants } from "node:http2";
 import net, { type AddressInfo, type Socket } from "node:net";
-import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
+import { fromBinary } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import { ConnectionLostError, S2Error, s2Error } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
@@ -14,6 +14,7 @@ import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	s2sAckFrame,
 	serveHttp2,
 	withinDeadline,
@@ -29,21 +30,18 @@ function s2sReadBatchFrame(
 	return Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: toBinary(
-				Proto.ReadBatchSchema,
-				create(Proto.ReadBatchSchema, {
-					records: records.map((r) => ({
-						seqNum: BigInt(r.seqNum),
-						timestamp: 1n,
-						headers: [],
-						body: new TextEncoder().encode(r.body),
-					})),
-					tail: {
-						seqNum: BigInt(tailSeqNum),
-						timestamp: 1n,
-					},
-				}),
-			),
+			body: encodeProto(Proto.ReadBatchSchema, {
+				records: records.map((r) => ({
+					seqNum: BigInt(r.seqNum),
+					timestamp: 1n,
+					headers: [],
+					body: new TextEncoder().encode(r.body),
+				})),
+				tail: {
+					seqNum: BigInt(tailSeqNum),
+					timestamp: 1n,
+				},
+			}),
 		}),
 	);
 }

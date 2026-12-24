@@ -1,5 +1,4 @@
 import type { Writable } from "node:stream";
-import { create, toBinary } from "@bufbuild/protobuf";
 import { expect, it } from "vitest";
 import vectors from "../../../../s2-specs/sdk/vectors/read_state.json" with {
 	type: "json",
@@ -14,6 +13,7 @@ import {
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	serveHttp1,
 	serveHttp2,
 	waitFor,
@@ -118,17 +118,14 @@ function send(out: Writable, step: Step, s2s: boolean) {
 			seqNum: BigInt(p.seq_num),
 			timestamp: BigInt(p.timestamp),
 		});
-		const body = toBinary(
-			Proto.ReadBatchSchema,
-			create(Proto.ReadBatchSchema, {
-				records: records.map((r) => ({
-					...position(r),
-					headers: [],
-					body: Buffer.alloc(r.body_len ?? 0),
-				})),
-				tail: tail ? position(tail) : undefined,
-			}),
-		);
+		const body = encodeProto(Proto.ReadBatchSchema, {
+			records: records.map((r) => ({
+				...position(r),
+				headers: [],
+				body: Buffer.alloc(r.body_len ?? 0),
+			})),
+			tail: tail ? position(tail) : undefined,
+		});
 		const frame = frameMessage({ terminal: false, body });
 		if (step.reconnect_advised) frame[3] = 0x10;
 		out.write(frame);
