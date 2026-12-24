@@ -70,6 +70,7 @@ export class S2Stream {
 
 	public readonly name: string;
 
+	/** @internal */
 	constructor(
 		name: string,
 		client: Client,

@@ -1141,20 +1141,54 @@ export function s2Error(error: unknown, source?: "transport"): S2Error {
 	);
 }
 
+/**
+ * Convert an error returned by the generated client in `{ error, response }`
+ * mode into a typed {@link S2Error}.
+ *
+ * - Missing `response` (request build / fetch failure) -> `responseError(error)`
+ * - 2xx/3xx `response` (body parse / response transformer failure) -> `responseError(error)`
+ * - Non-`ServerError` `Error` instance even on a non-2xx `response`
+ *   (e.g. `AbortError` while reading an error response body) -> `responseError(error)`
+ * - Otherwise (non-2xx HTTP response with decoded payload or `ServerError`) -> `makeServerError(response, error)`
+ *
+ * @internal
+ */
+export function clientCallError(
+	response:
+		| {
+				ok?: boolean;
+				status?: number;
+				statusText?: string;
+				headers?: HeadersLike;
+		  }
+		| undefined,
+	error: unknown,
+): S2Error {
+	if (
+		!response ||
+		response.ok === true ||
+		(typeof response.status === "number" && response.status < 400) ||
+		(error instanceof Error && !(error instanceof ServerError))
+	) {
+		return responseError(error);
+	}
+	return makeServerError(response, error);
+}
+
 /** @internal */
 export async function withS2Error<T>(fn: () => Promise<T>): Promise<T> {
 	try {
 		const result: any = await fn();
 
 		// Support response-parsing mode (throwOnError=false):
-		// Generated client responses have shape { data, error?, response }
+		// Generated client responses have shape { data, error?, response? }
 		if (
 			result &&
 			typeof result === "object" &&
 			Object.prototype.hasOwnProperty.call(result, "error") &&
 			result.error
 		) {
-			throw makeServerError(result.response ?? {}, result.error);
+			throw clientCallError(result.response, result.error);
 		}
 
 		return result as T;
@@ -1191,7 +1225,7 @@ export async function withS2Data<T>(
 		) {
 			const status = (res.response?.status as number | undefined) ?? 500;
 			if (res.error) {
-				throw makeServerError(res.response ?? {}, res.error);
+				throw clientCallError(res.response, res.error);
 			}
 			if (typeof res.data !== "undefined") return res.data as T;
 			if (status === 204) return undefined as T;

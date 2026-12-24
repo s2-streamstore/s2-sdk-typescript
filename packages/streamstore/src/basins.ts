@@ -88,6 +88,7 @@ export class S2Basins {
 	private readonly client: Client;
 	private readonly retryConfig: RetryConfig;
 
+	/** @internal */
 	constructor(client: Client, retryConfig: RetryConfig) {
 		this.client = client;
 		this.retryConfig = retryConfig;

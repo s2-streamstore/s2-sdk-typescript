@@ -58,6 +58,7 @@ export class S2Streams {
 	private readonly retryConfig?: RetryConfig;
 	private readonly basin?: string;
 
+	/** @internal */
 	constructor(client: Client, retryConfig?: RetryConfig, basin?: string) {
 		this.client = client;
 		this.retryConfig = retryConfig;

@@ -1,5 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { type API, type MetricSetResponse, S2 } from "../index.js";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe("estimated billable usage metrics", () => {
 	it.each([undefined, "hour", "day"] as const)(
@@ -18,13 +22,10 @@ describe("estimated billable usage metrics", () => {
 					},
 				})),
 			} satisfies API.MetricSetResponse;
-			const fetchMock = vi.fn(async (_request: Request) =>
-				Response.json(response),
-			);
+			const fetchMock = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () => Response.json(response));
 			const s2 = new S2({ accessToken: "test-token" });
-			s2.metrics.client.setConfig({
-				fetch: fetchMock as unknown as typeof fetch,
-			});
 
 			const result = await s2.metrics.account({
 				set: "estimated-billable-usage",
@@ -34,7 +35,7 @@ describe("estimated billable usage metrics", () => {
 			});
 
 			expect(fetchMock).toHaveBeenCalledTimes(1);
-			const request = fetchMock.mock.calls[0]![0];
+			const request = fetchMock.mock.calls[0]![0] as Request;
 			const url = new URL(request.url);
 			expect(request.method).toBe("GET");
 			expect(url.pathname).toBe("/v1/metrics");
@@ -69,20 +70,17 @@ describe("token activity metrics", () => {
 				},
 			],
 		} satisfies API.MetricSetResponse;
-		const fetchMock = vi.fn(async (_request: Request) =>
-			Response.json(response),
-		);
+		const fetchMock = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async () => Response.json(response));
 		const s2 = new S2({ accessToken: "test-token" });
-		s2.metrics.client.setConfig({
-			fetch: fetchMock as unknown as typeof fetch,
-		});
 
 		const result = await s2.metrics.account({
 			set: "token-activity",
 			tokenIds: ["tok-a", "tok-b"],
 		});
 
-		const url = new URL(fetchMock.mock.calls[0]![0].url);
+		const url = new URL((fetchMock.mock.calls[0]![0] as Request).url);
 		expect(url.search).toBe(
 			"?set=token-activity&token_id=tok-a&token_id=tok-b",
 		);

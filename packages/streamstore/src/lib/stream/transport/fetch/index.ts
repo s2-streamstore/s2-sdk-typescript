@@ -9,8 +9,10 @@ import type { S2RequestOptions } from "../../../../common.js";
 import {
 	appendSessionClosedError,
 	ConnectionLostError,
+	clientCallError,
 	decodeServerErrorText,
 	ProtocolError,
+	responseError,
 	S2Error,
 	s2Error,
 	TimeoutError,
@@ -58,7 +60,7 @@ import type {
 	TransportReadEvent,
 	TransportReadSession,
 } from "../../types.js";
-import { readResponseError, streamAppend } from "./shared.js";
+import { streamAppend } from "./shared.js";
 
 const debug = createDebug("s2:fetch");
 
@@ -124,8 +126,13 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			parseAs: "stream",
 			...options,
 		});
+		if (!response.response) {
+			throw responseError(
+				response.error ?? new ProtocolError("Missing HTTP response"),
+			);
+		}
 		if (response.error || !response.response.ok) {
-			throw readResponseError(response.response, response.error);
+			throw clientCallError(response.response, response.error);
 		}
 		if (response.response.status !== 200) {
 			abortRequest?.();

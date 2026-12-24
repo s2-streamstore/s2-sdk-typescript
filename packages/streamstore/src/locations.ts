@@ -34,6 +34,7 @@ export class S2Locations {
 	private readonly client: Client;
 	private readonly retryConfig: RetryConfig;
 
+	/** @internal */
 	constructor(client: Client, retryConfig: RetryConfig) {
 		this.client = client;
 		this.retryConfig = retryConfig;

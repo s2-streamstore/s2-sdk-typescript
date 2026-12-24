@@ -55,9 +55,10 @@ function validateAccessTokenId(id: string): void {
  * Acquire via {@link S2.accessTokens}. Use {@link S2AccessTokens.listAll} for async iteration.
  */
 export class S2AccessTokens {
-	readonly client: Client;
+	private readonly client: Client;
 	private readonly retryConfig?: RetryConfig;
 
+	/** @internal */
 	constructor(client: Client, retryConfig?: RetryConfig) {
 		this.client = client;
 		this.retryConfig = retryConfig;

@@ -76,9 +76,10 @@ function metricRange(
  * Access via {@link S2.metrics}. Responses are automatically converted to Date-friendly SDK types.
  */
 export class S2Metrics {
-	readonly client: Client;
+	private readonly client: Client;
 	private readonly retryConfig?: RetryConfig;
 
+	/** @internal */
 	constructor(client: Client, retryConfig?: RetryConfig) {
 		this.client = client;
 		this.retryConfig = retryConfig;
