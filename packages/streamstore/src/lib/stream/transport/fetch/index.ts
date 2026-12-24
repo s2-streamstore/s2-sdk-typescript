@@ -12,7 +12,6 @@ import {
 	clientCallError,
 	decodeServerErrorText,
 	ProtocolError,
-	responseError,
 	S2Error,
 	s2Error,
 	TimeoutError,
@@ -127,7 +126,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			...options,
 		});
 		if (!response.response) {
-			throw responseError(
+			throw s2Error(
 				response.error ?? new ProtocolError("Missing HTTP response"),
 			);
 		}

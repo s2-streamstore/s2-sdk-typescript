@@ -95,7 +95,7 @@ const ERROR_CODE_MAP = new Map<string, ErrorCodeInfo>(
 
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
-/** @internal Operation metadata attached to surfaced errors. */
+/** Operation metadata attached to surfaced errors. */
 export interface OpScope {
 	readonly operation: string;
 	readonly basin?: string;
@@ -1173,7 +1173,9 @@ function hasNonOkResponse(
  * Convert an error returned by the generated client in `{ error, response }`
  * mode into a typed {@link S2Error}.
  *
- * - Missing `response` (request build / fetch failure) -> `responseError(error)`
+ * - Missing `response` (request build / fetch failure) -> `s2Error(error)`
+ *   (preserves typed `S2Error` from `fetchReportingAborts` without turning
+ *   pre-request `TypeError`s like invalid headers into retryable transport errors)
  * - 2xx `response` (body parse / response transformer failure) -> `responseError(error)`
  * - Non-`ServerError` `Error` instance even on a non-2xx `response`
  *   (e.g. `AbortError` while reading an error response body) -> `responseError(error)`
@@ -1192,8 +1194,10 @@ export function clientCallError(
 		| undefined,
 	error: unknown,
 ): S2Error {
+	if (!response) {
+		return s2Error(error);
+	}
 	if (
-		!response ||
 		!hasNonOkResponse(response) ||
 		(error instanceof Error && !(error instanceof ServerError))
 	) {

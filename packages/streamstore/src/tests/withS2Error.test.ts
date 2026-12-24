@@ -78,8 +78,13 @@ describe("withS2Error response parsing", () => {
 				}) as unknown as typeof fetch,
 			}),
 		);
+		const missingResult = await missingResponseClient.get({
+			url: "/access-tokens",
+		});
+		expect(missingResult.error).toBe(abortErr);
+		expect(missingResult.response).toBeUndefined();
 		const missingResponse = await withS2Data(() =>
-			missingResponseClient.get({ url: "/access-tokens" }),
+			Promise.resolve(missingResult),
 		).catch((e) => e);
 		expect(missingResponse).toBeInstanceOf(AbortedError);
 		expect((missingResponse as AbortedError).isRetryable()).toBe(false);
@@ -99,8 +104,11 @@ describe("withS2Error response parsing", () => {
 				fetch: (async () => failingBody) as unknown as typeof fetch,
 			}),
 		);
+		const abortedResult = await abortOn429Client.get({ url: "/access-tokens" });
+		expect(abortedResult.error).toBe(abortErr);
+		expect(abortedResult.response?.status).toBe(429);
 		const aborted = await withS2Data(() =>
-			abortOn429Client.get({ url: "/access-tokens" }),
+			Promise.resolve(abortedResult),
 		).catch((e) => e);
 		expect(aborted).toBeInstanceOf(AbortedError);
 		expect((aborted as AbortedError).isRetryable()).toBe(false);
@@ -112,13 +120,16 @@ describe("withS2Error response parsing", () => {
 					Response.json({ ok: true })) as unknown as typeof fetch,
 			}),
 		);
+		const transformResult = await transformErrorClient.get({
+			url: "/access-tokens",
+			responseTransformer: async () => {
+				throw "bad transform payload";
+			},
+		});
+		expect(transformResult.error).toBe("bad transform payload");
+		expect(transformResult.response?.status).toBe(200);
 		const transformErr = await withS2Data(() =>
-			transformErrorClient.get({
-				url: "/access-tokens",
-				responseTransformer: async () => {
-					throw "bad transform payload";
-				},
-			}),
+			Promise.resolve(transformResult),
 		).catch((e) => e);
 		expect(transformErr).toBeInstanceOf(ProtocolError);
 		expect(transformErr).not.toBeInstanceOf(ServerError);
