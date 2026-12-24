@@ -97,6 +97,11 @@ export async function streamRead<Format extends "string" | "bytes" = "string">(
 	} catch (error) {
 		throw responseError(error);
 	}
+	if (!response.response || (response.response.ok && response.error)) {
+		throw responseError(
+			response.error ?? new ProtocolError("Missing HTTP response"),
+		);
+	}
 	if (response.error || !response.response.ok) {
 		throw readResponseError(response.response, response.error);
 	}
@@ -175,6 +180,11 @@ export async function streamAppend(
 		} catch (error) {
 			throw responseError(error);
 		}
+		if (!response.response || (response.response.ok && response.error)) {
+			throw responseError(
+				response.error ?? new ProtocolError("Missing HTTP response"),
+			);
+		}
 		if (response.error || !response.response.ok) {
 			throw makeServerError(response.response, response.error);
 		}
@@ -205,6 +215,11 @@ export async function streamAppend(
 		});
 	} catch (error) {
 		throw responseError(error);
+	}
+	if (!response.response || (response.response.ok && response.error)) {
+		throw responseError(
+			response.error ?? new ProtocolError("Missing HTTP response"),
+		);
 	}
 	if (response.error || !response.response.ok) {
 		throw makeServerError(response.response, response.error);
