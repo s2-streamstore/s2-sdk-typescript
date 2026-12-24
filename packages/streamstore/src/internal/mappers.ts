@@ -173,8 +173,7 @@ function fromAPISequencedRecordBytes(
 
 /** Input type for read batch mappers - accepts both API and internal types. */
 type ReadBatchInput<Format extends "string" | "bytes"> =
-	| API.ReadBatch
-	| InternalTypes.ReadBatch<Format>;
+	API.ReadBatch | InternalTypes.ReadBatch<Format>;
 
 /**
  * Convert API/internal ReadBatch to SDK ReadBatch (string format).

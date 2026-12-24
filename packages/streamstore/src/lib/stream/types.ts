@@ -55,17 +55,19 @@ export type AppendRecordForFormat<
 // Use SDK AppendRecord type for internal operations
 export type AppendRecord = Types.AppendRecord;
 
-type ReadableStreamNativeAsyncIterator<T> = ReadableStream<T> extends {
-	[Symbol.asyncIterator](...args: any[]): infer I;
-}
-	? I
-	: never;
+type ReadableStreamNativeAsyncIterator<T> =
+	ReadableStream<T> extends {
+		[Symbol.asyncIterator](...args: any[]): infer I;
+	}
+		? I
+		: never;
 
-type ReadableStreamNativeValuesIterator<T> = ReadableStream<T> extends {
-	values(...args: any[]): infer I;
-}
-	? I
-	: never;
+type ReadableStreamNativeValuesIterator<T> =
+	ReadableStream<T> extends {
+		values(...args: any[]): infer I;
+	}
+		? I
+		: never;
 
 /**
  * Async iterator type for `ReadableStream` subclasses and interfaces.
@@ -228,8 +230,7 @@ export interface AppendSession extends AsyncDisposable {
 
 /** Result from a transport read session. */
 export type TransportReadEvent<Format extends "string" | "bytes" = "string"> =
-	| { ok: true; batch: ReadBatch<Format> }
-	| { ok: false; error: S2Error };
+	{ ok: true; batch: ReadBatch<Format> } | { ok: false; error: S2Error };
 
 /**
  * Transport-level read session interface.

@@ -11,8 +11,7 @@ import type { AppendAck } from "../types.js";
  * Use discriminated union pattern: check `result.ok` to access either `value` or `error`.
  */
 export type AppendResult =
-	| { ok: true; value: AppendAck }
-	| { ok: false; error: S2Error };
+	{ ok: true; value: AppendAck } | { ok: false; error: S2Error };
 
 /**
  * Result of a close operation.

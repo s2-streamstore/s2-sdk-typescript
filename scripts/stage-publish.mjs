@@ -1,8 +1,9 @@
 // Stages each unreleased package with `npm stage publish`; a maintainer then
-// approves it on npmjs.com. The `New tag:` lines make changesets/action create
-// the GitHub release, as `changeset publish` did.
+// approves it on npmjs.com. Emits `git-tag` events to `CHANGESETS_OUTPUT`
+// (and `New tag:` lines on stdout) so changesets/action creates the GitHub
+// release, as `changeset publish` does.
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const run = (cmd, args, opts = {}) =>
@@ -27,6 +28,7 @@ const isPublished = (spec) => {
 };
 
 const failed = [];
+const releaseEvents = [];
 for (const dir of readdirSync("packages").sort()) {
 	const cwd = join("packages", dir);
 	const pkg = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"));
@@ -55,7 +57,16 @@ for (const dir of readdirSync("packages").sort()) {
 	// Also covers a tag whose release was skipped because an earlier run failed.
 	if (!succeeds("gh", ["release", "view", spec])) {
 		console.log(`New tag: ${spec}`);
+		releaseEvents.push({ type: "git-tag", tag: spec, packageName: pkg.name });
 	}
+}
+
+if (process.env.CHANGESETS_OUTPUT) {
+	writeFileSync(
+		process.env.CHANGESETS_OUTPUT,
+		releaseEvents.map((event) => `${JSON.stringify(event)}\n`).join(""),
+		"utf8",
+	);
 }
 
 if (failed.length > 0) {
