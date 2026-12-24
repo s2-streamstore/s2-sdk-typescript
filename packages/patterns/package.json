@@ -27,7 +27,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && tsc -p examples",
     "format": "biome format --write",
     "lint": "biome check",
     "test": "vitest --run"

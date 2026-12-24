@@ -1,5 +1,5 @@
 import { openai } from "@ai-sdk/openai";
-import { S2 } from "@s2-dev/streamstore";
+import { S2, S2Environment } from "@s2-dev/streamstore";
 import { streamText } from "ai";
 import createDebug from "debug";
 import {
@@ -26,10 +26,11 @@ async function main(): Promise<void> {
 	const streamId = process.env.S2_STREAM ?? "vercel-ai-stream-0001";
 
 	const s2 = new S2({
+		...S2Environment.parse(),
 		accessToken: s2AccessToken,
 		retry: {
 			maxAttempts: 10,
-			retryBackoffDurationMillis: 100,
+			minBaseDelayMillis: 100,
 			appendRetryPolicy: "all",
 		},
 	});
@@ -42,7 +43,7 @@ async function main(): Promise<void> {
 	const append = new SerializingAppendSession<AiStreamChunk>(
 		await stream.appendSession(),
 		(msg) => textEncoder.encode(JSON.stringify(msg)),
-		{ dedupeSeq: 0n },
+		{ dedupeSeq: 0 },
 	);
 
 	const conversationId = `conv-${Date.now()}`;
@@ -97,11 +98,13 @@ async function main(): Promise<void> {
 	// retried, duplicate records will be filtered out; we then filter by
 	// conversationId to scope to this logical conversation.
 	const readSession = new DeserializingReadSession<AiStreamChunk>(
-		await stream.readSession({
-			seq_num: 0,
-			as: "bytes",
-			bytes: 1024 * 1024 * 100,
-		}),
+		await stream.readSession(
+			{
+				start: { from: { seqNum: 0 } },
+				stop: { limits: { bytes: 1024 * 1024 * 100 } },
+			},
+			{ as: "bytes" },
+		),
 		(buf) => JSON.parse(textDecoder.decode(buf)) as AiStreamChunk,
 		{ enableDedupe: true },
 	);
