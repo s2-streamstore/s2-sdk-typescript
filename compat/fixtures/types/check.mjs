@@ -1,5 +1,6 @@
 // Type-checks the published declarations with `skipLibCheck` off:
 // - node16: `usage.mts` resolves the ESM declarations, `usage.cts` the CommonJS ones.
+// - node16-nodom: same, without the DOM lib so `ReadableStream` comes from `@types/node`.
 // - bundler: no `@types/node`, as in a browser or Worker project, so a Node
 //   type that leaked into the declarations fails here. The declarations use
 //   `AsyncDisposable`, which needs the `esnext.disposable` lib that TypeScript
@@ -8,22 +9,14 @@
 import { spawnSync } from "node:child_process";
 
 const checks = [
-	["typescript-oldest", ["node16", "node10"]],
-	["typescript-5", ["node16", "bundler", "node10"]],
-	["typescript-current", ["node16", "bundler"]],
+	["typescript-oldest", ["node16", "node16-nodom", "node10"]],
+	["typescript-5", ["node16", "node16-nodom", "bundler", "node10"]],
+	["typescript-current", ["node16", "node16-nodom", "bundler"]],
 ];
 
 // Checks that fail today. Every error must be the one named here: the check
 // fails when it passes (remove the entry) or reports any other error.
-const TS7_STREAMS = {
-	reason:
-		"TypeScript 7 rejects interfaces that extend both ReadableStream and AsyncIterable",
-	code: "TS2320",
-};
-const KNOWN_FAILURES = {
-	"typescript-current node16": TS7_STREAMS,
-	"typescript-current bundler": TS7_STREAMS,
-};
+const KNOWN_FAILURES = {};
 
 let failed = false;
 for (const [compiler, projects] of checks) {

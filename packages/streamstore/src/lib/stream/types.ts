@@ -55,12 +55,64 @@ export type AppendRecordForFormat<
 // Use SDK AppendRecord type for internal operations
 export type AppendRecord = Types.AppendRecord;
 
+type ReadableStreamNativeAsyncIterator<T> = ReadableStream<T> extends {
+	[Symbol.asyncIterator](...args: any[]): infer I;
+}
+	? I
+	: never;
+
+type ReadableStreamNativeValuesIterator<T> = ReadableStream<T> extends {
+	values(...args: any[]): infer I;
+}
+	? I
+	: never;
+
+/**
+ * Async iterator type for `ReadableStream` subclasses and interfaces.
+ * Matches the ambient `ReadableStream[Symbol.asyncIterator]()` return type when
+ * present (TypeScript 7 DOM, `dom.asynciterable`, `@types/node`), falling back
+ * to `AsyncIterableIterator<T>` on older DOM libs.
+ */
+export type StreamAsyncIterator<T> =
+	typeof Symbol.asyncIterator extends keyof ReadableStream<any>
+		? ReadableStreamNativeAsyncIterator<T>
+		: AsyncIterableIterator<T>;
+
+/**
+ * Return type for `ReadableStream.prototype.values` overrides.
+ * Matches the ambient `ReadableStream.values()` return type when present,
+ * falling back to `AsyncIterableIterator<T>` on older DOM libs.
+ */
+export type StreamValuesIterator<T> = "values" extends keyof ReadableStream<any>
+	? ReadableStreamNativeValuesIterator<T>
+	: AsyncIterableIterator<T>;
+
+/**
+ * Adds `AsyncIterable<T>` only when the ambient `ReadableStream` does not
+ * already declare `[Symbol.asyncIterator]` (avoiding TS2320 conflicts with
+ * TypeScript 7, `dom.asynciterable`, and `@types/node`).
+ */
+type ReadableStreamAsyncIterable<T> =
+	typeof Symbol.asyncIterator extends keyof ReadableStream<any>
+		? Record<never, never>
+		: AsyncIterable<T>;
+
+/**
+ * Adds `values()` only when the ambient `ReadableStream` does not already
+ * declare it.
+ */
+type ReadableStreamValues<T> = "values" extends keyof ReadableStream<any>
+	? Record<never, never>
+	: {
+			values(options?: { preventCancel?: boolean }): AsyncIterableIterator<T>;
+		};
+
 /**
  * Stream of append acknowledgements used by {@link AppendSession}.
  */
 export interface AcksStream
 	extends ReadableStream<Types.AppendAck>,
-		AsyncIterable<Types.AppendAck> {}
+		ReadableStreamAsyncIterable<Types.AppendAck> {}
 
 /**
  * Low-level append session implemented by transports.
@@ -187,7 +239,7 @@ export type TransportReadEvent<Format extends "string" | "bytes" = "string"> =
 export interface TransportReadSession<
 	Format extends "string" | "bytes" = "string",
 > extends ReadableStream<TransportReadEvent<Format>>,
-		AsyncIterable<TransportReadEvent<Format>>,
+		ReadableStreamAsyncIterable<TransportReadEvent<Format>>,
 		AsyncDisposable {
 	lastObservedTail(): API.StreamPosition | undefined;
 }
@@ -212,7 +264,8 @@ export interface TransportReadSession<
  */
 export interface ReadSession<Format extends "string" | "bytes" = "string">
 	extends ReadableStream<Types.ReadRecord<Format>>,
-		AsyncIterable<Types.ReadRecord<Format>>,
+		ReadableStreamAsyncIterable<Types.ReadRecord<Format>>,
+		ReadableStreamValues<Types.ReadRecord<Format>>,
 		AsyncDisposable {
 	/** Whether the session can still deliver records. */
 	isOpen(): boolean;
@@ -285,7 +338,8 @@ export interface ReadSession<Format extends "string" | "bytes" = "string">
  */
 export interface ReadBatchSession<Format extends "string" | "bytes" = "string">
 	extends ReadableStream<Types.ReadBatch<Format>>,
-		AsyncIterable<Types.ReadBatch<Format>>,
+		ReadableStreamAsyncIterable<Types.ReadBatch<Format>>,
+		ReadableStreamValues<Types.ReadBatch<Format>>,
 		AsyncDisposable {
 	/** Whether the session can still deliver records. */
 	isOpen(): boolean;

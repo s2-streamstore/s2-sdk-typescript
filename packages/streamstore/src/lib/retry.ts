@@ -64,6 +64,8 @@ import type {
 	ReadBatchSession as ReadBatchSessionType,
 	ReadRecord,
 	ReadSession as ReadSessionType,
+	StreamAsyncIterator,
+	StreamValuesIterator,
 	TransportAppendSession,
 	TransportReadEvent,
 	TransportReadSession,
@@ -1024,19 +1026,29 @@ abstract class BaseRetryReadSession<
 		reader.cancel = (reason) => this.closeQuietly(cancel(reason));
 		return reader;
 	}
-	values(options?: { preventCancel?: boolean }): AsyncIterableIterator<Item> {
+	values(options?: { preventCancel?: boolean }): StreamValuesIterator<Item> {
 		const iterator = this.iterate(options);
 		const close = iterator.return?.bind(iterator);
 		if (close) {
 			iterator.return = async (value) =>
 				(await this.closeQuietly(close(value))) ?? { done: true, value };
 		}
-		return iterator;
+		if (
+			typeof Symbol.asyncDispose === "symbol" &&
+			typeof (iterator as Partial<AsyncDisposable>)[Symbol.asyncDispose] !==
+				"function"
+		) {
+			(iterator as Partial<AsyncDisposable>)[Symbol.asyncDispose] =
+				async () => {
+					await iterator.return?.();
+				};
+		}
+		return iterator as unknown as StreamValuesIterator<Item>;
 	}
 	[Symbol.asyncIterator](options?: {
 		preventCancel?: boolean;
-	}): AsyncIterableIterator<Item> {
-		return this.values(options);
+	}): StreamAsyncIterator<Item> {
+		return this.values(options) as unknown as StreamAsyncIterator<Item>;
 	}
 	// A failure errors the stream, and cancelling an errored stream rejects with
 	// it. Only reads report the failure (R9), so that cleanup can't throw it over
