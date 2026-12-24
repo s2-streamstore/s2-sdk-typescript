@@ -1,6 +1,7 @@
 import { constants as h2Constants } from "node:http2";
 import net, { type AddressInfo, type Socket } from "node:net";
 import { gzipSync } from "node:zlib";
+import { create, toBinary } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import { ConnectionLostError, ProtocolError, ServerError } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
@@ -16,11 +17,14 @@ import { cleanupAfterEach, serveHttp2, withinDeadline } from "./helpers.js";
 const cleanup = cleanupAfterEach();
 
 const appendAck = Buffer.from(
-	Proto.AppendAck.toBinary({
-		start: { seqNum: 0n, timestamp: 1n },
-		end: { seqNum: 1n, timestamp: 1n },
-		tail: { seqNum: 1n, timestamp: 1n },
-	}),
+	toBinary(
+		Proto.AppendAckSchema,
+		create(Proto.AppendAckSchema, {
+			start: { seqNum: 0n, timestamp: 1n },
+			end: { seqNum: 1n, timestamp: 1n },
+			tail: { seqNum: 1n, timestamp: 1n },
+		}),
+	),
 );
 
 function client(
@@ -177,16 +181,19 @@ describe.skipIf(!supportsHttp2())("unary calls over HTTP/2", () => {
 					":status": 200,
 					"content-type": "application/protobuf",
 				});
-				const oneRecord = Proto.ReadBatch.toBinary({
-					records: [
-						{
-							seqNum: 0n,
-							timestamp: 1n,
-							headers: [],
-							body: new TextEncoder().encode("truncated-record"),
-						},
-					],
-				});
+				const oneRecord = toBinary(
+					Proto.ReadBatchSchema,
+					create(Proto.ReadBatchSchema, {
+						records: [
+							{
+								seqNum: 0n,
+								timestamp: 1n,
+								headers: [],
+								body: new TextEncoder().encode("truncated-record"),
+							},
+						],
+					}),
+				);
 				relay.dropAfter(Buffer.from("truncated-record"));
 				stream.write(Buffer.from(oneRecord));
 				return;

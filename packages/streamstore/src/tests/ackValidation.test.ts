@@ -1,3 +1,4 @@
+import { create, toBinary } from "@bufbuild/protobuf";
 import { afterEach, assert, expect, it, vi } from "vitest";
 import acks from "../../../../s2-specs/sdk/vectors/acks.json" with {
 	type: "json",
@@ -75,7 +76,10 @@ function jsonAck(ack: Ack) {
 }
 
 function protoAck(ack: Ack) {
-	return Proto.AppendAck.toBinary(positions(ack, BigInt));
+	return toBinary(
+		Proto.AppendAckSchema,
+		create(Proto.AppendAckSchema, positions(ack, BigInt)),
+	);
 }
 
 function input(count: number, match?: string, item: AppendRecord = record) {

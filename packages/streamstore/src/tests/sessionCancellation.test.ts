@@ -1,4 +1,5 @@
 import { getEventListeners } from "node:events";
+import { create, toBinary } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import { Batcher } from "../batching.js";
 import type { RetryConfig } from "../common.js";
@@ -130,31 +131,37 @@ async function startH2Server(
 	const batchFrame = Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
-				records: [
-					{
-						seqNum: 0n,
-						timestamp: 1n,
-						headers: [],
-						body: new TextEncoder().encode("a"),
-					},
-				],
-				tail: { seqNum: 1n, timestamp: 1n },
-			}),
+			body: toBinary(
+				Proto.ReadBatchSchema,
+				create(Proto.ReadBatchSchema, {
+					records: [
+						{
+							seqNum: 0n,
+							timestamp: 1n,
+							headers: [],
+							body: new TextEncoder().encode("a"),
+						},
+					],
+					tail: { seqNum: 1n, timestamp: 1n },
+				}),
+			),
 		}),
 	);
 	const boundedFrames = Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
-				records: ["a", "b"].map((body, seqNum) => ({
-					seqNum: BigInt(seqNum),
-					timestamp: 1n,
-					headers: [],
-					body: new TextEncoder().encode(body),
-				})),
-				tail: { seqNum: 100n, timestamp: 1n },
-			}),
+			body: toBinary(
+				Proto.ReadBatchSchema,
+				create(Proto.ReadBatchSchema, {
+					records: ["a", "b"].map((body, seqNum) => ({
+						seqNum: BigInt(seqNum),
+						timestamp: 1n,
+						headers: [],
+						body: new TextEncoder().encode(body),
+					})),
+					tail: { seqNum: 100n, timestamp: 1n },
+				}),
+			),
 		}),
 	);
 	const ackFrame = s2sAckFrame(1, 2);

@@ -19,6 +19,7 @@ import {
 	type Server as NetServer,
 	type Socket,
 } from "node:net";
+import { create, toBinary } from "@bufbuild/protobuf";
 import { afterEach } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
 import type { S2 } from "../index.js";
@@ -130,11 +131,14 @@ export function s2sAckFrame(start: number, end: number): Buffer {
 	return Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.AppendAck.toBinary({
-				start: position(start),
-				end: position(end),
-				tail: position(end),
-			}),
+			body: toBinary(
+				Proto.AppendAckSchema,
+				create(Proto.AppendAckSchema, {
+					start: position(start),
+					end: position(end),
+					tail: position(end),
+				}),
+			),
 		}),
 	);
 }

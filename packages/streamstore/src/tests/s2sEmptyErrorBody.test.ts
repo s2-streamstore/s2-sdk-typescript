@@ -1,6 +1,7 @@
 import { constants as h2Constants } from "node:http2";
 import net, { type AddressInfo, type Socket } from "node:net";
 import { gzipSync } from "node:zlib";
+import { create, toBinary } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import retryAfter from "../../../../s2-specs/sdk/vectors/retry_after.json" with {
 	type: "json",
@@ -108,17 +109,20 @@ const s2sReadBatch = (seqNum: number, body: string) =>
 	Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
-				records: [
-					{
-						seqNum: BigInt(seqNum),
-						timestamp: 1000n,
-						headers: [],
-						body: new TextEncoder().encode(body),
-					},
-				],
-				tail: { seqNum: BigInt(seqNum + 1), timestamp: 1000n },
-			}),
+			body: toBinary(
+				Proto.ReadBatchSchema,
+				create(Proto.ReadBatchSchema, {
+					records: [
+						{
+							seqNum: BigInt(seqNum),
+							timestamp: 1000n,
+							headers: [],
+							body: new TextEncoder().encode(body),
+						},
+					],
+					tail: { seqNum: BigInt(seqNum + 1), timestamp: 1000n },
+				}),
+			),
 		}),
 	);
 

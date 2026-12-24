@@ -1,3 +1,4 @@
+import { create, toBinary } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
 import { S2 } from "../index.js";
@@ -30,22 +31,25 @@ function s2sBatchFrame(batch: BatchSpec): Buffer {
 	return Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
-				records: batch.records.map((seqNum) => ({
-					seqNum: BigInt(seqNum),
-					timestamp: BigInt(1000 + seqNum),
-					headers: [],
-					body: new TextEncoder().encode(`r-${seqNum}`),
-				})),
-				...(batch.tail !== undefined
-					? {
-							tail: {
-								seqNum: BigInt(batch.tail),
-								timestamp: BigInt(1000 + batch.tail),
-							},
-						}
-					: {}),
-			}),
+			body: toBinary(
+				Proto.ReadBatchSchema,
+				create(Proto.ReadBatchSchema, {
+					records: batch.records.map((seqNum) => ({
+						seqNum: BigInt(seqNum),
+						timestamp: BigInt(1000 + seqNum),
+						headers: [],
+						body: new TextEncoder().encode(`r-${seqNum}`),
+					})),
+					...(batch.tail !== undefined
+						? {
+								tail: {
+									seqNum: BigInt(batch.tail),
+									timestamp: BigInt(1000 + batch.tail),
+								},
+							}
+						: {}),
+				}),
+			),
 		}),
 	);
 }

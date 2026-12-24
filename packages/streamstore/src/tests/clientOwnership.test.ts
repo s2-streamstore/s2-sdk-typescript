@@ -1,3 +1,4 @@
+import { fromBinary } from "@bufbuild/protobuf";
 import { afterEach, expect, it, vi } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
 import { ClientClosedError, S2 } from "../index.js";
@@ -30,7 +31,10 @@ it("retries the original body, headers and timestamp even if a Buffer is reused"
 	const sent: Proto.AppendInput[] = [];
 	vi.stubGlobal("fetch", async (request: Request) => {
 		sent.push(
-			Proto.AppendInput.fromBinary(new Uint8Array(await request.arrayBuffer())),
+			fromBinary(
+				Proto.AppendInputSchema,
+				new Uint8Array(await request.arrayBuffer()),
+			),
 		);
 		bytes.fill(0);
 		timestamp = 999;

@@ -1,3 +1,9 @@
+import {
+	create,
+	fromBinary,
+	type MessageInitShape,
+	toBinary,
+} from "@bufbuild/protobuf";
 import { ProtocolError } from "../../../error.js";
 import * as Proto from "../../../generated/proto/s2.js";
 import type * as API from "../../../generated/types.gen.js";
@@ -29,7 +35,7 @@ const toBytes = (value?: string | Uint8Array | null): Uint8Array => {
 
 const toProtoHeaders = (
 	headers: AppendRecord["headers"],
-): Proto.AppendRecord["headers"] => {
+): Array<MessageInitShape<typeof Proto.HeaderSchema>> => {
 	if (!headers) {
 		return [];
 	}
@@ -41,7 +47,9 @@ const toProtoHeaders = (
 	);
 };
 
-const toProtoAppendRecord = (record: AppendRecord): Proto.AppendRecord => {
+const toProtoAppendRecord = (
+	record: AppendRecord,
+): MessageInitShape<typeof Proto.AppendRecordSchema> => {
 	return {
 		timestamp: record.timestamp == null ? undefined : BigInt(record.timestamp),
 		headers: toProtoHeaders(record.headers),
@@ -137,7 +145,7 @@ export function convertProtoRecord<
 export const buildProtoAppendInput = (
 	input: Types.AppendInput,
 ): Proto.AppendInput => {
-	return Proto.AppendInput.create({
+	return create(Proto.AppendInputSchema, {
 		records: [...input.records].map((record) => toProtoAppendRecord(record)),
 		fencingToken:
 			input.fencingToken === null
@@ -155,13 +163,13 @@ const ensureUint8Array = (data: ArrayBuffer | Uint8Array): Uint8Array => {
 export const encodeProtoAppendInput = (
 	input: Types.AppendInput,
 ): Uint8Array => {
-	return Proto.AppendInput.toBinary(buildProtoAppendInput(input));
+	return toBinary(Proto.AppendInputSchema, buildProtoAppendInput(input));
 };
 
 export const decodeProtoAppendAck = (
 	data: ArrayBuffer | Uint8Array,
 ): Proto.AppendAck => {
-	return Proto.AppendAck.fromBinary(ensureUint8Array(data));
+	return fromBinary(Proto.AppendAckSchema, ensureUint8Array(data));
 };
 
 export const protoAppendAckToJson = (ack: Proto.AppendAck): Types.AppendAck => {
@@ -177,9 +185,7 @@ export const protoAppendAckToJson = (ack: Proto.AppendAck): Types.AppendAck => {
 export const decodeProtoReadBatch = (
 	data: ArrayBuffer | Uint8Array,
 ): ReadBatch<"bytes"> => {
-	const protoBatch: Proto.ReadBatch = Proto.ReadBatch.fromBinary(
-		ensureUint8Array(data),
-	);
+	const protoBatch = fromBinary(Proto.ReadBatchSchema, ensureUint8Array(data));
 	return {
 		records: protoBatch.records.map((record) =>
 			fromProtoSequencedRecord(record),
