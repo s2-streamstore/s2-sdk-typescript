@@ -14,14 +14,14 @@ Upgrading from an older version? See the [migration guide](https://github.com/s2
 
 ## Quick start
 
-Set `S2_ACCESS_TOKEN` to a token from the [S2 console](https://s2.dev/dashboard) before running this example.
+Set `S2_ACCESS_TOKEN` to a token from the [S2 console](https://s2.dev/dashboard) and `S2_BASIN` to the name of an existing basin.
 
 <!-- snippet:start quick-start -->
 ```ts
-import { AppendAck, AppendInput, AppendRecord, S2 } from "@s2-dev/streamstore";
+import { AppendInput, AppendRecord, S2 } from "@s2-dev/streamstore";
 
 const basinName = process.env.S2_BASIN ?? "my-existing-basin";
-const streamName = process.env.S2_STREAM ?? "my-new-stream";
+const streamName = process.env.S2_STREAM ?? `quick-start-${Date.now()}`;
 
 const s2 = S2.fromEnv();
 
@@ -36,7 +36,7 @@ console.dir(streamResponse, { depth: null });
 const stream = basin.stream(streamName);
 
 // Make a single append call.
-const append: Promise<AppendAck> = stream.append(
+const append = stream.append(
 	// `append` expects an input batch of one or many records.
 	AppendInput.create([
 		// Records can use a string encoding...

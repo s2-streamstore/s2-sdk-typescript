@@ -1,7 +1,6 @@
 import {
 	AppendInput,
 	AppendRecord,
-	BatchSubmitTicket,
 	S2,
 	S2Environment,
 	ServerError,
@@ -100,13 +99,13 @@ const startSeq = mixedAck.end.seqNum;
 // Submit an append batch.
 // This returns a promise that resolves into a `BatchSubmitTicket` once the session has
 // capacity to send it.
-const append1: BatchSubmitTicket = await appendSession.submit(
+const append1 = await appendSession.submit(
 	AppendInput.create([
 		AppendRecord.string({ body: "session record A" }),
 		AppendRecord.string({ body: "session record B" }),
 	]),
 );
-const append2: BatchSubmitTicket = await appendSession.submit(
+const append2 = await appendSession.submit(
 	AppendInput.create([AppendRecord.string({ body: "session record C" })]),
 );
 

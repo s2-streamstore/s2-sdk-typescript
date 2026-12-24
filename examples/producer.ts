@@ -63,8 +63,8 @@ for (const ack of acks) {
 }
 
 // Read the fourth record back using its sequence number.
-let record3 = await stream.read({
-	start: { from: { seqNum: acks[3].seqNum } },
+const record3 = await stream.read({
+	start: { from: { seqNum: acks[3]!.seqNum } },
 	stop: { limits: { count: 1 } },
 });
 console.dir(record3, { depth: null });

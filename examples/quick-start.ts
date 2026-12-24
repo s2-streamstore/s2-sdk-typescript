@@ -1,7 +1,7 @@
-import { AppendAck, AppendInput, AppendRecord, S2 } from "@s2-dev/streamstore";
+import { AppendInput, AppendRecord, S2 } from "@s2-dev/streamstore";
 
 const basinName = process.env.S2_BASIN ?? "my-existing-basin";
-const streamName = process.env.S2_STREAM ?? "my-new-stream";
+const streamName = process.env.S2_STREAM ?? `quick-start-${Date.now()}`;
 
 const s2 = S2.fromEnv();
 
@@ -16,7 +16,7 @@ console.dir(streamResponse, { depth: null });
 const stream = basin.stream(streamName);
 
 // Make a single append call.
-const append: Promise<AppendAck> = stream.append(
+const append = stream.append(
 	// `append` expects an input batch of one or many records.
 	AppendInput.create([
 		// Records can use a string encoding...

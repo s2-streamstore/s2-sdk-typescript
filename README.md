@@ -61,10 +61,10 @@ From there, you can run the following snippet (or any of the other [examples](ht
 
 <!-- snippet:start quick-start -->
 ```ts
-import { AppendAck, AppendInput, AppendRecord, S2 } from "@s2-dev/streamstore";
+import { AppendInput, AppendRecord, S2 } from "@s2-dev/streamstore";
 
 const basinName = process.env.S2_BASIN ?? "my-existing-basin";
-const streamName = process.env.S2_STREAM ?? "my-new-stream";
+const streamName = process.env.S2_STREAM ?? `quick-start-${Date.now()}`;
 
 const s2 = S2.fromEnv();
 
@@ -79,7 +79,7 @@ console.dir(streamResponse, { depth: null });
 const stream = basin.stream(streamName);
 
 // Make a single append call.
-const append: Promise<AppendAck> = stream.append(
+const append = stream.append(
 	// `append` expects an input batch of one or many records.
 	AppendInput.create([
 		// Records can use a string encoding...
@@ -157,7 +157,7 @@ The core SDK verbs are around appending data to streams, reading data from them.
 
 See the examples and documentation for more details.
 
-Below are some high level notes on how to interact with the data plane.
+The following snippets assume an open `stream` from the quick start. If you've called `stream.close()`, get a new handle with `basin.stream(streamName)`.
 
 #### Appends
 
@@ -208,13 +208,13 @@ const startSeq = mixedAck.end.seqNum;
 // Submit an append batch.
 // This returns a promise that resolves into a `BatchSubmitTicket` once the session has
 // capacity to send it.
-const append1: BatchSubmitTicket = await appendSession.submit(
+const append1 = await appendSession.submit(
 	AppendInput.create([
 		AppendRecord.string({ body: "session record A" }),
 		AppendRecord.string({ body: "session record B" }),
 	]),
 );
-const append2: BatchSubmitTicket = await appendSession.submit(
+const append2 = await appendSession.submit(
 	AppendInput.create([AppendRecord.string({ body: "session record C" })]),
 );
 
@@ -260,8 +260,8 @@ for (const ack of acks) {
 }
 
 // Read the fourth record back using its sequence number.
-let record3 = await stream.read({
-	start: { from: { seqNum: acks[3].seqNum } },
+const record3 = await stream.read({
+	start: { from: { seqNum: acks[3]!.seqNum } },
 	stop: { limits: { count: 1 } },
 });
 console.dir(record3, { depth: null });
@@ -277,9 +277,13 @@ Use `producer.state()` to see the status, pending bytes, pending and acknowledge
 
 Both append sessions and producers accept an optional `AbortSignal` for each submission and acknowledgment wait.
 
+To try this with the producer above, insert the snippet before `await producer.close()`.
+
 ```ts
+const record = AppendRecord.string({ body: "one more record" });
+const signal = AbortSignal.timeout(1_000);
 const ticket = await producer.submit(record, { signal });
-const ack = await ticket.ack({ signal: AbortSignal.timeout(5_000) });
+const recordAck = await ticket.ack({ signal: AbortSignal.timeout(5_000) });
 ```
 
 If you cancel `submit()` before acceptance, the SDK rejects it with `AbortedError` and skips the record or batch. After acceptance, that signal has no effect. Canceling `ticket.ack()` stops only that wait. Call `ticket.ack()` again to get the outcome.
