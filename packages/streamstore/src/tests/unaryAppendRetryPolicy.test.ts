@@ -37,7 +37,7 @@ describe("Unary append retry policy", () => {
 				tail: { seqNum: 1, timestamp: 0 },
 			});
 
-		const stream = new S2Stream("test", {} as any, {} as any, {
+		const stream = S2Stream._create("test", {} as any, {} as any, {
 			appendRetryPolicy: "noSideEffects",
 			maxAttempts: 2,
 			minBaseDelayMillis: 1,
@@ -64,7 +64,7 @@ describe("Unary append retry policy", () => {
 				tail: { seqNum: 1, timestamp: 0 },
 			});
 
-		const stream = new S2Stream("test", {} as any, {} as any, {
+		const stream = S2Stream._create("test", {} as any, {} as any, {
 			appendRetryPolicy: "noSideEffects",
 			maxAttempts: 2,
 			minBaseDelayMillis: 1,
@@ -95,7 +95,7 @@ describe("Unary append retry policy", () => {
 				tail: { seqNum: 1, timestamp: 0 },
 			});
 
-		const stream = new S2Stream("test", {} as any, {} as any, {
+		const stream = S2Stream._create("test", {} as any, {} as any, {
 			appendRetryPolicy: "noSideEffects",
 			maxAttempts: 2,
 			minBaseDelayMillis: 1,
@@ -116,7 +116,7 @@ describe("Unary append retry policy", () => {
 			new ServerError({ message: "transient", status: 503 }),
 		);
 
-		const stream = new S2Stream("test", {} as any, {} as any, {
+		const stream = S2Stream._create("test", {} as any, {} as any, {
 			appendRetryPolicy: "noSideEffects",
 			maxAttempts: 2,
 			minBaseDelayMillis: 1,
@@ -136,7 +136,7 @@ describe("Unary append retry policy", () => {
 			new ServerError({ message: "unavailable", status: 503 }),
 		);
 
-		const stream = new S2Stream("test", {} as any, {} as any, {
+		const stream = S2Stream._create("test", {} as any, {} as any, {
 			appendRetryPolicy: "noSideEffects",
 			maxAttempts: 2,
 			minBaseDelayMillis: 1,
@@ -166,7 +166,7 @@ describe("Unary append retry policy", () => {
 				tail: { seqNum: 1, timestamp: 0 },
 			});
 
-		const stream = new S2Stream("test", {} as any, {} as any, {
+		const stream = S2Stream._create("test", {} as any, {} as any, {
 			appendRetryPolicy: "all",
 			maxAttempts: 2,
 			minBaseDelayMillis: 1,
@@ -225,7 +225,7 @@ describe("Unary append uncertainty across retries", () => {
 	};
 
 	function makeStream(maxAttempts: number) {
-		return new S2Stream("test", {} as any, {} as any, {
+		return S2Stream._create("test", {} as any, {} as any, {
 			appendRetryPolicy: "all",
 			maxAttempts,
 			minBaseDelayMillis: 1,

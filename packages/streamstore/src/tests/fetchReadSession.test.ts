@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { ConnectionLostError } from "../error.js";
-import { FetchReadSession } from "../lib/stream/transport/fetch/index.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConnectionLostError, ProtocolError } from "../error.js";
+import * as Redacted from "../lib/redacted.js";
+import {
+	FetchReadSession,
+	FetchTransport,
+} from "../lib/stream/transport/fetch/index.js";
 
 function sseBody(events: string[]): ReadableStream<Uint8Array> {
 	const encoder = new TextEncoder();
@@ -79,4 +83,32 @@ describe("FetchReadSession", () => {
 			value: undefined,
 		});
 	});
+
+	it("fails fast with non-retryable ProtocolError when request construction rejects an invalid header", async () => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		const createSpy = vi.spyOn(FetchReadSession, "create");
+		const transport = new FetchTransport({
+			baseUrl: "http://example.test/v1",
+			accessToken: Redacted.make("token"),
+			retry: { maxAttempts: 2, minBaseDelayMillis: 1, maxBaseDelayMillis: 5 },
+		});
+		try {
+			const session = await transport.makeReadSession("events", undefined, {
+				headers: { "x-invalid": "a\nb" },
+			} as any);
+			const reader = session.getReader();
+			const err = await reader.read().catch((e) => e);
+			expect(err).toBeInstanceOf(ProtocolError);
+			expect(err.isRetryable()).toBe(false);
+			expect(err.message).toMatch(/header/i);
+			expect(createSpy).toHaveBeenCalledTimes(1);
+			expect(fetchSpy).not.toHaveBeenCalled();
+		} finally {
+			await transport.close();
+		}
+	});
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
 });

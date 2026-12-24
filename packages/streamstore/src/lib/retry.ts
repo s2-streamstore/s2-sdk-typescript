@@ -24,7 +24,7 @@ import {
 	ValidationError,
 	withPriorUncertainty,
 } from "../error.js";
-import type * as API from "../generated/index.js";
+import type * as API from "../generated/types.gen.js";
 import { validateAppendAck } from "../internal/ack.js";
 import { fromAPIStreamPosition } from "../internal/mappers.js";
 import { integer, responseInteger } from "../internal/numbers.js";

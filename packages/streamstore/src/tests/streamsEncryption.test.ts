@@ -38,7 +38,7 @@ describe("Stream encryption metadata", () => {
 			response: { status: 200 },
 		} as any);
 
-		const streams = new S2Streams({} as any);
+		const streams = S2Streams._create({} as any);
 		const response = await streams.list();
 
 		expect(response.streams).toHaveLength(1);

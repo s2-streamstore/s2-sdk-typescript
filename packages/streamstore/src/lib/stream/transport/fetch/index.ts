@@ -9,6 +9,7 @@ import type { S2RequestOptions } from "../../../../common.js";
 import {
 	appendSessionClosedError,
 	ConnectionLostError,
+	clientCallError,
 	decodeServerErrorText,
 	ProtocolError,
 	S2Error,
@@ -18,8 +19,8 @@ import {
 	ValidationError,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
-import type * as API from "../../../../generated/index.js";
 import { read } from "../../../../generated/index.js";
+import type * as API from "../../../../generated/types.gen.js";
 import { MAX_APPEND_BYTES, MAX_APPEND_RECORDS } from "../../../../limits.js";
 import type * as Types from "../../../../types.js";
 import { computeAppendRecordFormat } from "../../../../utils.js";
@@ -58,7 +59,7 @@ import type {
 	TransportReadEvent,
 	TransportReadSession,
 } from "../../types.js";
-import { readResponseError, streamAppend } from "./shared.js";
+import { streamAppend } from "./shared.js";
 
 const debug = createDebug("s2:fetch");
 
@@ -124,8 +125,8 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			parseAs: "stream",
 			...options,
 		});
-		if (response.error || !response.response.ok) {
-			throw readResponseError(response.response, response.error);
+		if (response.error !== undefined || !response.response?.ok) {
+			throw clientCallError(response.response, response.error);
 		}
 		if (response.response.status !== 200) {
 			abortRequest?.();

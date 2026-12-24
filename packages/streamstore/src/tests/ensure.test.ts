@@ -35,7 +35,7 @@ describe("ensure provisioning", () => {
 			},
 		} as any);
 
-		const basins = new S2Basins({} as any, {} as any);
+		const basins = S2Basins._create({} as any, {} as any);
 		const response = await basins.ensure({ basin: "demo-basin" });
 
 		expect(response).toEqual({
@@ -65,7 +65,7 @@ describe("ensure provisioning", () => {
 			},
 		} as any);
 
-		const basins = new S2Basins({} as any, {} as any);
+		const basins = S2Basins._create({} as any, {} as any);
 		const response = await basins.ensure({
 			basin: "demo-basin",
 			config: {
@@ -97,7 +97,7 @@ describe("ensure provisioning", () => {
 			},
 		} as any);
 
-		const streams = new S2Streams({} as any, {} as any);
+		const streams = S2Streams._create({} as any, {} as any);
 		const response = await streams.ensure({ stream: "events" });
 
 		expect(response.result).toBe("created");
@@ -125,7 +125,7 @@ describe("ensure provisioning", () => {
 			},
 		} as any);
 
-		const streams = new S2Streams({} as any, {} as any);
+		const streams = S2Streams._create({} as any, {} as any);
 		const response = await streams.ensure({
 			stream: "events",
 			config: {
@@ -141,7 +141,7 @@ describe("ensure provisioning", () => {
 	});
 
 	it("rejects invalid stream names before sending a request", async () => {
-		const streams = new S2Streams({} as any, {} as any);
+		const streams = S2Streams._create({} as any, {} as any);
 
 		// 257 chars but 514 bytes: the limit is in bytes.
 		await expect(
@@ -158,7 +158,7 @@ describe("ensure provisioning", () => {
 	});
 
 	it("rejects invalid access token IDs before sending a request", async () => {
-		const accessTokens = new S2AccessTokens({} as any, {} as any);
+		const accessTokens = S2AccessTokens._create({} as any, {} as any);
 		const scope = {};
 
 		// 49 chars but 98 bytes: the limit is in bytes.

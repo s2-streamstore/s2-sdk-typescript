@@ -4,7 +4,9 @@ export default defineConfig({
   input: "./s2-specs/s2/v1/openapi.json",
   output: {
     path: "packages/streamstore/src/generated",
-    importFileExtension: ".js",
+    module: {
+      extension: ".js",
+    },
     clean: false,
   },
 });

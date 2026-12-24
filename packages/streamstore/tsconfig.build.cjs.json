@@ -6,6 +6,7 @@
     "module": "CommonJS",
     "moduleResolution": "bundler",
     "verbatimModuleSyntax": false,
+    "stripInternal": true,
     "noUncheckedIndexedAccess": false
   },
   "include": ["src/**/*"],

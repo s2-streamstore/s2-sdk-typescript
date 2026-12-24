@@ -70,7 +70,7 @@ export class S2Stream {
 
 	public readonly name: string;
 
-	constructor(
+	private constructor(
 		name: string,
 		client: Client,
 		transportConfig: TransportConfig,
@@ -86,6 +86,16 @@ export class S2Stream {
 				? { ...restTransportConfig, streamConfig }
 				: restTransportConfig;
 		this.retryConfig = retryConfig;
+	}
+
+	/** @internal */
+	static _create(
+		name: string,
+		client: Client,
+		transportConfig: TransportConfig,
+		retryConfig?: RetryConfig,
+	): S2Stream {
+		return new S2Stream(name, client, transportConfig, retryConfig);
 	}
 
 	private get basinName(): string | undefined {

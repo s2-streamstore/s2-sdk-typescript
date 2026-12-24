@@ -37,7 +37,7 @@ describe("Basin encryption config", () => {
 	});
 
 	it("sends streamCipher during basin creation", async () => {
-		const basins = new S2Basins({} as any, {} as any);
+		const basins = S2Basins._create({} as any, {} as any);
 
 		await basins.create({
 			basin: "demo-basin",
@@ -49,7 +49,7 @@ describe("Basin encryption config", () => {
 	});
 
 	it("sends streamCipher during basin reconfiguration", async () => {
-		const basins = new S2Basins({} as any, {} as any);
+		const basins = S2Basins._create({} as any, {} as any);
 
 		await basins.reconfigure({
 			basin: "demo-basin",
@@ -70,7 +70,7 @@ describe("Basin encryption config", () => {
 			response: { status: 200 },
 		} as any);
 
-		const basins = new S2Basins({} as any, {} as any);
+		const basins = S2Basins._create({} as any, {} as any);
 		const config = await basins.getConfig({ basin: "demo-basin" });
 
 		expect(config.streamCipher).toBe("aegis-256");

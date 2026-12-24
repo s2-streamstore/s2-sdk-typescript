@@ -5,6 +5,7 @@
     "rootDir": "src",
     "module": "NodeNext",
     "moduleResolution": "node16",
+    "stripInternal": true,
     "noUncheckedIndexedAccess": false
   },
   "include": ["src/**/*"],

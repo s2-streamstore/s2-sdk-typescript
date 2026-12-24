@@ -43,7 +43,7 @@ const makeClient = () => ({
 });
 
 const makeStream = (client = makeClient()) =>
-	new S2Stream("events", client as any, {
+	S2Stream._create("events", client as any, {
 		baseUrl: "https://demo-basin.b.s2.dev/v1",
 		accessToken: Redacted.make("token"),
 	});

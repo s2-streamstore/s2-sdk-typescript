@@ -1,8 +1,12 @@
 import {
+	AbortedError,
 	AppendInput,
 	AppendRecord,
+	ConnectionLostError,
+	ProtocolError,
 	S2,
 	S2Error,
+	TimeoutError,
 	type AppendAck,
 	type ReadBatch,
 	type ReadRecord,
@@ -35,6 +39,21 @@ export async function usage(): Promise<ReadRecord<"bytes">[]> {
 			records.push(record);
 	} catch (error) {
 		if (!(error instanceof S2Error)) throw error;
+		const root = error.rootCause();
+		const isExplicitTransport = (
+			e: S2Error,
+		): e is TimeoutError | ConnectionLostError =>
+			e instanceof TimeoutError || e instanceof ConnectionLostError;
+		const isInferredTransport = (e: S2Error) =>
+			e instanceof TimeoutError ||
+			e instanceof ConnectionLostError ||
+			e instanceof ProtocolError ||
+			e instanceof AbortedError;
+		const isLost = (e: S2Error): e is ConnectionLostError =>
+			e instanceof ConnectionLostError;
+		if (!isExplicitTransport(root)) void root.message;
+		if (!isInferredTransport(root)) void root.message;
+		if (isExplicitTransport(root) && !isLost(root)) void root.message;
 	}
 	void [readStream, readIterable, readDisposable];
 

@@ -71,7 +71,7 @@ export class S2Basin {
 			this.transportConfig,
 		);
 
-		this.streams = new S2Streams(this.client, this.retryConfig, name);
+		this.streams = S2Streams._create(this.client, this.retryConfig, name);
 	}
 
 	/**
@@ -124,7 +124,7 @@ export class S2Basin {
 						Redacted.value(accessToken),
 					) ?? this.client)
 				: this.client;
-		return new S2Stream(name, client, transportConfig, this.retryConfig);
+		return S2Stream._create(name, client, transportConfig, this.retryConfig);
 	}
 }
 

@@ -47,12 +47,17 @@ function transformPolicyInfo(
  * Acquire via {@link S2.networkPolicies}. Use {@link S2NetworkPolicies.listAll} for async iteration.
  */
 export class S2NetworkPolicies {
-	readonly client: Client;
+	private readonly client: Client;
 	private readonly retryConfig?: RetryConfig;
 
-	constructor(client: Client, retryConfig?: RetryConfig) {
+	private constructor(client: Client, retryConfig?: RetryConfig) {
 		this.client = client;
 		this.retryConfig = retryConfig;
+	}
+
+	/** @internal */
+	static _create(client: Client, retryConfig?: RetryConfig): S2NetworkPolicies {
+		return new S2NetworkPolicies(client, retryConfig);
 	}
 
 	/**

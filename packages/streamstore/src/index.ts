@@ -238,7 +238,6 @@ export { BatchSubmitTicket } from "./lib/stream/types.js";
 // Utilities
 // =============================================================================
 
-export type { Client } from "./generated/client/types.gen.js";
 export { randomToken } from "./lib/base64.js";
 export type { ListAllArgs, Page, PageFetcher } from "./lib/paginate.js";
 export { paginate } from "./lib/paginate.js";

@@ -28,7 +28,7 @@ describe("locations", () => {
 			],
 		} as any);
 
-		const locations = new S2Locations({} as any, {} as any);
+		const locations = S2Locations._create({} as any, {} as any);
 		const response = await locations.list();
 
 		expect(response).toEqual([
@@ -45,7 +45,7 @@ describe("locations", () => {
 			data: { name: "aws:us-east-1", is_private: false },
 		} as any);
 
-		const locations = new S2Locations({} as any, {} as any);
+		const locations = S2Locations._create({} as any, {} as any);
 		const response = await locations.getDefault();
 
 		expect(response).toEqual({
@@ -59,7 +59,7 @@ describe("locations", () => {
 			data: { name: "aws:us-west-2", is_private: false },
 		} as any);
 
-		const locations = new S2Locations({} as any, {} as any);
+		const locations = S2Locations._create({} as any, {} as any);
 		const response = await locations.setDefault({
 			location: "aws:us-west-2",
 		});

@@ -20,7 +20,7 @@ See [SPEC.md](./SPEC.md) for the wire format, fencing protocol, and invariants.
 npm install @s2-dev/resumable-stream @s2-dev/streamstore
 ```
 
-Requires `@s2-dev/streamstore` `^0.36.0`. Framework adapters use optional peer dependencies: `ai` `>= 5.0.0`, `@anthropic-ai/sdk`, and `@tanstack/ai` `^1.15.0`.
+Requires `@s2-dev/streamstore` `^0.36.0 || ^0.37.0`. Framework adapters use optional peer dependencies: `ai` `>= 5.0.0`, `@anthropic-ai/sdk`, and `@tanstack/ai` `^1.15.0`.
 
 ## Setup
 

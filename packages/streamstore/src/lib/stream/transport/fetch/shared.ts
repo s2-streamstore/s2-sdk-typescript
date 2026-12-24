@@ -1,13 +1,13 @@
 import type { S2RequestOptions } from "../../../../common.js";
 import {
-	makeServerError,
+	clientCallError,
 	ProtocolError,
 	responseError,
 	S2Error,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
-import type * as API from "../../../../generated/index.js";
 import { append, read } from "../../../../generated/index.js";
+import type * as API from "../../../../generated/types.gen.js";
 import {
 	fromAPIAppendAck,
 	toAPIAppendRecord,
@@ -58,18 +58,6 @@ function mergeHeaders(
 	return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
-/**
- * The error for a failed read response. A `416` with a valid `tail` object
- * maps to {@link ReadUnwrittenError}; otherwise falls back to a plain
- * {@link ServerError}.
- */
-export function readResponseError(
-	response: Parameters<typeof makeServerError>[0] & { status: number },
-	payload: unknown,
-): S2Error {
-	return makeServerError(response, payload);
-}
-
 export async function streamRead<Format extends "string" | "bytes" = "string">(
 	stream: string,
 	client: Client,
@@ -97,8 +85,8 @@ export async function streamRead<Format extends "string" | "bytes" = "string">(
 	} catch (error) {
 		throw responseError(error);
 	}
-	if (response.error || !response.response.ok) {
-		throw readResponseError(response.response, response.error);
+	if (response.error !== undefined || !response.response?.ok) {
+		throw clientCallError(response.response, response.error);
 	}
 
 	if (wantsBytes) {
@@ -175,8 +163,8 @@ export async function streamAppend(
 		} catch (error) {
 			throw responseError(error);
 		}
-		if (response.error || !response.response.ok) {
-			throw makeServerError(response.response, response.error);
+		if (response.error !== undefined || !response.response?.ok) {
+			throw clientCallError(response.response, response.error);
 		}
 
 		return decodeProto("AppendAck", () => {
@@ -206,8 +194,8 @@ export async function streamAppend(
 	} catch (error) {
 		throw responseError(error);
 	}
-	if (response.error || !response.response.ok) {
-		throw makeServerError(response.response, response.error);
+	if (response.error !== undefined || !response.response?.ok) {
+		throw clientCallError(response.response, response.error);
 	}
 	return fromAPIAppendAck(response.data);
 }

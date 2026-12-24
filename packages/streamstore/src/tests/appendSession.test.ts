@@ -10,7 +10,7 @@ import * as Types from "../types.js";
 const fakeClient: any = {};
 
 const makeStream = (retry?: { maxAttempts?: number }) =>
-	new S2Stream("test-stream", fakeClient, {
+	S2Stream._create("test-stream", fakeClient, {
 		baseUrl: "https://test.b.s2.dev",
 		accessToken: Redacted.make("test-access-token"),
 		forceTransport: "fetch",

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ProtocolError, S2Error, withS2Error } from "../error.js";
+import {
+	ConnectionLostError,
+	ProtocolError,
+	S2Error,
+	withS2Error,
+} from "../error.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
 import { cleanupAfterEach, serveHttp1, withinDeadline } from "./helpers.js";
 
@@ -58,6 +63,58 @@ describe("withS2Error response parsing", () => {
 		expect(err).toBeInstanceOf(ProtocolError);
 		expect(err.message).toBe("boom");
 		expect(err.isRetryable()).toBe(false);
+	});
+});
+
+describe("withS2Error transport error routing", () => {
+	const cleanup = cleanupAfterEach();
+
+	it("surfaces dropped sockets as ConnectionLostError on delete() and ensure()", async () => {
+		const server = await serveHttp1((req) => {
+			req.socket.destroy();
+		});
+		cleanup(server.close);
+
+		const s2 = new S2({
+			accessToken: "token",
+			endpoints: { account: server.origin, basin: server.origin },
+			retry: { maxAttempts: 1 },
+		});
+		cleanup(async () => s2.close());
+
+		const deleteErr = await s2.basins
+			.delete({ basin: "test-basin" })
+			.catch((e) => e);
+		expect(deleteErr).toBeInstanceOf(ConnectionLostError);
+
+		const ensureErr = await s2.basins
+			.ensure({ basin: "test-basin" })
+			.catch((e) => e);
+		expect(ensureErr).toBeInstanceOf(ConnectionLostError);
+	});
+
+	it("rejects a BOM-only 200 JSON body as ProtocolError instead of {}", async () => {
+		const server = await serveHttp1((req, res) => {
+			req.resume();
+			req.on("end", () => {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(Buffer.from([0xef, 0xbb, 0xbf]));
+			});
+		});
+		cleanup(server.close);
+
+		const s2 = new S2({
+			accessToken: "token",
+			endpoints: { account: server.origin, basin: server.origin },
+			retry: { maxAttempts: 1 },
+		});
+		cleanup(async () => s2.close());
+
+		const issueErr = await s2.accessTokens
+			.issue({ id: "tok-bom", scope: {} })
+			.catch((e) => e);
+		expect(issueErr).toBeInstanceOf(ProtocolError);
+		expect((issueErr as ProtocolError).isRetryable()).toBe(false);
 	});
 });
 

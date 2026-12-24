@@ -1,6 +1,6 @@
 import { ProtocolError } from "../../../error.js";
-import type * as API from "../../../generated/index.js";
 import * as Proto from "../../../generated/proto/s2.js";
+import type * as API from "../../../generated/types.gen.js";
 import { fromAPIAppendAck } from "../../../internal/mappers.js";
 import type * as Types from "../../../types.js";
 import type { AppendRecord, ReadBatch, ReadRecord } from "../types.js";
