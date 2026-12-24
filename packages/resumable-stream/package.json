@@ -68,10 +68,10 @@
     }
   },
   "dependencies": {
-    "eventsource-parser": "^3.0.8"
+    "eventsource-parser": "^3.1.1"
   },
   "devDependencies": {
-    "@anthropic-ai/sdk": "^0.95.1",
-    "ai": "^6.0.142"
+    "@anthropic-ai/sdk": "^0.95.2",
+    "ai": "^6.0.352"
   }
 }
