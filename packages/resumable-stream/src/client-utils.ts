@@ -5,8 +5,7 @@
 import { EventSourceParserStream } from "eventsource-parser/stream";
 
 export type HeadersOption =
-	| HeadersInit
-	| (() => HeadersInit | Promise<HeadersInit>);
+	HeadersInit | (() => HeadersInit | Promise<HeadersInit>);
 
 export async function resolveHeaders(
 	headers: HeadersOption | undefined,
