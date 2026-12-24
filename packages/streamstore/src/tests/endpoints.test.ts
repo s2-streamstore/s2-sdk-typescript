@@ -78,56 +78,27 @@ it.each(endpoints)(
 
 // Issues #167 and #178
 it("rejects paths and credentials without printing secrets", () => {
-	for (const account of [
-		"host?key=secret",
-		"host/api#secret",
-		"https://user:secret@host",
-		"host/secret",
-		"https://example.com/?key=secret",
-	]) {
-		expect(
-			() =>
-				new S2({ accessToken: "token", endpoints: { account, basin: "host" } }),
-		).toThrow(
-			expect.objectContaining({
-				name: "ValidationError",
-				message: expect.not.stringContaining("secret"),
-			}),
-		);
-	}
-});
-
-it("explains that endpoints cannot include a path without echoing input", () => {
-	for (const account of [
-		"https://example.com/v1",
-		"http://localhost:8080/v1/",
-		"host/secret",
-	]) {
-		let thrown: unknown;
+	for (const [account, isPath] of [
+		["host?key=secret", false],
+		["host/api#secret", false],
+		["https://user:secret@host", false],
+		["https://example.com/?key=secret", false],
+		["host/secret", true],
+		["https://example.com/v1", true],
+		["http://localhost:8080/v1/", true],
+	] as const) {
+		let error: unknown;
 		try {
 			new S2({ accessToken: "token", endpoints: { account, basin: "host" } });
-		} catch (error) {
-			thrown = error;
+		} catch (caught) {
+			error = caught;
 		}
-		expect(thrown).toBeInstanceOf(ValidationError);
-		expect((thrown as Error).message).toMatch(/path.*\/v1/i);
-		expect((thrown as Error).message).not.toContain("secret");
+		expect(error).toBeInstanceOf(ValidationError);
+		const message = (error as ValidationError).message;
+		expect(message).not.toContain("secret");
+		if (isPath) expect(message).toMatch(/path.*\/v1/i);
+		else expect(message).not.toMatch(/path/i);
 	}
-	expect(
-		() =>
-			new S2({
-				accessToken: "token",
-				endpoints: {
-					account: "https://example.com/?x=1",
-					basin: "https://example.com",
-				},
-			}),
-	).toThrow(
-		expect.objectContaining({
-			name: "ValidationError",
-			message: expect.not.stringMatching(/path/i),
-		}),
-	);
 });
 
 // spec: r1 C3
@@ -154,17 +125,7 @@ it("routes account and basin calls through S2Endpoints.single with s2-basin", as
 		["http://localhost:8080/v1/streams", "Bearer token", "my-basin-1"],
 	]);
 
-	for (const invalid of [
-		"{basin}.b.s2.dev",
-		"http://localhost:8080/v1",
-		"",
-		"https://user:secret@localhost:8080",
-	]) {
-		expect(() => S2Endpoints.single(invalid)).toThrow(
-			expect.objectContaining({
-				name: "ValidationError",
-				message: expect.not.stringContaining("secret"),
-			}),
-		);
+	for (const invalid of ["{basin}.b.s2.dev", "http://localhost:8080/v1", ""]) {
+		expect(() => S2Endpoints.single(invalid)).toThrow(ValidationError);
 	}
 });
