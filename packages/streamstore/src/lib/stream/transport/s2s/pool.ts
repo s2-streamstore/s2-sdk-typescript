@@ -22,6 +22,7 @@ import {
 } from "../../../../error.js";
 import { scheduleTimeout } from "../../../../internal/timer.js";
 import type { ClientLifecycle } from "../../../lifecycle.js";
+import { onAbort } from "../../append-wait.js";
 import {
 	DEFAULT_CONCURRENT_STREAMS,
 	type ResolvedHttp2Settings,
@@ -333,8 +334,11 @@ export class Http2ConnectionPool {
 				}
 			}
 
-			const dial = async () => {
-				const connection = await this.connect(key, endpoint, options);
+			const dial = async (signal?: AbortSignal) => {
+				const connection = await this.connect(key, endpoint, {
+					...options,
+					signal,
+				});
 				endpoint.connecting.delete(connection.session);
 				if (!connection.dead && !this.destroyed && endpoint.refCount > 0) {
 					endpoint.connections.push(connection);
@@ -344,9 +348,10 @@ export class Http2ConnectionPool {
 			};
 			// Wait for peer SETTINGS before assigning streams. Each waiter takes
 			// a slot synchronously, so a low peer limit cannot be oversubscribed.
-			// Callers that cannot share a connection dial in parallel.
+			// Callers that cannot share a connection dial in parallel, and only
+			// they can cancel a dial.
 			const connection = await (endpoint.streamsPerConnection === 1
-				? dial()
+				? dial(options?.signal)
 				: (endpoint.pending ??= dial().finally(() => {
 						endpoint.pending = undefined;
 					})));
@@ -451,6 +456,8 @@ export class Http2ConnectionPool {
 		const http2 = await loadHttp2();
 		if (this.destroyed) throw new ClientClosedError();
 		if (!endpoint.refCount) throw new AbortedError("HTTP/2 transport closed");
+		if (options?.signal?.aborted)
+			throw new AbortedError("HTTP/2 request cancelled");
 		const windowSize = settings.connectionWindowSize;
 		let limit = endpoint.streamsPerConnection;
 		const session = http2.connect(origin, {
@@ -561,10 +568,21 @@ export class Http2ConnectionPool {
 			}, connectionTimeout);
 		});
 
+		let removeAbortListener: (() => void) | undefined;
+		const abortPromise = new Promise<never>((_, reject) => {
+			if (!options?.signal) return;
+			removeAbortListener = onAbort(options.signal, () => {
+				reject(new AbortedError("HTTP/2 request cancelled"));
+				session.destroy();
+			});
+		});
+
 		try {
-			return await Promise.race([connectPromise, timeoutPromise]);
+			return await Promise.race([connectPromise, timeoutPromise, abortPromise]);
 		} finally {
 			cancelTimeout?.();
+			// A later abort must not destroy a connection that is back in the pool.
+			removeAbortListener?.();
 		}
 	}
 

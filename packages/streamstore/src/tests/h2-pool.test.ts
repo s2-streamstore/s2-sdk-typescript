@@ -111,6 +111,31 @@ async function startProxy(target: string): Promise<BlackholeProxy> {
 	};
 }
 
+const ONE_STREAM_WINDOWS = {
+	initialStreamWindowSize: 65_535,
+	connectionWindowSize: 65_535,
+};
+
+/** TCP server that never sends HTTP/2 SETTINGS, so connections stay pending. */
+async function startSilentServer() {
+	const sockets = new Set<net.Socket>();
+	const server = net.createServer((socket) => {
+		sockets.add(socket);
+		socket.on("error", () => {});
+		socket.on("close", () => sockets.delete(socket));
+		socket.resume();
+	});
+	await new Promise<void>((resolve) => {
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	const { port } = server.address() as AddressInfo;
+	return {
+		origin: `http://127.0.0.1:${port}`,
+		sockets,
+		close: () => server.close(),
+	};
+}
+
 describe("Http2ConnectionPool", () => {
 	const servers: TestServer[] = [];
 
@@ -262,22 +287,9 @@ describe("Http2ConnectionPool", () => {
 	);
 
 	it("dials in parallel, and detach cancels every dial, when connections hold one stream", async () => {
-		// Never sends SETTINGS, so every dial stays pending.
-		const sockets = new Set<net.Socket>();
-		const server = net.createServer((socket) => {
-			sockets.add(socket);
-			socket.on("error", () => {});
-			socket.on("close", () => sockets.delete(socket));
-			socket.resume();
-		});
-		await new Promise<void>((resolve) => {
-			server.listen(0, "127.0.0.1", resolve);
-		});
-		const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-		const http2 = {
-			initialStreamWindowSize: 65_535,
-			connectionWindowSize: 65_535,
-		};
+		const server = await startSilentServer();
+		const { origin, sockets } = server;
+		const http2 = ONE_STREAM_WINDOWS;
 		const pool = new Http2ConnectionPool();
 		pool.attach(origin, http2);
 		try {
@@ -774,22 +786,20 @@ describe("S2STransport read cancellation", () => {
 it.each(["client", "stream"])(
 	"%s close cancels a connection waiting for HTTP/2 settings",
 	async (owner) => {
-		const server = await startServer();
-		const proxy = await startProxy(server.origin);
+		const server = await startSilentServer();
 		const client = new S2({
 			accessToken: "test",
-			endpoints: { account: proxy.origin, basin: proxy.origin },
+			endpoints: { account: server.origin, basin: server.origin },
 			connectionTimeoutMillis: 30_000,
 		});
 		try {
-			proxy.blackhole();
 			const stream = client
 				.basin("test-basin")
 				.stream("events", { forceTransport: "s2s" });
 			const pending = stream
 				.readSession()
 				.then((session) => session.getReader().read());
-			await waitFor(() => server.sessionCount() === 1);
+			await waitFor(() => server.sockets.size === 1);
 			const result = expect(withinDeadline(pending)).rejects.toMatchObject({
 				name: "AbortedError",
 			});
@@ -799,11 +809,51 @@ it.each(["client", "stream"])(
 					owner === "client" ? client.close() : stream.close(),
 				]),
 			);
-			await waitFor(() => proxy.clients() === 0);
+			await waitFor(() => server.sockets.size === 0);
 		} finally {
 			client.close();
-			await proxy.close();
-			await server.close();
+			server.close();
+		}
+	},
+);
+
+it.each(["read", "append"])(
+	"aborting a %s session cancels its own connection attempt",
+	async (kind) => {
+		const server = await startSilentServer();
+		const client = new S2({
+			accessToken: "test",
+			endpoints: { account: server.origin, basin: server.origin },
+			connectionTimeoutMillis: 30_000,
+			http2: ONE_STREAM_WINDOWS,
+		});
+		const aborter = new AbortController();
+		const options = { signal: aborter.signal };
+		try {
+			const stream = client
+				.basin("test-basin")
+				.stream("events", { forceTransport: "s2s" });
+			const pending =
+				kind === "read"
+					? stream
+							.readSession({}, options)
+							.then((session) => session.getReader().read())
+					: stream
+							.appendSession({}, options)
+							.then((session) =>
+								session.submit(
+									AppendInput.create([AppendRecord.string({ body: "x" })]),
+								),
+							)
+							.then((ticket) => ticket.ack());
+			const result = expect(pending).rejects.toThrow();
+			await waitFor(() => server.sockets.size === 1);
+			aborter.abort();
+			await withinDeadline(result);
+			await waitFor(() => server.sockets.size === 0);
+		} finally {
+			client.close();
+			server.close();
 		}
 	},
 );
