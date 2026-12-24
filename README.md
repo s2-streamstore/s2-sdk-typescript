@@ -410,7 +410,7 @@ Browsers manage response compression themselves. Leave `compression` unset in br
 
 ### Transports
 
-On Node.js and Bun 1.4+, unary calls to HTTPS endpoints use HTTP/2 (sharing connections with sessions on Node.js and Bun 1.5+). The SDK uses `fetch` instead when a server does not offer HTTP/2 or `globalThis.fetch` has been replaced, such as by a mock or instrumentation. Other runtimes send unary calls with `fetch`.
+On Node.js and Bun 1.4+, unary calls to HTTPS endpoints use HTTP/2 (sharing connections with sessions on Node.js and Bun 1.5+). The SDK uses `fetch` instead when a server does not offer HTTP/2 or `globalThis.fetch` has been replaced, such as by a mock or instrumentation. Other runtimes—including Bun below 1.4—always send unary calls with `fetch`.
 
 Sessions can use either:
 - `fetch` (HTTP/1.1)
@@ -427,10 +427,10 @@ const stream = basin.stream(streamName, {
 ```
 <!-- snippet:end force-transport -->
 
-... or rely on environment auto-detection to specify the transport, as is the default behavior. Set `forceTransport` on the client to apply it to every unary call and session on Node.js and Bun 1.4.0+, such as `"fetch"` to keep all traffic on `fetch`.
+... or rely on environment auto-detection to specify the transport, as is the default behavior. Set `forceTransport` on the client to apply it to every unary call and session (where HTTP/2 is supported), such as `"fetch"` to keep all traffic on `fetch`.
 
 > [!IMPORTANT]
-> HTTP/2 library use, required for `s2s`, is enabled by default on Node.js and Bun >= 1.4.0. Older Bun versions default to `fetch` due to `node:http2` bugs ([#113](https://github.com/s2-streamstore/s2-sdk-typescript/issues/113)); unary calls always use `fetch` there, though `s2s` sessions can still be forced using the mechanism described above.
+> HTTP/2 (`s2s`) is used by default on Node.js and Bun 1.4+. Older Bun versions default to `fetch` due to `node:http2` bugs ([#113](https://github.com/s2-streamstore/s2-sdk-typescript/issues/113)), though `s2s` sessions can still be forced as shown above.
 
 To speed up large reads over high-latency links, raise the client's `http2` flow-control windows, as in [this example](examples/h2-flow-control.ts).
 

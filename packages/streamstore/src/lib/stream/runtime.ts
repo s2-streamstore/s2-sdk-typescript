@@ -37,29 +37,30 @@ export function detectRuntime(): Runtime {
 }
 
 /**
- * Check if the current runtime supports HTTP/2 for s2s protocol
+ * Check if the current runtime supports HTTP/2 for s2s sessions and unary calls.
  */
 export function supportsHttp2(): boolean {
-	const runtime = detectRuntime();
-
-	switch (runtime) {
+	switch (detectRuntime()) {
 		case "node":
 			return true;
-
 		case "bun":
 			// Matches `engines.bun`: Bun < 1.4.0 has `node:http2` bugs (no
 			// connection WINDOW_UPDATE below 1.3.11, issue #113; `session.destroy(err)`
 			// closes streams as clean EOF and `goaway` reports the wrong `lastStreamID`).
 			return Bun.semver.satisfies(Bun.version, ">=1.4.0");
-
-		case "browser":
-		case "workerd":
-			// Browsers and workerd don't support raw HTTP/2
-			return false;
-
 		default:
 			return false;
 	}
+}
+
+/**
+ * Bun before 1.5.0 refills a stream's receive window only once half of the
+ * connection window has been used, so a stream that needs a refill can freeze.
+ */
+export function refillsHttp2StreamsLate(): boolean {
+	return (
+		detectRuntime() === "bun" && Bun.semver.satisfies(Bun.version, "<1.5.0")
+	);
 }
 
 /**
