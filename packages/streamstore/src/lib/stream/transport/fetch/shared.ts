@@ -6,8 +6,8 @@ import {
 	S2Error,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
-import type * as API from "../../../../generated/index.js";
 import { append, read } from "../../../../generated/index.js";
+import type * as API from "../../../../generated/types.gen.js";
 import {
 	fromAPIAppendAck,
 	toAPIAppendRecord,
@@ -90,7 +90,7 @@ export async function streamRead<Format extends "string" | "bytes" = "string">(
 			response.error ?? new ProtocolError("Missing HTTP response"),
 		);
 	}
-	if (response.error || !response.response.ok) {
+	if (response.error !== undefined || !response.response.ok) {
 		throw clientCallError(response.response, response.error);
 	}
 
@@ -173,7 +173,7 @@ export async function streamAppend(
 				response.error ?? new ProtocolError("Missing HTTP response"),
 			);
 		}
-		if (response.error || !response.response.ok) {
+		if (response.error !== undefined || !response.response.ok) {
 			throw clientCallError(response.response, response.error);
 		}
 
@@ -209,7 +209,7 @@ export async function streamAppend(
 			response.error ?? new ProtocolError("Missing HTTP response"),
 		);
 	}
-	if (response.error || !response.response.ok) {
+	if (response.error !== undefined || !response.response.ok) {
 		throw clientCallError(response.response, response.error);
 	}
 	return fromAPIAppendAck(response.data);

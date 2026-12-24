@@ -20,8 +20,8 @@ import {
 	ValidationError,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
-import type * as API from "../../../../generated/index.js";
 import { read } from "../../../../generated/index.js";
+import type * as API from "../../../../generated/types.gen.js";
 import { MAX_APPEND_BYTES, MAX_APPEND_RECORDS } from "../../../../limits.js";
 import type * as Types from "../../../../types.js";
 import { computeAppendRecordFormat } from "../../../../utils.js";
@@ -131,7 +131,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 				response.error ?? new ProtocolError("Missing HTTP response"),
 			);
 		}
-		if (response.error || !response.response.ok) {
+		if (response.error !== undefined || !response.response.ok) {
 			throw clientCallError(response.response, response.error);
 		}
 		if (response.response.status !== 200) {

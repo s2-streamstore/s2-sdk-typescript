@@ -1,6 +1,6 @@
 import type { RetryConfig, S2RequestOptions } from "../../common.js";
 import { S2Error } from "../../error.js";
-import type * as API from "../../generated/index.js";
+import type * as API from "../../generated/types.gen.js";
 import type * as Types from "../../types.js";
 import type { ClientLifecycle } from "../lifecycle.js";
 import type * as Redacted from "../redacted.js";

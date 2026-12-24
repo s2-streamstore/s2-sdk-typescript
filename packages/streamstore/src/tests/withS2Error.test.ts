@@ -123,6 +123,22 @@ describe("withS2Error response parsing", () => {
 		expect(transformErr).toBeInstanceOf(ProtocolError);
 		expect(transformErr).not.toBeInstanceOf(ServerError);
 
+		const redirectClient = createClient(
+			createConfig({
+				baseUrl: "http://example.test/v1",
+				fetch: (async () =>
+					new Response("Found", {
+						status: 302,
+						headers: { location: "https://other.example" },
+					})) as unknown as typeof fetch,
+			}),
+		);
+		const redirectErr = await withS2Data(() =>
+			redirectClient.get({ url: "/access-tokens" }),
+		).catch((e) => e);
+		expect(redirectErr).toBeInstanceOf(ServerError);
+		expect((redirectErr as ServerError).status).toBe(302);
+
 		const notFoundClient = createClient(
 			createConfig({
 				baseUrl: "http://example.test/v1",

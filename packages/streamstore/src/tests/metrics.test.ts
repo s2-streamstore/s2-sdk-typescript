@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type API, type MetricSetResponse, S2 } from "../index.js";
+import { cleanupAfterEach } from "./helpers.js";
+
+const cleanup = cleanupAfterEach();
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -26,6 +29,7 @@ describe("estimated billable usage metrics", () => {
 				.spyOn(globalThis, "fetch")
 				.mockImplementation(async () => Response.json(response));
 			const s2 = new S2({ accessToken: "test-token" });
+			cleanup(async () => s2.close());
 
 			const result = await s2.metrics.account({
 				set: "estimated-billable-usage",
@@ -74,6 +78,7 @@ describe("token activity metrics", () => {
 			.spyOn(globalThis, "fetch")
 			.mockImplementation(async () => Response.json(response));
 		const s2 = new S2({ accessToken: "test-token" });
+		cleanup(async () => s2.close());
 
 		const result = await s2.metrics.account({
 			set: "token-activity",

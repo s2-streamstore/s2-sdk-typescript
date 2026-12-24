@@ -191,11 +191,14 @@ export class S2 implements Disposable {
 			},
 		);
 
-		this.basins = new S2Basins(this.client, this.retryConfig);
-		this.accessTokens = new S2AccessTokens(this.client, this.retryConfig);
-		this.networkPolicies = new S2NetworkPolicies(this.client, this.retryConfig);
-		this.locations = new S2Locations(this.client, this.retryConfig);
-		this.metrics = new S2Metrics(this.client, this.retryConfig);
+		this.basins = S2Basins._create(this.client, this.retryConfig);
+		this.accessTokens = S2AccessTokens._create(this.client, this.retryConfig);
+		this.networkPolicies = S2NetworkPolicies._create(
+			this.client,
+			this.retryConfig,
+		);
+		this.locations = S2Locations._create(this.client, this.retryConfig);
+		this.metrics = S2Metrics._create(this.client, this.retryConfig);
 	}
 
 	/**

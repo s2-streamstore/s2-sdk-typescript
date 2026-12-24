@@ -88,10 +88,14 @@ export class S2Basins {
 	private readonly client: Client;
 	private readonly retryConfig: RetryConfig;
 
-	/** @internal */
-	constructor(client: Client, retryConfig: RetryConfig) {
+	private constructor(client: Client, retryConfig: RetryConfig) {
 		this.client = client;
 		this.retryConfig = retryConfig;
+	}
+
+	/** @internal */
+	static _create(client: Client, retryConfig: RetryConfig): S2Basins {
+		return new S2Basins(client, retryConfig);
 	}
 
 	/**

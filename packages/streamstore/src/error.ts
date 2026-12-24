@@ -18,8 +18,6 @@ type ErrorCodeInfo = {
 /**
  * Server error-code metadata mapping each recognized code to its defined HTTP
  * status, retryability, and side-effect guarantee.
- *
- * @internal
  */
 export const ERROR_CODES = {
 	access_token_not_found: {
@@ -430,10 +428,12 @@ export class ServerError extends S2Error {
 		return false;
 	}
 
+	/** @internal */
 	override [FORMAT_DETAIL](): string {
 		return formatServerErrorDetail(this.status, this.code, this.serverMessage);
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): ServerError {
 		const copy = new ServerError({
 			status: this.status,
@@ -483,10 +483,12 @@ export class SeqNumMismatchError extends ServerError {
 		return true;
 	}
 
+	/** @internal */
 	override [FORMAT_DETAIL](): string {
 		return `sequence number mismatch (assignableSeqNum=${this.assignableSeqNum})`;
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): SeqNumMismatchError {
 		const copy = new SeqNumMismatchError({
 			assignableSeqNum: this.assignableSeqNum,
@@ -534,10 +536,12 @@ export class FencingTokenMismatchError extends ServerError {
 		return true;
 	}
 
+	/** @internal */
 	override [FORMAT_DETAIL](): string {
 		return `fencing token mismatch (currentFencingToken=${JSON.stringify(this.currentFencingToken)})`;
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): FencingTokenMismatchError {
 		const copy = new FencingTokenMismatchError({
 			currentFencingToken: this.currentFencingToken,
@@ -586,10 +590,12 @@ export class ReadUnwrittenError extends ServerError {
 		return true;
 	}
 
+	/** @internal */
 	override [FORMAT_DETAIL](): string {
 		return `read from unwritten position (tail seqNum=${this.tail.seqNum})`;
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): ReadUnwrittenError {
 		const copy = new ReadUnwrittenError({
 			tail: this.tail,
@@ -613,6 +619,7 @@ export class ValidationError extends S2Error {
 		return true;
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): ValidationError {
 		const copy = new ValidationError(
 			this[BASE_MESSAGE],
@@ -643,6 +650,7 @@ export class ConnectError extends S2Error {
 		return true;
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): ConnectError {
 		const copy = new ConnectError(
 			this[BASE_MESSAGE],
@@ -683,6 +691,7 @@ export class ConnectionLostError extends S2Error {
 		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): ConnectionLostError {
 		const copy = new ConnectionLostError(this[BASE_MESSAGE], {
 			cause: this.cause,
@@ -722,6 +731,7 @@ export class TimeoutError extends S2Error {
 		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): TimeoutError {
 		const copy = new TimeoutError(this[BASE_MESSAGE], {
 			cause: this.cause,
@@ -757,6 +767,7 @@ export class ProtocolError extends S2Error {
 		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): ProtocolError {
 		const copy = new ProtocolError(this[BASE_MESSAGE], {
 			cause: this.cause,
@@ -779,6 +790,7 @@ export class ClientClosedError extends S2Error {
 		return true;
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): ClientClosedError {
 		const copy = new ClientClosedError(this[BASE_MESSAGE]);
 		copy[ERROR_CONTEXT] = ctx;
@@ -811,6 +823,7 @@ export class AbortedError extends S2Error {
 		return Boolean(this[NO_SIDE_EFFECTS] || this[ERROR_CONTEXT]?.op.readOnly);
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): AbortedError {
 		const copy = new AbortedError(this[BASE_MESSAGE], {
 			cause: this.cause,
@@ -847,6 +860,7 @@ export class SessionClosedError extends S2Error {
 		return true;
 	}
 
+	/** @internal */
 	override [FORMAT_DETAIL](ctx?: ErrorContext): string {
 		if (this.failure) {
 			return `session closed: ${messageWithin(this.failure, ctx)}`;
@@ -854,6 +868,7 @@ export class SessionClosedError extends S2Error {
 		return "session closed";
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): SessionClosedError {
 		const copy = new SessionClosedError(this.failure);
 		copy[ERROR_CONTEXT] = ctx;
@@ -891,10 +906,12 @@ export class IndefiniteAppendError extends S2Error {
 		return false;
 	}
 
+	/** @internal */
 	override [FORMAT_DETAIL](ctx?: ErrorContext): string {
 		return `append may have taken effect in an earlier attempt; final attempt failed: ${messageWithin(this.finalAttemptError, ctx)}`;
 	}
 
+	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): IndefiniteAppendError {
 		const inner = this.finalAttemptError[ERROR_CONTEXT]?.op.operation
 			? this.finalAttemptError
@@ -1141,12 +1158,23 @@ export function s2Error(error: unknown, source?: "transport"): S2Error {
 	);
 }
 
+function hasNonOkResponse(
+	response: { ok?: boolean; status?: number } | undefined,
+): boolean {
+	if (!response) return false;
+	if (response.ok !== undefined) return !response.ok;
+	return (
+		typeof response.status === "number" &&
+		(response.status < 200 || response.status >= 300)
+	);
+}
+
 /**
  * Convert an error returned by the generated client in `{ error, response }`
  * mode into a typed {@link S2Error}.
  *
  * - Missing `response` (request build / fetch failure) -> `responseError(error)`
- * - 2xx/3xx `response` (body parse / response transformer failure) -> `responseError(error)`
+ * - 2xx `response` (body parse / response transformer failure) -> `responseError(error)`
  * - Non-`ServerError` `Error` instance even on a non-2xx `response`
  *   (e.g. `AbortError` while reading an error response body) -> `responseError(error)`
  * - Otherwise (non-2xx HTTP response with decoded payload or `ServerError`) -> `makeServerError(response, error)`
@@ -1166,8 +1194,7 @@ export function clientCallError(
 ): S2Error {
 	if (
 		!response ||
-		response.ok === true ||
-		(typeof response.status === "number" && response.status < 400) ||
+		!hasNonOkResponse(response) ||
 		(error instanceof Error && !(error instanceof ServerError))
 	) {
 		return responseError(error);
@@ -1185,8 +1212,9 @@ export async function withS2Error<T>(fn: () => Promise<T>): Promise<T> {
 		if (
 			result &&
 			typeof result === "object" &&
-			Object.prototype.hasOwnProperty.call(result, "error") &&
-			result.error
+			((Object.prototype.hasOwnProperty.call(result, "error") &&
+				result.error !== undefined) ||
+				hasNonOkResponse(result.response))
 		) {
 			throw clientCallError(result.response, result.error);
 		}
@@ -1224,7 +1252,7 @@ export async function withS2Data<T>(
 				Object.prototype.hasOwnProperty.call(res, "response"))
 		) {
 			const status = (res.response?.status as number | undefined) ?? 500;
-			if (res.error) {
+			if (res.error !== undefined || hasNonOkResponse(res.response)) {
 				throw clientCallError(res.response, res.error);
 			}
 			if (typeof res.data !== "undefined") return res.data as T;

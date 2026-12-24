@@ -79,10 +79,14 @@ export class S2Metrics {
 	private readonly client: Client;
 	private readonly retryConfig?: RetryConfig;
 
-	/** @internal */
-	constructor(client: Client, retryConfig?: RetryConfig) {
+	private constructor(client: Client, retryConfig?: RetryConfig) {
 		this.client = client;
 		this.retryConfig = retryConfig;
+	}
+
+	/** @internal */
+	static _create(client: Client, retryConfig?: RetryConfig): S2Metrics {
+		return new S2Metrics(client, retryConfig);
 	}
 
 	/**

@@ -124,6 +124,7 @@ type ListRequest = {
 	query: { prefix?: string; start_after?: string; limit?: number };
 };
 
+/** @internal */
 export function listing<Raw, Item>(options: {
 	resource: "Basins" | "Streams" | "NetworkPolicies" | "AccessTokens";
 	basin?: string;
