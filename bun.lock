@@ -33,7 +33,7 @@
     },
     "packages/patterns": {
       "name": "@s2-dev/streamstore-patterns",
-      "version": "2.1.6",
+      "version": "2.1.7",
       "devDependencies": {
         "@ai-sdk/openai": "^2.0.68",
         "@msgpack/msgpack": "^3.1.2",
@@ -46,7 +46,7 @@
     },
     "packages/resumable-stream": {
       "name": "@s2-dev/resumable-stream",
-      "version": "6.0.0",
+      "version": "6.0.1",
       "dependencies": {
         "eventsource-parser": "^3.0.8",
       },
@@ -68,7 +68,7 @@
     },
     "packages/streamstore": {
       "name": "@s2-dev/streamstore",
-      "version": "0.36.1",
+      "version": "0.36.2",
       "dependencies": {
         "@protobuf-ts/runtime": "^2.11.1",
         "debug": "^4.4.3",
