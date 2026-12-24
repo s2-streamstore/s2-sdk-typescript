@@ -342,9 +342,17 @@ async function checkResponse(
 			raw ? steps : 0,
 			MAX_RESPONSE_BYTES,
 		);
+		// Response.text() strips a lone UTF-8 BOM to "", which the generated
+		// client's JSON parser treats as {}.
+		const isEmpty =
+			!bytes.length ||
+			(bytes.length === 3 &&
+				bytes[0] === 0xef &&
+				bytes[1] === 0xbb &&
+				bytes[2] === 0xbf);
 		if (
 			request.method !== "DELETE" &&
-			!bytes.length &&
+			isEmpty &&
 			(status !== 200 ||
 				request.method !== "GET" ||
 				request.headers.get("accept") !== "application/protobuf")

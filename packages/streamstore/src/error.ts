@@ -230,7 +230,7 @@ function preserveStack<T extends S2Error>(from: S2Error, to: T): T {
 export class S2Error extends Error {
 	/** @internal */
 	[ERROR_CONTEXT]?: ErrorContext;
-	/** @internal */
+	/** @hidden */
 	[BASE_MESSAGE]: string;
 
 	constructor(message: string, options?: ErrorOptions) {
@@ -668,7 +668,7 @@ export class ConnectError extends S2Error {
 export class ConnectionLostError extends S2Error {
 	/** @hidden */
 	[NO_SIDE_EFFECTS]: boolean;
-	/** @internal */
+	/** @hidden */
 	[RECONNECT_ADVISED]?: boolean;
 
 	constructor(

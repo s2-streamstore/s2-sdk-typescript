@@ -49,8 +49,11 @@ export async function usage(): Promise<ReadRecord<"bytes">[]> {
 			e instanceof ConnectionLostError ||
 			e instanceof ProtocolError ||
 			e instanceof AbortedError;
+		const isLost = (e: S2Error): e is ConnectionLostError =>
+			e instanceof ConnectionLostError;
 		if (!isExplicitTransport(root)) void root.message;
 		if (!isInferredTransport(root)) void root.message;
+		if (isExplicitTransport(root) && !isLost(root)) void root.message;
 	}
 	void [readStream, readIterable, readDisposable];
 

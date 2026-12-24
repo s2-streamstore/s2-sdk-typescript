@@ -196,6 +196,30 @@ describe("withS2Error transport error routing", () => {
 			.catch((e) => e);
 		expect(ensureErr).toBeInstanceOf(ConnectionLostError);
 	});
+
+	it("rejects a BOM-only 200 JSON body as ProtocolError instead of {}", async () => {
+		const server = await serveHttp1((req, res) => {
+			req.resume();
+			req.on("end", () => {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(Buffer.from([0xef, 0xbb, 0xbf]));
+			});
+		});
+		cleanup(server.close);
+
+		const s2 = new S2({
+			accessToken: "token",
+			endpoints: { account: server.origin, basin: server.origin },
+			retry: { maxAttempts: 1 },
+		});
+		cleanup(async () => s2.close());
+
+		const issueErr = await s2.accessTokens
+			.issue({ id: "tok-bom", scope: {} })
+			.catch((e) => e);
+		expect(issueErr).toBeInstanceOf(ProtocolError);
+		expect((issueErr as ProtocolError).isRetryable()).toBe(false);
+	});
 });
 
 /**
