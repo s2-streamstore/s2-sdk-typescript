@@ -75,16 +75,6 @@ const debugWith = createDebug("s2:retry:with");
 
 const debugSession = createDebug("s2:retry:session");
 
-/** Type guard for errors with a code property (e.g., Node.js errors). */
-function hasErrorCode(err: unknown, code: string): boolean {
-	return (
-		typeof err === "object" &&
-		err !== null &&
-		"code" in err &&
-		err.code === code
-	);
-}
-
 /** Type for ReadableStream with optional async iterator support. */
 type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
 	[Symbol.asyncIterator]?: (options?: {
@@ -1045,8 +1035,10 @@ abstract class BaseRetryReadSession<
 		}
 		return iterator;
 	}
-	[Symbol.asyncIterator](): AsyncIterableIterator<Item> {
-		return this.values();
+	[Symbol.asyncIterator](options?: {
+		preventCancel?: boolean;
+	}): AsyncIterableIterator<Item> {
+		return this.values(options);
 	}
 	// A failure errors the stream, and cancelling an errored stream rejects with
 	// it. Only reads report the failure (R9), so that cleanup can't throw it over
@@ -1073,36 +1065,33 @@ abstract class BaseRetryReadSession<
 			}
 		}
 		const reader = this.getReader();
+		let finished = false;
+		const finish = () => {
+			finished = true;
+			reader.releaseLock();
+		};
+		const leave = async (value?: unknown) => {
+			if (!finished) {
+				if (!options?.preventCancel) await reader.cancel(value);
+				finish();
+			}
+			return { done: true as const, value };
+		};
 		return {
 			next: async () => {
+				if (finished) return { done: true, value: undefined };
 				const r = await reader.read().catch((error) => {
-					reader.releaseLock();
+					finish();
 					throw error;
 				});
 				if (r.done) {
-					reader.releaseLock();
+					finish();
 					return { done: true, value: undefined };
 				}
 				return { done: false, value: r.value };
 			},
-			throw: async (e) => {
-				try {
-					await reader.cancel(e);
-				} catch (err) {
-					if (!hasErrorCode(err, "ERR_INVALID_STATE")) throw err;
-				}
-				reader.releaseLock();
-				return { done: true, value: undefined };
-			},
-			return: async () => {
-				try {
-					if (!options?.preventCancel) await reader.cancel("done");
-				} catch (err) {
-					if (!hasErrorCode(err, "ERR_INVALID_STATE")) throw err;
-				}
-				reader.releaseLock();
-				return { done: true, value: undefined };
-			},
+			throw: () => leave(),
+			return: leave,
 			[Symbol.asyncIterator]() {
 				return this;
 			},

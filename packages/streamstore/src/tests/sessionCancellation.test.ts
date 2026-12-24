@@ -387,6 +387,44 @@ describe.each(TRANSPORTS)(
 	},
 );
 
+/** Runs `fn` as in browsers where streams are not async iterable. */
+async function withoutNativeIteration<T>(fn: () => Promise<T>): Promise<T> {
+	const proto = ReadableStream.prototype;
+	const native = Object.getOwnPropertyDescriptors(proto);
+	Reflect.deleteProperty(proto, "values");
+	Reflect.deleteProperty(proto, Symbol.asyncIterator);
+	try {
+		return await fn();
+	} finally {
+		Object.defineProperties(proto, native);
+	}
+}
+
+it.each([false, true])(
+	"iterates a read session the same without native stream iteration (preventCancel: %s)",
+	async (preventCancel) => {
+		const stream = streamOn(await startSessionServer("s2s"), "s2s");
+		const run = async () => {
+			const session = await stream.readSession(FROM_START);
+			const iterate = session[Symbol.asyncIterator] as (options: {
+				preventCancel: boolean;
+			}) => Required<AsyncIterator<unknown>>;
+			const iterator = iterate.call(session, { preventCancel });
+			const results = [
+				await iterator.next(),
+				await iterator.return("value"),
+				await iterator.return(),
+				await iterator.next(),
+			];
+			expect(session.isOpen()).toBe(preventCancel);
+			await session.cancel();
+			return results;
+		};
+
+		expect(await withoutNativeIteration(run)).toEqual(await run());
+	},
+);
+
 /**
  * An abort errors the session's stream at once, and cancelling an errored
  * stream rejects. Closing a session that has already ended must do nothing
@@ -407,23 +445,13 @@ describe.each(TRANSPORTS)("closing an aborted %s read session", (transport) => {
 				return;
 			}
 		},
-		"leaving a loop without native stream iteration": async (
-			session,
-			abort,
-		) => {
-			const proto = ReadableStream.prototype;
-			const native = Object.getOwnPropertyDescriptors(proto);
-			Reflect.deleteProperty(proto, "values");
-			Reflect.deleteProperty(proto, Symbol.asyncIterator);
-			try {
+		"leaving a loop without native stream iteration": (session, abort) =>
+			withoutNativeIteration(async () => {
 				for await (const _ of session.values()) {
 					abort();
 					return;
 				}
-			} finally {
-				Object.defineProperties(proto, native);
-			}
-		},
+			}),
 		"reader.cancel()": async (session, abort) => {
 			const reader = session.getReader();
 			await reader.read();
