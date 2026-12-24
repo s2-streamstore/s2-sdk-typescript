@@ -66,10 +66,6 @@ any other way. Fixture installs are never allowed to fail. The entries are in
 for the Bun 1.3.10 CI job, where the two fault-test entries may also pass because
 they depend on timing.
 
-- **TypeScript 7:** with `skipLibCheck` off, the declarations fail with
-  `TS2320`: `ReadSession`, `AcksStream` and `TransportReadSession` extend both
-  `ReadableStream` and `AsyncIterable`, which TypeScript 7's DOM types make
-  incompatible. TypeScript 5.9 passes.
 - **TypeScript 5.0 without `@types/node`:** the declarations use
   `AsyncDisposable`, which needs the `esnext.disposable` lib added in
   TypeScript 5.2. This combination is not checked.

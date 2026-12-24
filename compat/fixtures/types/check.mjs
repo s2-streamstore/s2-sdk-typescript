@@ -15,15 +15,7 @@ const checks = [
 
 // Checks that fail today. Every error must be the one named here: the check
 // fails when it passes (remove the entry) or reports any other error.
-const TS7_STREAMS = {
-	reason:
-		"TypeScript 7 rejects interfaces that extend both ReadableStream and AsyncIterable",
-	code: "TS2320",
-};
-const KNOWN_FAILURES = {
-	"typescript-current node16": TS7_STREAMS,
-	"typescript-current bundler": TS7_STREAMS,
-};
+const KNOWN_FAILURES = {};
 
 let failed = false;
 for (const [compiler, projects] of checks) {

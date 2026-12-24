@@ -59,6 +59,7 @@ import type {
 	ReadRecord,
 	ReadSession,
 	SessionTransport,
+	StreamAsyncIterator,
 	TransportAppendSession,
 	TransportConfig,
 	TransportReadEvent,
@@ -733,21 +734,23 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 	}
 
 	// Polyfill for older browsers / Node.js environments
-	[Symbol.asyncIterator](): AsyncIterableIterator<TransportReadEvent<Format>> {
+	[Symbol.asyncIterator](): StreamAsyncIterator<TransportReadEvent<Format>> {
 		const proto = ReadableStream.prototype as ReadableStreamWithAsyncIterator<
 			TransportReadEvent<Format>
 		>;
 		const fn = proto[Symbol.asyncIterator];
 		if (typeof fn === "function") {
 			try {
-				return fn.call(this);
+				return fn.call(this) as unknown as StreamAsyncIterator<
+					TransportReadEvent<Format>
+				>;
 			} catch {
 				// Native method may throw "Illegal invocation" when called on subclass
 				// Fall through to manual implementation
 			}
 		}
 		const reader = this.getReader();
-		return {
+		const iterator: AsyncIterableIterator<TransportReadEvent<Format>> = {
 			next: async () => {
 				const r = await reader.read();
 				if (r.done) {
@@ -778,6 +781,9 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 				return this;
 			},
 		};
+		return iterator as unknown as StreamAsyncIterator<
+			TransportReadEvent<Format>
+		>;
 	}
 
 	lastObservedTail(): API.StreamPosition | undefined {

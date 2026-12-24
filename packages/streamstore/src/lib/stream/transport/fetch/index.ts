@@ -52,6 +52,7 @@ import type {
 	ReadBatchSession,
 	ReadSession,
 	SessionTransport,
+	StreamAsyncIterator,
 	TransportAppendSession,
 	TransportConfig,
 	TransportReadEvent,
@@ -282,21 +283,23 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 	}
 
 	// Implement AsyncIterable (for await...of support)
-	[Symbol.asyncIterator](): AsyncIterableIterator<TransportReadEvent<Format>> {
+	[Symbol.asyncIterator](): StreamAsyncIterator<TransportReadEvent<Format>> {
 		const proto = ReadableStream.prototype as ReadableStreamWithAsyncIterator<
 			TransportReadEvent<Format>
 		>;
 		const fn = proto[Symbol.asyncIterator];
 		if (typeof fn === "function") {
 			try {
-				return fn.call(this);
+				return fn.call(this) as unknown as StreamAsyncIterator<
+					TransportReadEvent<Format>
+				>;
 			} catch {
 				// Native method may throw "Illegal invocation" when called on subclass
 				// Fall through to manual implementation
 			}
 		}
 		const reader = this.getReader();
-		return {
+		const iterator: AsyncIterableIterator<TransportReadEvent<Format>> = {
 			next: async () => {
 				const r = await reader.read();
 				if (r.done) return { done: true, value: undefined };
@@ -324,6 +327,9 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 				return this;
 			},
 		};
+		return iterator as unknown as StreamAsyncIterator<
+			TransportReadEvent<Format>
+		>;
 	}
 
 	// Implement AsyncDisposable

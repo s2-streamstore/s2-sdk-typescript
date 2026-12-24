@@ -64,6 +64,7 @@ import type {
 	ReadBatchSession as ReadBatchSessionType,
 	ReadRecord,
 	ReadSession as ReadSessionType,
+	StreamAsyncIterator,
 	TransportAppendSession,
 	TransportReadEvent,
 	TransportReadSession,
@@ -1024,18 +1025,18 @@ abstract class BaseRetryReadSession<
 		reader.cancel = (reason) => this.closeQuietly(cancel(reason));
 		return reader;
 	}
-	values(options?: { preventCancel?: boolean }): AsyncIterableIterator<Item> {
+	values(options?: { preventCancel?: boolean }): StreamAsyncIterator<Item> {
 		const iterator = this.iterate(options);
 		const close = iterator.return?.bind(iterator);
 		if (close) {
 			iterator.return = async (value) =>
 				(await this.closeQuietly(close(value))) ?? { done: true, value };
 		}
-		return iterator;
+		return iterator as unknown as StreamAsyncIterator<Item>;
 	}
 	[Symbol.asyncIterator](options?: {
 		preventCancel?: boolean;
-	}): AsyncIterableIterator<Item> {
+	}): StreamAsyncIterator<Item> {
 		return this.values(options);
 	}
 	// A failure errors the stream, and cancelling an errored stream rejects with

@@ -4,6 +4,7 @@
 
 import createDebug from "debug";
 import { ConnectionLostError, transportError } from "../error.js";
+import type { StreamAsyncIterator } from "./stream/types.js";
 
 const debug = createDebug("s2:event-stream");
 
@@ -106,20 +107,20 @@ export class EventStream<T>
 	}
 
 	// Polyfill for older browsers
-	[Symbol.asyncIterator](): AsyncIterableIterator<T> {
+	[Symbol.asyncIterator](): StreamAsyncIterator<T> {
 		const proto =
 			ReadableStream.prototype as ReadableStreamWithAsyncIterator<T>;
 		const fn = proto[Symbol.asyncIterator];
 		if (typeof fn === "function") {
 			try {
-				return fn.call(this);
+				return fn.call(this) as unknown as StreamAsyncIterator<T>;
 			} catch {
 				// Native method may throw "Illegal invocation" when called on subclass
 				// Fall through to manual implementation
 			}
 		}
 		const reader = this.getReader();
-		return {
+		const iterator: AsyncIterableIterator<T> = {
 			next: async () => {
 				const r = await reader.read();
 				if (r.done) {
@@ -150,6 +151,7 @@ export class EventStream<T>
 				return this;
 			},
 		};
+		return iterator as unknown as StreamAsyncIterator<T>;
 	}
 }
 
