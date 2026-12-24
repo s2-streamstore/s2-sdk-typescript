@@ -228,57 +228,65 @@ export class DeserializingReadSession<Message> extends ReadableStream<Message> {
 		options?: DeserializingReadSessionOptions,
 	) {
 		let reader: ReadableStreamDefaultReader<ReadRecord<"bytes">>;
-		let first: ReturnType<typeof reader.read> | undefined;
+		let next: Promise<Message[] | undefined>;
 		const assembler = new FrameAssembler({
 			maxFrameBytes: options?.maxFrameBytes,
 		});
 		const dedupe = new DedupeFilter();
 
+		// Reads only until a message completes, so the read session is
+		// consumed no faster than this stream. Returns undefined at the end.
+		const readMessages = async (): Promise<Message[] | undefined> => {
+			while (true) {
+				const { done, value: record } = await reader.read();
+				if (done) return undefined;
+
+				if (
+					options?.enableDedupe !== false &&
+					!dedupe.shouldAccept(record.headers as any)
+				) {
+					continue;
+				}
+
+				const frames: CompletedFrame[] = assembler.push({
+					headers: (record.headers ?? []) as any,
+					body: record.body ?? undefined,
+				});
+				if (frames.length > 0) {
+					return frames.map((frame) => deserialize(frame.payload));
+				}
+			}
+		};
+
+		// Stays one message ahead of the consumer. The end closes this stream at
+		// once, but a failure waits in `next` for the consumer's next read:
+		// failing this stream any earlier would make leaving their loop throw.
+		const readAhead = async (
+			controller: ReadableStreamDefaultController<Message>,
+		) => {
+			next = readMessages();
+			try {
+				if (await next) return;
+				controller.close();
+			} catch (e) {
+				await reader.cancel(e).catch(() => {});
+			}
+			reader.releaseLock();
+		};
+
 		super(
 			{
-				// Starts the request now, so that a session opened at the tail sees
-				// messages written before the first read.
-				start: () => {
+				start: (controller) => {
 					reader = session.getReader();
-					first = reader.read();
-					first.catch(() => {});
+					void readAhead(controller);
 				},
-				// Reads only until a message completes, so the read session is
-				// consumed no faster than this stream.
 				pull: async (controller) => {
-					try {
-						while (true) {
-							const { done, value: record } = await (first ?? reader.read());
-							first = undefined;
-							if (done) {
-								reader.releaseLock();
-								controller.close();
-								return;
-							}
-
-							if (
-								options?.enableDedupe !== false &&
-								!dedupe.shouldAccept(record.headers as any)
-							) {
-								continue;
-							}
-
-							const frames: CompletedFrame[] = assembler.push({
-								headers: (record.headers ?? []) as any,
-								body: record.body ?? undefined,
-							});
-							for (const frame of frames) {
-								controller.enqueue(deserialize(frame.payload));
-							}
-							if (frames.length > 0) {
-								return;
-							}
-						}
-					} catch (e) {
-						controller.error(e);
-						await reader.cancel(e).catch(() => {});
-						reader.releaseLock();
+					const messages = await next;
+					if (!messages) return;
+					for (const message of messages) {
+						controller.enqueue(message);
 					}
+					void readAhead(controller);
 				},
 				// Through the reader: the session is locked to it, so
 				// session.cancel() would reject. Only reading reports a failure.
@@ -287,8 +295,6 @@ export class DeserializingReadSession<Message> extends ReadableStream<Message> {
 					reader.releaseLock();
 				},
 			},
-			// Reading ahead could fail this stream while its consumer is still
-			// handling a message, and leaving their loop would then throw.
 			{ highWaterMark: 0 },
 		);
 	}
