@@ -12,6 +12,8 @@ import {
 	AppendInput,
 	AppendRecord,
 	type AppendSessionState,
+	S2,
+	S2Endpoints,
 } from "../index.js";
 import type { AppendResult, CloseResult } from "../lib/result.js";
 import { err, ok, okClose } from "../lib/result.js";
@@ -25,7 +27,12 @@ import {
 } from "../lib/stream/types.js";
 import { ProducerImpl as Producer } from "../producer.js";
 import type { AppendAck } from "../types.js";
-import { waitFor, withinDeadline } from "./helpers.js";
+import {
+	cleanupAfterEach,
+	serveHttp1,
+	waitFor,
+	withinDeadline,
+} from "./helpers.js";
 
 function sessionState(failure?: S2Error): AppendSessionState {
 	const counts = {
@@ -1355,6 +1362,481 @@ describe("Producer", () => {
 				name: "AbortedError",
 				cause: "stop",
 			});
+		});
+	});
+
+	describe("blocked-dispatch batch packing (single-flight)", () => {
+		const cleanup = cleanupAfterEach();
+
+		const flushMicrotasks = async () => {
+			for (let i = 0; i < 12; i++) await Promise.resolve();
+		};
+
+		function createSingleFlightTransport(options?: {
+			singleFlight?: boolean;
+			failFirstWith?: S2Error;
+			initialSeq?: number;
+		}) {
+			const sent: Array<{
+				bodies: string[];
+				matchSeqNum?: number;
+				fencingToken?: string;
+				ack: Deferred<AppendResult>;
+			}> = [];
+			let seq = options?.initialSeq ?? 0;
+			let failFirst = options?.failFirstWith;
+
+			const makeTransport = (): TransportAppendSession => ({
+				singleFlight: options?.singleFlight ?? true,
+				submit(input, onSend) {
+					onSend();
+					const bodies = input.records.map((r) => String(r.body));
+					const ack = deferred<AppendResult>();
+					sent.push({
+						bodies,
+						matchSeqNum: input.matchSeqNum,
+						fencingToken: input.fencingToken,
+						ack,
+					});
+					if (failFirst) {
+						const failure = failFirst;
+						failFirst = undefined;
+						ack.resolve(err(failure));
+					}
+					return ack.promise;
+				},
+				async close(): Promise<CloseResult> {
+					return okClose();
+				},
+			});
+
+			const ackAt = (index: number) => {
+				const entry = sent[index];
+				if (!entry) throw new Error(`no sent batch at index ${index}`);
+				const start = seq;
+				seq += entry.bodies.length;
+				entry.ack.resolve(ok(makeAck(start, entry.bodies.length)));
+			};
+
+			return { makeTransport, sent, ackAt };
+		}
+
+		it.each([
+			{ lingerMillis: 5, label: "default linger" },
+			{ lingerMillis: 0, label: "zero linger" },
+		])(
+			"packs expired partial batches while blocked and dispatches immediately on idle ($label)",
+			async ({ lingerMillis }) => {
+				vi.useFakeTimers();
+				try {
+					const openGate = deferred<void>();
+					const { makeTransport, sent, ackAt } = createSingleFlightTransport();
+					const session = await RetryAppendSession.create(
+						async () => {
+							await openGate.promise;
+							return makeTransport();
+						},
+						undefined,
+						{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
+						"test-stream",
+						{ singleFlight: true },
+					);
+					const producer = new Producer(new Batcher({ lingerMillis }), session);
+
+					// First record starts the idle linger timer; once it fires, the batch
+					// enters session.inflight even while the transport is still opening.
+					const t0 = await producer.submit(AppendRecord.string({ body: "r0" }));
+					await vi.advanceTimersByTimeAsync(lingerMillis);
+					expect(session.state().unackedBatches).toBe(1);
+					expect(sent).toHaveLength(0);
+
+					// Subsequent records arrive past multiple linger intervals while the
+					// first batch is still opening and in flight; they must coalesce into
+					// a single partial batch instead of sealing singletons.
+					const t1 = await producer.submit(AppendRecord.string({ body: "r1" }));
+					await vi.advanceTimersByTimeAsync(lingerMillis + 25);
+					const t2 = await producer.submit(AppendRecord.string({ body: "r2" }));
+					await vi.advanceTimersByTimeAsync(lingerMillis + 25);
+					expect(session.state().unackedBatches).toBe(1);
+
+					openGate.resolve();
+					await vi.advanceTimersByTimeAsync(0);
+					expect(sent.map((e) => e.bodies)).toEqual([["r0"]]);
+
+					const t3 = await producer.submit(AppendRecord.string({ body: "r3" }));
+					await vi.advanceTimersByTimeAsync(lingerMillis + 25);
+					expect(session.state().unackedBatches).toBe(1);
+
+					// Acking the first batch makes the session idle and dispatches the
+					// expired partial immediately (no extra timer advance).
+					ackAt(0);
+					await flushMicrotasks();
+					expect(sent.map((e) => e.bodies)).toEqual([
+						["r0"],
+						["r1", "r2", "r3"],
+					]);
+
+					// Early ack before linger expires preserves the original deadline.
+					if (lingerMillis > 0) {
+						const t4 = await producer.submit(
+							AppendRecord.string({ body: "r4" }),
+						);
+						await vi.advanceTimersByTimeAsync(2);
+						ackAt(1);
+						await flushMicrotasks();
+						expect(sent).toHaveLength(2);
+						await vi.advanceTimersByTimeAsync(lingerMillis - 2);
+						expect(sent.map((e) => e.bodies)).toEqual([
+							["r0"],
+							["r1", "r2", "r3"],
+							["r4"],
+						]);
+						ackAt(2);
+						expect(await t4.ack()).toMatchObject({ seqNum: 4 });
+					} else {
+						ackAt(1);
+					}
+
+					const acks = await Promise.all([
+						t0.ack(),
+						t1.ack(),
+						t2.ack(),
+						t3.ack(),
+					]);
+					expect(acks.map((a) => a.seqNum)).toEqual([0, 1, 2, 3]);
+					await producer.close();
+				} finally {
+					vi.useRealTimers();
+				}
+			},
+		);
+
+		it("does not defer linger on pipelined transports", async () => {
+			vi.useFakeTimers();
+			try {
+				const { makeTransport, sent, ackAt } = createSingleFlightTransport({
+					singleFlight: false,
+				});
+				const session = await RetryAppendSession.create(
+					async () => makeTransport(),
+					undefined,
+					{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
+				);
+				const producer = new Producer(
+					new Batcher({ lingerMillis: 5 }),
+					session,
+				);
+
+				const t0 = await producer.submit(AppendRecord.string({ body: "r0" }));
+				await vi.advanceTimersByTimeAsync(5);
+				const t1 = await producer.submit(AppendRecord.string({ body: "r1" }));
+				await vi.advanceTimersByTimeAsync(5);
+				expect(sent.map((e) => e.bodies)).toEqual([["r0"], ["r1"]]);
+
+				ackAt(0);
+				ackAt(1);
+				expect((await t0.ack()).seqNum).toBe(0);
+				expect((await t1.ack()).seqNum).toBe(1);
+				await producer.close();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("does not cut a successor batch when a backpressured waiter overflows an expired partial", async () => {
+			vi.useFakeTimers();
+			try {
+				const maxBatchBytes = 512 * 1024;
+				const { makeTransport, sent, ackAt } = createSingleFlightTransport();
+				const session = await RetryAppendSession.create(
+					async () => makeTransport(),
+					{ maxUnackedBytes: 2 * maxBatchBytes },
+					{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
+					"test-stream",
+					{ singleFlight: true },
+				);
+				const producer = new Producer(
+					new Batcher({ lingerMillis: 5, maxBatchBytes }),
+					session,
+				);
+
+				// Full batch A (512 KiB) sends immediately.
+				const a = AppendRecord.string({ body: "a".repeat(maxBatchBytes - 8) });
+				// Partial B (512 KiB - 16 B) fits in budget; its linger expires while A is in flight.
+				const b = AppendRecord.string({ body: "b".repeat(maxBatchBytes - 24) });
+				// Waiting record C (32 B) blocks on capacity and overflows B as soon as A acks.
+				const c = AppendRecord.string({ body: "c".repeat(24) });
+				const d = AppendRecord.string({ body: "d" });
+				const e = AppendRecord.string({ body: "e" });
+
+				const tA = await producer.submit(a);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent.map((x) => x.bodies)).toEqual([[a.body]]);
+
+				const tB = await producer.submit(b);
+				await vi.advanceTimersByTimeAsync(20);
+				expect(sent).toHaveLength(1);
+
+				const pC = producer.submit(c);
+				const pD = producer.submit(d);
+				const pE = producer.submit(e);
+
+				// Acking A frees capacity: C overflows B (clearing B's expired state)
+				// and starts a fresh partial batch that D and E join rather than cutting C alone.
+				ackAt(0);
+				const [tC, tD, tE] = await Promise.all([pC, pD, pE]);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent.map((x) => x.bodies)).toEqual([[a.body], [b.body]]);
+
+				// Even after C+D+E's linger expires while B is in flight, it waits for B.
+				await vi.advanceTimersByTimeAsync(20);
+				expect(sent).toHaveLength(2);
+
+				ackAt(1);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent.map((x) => x.bodies)).toEqual([
+					[a.body],
+					[b.body],
+					[c.body, d.body, e.body],
+				]);
+
+				ackAt(2);
+				const acks = await Promise.all([
+					tA.ack(),
+					tB.ack(),
+					tC.ack(),
+					tD.ack(),
+					tE.ack(),
+				]);
+				expect(acks.map((x) => x.seqNum)).toEqual([0, 1, 2, 3, 4]);
+				await producer.close();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("keeps packing across retry backoff, preserves retry batch membership, and waits for queued sealed batches", async () => {
+			vi.useFakeTimers();
+			try {
+				const { makeTransport, sent, ackAt } = createSingleFlightTransport({
+					initialSeq: 10,
+					failFirstWith: new ServerError({
+						message: "unavailable",
+						status: 503,
+					}),
+				});
+				const session = await RetryAppendSession.create(
+					async () => makeTransport(),
+					undefined,
+					{
+						maxAttempts: 3,
+						minBaseDelayMillis: 50,
+						maxBaseDelayMillis: 50,
+						requestTimeoutMillis: 10_000,
+					},
+					"test-stream",
+					{ singleFlight: true },
+				);
+				const producer = new Producer(
+					new Batcher({
+						lingerMillis: 5,
+						maxBatchRecords: 2,
+						matchSeqNum: 10,
+						fencingToken: "tok",
+					}),
+					session,
+				);
+
+				// First batch fails with 503 and enters backoff (this.session is cleared).
+				const t0 = await producer.submit(AppendRecord.string({ body: "r0" }));
+				await vi.advanceTimersByTimeAsync(5);
+				expect(sent).toHaveLength(1);
+				expect(sent[0]).toMatchObject({
+					bodies: ["r0"],
+					matchSeqNum: 10,
+					fencingToken: "tok",
+				});
+
+				// While A is backing off, fill a sealed batch S (2 records) plus an
+				// expired partial P (1 record).
+				const t1 = await producer.submit(AppendRecord.string({ body: "r1" }));
+				const t2 = await producer.submit(AppendRecord.string({ body: "r2" }));
+				const t3 = await producer.submit(AppendRecord.string({ body: "r3" }));
+				await vi.advanceTimersByTimeAsync(10);
+				expect(session.state().unackedBatches).toBe(2); // A + S; P stays open
+
+				// Advance past backoff: A retries with identical membership/conditions.
+				await vi.advanceTimersByTimeAsync(120);
+				expect(sent).toHaveLength(2);
+				expect(sent[1]).toMatchObject({
+					bodies: ["r0"],
+					matchSeqNum: 10,
+					fencingToken: "tok",
+				});
+
+				// Acking A dispatches S, NOT P (so r4 still joins P while S is in flight).
+				ackAt(1);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent).toHaveLength(3);
+				expect(sent[2]).toMatchObject({
+					bodies: ["r1", "r2"],
+					matchSeqNum: 11,
+					fencingToken: "tok",
+				});
+
+				const t4 = await producer.submit(AppendRecord.string({ body: "r4" }));
+				// P hits maxBatchRecords=2 and seals immediately; acking S sends P.
+				ackAt(2);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent).toHaveLength(4);
+				expect(sent[3]).toMatchObject({
+					bodies: ["r3", "r4"],
+					matchSeqNum: 13,
+					fencingToken: "tok",
+				});
+
+				ackAt(3);
+				const acks = await Promise.all([
+					t0.ack(),
+					t1.ack(),
+					t2.ack(),
+					t3.ack(),
+					t4.ack(),
+				]);
+				expect(acks.map((a) => a.seqNum)).toEqual([10, 11, 12, 13, 14]);
+				await producer.close();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("cuts immediately on flush() while blocked and ignores late acks after local failure", async () => {
+			vi.useFakeTimers();
+			try {
+				const { makeTransport, sent, ackAt } = createSingleFlightTransport();
+				const session = await RetryAppendSession.create(
+					async () => makeTransport(),
+					undefined,
+					{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
+					"test-stream",
+					{ singleFlight: true },
+				);
+				const batcher = new Batcher({ lingerMillis: 5 });
+				const producer = new Producer(batcher, session);
+
+				const t0 = await producer.submit(AppendRecord.string({ body: "r0" }));
+				await vi.advanceTimersByTimeAsync(5);
+				expect(sent.map((e) => e.bodies)).toEqual([["r0"]]);
+
+				const t1 = await producer.submit(AppendRecord.string({ body: "r1" }));
+				await vi.advanceTimersByTimeAsync(20);
+				expect(session.state().unackedBatches).toBe(1);
+
+				// flush() must cut r1 immediately and exclude r2 submitted afterward.
+				const flushing = producer.flush();
+				const t2 = await producer.submit(AppendRecord.string({ body: "r2" }));
+				await vi.advanceTimersByTimeAsync(20);
+				expect(session.state().unackedBatches).toBe(2); // r0 + flushed r1
+
+				ackAt(0);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent.map((e) => e.bodies)).toEqual([["r0"], ["r1"]]);
+
+				// Trigger a local failure while r1 is draining and r2 is expired-and-held.
+				const flushErr = new ProtocolError("local flush failure");
+				vi.spyOn(batcher, "flush").mockImplementationOnce(() => {
+					throw flushErr;
+				});
+				const failedFlush = producer.flush();
+				await expect(t2.ack()).rejects.toBeInstanceOf(SessionClosedError);
+
+				// Late ack for r1 must still settle r1 and flushing cleanly without
+				// attempting to enqueue r2 into the cancelled batcher.
+				ackAt(1);
+				await Promise.all([
+					expect(t0.ack()).resolves.toMatchObject({ seqNum: 0 }),
+					expect(t1.ack()).resolves.toMatchObject({ seqNum: 1 }),
+					expect(flushing).resolves.toBeUndefined(),
+					expect(failedFlush).rejects.toBe(flushErr),
+					expect(producer.close()).rejects.toBe(flushErr),
+				]);
+				expect(sent.map((e) => e.bodies)).toEqual([["r0"], ["r1"]]);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("packs records across slow Fetch POSTs end-to-end", async () => {
+			const receivedBatches: string[][] = [];
+			let nextSeq = 0;
+			const server = await serveHttp1((req, res) => {
+				const chunks: Buffer[] = [];
+				req.on("data", (c: Buffer) => chunks.push(c));
+				req.on("end", () => {
+					const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+					const bodies = payload.records.map((r: { body: string }) => r.body);
+					receivedBatches.push(bodies);
+					const start = nextSeq;
+					const end = start + bodies.length;
+					nextSeq = end;
+					setTimeout(() => {
+						res.writeHead(200, { "content-type": "application/json" });
+						res.end(
+							JSON.stringify({
+								start: { seq_num: start, timestamp: 1 },
+								end: { seq_num: end, timestamp: 1 },
+								tail: { seq_num: end, timestamp: 1 },
+							}),
+						);
+					}, 90);
+				});
+			});
+			cleanup(() => server.close());
+
+			const s2 = new S2({
+				accessToken: "test-token",
+				endpoints: new S2Endpoints({
+					account: server.origin,
+					basin: server.origin,
+				}),
+				forceTransport: "fetch",
+			});
+			cleanup(async () => {
+				await s2.close();
+			});
+
+			const producer = await s2
+				.basin("test-basin")
+				.stream("test-stream")
+				.producer({ lingerMillis: 5 });
+
+			const tickets = [];
+			for (let i = 0; i < 6; i++) {
+				tickets.push(
+					await producer.submit(AppendRecord.string({ body: `rec-${i}` })),
+				);
+				if (i < 5) await new Promise((r) => setTimeout(r, 30));
+			}
+
+			const acks = await withinDeadline(
+				Promise.all(tickets.map((t) => t.ack())),
+				5_000,
+			);
+			await withinDeadline(producer.close(), 5_000);
+
+			expect(acks.map((a) => a.seqNum)).toEqual([0, 1, 2, 3, 4, 5]);
+			expect(receivedBatches.flat()).toEqual([
+				"rec-0",
+				"rec-1",
+				"rec-2",
+				"rec-3",
+				"rec-4",
+				"rec-5",
+			]);
+			// Without blocked-dispatch packing, 6 records 30ms apart with 5ms linger
+			// would send 6 singleton POSTs; packing must cut POST count sharply.
+			expect(receivedBatches.length).toBeLessThanOrEqual(4);
+			expect(receivedBatches.some((b) => b.length >= 2)).toBe(true);
 		});
 	});
 });

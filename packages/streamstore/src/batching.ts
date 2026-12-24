@@ -27,7 +27,10 @@ export interface BatchOptions {
 }
 
 export interface BatcherOptions extends BatchOptions {
-	/** How long to wait for more records after the first arrives. Defaults to 5 ms. */
+	/** How long a partial batch waits for more records before sending when idle. Defaults to 5 ms.
+	 * On single-flight transports (`fetch`), a `Producer` keeps packing an expired partial batch
+	 * until earlier batches are acknowledged (including when set to `0`; use `maxBatchRecords: 1`
+	 * to force single-record batches). */
 	readonly lingerMillis?: number;
 }
 
@@ -192,10 +195,30 @@ function* split(
 }
 
 // A producer holds its reader for the whole session. Its pump supplies backpressure.
+type ProducerBatcherHooks = {
+	setGate: (isBlocked: () => boolean) => void;
+	releaseExpired: () => void;
+	stop: () => void;
+};
 const owned = new WeakSet<Batcher>();
-export function producerReader(batcher: Batcher) {
+const producerHooks = new WeakMap<Batcher, ProducerBatcherHooks>();
+
+export function bindProducerBatcher(
+	batcher: Batcher,
+	isBlocked?: () => boolean,
+): {
+	reader: ReadableStreamDefaultReader<AppendInput>;
+	releaseExpired: () => void;
+	stop: () => void;
+} {
 	owned.add(batcher);
-	return batcher.readable.getReader();
+	const hooks = producerHooks.get(batcher);
+	if (hooks && isBlocked) hooks.setGate(isBlocked);
+	return {
+		reader: batcher.readable.getReader(),
+		releaseExpired: () => hooks?.releaseExpired(),
+		stop: () => hooks?.stop(),
+	};
 }
 
 /**
@@ -247,26 +270,51 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		let controller!: TransformStreamDefaultController<AppendInput>;
 		let cancelTimer: (() => void) | undefined;
 		let overflow = false;
+		let deadlineExpired = false;
+		let stopped = false;
+		let isDispatchBlocked: (() => boolean) | undefined;
 		const discard = () => {
+			stopped = true;
 			overflow = false;
+			deadlineExpired = false;
 			writes.clear();
 			cancelTimer?.();
+			cancelTimer = undefined;
 			batch.clear();
 		};
 		const flush = () => {
 			cancelTimer?.();
 			cancelTimer = undefined;
+			deadlineExpired = false;
 			overflow = false;
 			const input = batch.take();
 			if (input) controller.enqueue(input);
 		};
-		const onLinger = () => {
+		const flushSafely = () => {
 			try {
 				flush();
 			} catch (error) {
 				discard();
-				controller.error(error);
+				try {
+					controller.error(error);
+				} catch {
+					// Stream may already be errored or cancelled during teardown.
+				}
 			}
+		};
+		const onLinger = () => {
+			cancelTimer = undefined;
+			if (stopped || batch.length === 0) return;
+			// Keep packing this partial batch while a single-flight transport cannot dispatch it.
+			if (isDispatchBlocked?.()) {
+				deadlineExpired = true;
+				return;
+			}
+			flushSafely();
+		};
+		const releaseExpired = () => {
+			if (stopped || !deadlineExpired || isDispatchBlocked?.()) return;
+			flushSafely();
 		};
 		const emitWhenReady = () => {
 			if (batch.isFull) flush();
@@ -305,6 +353,13 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		};
 		this.flush = flush;
 		this.batch = batch;
+		producerHooks.set(this, {
+			setGate: (gate) => {
+				isDispatchBlocked = gate;
+			},
+			releaseExpired,
+			stop: discard,
+		});
 	}
 
 	get maxBatchBytes(): number {

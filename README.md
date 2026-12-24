@@ -233,7 +233,7 @@ Streams can support up to 200 appended batches per second (per single stream), b
 
 For throughput, you typically want fewer, but larger batches.
 
-`stream.producer()` batches records and owns its append session. Both producers and append sessions default to 5 MiB of unacknowledged records. Set `maxUnackedBytes` to change this limit. A producer needs room for at least two maximum-sized batches. The `lingerMillis` option sets how long a partial batch waits for more records (5 ms by default).
+`stream.producer()` batches records and owns its append session. Both producers and append sessions default to 5 MiB of unacknowledged records. Set `maxUnackedBytes` to change this limit. A producer needs room for at least two maximum-sized batches. The `lingerMillis` option sets how long a partial batch waits for more records when idle (5 ms by default). On single-flight transports (`fetch`), a producer keeps packing an expired partial batch until earlier batches are acknowledged, including when `lingerMillis` is `0` (use `maxBatchRecords: 1` for single-record batches). Larger batches mean more records share one atomic outcome, and on slow uplinks they can make `requestTimeoutMillis` more likely to trigger, so lower `maxBatchBytes` when needed. Don't rely on producer batch boundaries around fencing changes: call `await producer.flush()` after submitting a `fence` command before opening a producer with the new fencing token.
 
 Records count toward the limit as soon as the producer accepts them, including records waiting for a batch to fill. When capacity runs out, submissions wait in order until acknowledgments free space. Closing the producer rejects submissions still waiting for capacity and drains accepted records.
 

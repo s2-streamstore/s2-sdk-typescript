@@ -671,6 +671,7 @@ export class FetchTransport implements SessionTransport {
 			{
 				signal: requestOptions?.signal,
 				sessions: this.sessions,
+				singleFlight: true,
 				op: {
 					operation,
 					basin: this.transportConfig.basin ?? this.transportConfig.basinName,

@@ -462,6 +462,10 @@ type SessionOptions = {
 	op?: OpScope;
 };
 
+type AppendSessionCreateOptions = SessionOptions & {
+	singleFlight?: boolean;
+};
+
 /**
  * Calls `onAbort` when `options.signal` aborts (or when the client closes), or
  * throws {@link abortedError} if the signal has already aborted, and `onClose`
@@ -1226,6 +1230,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	private readonly capacityWaiters = new FifoQueue<CapacityWaiter>();
 
 	private session?: TransportAppendSession;
+	private singleFlight: boolean;
 	private lastSessionError?: S2Error;
 	private queuedBytes = 0;
 	private consecutiveFailures = 0;
@@ -1277,6 +1282,11 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		};
 	}
 
+	/** @internal Whether the transport cannot begin sending while earlier batches are pending. */
+	get isDispatchBlocked(): boolean {
+		return this.singleFlight && this.inflight.length > 0;
+	}
+
 	/** @internal A producer may still have a partial batch when the session aborts idle. */
 	onAbort(notify: (error: S2Error) => void): void {
 		const onStop = () => {
@@ -1294,9 +1304,10 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		private readonly sessionOptions?: AppendSessionOptions,
 		config?: RetryConfig,
 		streamName?: string,
-		options?: SessionOptions,
+		options?: AppendSessionCreateOptions,
 	) {
 		this.streamName = streamName ?? "unknown";
+		this.singleFlight = Boolean(options?.singleFlight);
 		this.op = options?.op ?? {
 			operation: "appendSession",
 			stream: streamName,
@@ -1390,7 +1401,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 		sessionOptions?: AppendSessionOptions,
 		config?: RetryConfig,
 		streamName?: string,
-		options?: SessionOptions,
+		options?: AppendSessionCreateOptions,
 	): Promise<RetryAppendSession> {
 		return new RetryAppendSession(
 			generator,
@@ -2022,6 +2033,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				return;
 			}
 			this.session = session;
+			if (session.singleFlight) this.singleFlight = true;
 			this.lastSessionError = undefined;
 			this.idleEnd = undefined;
 			session.onIdleEnd = (failure) => {
