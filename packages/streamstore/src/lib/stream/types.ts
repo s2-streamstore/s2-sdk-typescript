@@ -360,7 +360,8 @@ export type SessionTransports = "fetch" | "s2s";
  * HTTP/2 flow-control settings for the s2s transport.
  *
  * Only applies where sessions run over `s2s` (HTTP/2); the fetch transport
- * ignores these. Each client owns a separate pool per endpoint.
+ * ignores these. Each client owns a separate pool per endpoint. On Bun before
+ * 1.5, each session has its own connection, and unary calls ignore these.
  */
 export interface Http2Settings {
 	/**
@@ -378,8 +379,7 @@ export interface Http2Settings {
 	/**
 	 * Receive window for each HTTP/2 connection, in bytes.
 	 * Defaults to 50 stream windows, capped at 2^31 - 1. Smaller windows
-	 * reduce the number of sessions that share a connection. On Bun before
-	 * 1.5, sessions use at most one stream window, so they do not share.
+	 * reduce the number of sessions that share a connection.
 	 *
 	 * Must be an integer between 65,535 and 2^31 - 1.
 	 */

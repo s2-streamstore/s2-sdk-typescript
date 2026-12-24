@@ -261,6 +261,42 @@ describe("Http2ConnectionPool", () => {
 		TEST_TIMEOUT_MS,
 	);
 
+	it("dials in parallel, and detach cancels every dial, when connections hold one stream", async () => {
+		// Never sends SETTINGS, so every dial stays pending.
+		const sockets = new Set<net.Socket>();
+		const server = net.createServer((socket) => {
+			sockets.add(socket);
+			socket.on("error", () => {});
+			socket.on("close", () => sockets.delete(socket));
+			socket.resume();
+		});
+		await new Promise<void>((resolve) => {
+			server.listen(0, "127.0.0.1", resolve);
+		});
+		const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		const http2 = {
+			initialStreamWindowSize: 65_535,
+			connectionWindowSize: 65_535,
+		};
+		const pool = new Http2ConnectionPool();
+		pool.attach(origin, http2);
+		try {
+			const requests = Promise.allSettled(
+				Array.from({ length: 3 }, () =>
+					pool.request(origin, GET_HEADERS, { http2 }),
+				),
+			);
+			await waitFor(() => sockets.size === 3);
+			await pool.detach(origin, http2);
+			const results = await withinDeadline(requests);
+			expect(results.map((r) => r.status)).toEqual(Array(3).fill("rejected"));
+			await waitFor(() => sockets.size === 0);
+		} finally {
+			pool.destroy();
+			server.close();
+		}
+	});
+
 	it(
 		"closes connections only when the last attachment detaches",
 		async () => {

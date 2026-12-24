@@ -135,9 +135,10 @@ interface Endpoint {
 	refCount: number;
 	connections: PooledConnection[];
 	pending?: Promise<PooledConnection>;
-	connecting?: ClientHttp2Session;
+	connecting: Set<ClientHttp2Session>;
 	origin: string;
 	settings: ResolvedHttp2Settings;
+	streamsPerConnection: number;
 }
 
 interface RequestStreamOptions {
@@ -227,8 +228,19 @@ export class Http2ConnectionPool {
 			this.endpoints.set(key, {
 				refCount: 1,
 				connections: [],
+				connecting: new Set(),
 				origin,
 				settings,
+				// A paused reader can hold its entire window. Leave room for every sibling.
+				streamsPerConnection: Math.min(
+					this.maxStreamsPerConnection,
+					Math.max(
+						1,
+						Math.floor(
+							settings.connectionWindowSize / settings.initialStreamWindowSize,
+						),
+					),
+				),
 			});
 		}
 	}
@@ -251,7 +263,7 @@ export class Http2ConnectionPool {
 		}
 		this.endpoints.delete(key);
 
-		endpoint.connecting?.destroy();
+		for (const session of endpoint.connecting) session.destroy();
 		debug(
 			"closing %d connection(s) to %s",
 			endpoint.connections.length,
@@ -321,21 +333,23 @@ export class Http2ConnectionPool {
 				}
 			}
 
+			const dial = async () => {
+				const connection = await this.connect(key, endpoint, options);
+				endpoint.connecting.delete(connection.session);
+				if (!connection.dead && !this.destroyed && endpoint.refCount > 0) {
+					endpoint.connections.push(connection);
+					this.watchIdle(key, connection);
+				}
+				return connection;
+			};
 			// Wait for peer SETTINGS before assigning streams. Each waiter takes
 			// a slot synchronously, so a low peer limit cannot be oversubscribed.
-			endpoint.pending ??= this.connect(key, endpoint, options)
-				.then((connection) => {
-					if (!connection.dead && !this.destroyed && endpoint.refCount > 0) {
-						endpoint.connections.push(connection);
-						this.watchIdle(key, connection);
-					}
-					return connection;
-				})
-				.finally(() => {
-					endpoint.pending = undefined;
-					endpoint.connecting = undefined;
-				});
-			const connection = await endpoint.pending;
+			// Callers that cannot share a connection dial in parallel.
+			const connection = await (endpoint.streamsPerConnection === 1
+				? dial()
+				: (endpoint.pending ??= dial().finally(() => {
+						endpoint.pending = undefined;
+					})));
 			if (connection.dead || connection.limit === 0) {
 				if (!connection.dead && connection.activeStreams === 0) {
 					this.evict(key, connection);
@@ -437,12 +451,8 @@ export class Http2ConnectionPool {
 		const http2 = await loadHttp2();
 		if (this.destroyed) throw new ClientClosedError();
 		if (!endpoint.refCount) throw new AbortedError("HTTP/2 transport closed");
-		// A paused reader can hold its entire window. Leave room for every sibling.
 		const windowSize = settings.connectionWindowSize;
-		let limit = Math.min(
-			this.maxStreamsPerConnection,
-			Math.max(1, Math.floor(windowSize / settings.initialStreamWindowSize)),
-		);
+		let limit = endpoint.streamsPerConnection;
 		const session = http2.connect(origin, {
 			// Headroom above the flow-control windows so Node's session memory
 			// cap (default 10 MB) does not refuse streams when windows are raised.
@@ -458,9 +468,12 @@ export class Http2ConnectionPool {
 			},
 		});
 
-		endpoint.connecting = session;
+		endpoint.connecting.add(session);
 		this.sessions.add(session);
-		session.once("close", () => this.sessions.delete(session));
+		session.once("close", () => {
+			endpoint.connecting.delete(session);
+			this.sessions.delete(session);
+		});
 		const connection: PooledConnection = {
 			limit,
 			session,

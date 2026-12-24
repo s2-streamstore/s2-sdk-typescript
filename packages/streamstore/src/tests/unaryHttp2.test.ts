@@ -19,9 +19,14 @@ const appendAck = Buffer.from(
 	}),
 );
 
-function client(origin: string, maxAttempts = 3) {
+function client(
+	origin: string,
+	maxAttempts = 3,
+	http2?: { initialStreamWindowSize: number },
+) {
 	const s2 = new S2({
 		accessToken: "test",
+		http2,
 		endpoints: { account: origin, basin: origin },
 		forceTransport: "s2s",
 		retry: {
@@ -90,33 +95,48 @@ const sessionsUseOwnConnection =
 // Runtimes without usable HTTP/2 send unary calls with fetch.
 describe.skipIf(!supportsHttp2())("unary calls over HTTP/2", () => {
 	// spec: r1 C13
-	it.skipIf(sessionsUseOwnConnection)(
-		"share the client's HTTP/2 connection with sessions",
-		async () => {
-			const server = await serveHttp2((stream, headers) => {
-				if (headers["content-type"] === "s2s/proto") {
-					stream.respond({ ":status": 200 });
-					stream.end();
-					return;
-				}
-				stream.respond({ ":status": 200, "content-type": "application/json" });
-				stream.end(JSON.stringify({ tail: { seq_num: 5, timestamp: 1 } }));
-			});
-			cleanup(server.close);
-			const stream = client(server.origin);
-
-			const tails = await withinDeadline(
-				Promise.all(Array.from({ length: 20 }, () => stream.checkTail())),
-			);
-			const session = await stream.readSession({ stop: { waitSecs: 0 } });
-			for await (const _ of session) {
-				// empty session ends cleanly
+	it("share the client's HTTP/2 connection with sessions", async () => {
+		const server = await serveHttp2((stream, headers) => {
+			if (headers["content-type"] === "s2s/proto") {
+				stream.respond({ ":status": 200 });
+				stream.end();
+				return;
 			}
+			stream.respond({ ":status": 200, "content-type": "application/json" });
+			stream.end(JSON.stringify({ tail: { seq_num: 5, timestamp: 1 } }));
+		});
+		cleanup(server.close);
+		const stream = client(server.origin);
 
-			expect(tails.map((t) => t.tail.seqNum)).toEqual(Array(20).fill(5));
-			expect(server.sessionCount()).toBe(1);
-		},
-	);
+		const tails = await withinDeadline(
+			Promise.all(Array.from({ length: 20 }, () => stream.checkTail())),
+		);
+		expect(server.sessionCount()).toBe(1);
+		const session = await stream.readSession({ stop: { waitSecs: 0 } });
+		for await (const _ of session) {
+			// empty session ends cleanly
+		}
+
+		expect(tails.map((t) => t.tail.seqNum)).toEqual(Array(20).fill(5));
+		expect(server.sessionCount()).toBe(sessionsUseOwnConnection ? 2 : 1);
+	});
+
+	it("receive a response larger than the configured stream window", async () => {
+		const server = await serveHttp2((stream) => {
+			stream.respond({ ":status": 200, "content-type": "application/json" });
+			stream.end(
+				JSON.stringify({ tail: { seq_num: 5, timestamp: 1 } }) +
+					" ".repeat(300_000),
+			);
+		});
+		cleanup(server.close);
+		const stream = client(server.origin, 1, {
+			initialStreamWindowSize: 65_535,
+		});
+
+		const { tail } = await withinDeadline(stream.checkTail());
+		expect(tail.seqNum).toBe(5);
+	});
 
 	// spec: r1 T6, T6c
 	it.each([
