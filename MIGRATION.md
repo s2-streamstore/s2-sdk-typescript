@@ -138,7 +138,7 @@ if (root.status === 404) return "not-found";
 
 Use `isRetryable()`, `hasNoSideEffects()` and `rootCause()` on any `S2Error`. To decide whether to retry, call the first two on the error you caught, not on its root cause. On `ServerError`, you can match recognized server codes with `hasErrorCode("stream_not_found")`.
 
-In tests and mocks, `new S2Error()` now takes `(message, options?)` instead of an options object; use `new ServerError({ status, message, code })` for server errors. Exhausted retries rethrow the last attempt's error directly (with `after N attempts` in `message`) instead of a `"Max attempts (N) exhausted"` error.
+In tests and mocks, `new S2Error()` now takes `(message, options?)` instead of an options object; use `new ServerError({ status, message, code })` for server errors. Exhausted retries report the last attempt's error (wrapped in `IndefiniteAppendError` when an earlier append attempt may have succeeded and the final one had no side effects), with `after N attempts` in `message`, instead of a `"Max attempts (N) exhausted"` error.
 
 ## Duplicate appends
 
