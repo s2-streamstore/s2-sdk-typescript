@@ -100,6 +100,7 @@ describe("FetchReadSession", () => {
 			const err = await reader.read().catch((e) => e);
 			expect(err).toBeInstanceOf(ProtocolError);
 			expect(err.isRetryable()).toBe(false);
+			expect(err.message).toMatch(/header/i);
 			expect(createSpy).toHaveBeenCalledTimes(1);
 			expect(fetchSpy).not.toHaveBeenCalled();
 		} finally {

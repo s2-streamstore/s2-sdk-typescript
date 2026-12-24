@@ -4,7 +4,6 @@ import {
 	ProtocolError,
 	responseError,
 	S2Error,
-	s2Error,
 } from "../../../../error.js";
 import type { Client } from "../../../../generated/client/index.js";
 import { append, read } from "../../../../generated/index.js";
@@ -86,10 +85,7 @@ export async function streamRead<Format extends "string" | "bytes" = "string">(
 	} catch (error) {
 		throw responseError(error);
 	}
-	if (!response.response) {
-		throw s2Error(response.error ?? new ProtocolError("Missing HTTP response"));
-	}
-	if (response.error !== undefined || !response.response.ok) {
+	if (response.error !== undefined || !response.response?.ok) {
 		throw clientCallError(response.response, response.error);
 	}
 
@@ -167,12 +163,7 @@ export async function streamAppend(
 		} catch (error) {
 			throw responseError(error);
 		}
-		if (!response.response) {
-			throw s2Error(
-				response.error ?? new ProtocolError("Missing HTTP response"),
-			);
-		}
-		if (response.error !== undefined || !response.response.ok) {
+		if (response.error !== undefined || !response.response?.ok) {
 			throw clientCallError(response.response, response.error);
 		}
 
@@ -203,10 +194,7 @@ export async function streamAppend(
 	} catch (error) {
 		throw responseError(error);
 	}
-	if (!response.response) {
-		throw s2Error(response.error ?? new ProtocolError("Missing HTTP response"));
-	}
-	if (response.error !== undefined || !response.response.ok) {
+	if (response.error !== undefined || !response.response?.ok) {
 		throw clientCallError(response.response, response.error);
 	}
 	return fromAPIAppendAck(response.data);

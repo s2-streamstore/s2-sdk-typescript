@@ -27,8 +27,8 @@ import {
 	TimeoutError,
 	ValidationError,
 } from "../../../../error.js";
-import type * as API from "../../../../generated/index.js";
 import * as Proto from "../../../../generated/proto/s2.js";
+import type * as API from "../../../../generated/types.gen.js";
 import { MAX_APPEND_BYTES, MAX_APPEND_RECORDS } from "../../../../limits.js";
 import type * as Types from "../../../../types.js";
 import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";

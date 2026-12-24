@@ -125,12 +125,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			parseAs: "stream",
 			...options,
 		});
-		if (!response.response) {
-			throw s2Error(
-				response.error ?? new ProtocolError("Missing HTTP response"),
-			);
-		}
-		if (response.error !== undefined || !response.response.ok) {
+		if (response.error !== undefined || !response.response?.ok) {
 			throw clientCallError(response.response, response.error);
 		}
 		if (response.response.status !== 200) {

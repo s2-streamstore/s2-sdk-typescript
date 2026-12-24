@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
 	AbortedError,
+	ConnectionLostError,
 	ProtocolError,
 	S2Error,
 	ServerError,
@@ -166,6 +167,34 @@ describe("withS2Error response parsing", () => {
 		expect(notFound).toBeInstanceOf(ServerError);
 		expect((notFound as ServerError).status).toBe(404);
 		expect((notFound as ServerError).code).toBe("access_token_not_found");
+	});
+});
+
+describe("withS2Error transport error routing", () => {
+	const cleanup = cleanupAfterEach();
+
+	it("surfaces dropped sockets as ConnectionLostError on delete() and ensure()", async () => {
+		const server = await serveHttp1((req) => {
+			req.socket.destroy();
+		});
+		cleanup(server.close);
+
+		const s2 = new S2({
+			accessToken: "token",
+			endpoints: { account: server.origin, basin: server.origin },
+			retry: { maxAttempts: 1 },
+		});
+		cleanup(async () => s2.close());
+
+		const deleteErr = await s2.basins
+			.delete({ basin: "test-basin" })
+			.catch((e) => e);
+		expect(deleteErr).toBeInstanceOf(ConnectionLostError);
+
+		const ensureErr = await s2.basins
+			.ensure({ basin: "test-basin" })
+			.catch((e) => e);
+		expect(ensureErr).toBeInstanceOf(ConnectionLostError);
 	});
 });
 

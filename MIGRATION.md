@@ -34,6 +34,8 @@ Requires Node.js 20+ or Bun 1.4+. Deno is no longer supported.
 | Per-call `streamConfig` | `basin.stream(name, { streamConfig })` or `stream.withStreamConfig(streamConfig)` |
 | `StorageClass` type | `string` |
 | `includeDeleted` on `accessTokens.listAll()` | Removed |
+| `Client` type export and `.client` on `S2AccessTokens`, `S2Metrics`, `S2NetworkPolicies` | Removed (internal implementation detail) |
+| Direct `new S2AccessTokens()`, `new S2Basins()`, `new S2Locations()`, `new S2Metrics()`, `new S2NetworkPolicies()`, `new S2Streams()`, `new S2Stream()` | Private constructors. Obtain instances from `S2` and `S2Basin`. |
 
 ## Producers
 

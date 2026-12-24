@@ -361,7 +361,7 @@ export class ServerError extends S2Error {
 	 * status when the body is empty, non-UTF-8, or unreadable.
 	 */
 	public readonly serverMessage: string;
-	/** @internal */
+	/** @hidden */
 	[NO_SIDE_EFFECTS]: boolean;
 
 	constructor(options: {
@@ -666,7 +666,7 @@ export class ConnectError extends S2Error {
  * A request or connection broke, or a response ended prematurely.
  */
 export class ConnectionLostError extends S2Error {
-	/** @internal */
+	/** @hidden */
 	[NO_SIDE_EFFECTS]: boolean;
 	/** @internal */
 	[RECONNECT_ADVISED]?: boolean;
@@ -708,7 +708,7 @@ export class ConnectionLostError extends S2Error {
  * A request, append acknowledgement, or read-session heartbeat timed out.
  */
 export class TimeoutError extends S2Error {
-	/** @internal */
+	/** @hidden */
 	[NO_SIDE_EFFECTS]: boolean;
 
 	constructor(
@@ -748,7 +748,7 @@ export class TimeoutError extends S2Error {
  * violated an SDK check.
  */
 export class ProtocolError extends S2Error {
-	/** @internal */
+	/** @hidden */
 	[NO_SIDE_EFFECTS]: boolean;
 
 	constructor(
@@ -804,7 +804,7 @@ export class ClientClosedError extends S2Error {
  * when the client closed.
  */
 export class AbortedError extends S2Error {
-	/** @internal */
+	/** @hidden */
 	[NO_SIDE_EFFECTS]: boolean;
 
 	constructor(
@@ -1170,16 +1170,12 @@ function hasNonOkResponse(
 }
 
 /**
- * Convert an error returned by the generated client in `{ error, response }`
+ * Normalize an error returned by the generated client in `{ error, response }`
  * mode into a typed {@link S2Error}.
  *
- * - Missing `response` (request build / fetch failure) -> `s2Error(error)`
- *   (preserves typed `S2Error` from `fetchReportingAborts` without turning
- *   pre-request `TypeError`s like invalid headers into retryable transport errors)
- * - 2xx `response` (body parse / response transformer failure) -> `responseError(error)`
- * - Non-`ServerError` `Error` instance even on a non-2xx `response`
- *   (e.g. `AbortError` while reading an error response body) -> `responseError(error)`
- * - Otherwise (non-2xx HTTP response with decoded payload or `ServerError`) -> `makeServerError(response, error)`
+ * Uses `s2Error` when no `response` was received so pre-request `TypeError`s
+ * (such as invalid headers) stay non-retryable `ProtocolError` while typed
+ * `S2Error`s from `fetchReportingAborts` pass through unchanged.
  *
  * @internal
  */
@@ -1195,7 +1191,7 @@ export function clientCallError(
 	error: unknown,
 ): S2Error {
 	if (!response) {
-		return s2Error(error);
+		return s2Error(error ?? new ProtocolError("Missing HTTP response"));
 	}
 	if (
 		!hasNonOkResponse(response) ||

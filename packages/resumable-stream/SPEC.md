@@ -260,7 +260,7 @@ How each caller identifies its generation:
 | `@s2-dev/resumable-stream/anthropic/client` | `subscribe`, `SubscribeOptions`, `Chunk` | — |
 | `@s2-dev/resumable-stream/tanstack-ai` | `s2Stream`, `cancelRun`, `S2StreamOptions`, `S2StreamInit`, `S2StreamOffset` | `@tanstack/ai` ^1.15.0 |
 
-`@s2-dev/streamstore` `^0.36.0` is a required peer dependency.
+`@s2-dev/streamstore` `^0.36.0 || ^0.37.0` is a required peer dependency.
 
 Connection settings and environment defaults:
 - **Client configuration:** Generic and chat entry points accept either a caller-owned `S2` client (`s2`) or credentials/transport options (`accessToken`, `endpoints`, `compression`) to construct an internal client. TanStack AI accepts `s2` or falls back to a process-wide client created with `S2.fromEnv()`.
