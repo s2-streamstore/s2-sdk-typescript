@@ -11,7 +11,7 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const pkgRoot = join(__dirname, "..", "..");
 
 describe("browser bundling", () => {
-	it("runs in a Web Worker without pulling in Node-only compression modules", async () => {
+	it("runs in a Web Worker without pulling in Node-only modules", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "streamstore-bundle-"));
 		try {
 			const entry = join(dir, "entry.ts");
@@ -30,7 +30,6 @@ describe("browser bundling", () => {
 				bundle: true,
 				platform: "browser",
 				target: "es2020",
-				external: ["node:http2"],
 				outfile: join(dir, "out.js"),
 				metafile: true,
 				logLevel: "silent",
@@ -45,9 +44,11 @@ describe("browser bundling", () => {
 			);
 			const http2Imports = imports.filter((i) => i.path === "node:http2");
 			const zlibImports = imports.filter((i) => i.path === "node:zlib");
+			const nodeImports = imports.filter((i) => i.path.startsWith("node:"));
 
-			expect(http2Imports.every((imp) => imp.external)).toBe(true);
+			expect(http2Imports).toHaveLength(0);
 			expect(zlibImports).toHaveLength(0);
+			expect(nodeImports).toEqual([]);
 
 			// Worker fetch returns decoded bytes and can retain the original header.
 			const worker = {
@@ -96,7 +97,6 @@ describe("browser bundling", () => {
 				bundle: true,
 				platform: "browser",
 				target: "es2020",
-				external: ["node:http2"],
 				format: "esm",
 				splitting: true,
 				outdir: join(dir, "dist"),
@@ -104,6 +104,9 @@ describe("browser bundling", () => {
 				logLevel: "silent",
 				tsconfig: join(pkgRoot, "tsconfig.json"),
 			});
+
+			expect(result.errors).toHaveLength(0);
+			expect(result.warnings).toHaveLength(0);
 
 			const outputs = result.metafile.outputs;
 			const entryOutput = Object.keys(outputs).find((path) =>

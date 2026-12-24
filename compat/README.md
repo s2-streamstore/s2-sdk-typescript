@@ -66,8 +66,6 @@ any other way. Fixture installs are never allowed to fail. The entries are in
 for the Bun 1.3.10 CI job, where the two fault-test entries may also pass because
 they depend on timing.
 
-- **esbuild for a browser:** the build fails because it cannot resolve
-  `node:http2`. Vite and webpack only warn.
 - **TypeScript 7:** with `skipLibCheck` off, the declarations fail with
   `TS2320`: `ReadSession`, `AcksStream` and `TransportReadSession` extend both
   `ReadableStream` and `AsyncIterable`, which TypeScript 7's DOM types make

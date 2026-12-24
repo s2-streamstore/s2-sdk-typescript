@@ -20,6 +20,7 @@ import {
 	s2Error,
 	unprocessedHttp2StreamError,
 } from "../../../../error.js";
+import { loadNodeBuiltin } from "../../../../internal/node-builtin.js";
 import { scheduleTimeout } from "../../../../internal/timer.js";
 import type { ClientLifecycle } from "../../../lifecycle.js";
 import { onAbort } from "../../append-wait.js";
@@ -106,13 +107,8 @@ type Http2Module = typeof import("node:http2");
 
 let http2ModulePromise: Promise<Http2Module> | undefined;
 async function loadHttp2(): Promise<Http2Module> {
-	// Hint bundlers to skip bundling node:http2 while keeping the specifier static for type inference.
 	if (!http2ModulePromise) {
-		http2ModulePromise = import(
-			/* webpackIgnore: true */
-			/* @vite-ignore */
-			"node:http2"
-		);
+		http2ModulePromise = loadNodeBuiltin<Http2Module>("node:http2");
 	}
 	return http2ModulePromise;
 }
