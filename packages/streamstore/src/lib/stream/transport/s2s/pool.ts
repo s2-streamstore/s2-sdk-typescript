@@ -20,6 +20,7 @@ import {
 	s2Error,
 	unprocessedHttp2StreamError,
 } from "../../../../error.js";
+import { loadNodeBuiltin } from "../../../../internal/node-builtin.js";
 import { scheduleTimeout } from "../../../../internal/timer.js";
 import type { ClientLifecycle } from "../../../lifecycle.js";
 import { onAbort } from "../../append-wait.js";
@@ -104,16 +105,10 @@ function endpointKey(origin: string, settings: ResolvedHttp2Settings): string {
 
 type Http2Module = typeof import("node:http2");
 
-const nodeHttp2Specifier = "node:http2";
 let http2ModulePromise: Promise<Http2Module> | undefined;
 async function loadHttp2(): Promise<Http2Module> {
-	// Keep the specifier indirect so browser bundlers don't try to resolve node:http2.
 	if (!http2ModulePromise) {
-		http2ModulePromise = import(
-			/* webpackIgnore: true */
-			/* @vite-ignore */
-			nodeHttp2Specifier
-		) as Promise<Http2Module>;
+		http2ModulePromise = loadNodeBuiltin<Http2Module>("node:http2");
 	}
 	return http2ModulePromise;
 }

@@ -17,6 +17,7 @@ import {
 	createClient,
 	createConfig,
 } from "../generated/client/index.js";
+import { loadNodeBuiltin } from "../internal/node-builtin.js";
 import { scheduleTimeout } from "../internal/timer.js";
 import { CLIENT_CLOSE_ABORT, type ClientLifecycle } from "./lifecycle.js";
 import { DEFAULT_RETRY_CONFIG } from "./retry.js";
@@ -90,13 +91,9 @@ async function requestEncoded(
 	const protocol = request.url.startsWith("https:")
 		? "node:https"
 		: "node:http";
-	const streamModule = "node:stream";
-	const http: typeof import("node:http") = await import(
-		/* webpackIgnore: true */ /* @vite-ignore */ protocol
-	);
-	const { Readable }: typeof import("node:stream") = await import(
-		/* webpackIgnore: true */ /* @vite-ignore */ streamModule
-	);
+	const http = await loadNodeBuiltin<typeof import("node:http")>(protocol);
+	const { Readable } =
+		await loadNodeBuiltin<typeof import("node:stream")>("node:stream");
 	const data = request.body
 		? new Uint8Array(await request.arrayBuffer())
 		: undefined;

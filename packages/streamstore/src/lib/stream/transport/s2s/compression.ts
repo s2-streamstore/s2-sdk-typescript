@@ -1,5 +1,6 @@
 import type { InputType } from "node:zlib";
 import { ProtocolError, ValidationError } from "../../../../error.js";
+import { loadNodeBuiltin } from "../../../../internal/node-builtin.js";
 import {
 	type CompressionType,
 	MAX_DECOMPRESSED_PAYLOAD_BYTES,
@@ -19,20 +20,17 @@ interface CompressionModule {
 	zstdDecompressSync?: CompressionSyncFn;
 }
 
-const nodeZlibSpecifier = "node:zlib";
 let zlibModule: CompressionModule | undefined;
 let zlibPromise: Promise<CompressionModule> | undefined;
 
 async function loadZlib(): Promise<CompressionModule> {
 	if (!zlibPromise) {
-		zlibPromise = import(
-			/* webpackIgnore: true */
-			/* @vite-ignore */
-			nodeZlibSpecifier
-		).then((mod) => {
-			zlibModule = mod as CompressionModule;
-			return zlibModule;
-		});
+		zlibPromise = loadNodeBuiltin<CompressionModule>("node:zlib").then(
+			(mod) => {
+				zlibModule = mod;
+				return zlibModule;
+			},
+		);
 	}
 	return zlibPromise;
 }
