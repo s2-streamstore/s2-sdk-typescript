@@ -330,7 +330,7 @@ The first read starts the request. Handle server errors in the loop. To read thr
 
 ### Ending sessions
 
-To stop a read session early, break out of its loop, or abort the `signal` passed to `readSession()` or `readBatchSession()`. An aborted session throws `AbortedError`.
+To stop a read session early, break out of its loop, or abort the `signal` passed to `readSession()` or `readBatchSession()`. Reading from an aborted session throws `AbortedError`, but closing it doesn't.
 
 If you use `ticket.ack()`, you can leave the acknowledgment stream untouched. To receive every acknowledgment on a stream, access `session.acks()`, `session.readable`, or `producer.readable` before the first write. Only acknowledgments that arrive after that first access are buffered.
 

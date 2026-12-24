@@ -462,6 +462,51 @@ describe("serialization patterns", () => {
 		await reader.cancel();
 	});
 
+	it("lets a consumer leave its loop after the read session has failed", async () => {
+		let source!: ReadableStreamDefaultController<any>;
+		const session = new ReadableStream<any>({
+			start(controller) {
+				source = controller;
+				controller.enqueue({
+					headers: makeFrameHeaders(1, 1),
+					body: new Uint8Array([1]),
+				});
+			},
+		});
+		const deserializing = new DeserializingReadSession<number>(
+			session as any,
+			(bytes) => bytes[0]!,
+		);
+
+		for await (const message of deserializing) {
+			expect(message).toBe(1);
+			source.error(new Error("aborted"));
+			await nextTask();
+			break;
+		}
+	});
+
+	it("closes after the last message without another read", async () => {
+		const session = new ReadableStream<any>({
+			start(controller) {
+				controller.enqueue({
+					headers: makeFrameHeaders(1, 1),
+					body: new Uint8Array([1]),
+				});
+				controller.close();
+			},
+		});
+		const reader = new DeserializingReadSession<number>(
+			session as any,
+			(bytes) => bytes[0]!,
+		).getReader();
+
+		expect(await reader.read()).toEqual({ done: false, value: 1 });
+		await reader.closed;
+		await nextTask();
+		expect(session.locked).toBe(false);
+	});
+
 	it("DeserializingReadSession errors on oversized frames instead of dropping them", async () => {
 		const readStream = new ReadableStream<any>({
 			start(controller) {

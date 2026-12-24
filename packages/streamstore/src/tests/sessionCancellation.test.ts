@@ -387,6 +387,110 @@ describe.each(TRANSPORTS)(
 	},
 );
 
+/** Runs `fn` as in browsers where streams are not async iterable. */
+async function withoutNativeIteration<T>(fn: () => Promise<T>): Promise<T> {
+	const proto = ReadableStream.prototype;
+	const native = Object.getOwnPropertyDescriptors(proto);
+	Reflect.deleteProperty(proto, "values");
+	Reflect.deleteProperty(proto, Symbol.asyncIterator);
+	try {
+		return await fn();
+	} finally {
+		Object.defineProperties(proto, native);
+	}
+}
+
+it.each([false, true])(
+	"iterates a read session the same without native stream iteration (preventCancel: %s)",
+	async (preventCancel) => {
+		const stream = streamOn(await startSessionServer("s2s"), "s2s");
+		const run = async () => {
+			const session = await stream.readSession(FROM_START);
+			const iterate = session[Symbol.asyncIterator] as (options: {
+				preventCancel: boolean;
+			}) => Required<AsyncIterator<unknown>>;
+			const iterator = iterate.call(session, { preventCancel });
+			const results = [
+				await iterator.next(),
+				await iterator.return("value"),
+				await iterator.return(),
+				await iterator.next(),
+			];
+			expect(session.isOpen()).toBe(preventCancel);
+			await session.cancel();
+			return results;
+		};
+
+		expect(await withoutNativeIteration(run)).toEqual(await run());
+	},
+);
+
+/**
+ * An abort errors the session's stream at once, and cancelling an errored
+ * stream rejects. Closing a session that has already ended must do nothing
+ * instead, so that cleanup never throws the abort or replaces the caller's own
+ * error. Only reading reports the abort.
+ */
+// spec: r1 R9, R9d
+describe.each(TRANSPORTS)("closing an aborted %s read session", (transport) => {
+	type Session = ReadableStream<unknown> &
+		AsyncIterable<unknown> & { values(): AsyncIterable<unknown> };
+	const closers: Record<
+		string,
+		(session: Session, abort: () => void) => Promise<unknown>
+	> = {
+		"leaving a loop": async (session, abort) => {
+			for await (const _ of session) {
+				abort();
+				return;
+			}
+		},
+		"leaving a loop without native stream iteration": (session, abort) =>
+			withoutNativeIteration(async () => {
+				for await (const _ of session.values()) {
+					abort();
+					return;
+				}
+			}),
+		"reader.cancel()": async (session, abort) => {
+			const reader = session.getReader();
+			await reader.read();
+			abort();
+			await reader.cancel();
+			reader.releaseLock();
+		},
+		"cancel()": async (session, abort) => {
+			const reader = session.getReader();
+			await reader.read();
+			reader.releaseLock();
+			abort();
+			await session.cancel();
+		},
+	};
+
+	it.each(Object.keys(closers))(
+		"%s is quiet and later reads still fail",
+		async (closer) => {
+			const server = await startSessionServer(transport);
+			const stream = streamOn(server, transport);
+			for (const open of ["readSession", "readBatchSession"] as const) {
+				const controller = new AbortController();
+				const session = (await stream[open](FROM_START, {
+					signal: controller.signal,
+				})) as unknown as Session;
+				const closed = closers[closer]!(session, () => controller.abort());
+
+				await expect(withinDeadline(closed)).resolves.toBeUndefined();
+				await expect(
+					withinDeadline(session.getReader().read()),
+				).rejects.toMatchObject(ABORTED);
+				await waitFor(() => server.open() === 0);
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+});
+
 /**
  * Issue #142: a read session left its listener on the caller's signal after
  * it ended, so a long-lived signal shared by many sessions collected them.
