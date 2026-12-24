@@ -1147,23 +1147,14 @@ export async function withS2Error<T>(fn: () => Promise<T>): Promise<T> {
 		const result: any = await fn();
 
 		// Support response-parsing mode (throwOnError=false):
-		// Generated client responses have shape { data, error?, response? }
+		// Generated client responses have shape { data, error?, response }
 		if (
 			result &&
 			typeof result === "object" &&
 			Object.prototype.hasOwnProperty.call(result, "error") &&
 			result.error
 		) {
-			if (
-				!result.response ||
-				(result.error instanceof Error &&
-					!(result.error instanceof ServerError) &&
-					(typeof result.response.status !== "number" ||
-						result.response.status < 400))
-			) {
-				throw responseError(result.error);
-			}
-			throw makeServerError(result.response, result.error);
+			throw makeServerError(result.response ?? {}, result.error);
 		}
 
 		return result as T;
@@ -1200,16 +1191,7 @@ export async function withS2Data<T>(
 		) {
 			const status = (res.response?.status as number | undefined) ?? 500;
 			if (res.error) {
-				if (
-					!res.response ||
-					(res.error instanceof Error &&
-						!(res.error instanceof ServerError) &&
-						(typeof res.response.status !== "number" ||
-							res.response.status < 400))
-				) {
-					throw responseError(res.error);
-				}
-				throw makeServerError(res.response, res.error);
+				throw makeServerError(res.response ?? {}, res.error);
 			}
 			if (typeof res.data !== "undefined") return res.data as T;
 			if (status === 204) return undefined as T;

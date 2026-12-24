@@ -524,8 +524,6 @@ export function createApiClient(
 			baseUrl,
 			auth,
 			redirect: "manual",
-			// Rethrow fetch/parse errors directly instead of wrapping them in `{ error }` with `response: undefined`.
-			throwOnError: true,
 			headers: !canSetUserAgentHeader()
 				? headers
 				: {
