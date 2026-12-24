@@ -430,7 +430,7 @@ const stream = basin.stream(streamName, {
 ... or rely on environment auto-detection to specify the transport, as is the default behavior. Set `forceTransport` on the client to apply it to every unary call and session, such as `"fetch"` to keep all traffic on `fetch`.
 
 > [!IMPORTANT]
-> Sessions use `s2s` by default on Node.js and Bun >= 1.5.0. On older Bun they use `fetch`, because a `node:http2` bug there can freeze a session. Append sessions are slower over `fetch`, since they send one batch at a time.
+> HTTP/2 library use, required for `s2s`, is enabled by default on Node.js and Bun >= 1.3.11. Older Bun versions default to HTTP/1.1 due to `node:http2` bugs ([#113](https://github.com/s2-streamstore/s2-sdk-typescript/issues/113)), but `s2s` can be forced using the mechanism described above.
 
 ### HTTP/2 flow control
 
@@ -442,6 +442,9 @@ The stream receive window defaults to 10 MiB. The connection window defaults
 to 50 stream windows, capped at 2³¹ − 1 bytes. A smaller connection window
 reduces the number of sessions sharing that connection so a paused reader
 cannot block other sessions.
+
+On Bun before 1.5, each session uses its own connection, with a window of at
+most `initialStreamWindowSize`, because larger ones make sessions freeze.
 
 <!-- snippet:start h2-flow-control -->
 ```ts

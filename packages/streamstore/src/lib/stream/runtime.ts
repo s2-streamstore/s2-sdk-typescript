@@ -62,19 +62,6 @@ export function supportsHttp2(): boolean {
 }
 
 /**
- * Check if sessions can use HTTP/2 by default.
- *
- * Bun < 1.5.0 can stop refilling a stream's receive window, which freezes a
- * session until it times out. Unary responses fit in the default window.
- */
-export function supportsHttp2Sessions(): boolean {
-	return (
-		supportsHttp2() &&
-		(detectRuntime() !== "bun" || Bun.semver.satisfies(Bun.version, ">=1.5.0"))
-	);
-}
-
-/**
  * Check if the current runtime allows setting a custom User-Agent header.
  *
  * Only browsers enforce the Fetch spec's "forbidden header name" restriction

@@ -195,7 +195,7 @@ describeIf("ReadSession Integration Tests", () => {
 		},
 	);
 
-	// Over s2s, Bun before 1.5 freezes once the stream window is used up.
+	// Bun before 1.5 froze here when the connection window was larger.
 	it("should read past the HTTP/2 stream window over the default transport", async () => {
 		const client = new S2({
 			...(S2Environment.parse() as S2ClientOptions),

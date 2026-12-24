@@ -52,6 +52,7 @@ import {
 	resolveStreamConfig,
 	streamConfigHeaders,
 } from "../../../stream-config.js";
+import { sessionHttp2Settings } from "../../http2-settings.js";
 import { OpenSessions } from "../../open-sessions.js";
 import { DEFAULT_USER_AGENT } from "../../runtime.js";
 import type {
@@ -276,8 +277,11 @@ export class S2STransport implements SessionTransport {
 		this.pool = clientPool(config.lifecycle);
 		const { streamConfig: rawStreamConfig, ...restConfig } = config;
 		const streamConfig = resolveStreamConfig(rawStreamConfig);
-		this.transportConfig =
-			streamConfig !== undefined ? { ...restConfig, streamConfig } : restConfig;
+		this.transportConfig = {
+			...restConfig,
+			...(streamConfig !== undefined && { streamConfig }),
+			http2: sessionHttp2Settings(config.http2),
+		};
 		this.compression = config.compression ?? "none";
 		this.endpointOrigin = new URL(config.baseUrl).origin;
 	}

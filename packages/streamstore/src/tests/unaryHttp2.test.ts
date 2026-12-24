@@ -84,33 +84,39 @@ async function startDropRelay(targetOrigin: string) {
 	};
 }
 
+const sessionsUseOwnConnection =
+	detectRuntime() === "bun" && Bun.semver.satisfies(Bun.version, "<1.5.0");
+
 // Runtimes without usable HTTP/2 send unary calls with fetch.
 describe.skipIf(!supportsHttp2())("unary calls over HTTP/2", () => {
 	// spec: r1 C13
-	it("share the client's HTTP/2 connection with sessions", async () => {
-		const server = await serveHttp2((stream, headers) => {
-			if (headers["content-type"] === "s2s/proto") {
-				stream.respond({ ":status": 200 });
-				stream.end();
-				return;
+	it.skipIf(sessionsUseOwnConnection)(
+		"share the client's HTTP/2 connection with sessions",
+		async () => {
+			const server = await serveHttp2((stream, headers) => {
+				if (headers["content-type"] === "s2s/proto") {
+					stream.respond({ ":status": 200 });
+					stream.end();
+					return;
+				}
+				stream.respond({ ":status": 200, "content-type": "application/json" });
+				stream.end(JSON.stringify({ tail: { seq_num: 5, timestamp: 1 } }));
+			});
+			cleanup(server.close);
+			const stream = client(server.origin);
+
+			const tails = await withinDeadline(
+				Promise.all(Array.from({ length: 20 }, () => stream.checkTail())),
+			);
+			const session = await stream.readSession({ stop: { waitSecs: 0 } });
+			for await (const _ of session) {
+				// empty session ends cleanly
 			}
-			stream.respond({ ":status": 200, "content-type": "application/json" });
-			stream.end(JSON.stringify({ tail: { seq_num: 5, timestamp: 1 } }));
-		});
-		cleanup(server.close);
-		const stream = client(server.origin);
 
-		const tails = await withinDeadline(
-			Promise.all(Array.from({ length: 20 }, () => stream.checkTail())),
-		);
-		const session = await stream.readSession({ stop: { waitSecs: 0 } });
-		for await (const _ of session) {
-			// empty session ends cleanly
-		}
-
-		expect(tails.map((t) => t.tail.seqNum)).toEqual(Array(20).fill(5));
-		expect(server.sessionCount()).toBe(1);
-	});
+			expect(tails.map((t) => t.tail.seqNum)).toEqual(Array(20).fill(5));
+			expect(server.sessionCount()).toBe(1);
+		},
+	);
 
 	// spec: r1 T6, T6c
 	it.each([

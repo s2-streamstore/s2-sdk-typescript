@@ -1,4 +1,5 @@
 import { ValidationError } from "../../error.js";
+import { detectRuntime } from "./runtime.js";
 import type { Http2Settings } from "./types.js";
 
 export const DEFAULT_CONCURRENT_STREAMS = 50;
@@ -38,4 +39,27 @@ export function resolveHttp2Settings(
 				? Math.min(MAX_WINDOW_SIZE, DEFAULT_CONCURRENT_STREAMS * stream)
 				: windowSize("connectionWindowSize", connectionWindowSize),
 	};
+}
+
+/**
+ * Settings for the connections that sessions use.
+ *
+ * Bun before 1.5.0 refills a stream's window only once half of the connection
+ * window has been used, so a session freezes when the connection window is
+ * much larger. With equal windows, the pool gives each session a connection.
+ */
+export function sessionHttp2Settings(
+	settings?: Http2Settings,
+): ResolvedHttp2Settings {
+	const resolved = resolveHttp2Settings(settings);
+	if (
+		detectRuntime() === "bun" &&
+		Bun.semver.satisfies(Bun.version, "<1.5.0")
+	) {
+		resolved.connectionWindowSize = Math.min(
+			resolved.connectionWindowSize,
+			resolved.initialStreamWindowSize,
+		);
+	}
+	return resolved;
 }

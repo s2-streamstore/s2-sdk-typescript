@@ -83,9 +83,9 @@ they depend on timing.
   at once. Two (`h2-pool.test.ts`: unanswered keep-alive pings, and the ping
   on a reused connection) fail because Bun's
   `ClientHttp2Session.destroy(error)` closes open streams with
-  `rstCode = 0` without emitting `"error"` on them, which also affects users
-  who force `s2s` on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as
-  clean EOF instead of retrying). Two (`s2sHttp2ResetGoaway.test.ts`: GOAWAY
+  `rstCode = 0` without emitting `"error"` on them, which also affects `s2s`
+  users on Bun 1.3.11 to 1.3.14 (a blackholed read session ends as clean EOF
+  instead of retrying). Two (`s2sHttp2ResetGoaway.test.ts`: GOAWAY
   `lastStreamID`) fail because Bun's `ClientHttp2Session` `"goaway"` event
   reports the client's highest stream ID instead of the peer GOAWAY frame's
   `lastStreamID`.

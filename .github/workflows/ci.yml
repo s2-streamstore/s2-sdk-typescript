@@ -89,7 +89,7 @@ jobs:
           - { runtime: node, version: "24" }
           - { runtime: node, version: "26" }
           - { runtime: bun, version: latest }
-          # The oldest supported Bun, where sessions use `fetch` by default.
+          # The oldest supported Bun.
           - { runtime: bun, version: "1.4.0" }
           # Unsupported: `engines` declares Bun 1.4.0 or newer. Kept to show
           # what breaks on old Bun, which Bun still installs the SDK on; see
