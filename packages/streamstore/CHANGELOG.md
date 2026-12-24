@@ -1,5 +1,12 @@
 # @s2-dev/streamstore
 
+## 0.36.4
+
+### Patch Changes
+
+- db2344f: Require Bun 1.4.0 or newer for HTTP/2 (`s2s`) transport, matching `engines.bun`. Unsupported Bun versions below 1.4.0 now always use `fetch` for unary calls and default to `fetch` for sessions instead of using `node:http2`, avoiding Bun 1.3.11–1.3.14 HTTP/2 bugs (silent EOF on blackholed keep-alive timeouts and incorrect GOAWAY `lastStreamID`).
+- 0943037: Fix HTTP/2 freezes on Bun before 1.5.0. Since 0.34.0, a read session there stopped for 20 seconds after about every 10 MiB, and a long append session could stall for 5 seconds and then store some appends twice. Unary calls could also time out when a response was larger than a configured `http2.initialStreamWindowSize`. On those Bun versions, each session now uses its own connection.
+
 ## 0.36.3
 
 ### Patch Changes
