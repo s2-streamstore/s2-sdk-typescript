@@ -2,7 +2,7 @@ import createDebug from "debug";
 import {
 	type Batcher,
 	type BatcherOptions,
-	producerReader,
+	bindProducerBatcher,
 	validateRecordSize,
 } from "./batching.js";
 import type { S2RequestOptions } from "./common.js";
@@ -169,6 +169,8 @@ export class ProducerImpl implements Producer {
 	readonly #batcher: Batcher;
 	readonly #transformWriter: WritableStreamDefaultWriter<AppendRecord>;
 	readonly #transformReader: ReadableStreamDefaultReader<AppendInput>;
+	readonly #releaseExpiredBatch: () => void;
+	readonly #stopBatcher: () => void;
 	readonly #pump: Promise<void>;
 	readonly #appendSession: AppendSession;
 
@@ -232,7 +234,13 @@ export class ProducerImpl implements Producer {
 		this.debugName = debugName ?? `producer-${Date.now()}`;
 		this.#batcher = batcher;
 		this.#transformWriter = batcher.writable.getWriter();
-		this.#transformReader = producerReader(batcher);
+		const { reader, releaseExpired, stop } = bindProducerBatcher(
+			batcher,
+			session ? () => session.isDispatchBlocked : undefined,
+		);
+		this.#transformReader = reader;
+		this.#releaseExpiredBatch = releaseExpired;
+		this.#stopBatcher = stop;
 
 		this.#appendSession = appendSession;
 		debugProducer("[%s] created", this.debugName);
@@ -364,6 +372,9 @@ export class ProducerImpl implements Producer {
 						const recordAck = { seqNum: ack.start.seqNum + i, batch: ack };
 						record.resolveAck(recordAck);
 						this.ackStream.enqueue(recordAck);
+					}
+					if (!this.terminalError) {
+						this.#releaseExpiredBatch();
 					}
 				};
 
@@ -764,6 +775,7 @@ export class ProducerImpl implements Producer {
 				record.rejectAck(unsentError);
 			}
 		}
+		this.#stopBatcher();
 		this.#transformReader.cancel(error).catch(() => {});
 
 		this.ackStream.finish(error);

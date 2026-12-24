@@ -127,6 +127,69 @@ async function smokeStream(sdk, basin, name, transport) {
 	const tail = await stream.checkTail();
 	check(tail.tail.seqNum === 2 + BATCHES * 2, `tail is ${tail.tail.seqNum}`);
 
+	// On Fetch, a Producer keeps packing its partial batch while an earlier POST
+	// is in flight, even with lingerMillis: 0.
+	if (transport === "fetch") {
+		const baseSeq = tail.tail.seqNum;
+		const realFetch = globalThis.fetch;
+		let firstStarted;
+		const firstPostStarted = new Promise((resolve) => {
+			firstStarted = resolve;
+		});
+		let releaseGate;
+		const gate = new Promise((resolve) => {
+			releaseGate = resolve;
+		});
+		let postCount = 0;
+		globalThis.fetch = async (...args) => {
+			const input = args[0];
+			const method =
+				(args[1]?.method ?? (input instanceof Request ? input.method : "GET"))
+					.toUpperCase();
+			const isFirstAppend = method === "POST" && postCount++ === 0;
+			if (isFirstAppend) firstStarted();
+			const response = await realFetch(...args);
+			if (isFirstAppend) await gate;
+			return response;
+		};
+		try {
+			const producer = await stream.producer({ lingerMillis: 0 });
+			const producerTickets = [];
+			producerTickets.push(
+				await producer.submit(AppendRecord.string({ body: "p-0" })),
+			);
+			await withTimeout(firstPostStarted, "first producer POST");
+			for (let i = 1; i < 10; i++) {
+				producerTickets.push(
+					await producer.submit(AppendRecord.string({ body: `p-${i}` })),
+				);
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+			releaseGate();
+			const producerAcks = await withTimeout(
+				Promise.all(producerTickets.map((ticket) => ticket.ack())),
+				"producer acks",
+			);
+			await withTimeout(producer.close(), "producer close");
+			check(
+				producerAcks.every((a, i) => a.seqNum === baseSeq + i),
+				`producer acks contiguous from ${baseSeq}`,
+			);
+			const batchStarts = [
+				...new Set(producerAcks.map((a) => a.batch.start.seqNum)),
+			];
+			check(
+				batchStarts.length === 2 &&
+					batchStarts[0] === baseSeq &&
+					batchStarts[1] === baseSeq + 1,
+				`expected 2 packed batches starting at ${baseSeq},${baseSeq + 1}; got ${batchStarts.join(",")}`,
+			);
+		} finally {
+			releaseGate();
+			globalThis.fetch = realFetch;
+		}
+	}
+
 	// A server error arrives as the SDK's own error type.
 	const missing = basin.stream(
 		`${name}-missing`,
