@@ -2,7 +2,7 @@
  * Transport factory - selects the appropriate transport based on runtime
  */
 
-import { supportsHttp2 } from "./runtime.js";
+import { supportsHttp2Sessions } from "./runtime.js";
 import { FetchTransport } from "./transport/fetch/index.js";
 import type { SessionTransport, TransportConfig } from "./types.js";
 
@@ -26,7 +26,7 @@ export async function createSessionTransport(
 	}
 
 	// Check if HTTP/2 is available
-	if (supportsHttp2()) {
+	if (supportsHttp2Sessions()) {
 		// Dynamic import for Node.js-specific transport
 		const { S2STransport } = await import("./transport/s2s/index.js");
 		return new S2STransport(config);

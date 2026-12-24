@@ -410,7 +410,7 @@ Browsers manage response compression themselves. Leave `compression` unset in br
 
 ### Transports
 
-On Node.js and Bun 1.5+, unary calls to HTTPS endpoints share the client's HTTP/2 connections with sessions. The SDK uses `fetch` instead when a server does not offer HTTP/2 or `globalThis.fetch` has been replaced, such as by a mock or instrumentation. Other runtimes send unary calls with `fetch`.
+On Node.js and Bun 1.3.11+, unary calls to HTTPS endpoints share the client's HTTP/2 connections with sessions. The SDK uses `fetch` instead when a server does not offer HTTP/2 or `globalThis.fetch` has been replaced, such as by a mock or instrumentation. Other runtimes send unary calls with `fetch`.
 
 Sessions can use either:
 - `fetch` (HTTP/1.1)
@@ -430,7 +430,7 @@ const stream = basin.stream(streamName, {
 ... or rely on environment auto-detection to specify the transport, as is the default behavior. Set `forceTransport` on the client to apply it to every unary call and session, such as `"fetch"` to keep all traffic on `fetch`.
 
 > [!IMPORTANT]
-> HTTP/2 library use, required for `s2s`, is enabled by default on Node.js and Bun >= 1.5.0. Older Bun versions default to HTTP/1.1, because `node:http2` bugs there can freeze a session. Append sessions are slower without `s2s`, since they send one batch at a time.
+> Sessions use `s2s` by default on Node.js and Bun >= 1.5.0. On older Bun they use `fetch`, because a `node:http2` bug there can freeze a session. Append sessions are slower over `fetch`, since they send one batch at a time.
 
 ### HTTP/2 flow control
 

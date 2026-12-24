@@ -47,9 +47,9 @@ export function supportsHttp2(): boolean {
 			return true;
 
 		case "bun":
-			// Bun < 1.5.0 can stop refilling a stream's receive window, which
-			// freezes the session until it times out.
-			return Bun.semver.satisfies(Bun.version, ">=1.5.0");
+			// Bun < 1.3.11 never sends connection-level WINDOW_UPDATE frames, so
+			// HTTP/2 reads stall at 64 KiB (issue #113, fixed by oven-sh/bun#26917).
+			return Bun.semver.satisfies(Bun.version, ">=1.3.11");
 
 		case "browser":
 		case "workerd":
@@ -59,6 +59,19 @@ export function supportsHttp2(): boolean {
 		default:
 			return false;
 	}
+}
+
+/**
+ * Check if sessions can use HTTP/2 by default.
+ *
+ * Bun < 1.5.0 can stop refilling a stream's receive window, which freezes a
+ * session until it times out. Unary responses fit in the default window.
+ */
+export function supportsHttp2Sessions(): boolean {
+	return (
+		supportsHttp2() &&
+		(detectRuntime() !== "bun" || Bun.semver.satisfies(Bun.version, ">=1.5.0"))
+	);
 }
 
 /**
