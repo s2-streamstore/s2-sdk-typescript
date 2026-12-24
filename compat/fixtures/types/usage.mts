@@ -19,8 +19,6 @@ export async function usage(): Promise<ReadRecord<"bytes">[]> {
 	const acksStream: ReadableStream<AppendAck> = acks;
 	const acksIterable: AsyncIterable<AppendAck> = acks;
 	for await (const ack of acks) void ack.end.seqNum;
-	for await (const ack of acks.values({ preventCancel: true }))
-		void ack.end.seqNum;
 	void [appendDisposable, acksStream, acksIterable];
 
 	const session = await stream.readSession(

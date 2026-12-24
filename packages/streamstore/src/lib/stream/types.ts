@@ -97,8 +97,7 @@ type ReadableStreamValues<T> = "values" extends keyof ReadableStream<any>
  */
 export interface AcksStream
 	extends ReadableStream<Types.AppendAck>,
-		ReadableStreamAsyncIterable<Types.AppendAck>,
-		ReadableStreamValues<Types.AppendAck> {}
+		ReadableStreamAsyncIterable<Types.AppendAck> {}
 
 /**
  * Low-level append session implemented by transports.
