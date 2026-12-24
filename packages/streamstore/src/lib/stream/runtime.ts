@@ -47,9 +47,10 @@ export function supportsHttp2(): boolean {
 			return true;
 
 		case "bun":
-			// Bun < 1.3.11 never sends connection-level WINDOW_UPDATE frames, so
-			// HTTP/2 reads stall at 64 KiB (issue #113, fixed by oven-sh/bun#26917).
-			return Bun.semver.satisfies(Bun.version, ">=1.3.11");
+			// Matches `engines.bun`: Bun < 1.4.0 has `node:http2` bugs (no
+			// connection WINDOW_UPDATE below 1.3.11, issue #113; `session.destroy(err)`
+			// closes streams as clean EOF and `goaway` reports the wrong `lastStreamID`).
+			return Bun.semver.satisfies(Bun.version, ">=1.4.0");
 
 		case "browser":
 		case "workerd":
