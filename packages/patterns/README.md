@@ -16,6 +16,13 @@ npm install @s2-dev/streamstore-patterns @s2-dev/streamstore
 
 ### Try the examples
 
+In a clone of this repository, install the dependencies and build the SDK first:
+
+```bash
+bun install
+bun run build:core
+```
+
 In a loop, synchronously write a message to a stream and read it back.
 
 ```bash
@@ -29,6 +36,7 @@ Use the AI SDK to generate a response to a prompt. Tee the resulting `textStream
 
 ```bash
 export DEBUG="patterns:*"
+export OPENAI_API_KEY="key"
 export S2_ACCESS_TOKEN="token"
 export S2_BASIN="your-basin"
 
@@ -89,14 +97,17 @@ async function main() {
   const appendSession = new serialization.SerializingAppendSession<ChatMessage>(
     await stream.appendSession(),
     (msg) => encode(msg),
-    { dedupeSeq: 0n },
+    { dedupeSeq: 0 },
   );
 
   await appendSession.submit({ userId: "alice", text: "hello" });
 
   // Read: dedupe, reassemble frames, and deserialize.
   const readSession = new serialization.DeserializingReadSession<ChatMessage>(
-    await stream.readSession({ tail_offset: 0, as: "bytes" }),
+    await stream.readSession(
+      { start: { from: { seqNum: 0 } } },
+      { as: "bytes" },
+    ),
     (bytes) => decode(bytes) as ChatMessage,
   );
 
@@ -119,7 +130,7 @@ main().catch((error) => {
 const append = new serialization.SerializingAppendSession<ChatMessage>(
   await stream.appendSession(),
   (msg) => encode(msg),
-  { dedupeSeq: 0n },
+  { dedupeSeq: 0 },
 );
 
 // readableMessages: ReadableStream<ChatMessage>

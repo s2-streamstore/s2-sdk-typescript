@@ -1,6 +1,6 @@
 import { createHash, webcrypto as crypto } from "node:crypto";
 import { decode, encode } from "@msgpack/msgpack";
-import { S2 } from "@s2-dev/streamstore";
+import { S2, S2Environment } from "@s2-dev/streamstore";
 import createDebug from "debug";
 import {
 	DeserializingReadSession,
@@ -76,11 +76,12 @@ function randomChatMessage(): ChatMessage {
 }
 
 const s2 = new S2({
+	...S2Environment.parse(),
 	accessToken: process.env.S2_ACCESS_TOKEN!,
+	requestTimeoutMillis: 10_000,
 	retry: {
 		maxAttempts: 10,
-		retryBackoffDurationMillis: 100,
-		requestTimeoutMillis: 10000,
+		minBaseDelayMillis: 100,
 		appendRetryPolicy: "all",
 	},
 });
@@ -93,11 +94,16 @@ const stream = s2.basin(basinId).stream(streamId);
 const appender = new SerializingAppendSession<ChatMessage>(
 	await stream.appendSession(),
 	(msg) => encode(msg),
-	{ dedupeSeq: 0n },
+	{ dedupeSeq: 0 },
 );
 
+// Start at the current tail, to read only the messages written below.
+const { tail } = await stream.checkTail();
 const reader = new DeserializingReadSession<ChatMessage>(
-	await stream.readSession({ tail_offset: 0, as: "bytes" }),
+	await stream.readSession(
+		{ start: { from: { seqNum: tail.seqNum } } },
+		{ as: "bytes" },
+	),
 	(buf) => decode(buf) as ChatMessage,
 	{ enableDedupe: true },
 ).getReader();
@@ -130,3 +136,7 @@ for (let i = 0; i < 100; i++) {
 
 	console.log({ writeChecksum, readChecksum });
 }
+
+await reader.cancel();
+await appender.close();
+await s2.close();
