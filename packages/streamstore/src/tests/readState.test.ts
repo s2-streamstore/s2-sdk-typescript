@@ -222,7 +222,6 @@ async function run(c: Case, transport: "fetch" | "s2s") {
 	}
 	let pending: ReturnType<typeof pull> | undefined;
 	let attempts = 0;
-	let aborted = false;
 	for (const step of c.steps) {
 		if (
 			[
@@ -278,14 +277,12 @@ async function run(c: Case, transport: "fetch" | "s2s") {
 				break;
 			}
 			case "abort":
-				aborted = session.isOpen();
 				abort.abort();
 				break;
 			case "close": {
-				const closing = reader ? reader.cancel() : session.cancel();
-				if (aborted)
-					await expect(closing).rejects.toMatchObject({ name: "AbortedError" });
-				else await closing;
+				reader?.releaseLock();
+				reader = undefined;
+				await session.cancel();
 				break;
 			}
 			default:
@@ -295,7 +292,10 @@ async function run(c: Case, transport: "fetch" | "s2s") {
 	}
 	expect(requests).toHaveLength(attempts);
 	await until?.return?.();
+	// However the case ended, closing never reports the failure (R9).
+	await reader?.cancel();
 	reader?.releaseLock();
+	await session.cancel();
 }
 
 // spec: r1 D4, R6-R10, T6

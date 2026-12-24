@@ -407,11 +407,29 @@ describe.each(TRANSPORTS)("closing an aborted %s read session", (transport) => {
 				return;
 			}
 		},
-		"leaving a values() loop": async (session, abort) => {
-			for await (const _ of session.values()) {
-				abort();
-				return;
+		"leaving a loop without native stream iteration": async (
+			session,
+			abort,
+		) => {
+			const proto = ReadableStream.prototype;
+			const native = Object.getOwnPropertyDescriptors(proto);
+			Reflect.deleteProperty(proto, "values");
+			Reflect.deleteProperty(proto, Symbol.asyncIterator);
+			try {
+				for await (const _ of session.values()) {
+					abort();
+					return;
+				}
+			} finally {
+				Object.defineProperties(proto, native);
 			}
+		},
+		"reader.cancel()": async (session, abort) => {
+			const reader = session.getReader();
+			await reader.read();
+			abort();
+			await reader.cancel();
+			reader.releaseLock();
 		},
 		"cancel()": async (session, abort) => {
 			const reader = session.getReader();

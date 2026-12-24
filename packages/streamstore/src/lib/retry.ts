@@ -87,8 +87,9 @@ function hasErrorCode(err: unknown, code: string): boolean {
 
 /** Type for ReadableStream with optional async iterator support. */
 type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
-	[Symbol.asyncIterator]?: () => AsyncIterableIterator<T>;
-	values?: (options?: { preventCancel?: boolean }) => AsyncIterableIterator<T>;
+	[Symbol.asyncIterator]?: (options?: {
+		preventCancel?: boolean;
+	}) => AsyncIterableIterator<T>;
 };
 
 /**
@@ -1019,42 +1020,53 @@ abstract class BaseRetryReadSession<
 		if (this.locked) this.finish(abortedError());
 		else if (this.isOpen()) await this.cancel("disposed");
 	}
-	// A failure errors the stream at once, and cancelling an errored stream
-	// rejects with it. Closing a session that has already ended does nothing
-	// (R9), so cleanup can't throw. Reads still report the failure.
 	override cancel(reason?: unknown): Promise<void> {
-		if (this.failure && !this.locked) return Promise.resolve();
-		return super.cancel(reason);
+		return this.closeQuietly(super.cancel(reason));
+	}
+	override getReader(options: { mode: "byob" }): ReadableStreamBYOBReader;
+	override getReader(): ReadableStreamDefaultReader<Item>;
+	override getReader(
+		options?: ReadableStreamGetReaderOptions,
+	): ReadableStreamReader<Item>;
+	override getReader(
+		options?: ReadableStreamGetReaderOptions,
+	): ReadableStreamReader<Item> {
+		const reader = super.getReader(options);
+		const cancel = reader.cancel.bind(reader);
+		reader.cancel = (reason) => this.closeQuietly(cancel(reason));
+		return reader;
 	}
 	values(options?: { preventCancel?: boolean }): AsyncIterableIterator<Item> {
-		const proto =
-			ReadableStream.prototype as ReadableStreamWithAsyncIterator<Item>;
-		return this.closeQuietly(proto.values!.call(this, options));
-	}
-	[Symbol.asyncIterator](): AsyncIterableIterator<Item> {
-		return this.closeQuietly(this.iterate());
-	}
-	private closeQuietly(
-		iterator: AsyncIterableIterator<Item>,
-	): AsyncIterableIterator<Item> {
+		const iterator = this.iterate(options);
 		const close = iterator.return?.bind(iterator);
 		if (close) {
-			iterator.return = (value) =>
-				close(value).catch((error) => {
-					if (error !== this.failure) throw error;
-					return { done: true, value };
-				});
+			iterator.return = async (value) =>
+				(await this.closeQuietly(close(value))) ?? { done: true, value };
 		}
 		return iterator;
 	}
+	[Symbol.asyncIterator](): AsyncIterableIterator<Item> {
+		return this.values();
+	}
+	// A failure errors the stream, and cancelling an errored stream rejects with
+	// it. Only reads report the failure (R9), so that cleanup can't throw it over
+	// the caller's own error.
+	private closeQuietly<T>(closing: Promise<T>): Promise<T | undefined> {
+		return closing.catch((error) => {
+			if (error !== this.failure) throw error;
+			return undefined;
+		});
+	}
 	// Polyfill for older browsers / Node.js environments
-	private iterate(): AsyncIterableIterator<Item> {
+	private iterate(options?: {
+		preventCancel?: boolean;
+	}): AsyncIterableIterator<Item> {
 		const proto =
 			ReadableStream.prototype as ReadableStreamWithAsyncIterator<Item>;
 		const fn = proto[Symbol.asyncIterator];
 		if (typeof fn === "function") {
 			try {
-				return fn.call(this);
+				return fn.call(this, options);
 			} catch {
 				// Native method may throw "Illegal invocation" when called on subclass
 				// Fall through to manual implementation
@@ -1084,12 +1096,11 @@ abstract class BaseRetryReadSession<
 			},
 			return: async () => {
 				try {
-					await reader.cancel("done");
+					if (!options?.preventCancel) await reader.cancel("done");
 				} catch (err) {
 					if (!hasErrorCode(err, "ERR_INVALID_STATE")) throw err;
-				} finally {
-					reader.releaseLock();
 				}
+				reader.releaseLock();
 				return { done: true, value: undefined };
 			},
 			[Symbol.asyncIterator]() {
