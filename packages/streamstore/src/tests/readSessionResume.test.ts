@@ -5,6 +5,7 @@ import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import type { SessionTransports } from "../lib/stream/types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	type LocalServer,
 	serveHttp1,
 	serveHttp2,
@@ -30,7 +31,7 @@ function s2sBatchFrame(batch: BatchSpec): Buffer {
 	return Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
+			body: encodeProto(Proto.ReadBatchSchema, {
 				records: batch.records.map((seqNum) => ({
 					seqNum: BigInt(seqNum),
 					timestamp: BigInt(1000 + seqNum),

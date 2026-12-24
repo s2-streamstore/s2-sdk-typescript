@@ -11,6 +11,7 @@ import { AppendInput, AppendRecord, S2, type S2Compression } from "../index.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	s2sAckFrame,
 	serveHttp1,
 	serveHttp2,
@@ -174,7 +175,7 @@ it("checks compression for each HTTP/2 session even after another client loaded 
 				terminal: false,
 				compression: "gzip",
 				body: gzipSync(
-					Proto.ReadBatch.toBinary({
+					encodeProto(Proto.ReadBatchSchema, {
 						records: [
 							{
 								seqNum: 0n,
@@ -223,9 +224,14 @@ it.skipIf(typeof zstdCompressSync !== "function")(
 	async () => {
 		// Put the second record in a separate zstd block.
 		const encode = (seqNum: bigint, size: number) =>
-			Proto.ReadBatch.toBinary({
+			encodeProto(Proto.ReadBatchSchema, {
 				records: [
-					{ seqNum, timestamp: 1n, headers: [], body: Buffer.alloc(size, 65) },
+					{
+						seqNum,
+						timestamp: 1n,
+						headers: [],
+						body: Buffer.alloc(size, 65),
+					},
 				],
 			});
 		const block = 128 * 1024;

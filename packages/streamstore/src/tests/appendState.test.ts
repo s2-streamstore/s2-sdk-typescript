@@ -1,6 +1,7 @@
 import type { ServerResponse } from "node:http";
 import type { ServerHttp2Stream } from "node:http2";
 import { setImmediate } from "node:timers/promises";
+import { fromBinary } from "@bufbuild/protobuf";
 import { assert, expect, it } from "vitest";
 import vectors from "../../../../s2-specs/sdk/vectors/append_state.json" with {
 	type: "json",
@@ -23,6 +24,7 @@ import {
 import { startFaultProxy } from "./faultProxy.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	serveHttp1,
 	serveHttp2,
 	waitFor,
@@ -220,7 +222,7 @@ async function startServer(s2s: boolean, requests: Request[]) {
 					frame;
 					frame = parser.parseFrame()
 				) {
-					const batch = Proto.AppendInput.fromBinary(frame.body);
+					const batch = fromBinary(Proto.AppendInputSchema, frame.body);
 					sent.push({
 						record_count: batch.records.length,
 						match_seq_num: batch.matchSeqNum?.toString(),
@@ -280,7 +282,7 @@ function rejectRequest(req: Request, error: Rejection, beforeHeaders = false) {
 
 function sendAck(req: Request, step: Extract<Step, { op: "send_ack" }>) {
 	if (req.stream) {
-		const body = Proto.AppendAck.toBinary(positions(step, BigInt));
+		const body = encodeProto(Proto.AppendAckSchema, positions(step, BigInt));
 		const frame = frameMessage({ terminal: false, body });
 		if (step.reconnect_advised) frame[3] = 0x10;
 		req.stream.write(frame);

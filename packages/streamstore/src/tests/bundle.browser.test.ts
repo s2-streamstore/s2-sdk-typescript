@@ -127,7 +127,7 @@ describe("browser bundling", () => {
 			visitInitialOutput(entryOutput!);
 
 			const isProtoInput = (path: string) =>
-				path.includes("@protobuf-ts/runtime") ||
+				path.includes("@bufbuild/protobuf") ||
 				path.includes("generated/proto/s2.ts") ||
 				path.includes("stream/transport/proto.ts");
 			const initialProtoInputs = [...initialOutputs].flatMap((path) =>

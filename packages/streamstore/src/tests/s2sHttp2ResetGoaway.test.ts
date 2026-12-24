@@ -1,5 +1,6 @@
 import { constants as h2Constants } from "node:http2";
 import net, { type AddressInfo, type Socket } from "node:net";
+import { fromBinary } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import { ConnectionLostError, S2Error, s2Error } from "../error.js";
 import * as Proto from "../generated/proto/s2.js";
@@ -13,6 +14,7 @@ import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	s2sAckFrame,
 	serveHttp2,
 	withinDeadline,
@@ -28,7 +30,7 @@ function s2sReadBatchFrame(
 	return Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
+			body: encodeProto(Proto.ReadBatchSchema, {
 				records: records.map((r) => ({
 					seqNum: BigInt(r.seqNum),
 					timestamp: 1n,
@@ -407,7 +409,7 @@ describe("S2SAppendSession HTTP/2 RST_STREAM and GOAWAY recovery", () => {
 						frame;
 						frame = parser.parseFrame()
 					) {
-						const input = Proto.AppendInput.fromBinary(frame.body);
+						const input = fromBinary(Proto.AppendInputSchema, frame.body);
 						received.push(new TextDecoder().decode(input.records[0]!.body));
 						if (!first)
 							stream.write(s2sAckFrame(received.length - 1, received.length));

@@ -32,7 +32,7 @@
     "gen:version": "bun run --cwd packages/streamstore gen:version",
     "release": "node scripts/stage-publish.mjs",
     "gen:openapi": "openapi-ts",
-    "gen:proto": "protoc --ts_out packages/streamstore/src/generated/proto --ts_opt ts_nocheck --proto_path s2-specs s2-specs/s2/v1/s2.proto && mv packages/streamstore/src/generated/proto/s2/v1/s2.ts packages/streamstore/src/generated/proto/s2.ts",
+    "gen:proto": "protoc --es_out packages/streamstore/src/generated/proto --es_opt target=ts --es_opt import_extension=js --proto_path s2-specs s2-specs/s2/v1/s2.proto && mv packages/streamstore/src/generated/proto/s2/v1/s2_pb.ts packages/streamstore/src/generated/proto/s2.ts && rm -rf packages/streamstore/src/generated/proto/s2",
     "docs": "typedoc",
     "snippets": "node scripts/sync-snippets.mjs",
     "check:snippets": "tsc --noEmit -p examples/tsconfig.json"
@@ -40,9 +40,9 @@
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.6",
     "@biomejs/biome": "2.6.11",
+    "@bufbuild/protoc-gen-es": "^2.17.0",
     "@changesets/cli": "^3.2.0",
     "@hey-api/openapi-ts": "^0.99.0",
-    "@protobuf-ts/plugin": "^2.11.1",
     "@tanstack/ai": "1.15.0",
     "@tanstack/ai-client": "1.6.0",
     "@tanstack/ai-openai": "1.5.0",

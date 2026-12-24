@@ -14,6 +14,7 @@ import type { SessionTransports } from "../lib/stream/types.js";
 import { AppendInput, AppendRecord, type ReadInput } from "../types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	serveHttp1,
 	serveHttp2,
 	withinDeadline,
@@ -25,7 +26,7 @@ const s2sBatch = (seqNums: number[], tail: number) =>
 	Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
+			body: encodeProto(Proto.ReadBatchSchema, {
 				records: seqNums.map((n) => ({
 					seqNum: BigInt(n),
 					timestamp: BigInt(1000 + n),

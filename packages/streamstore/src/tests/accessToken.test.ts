@@ -11,6 +11,7 @@ import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	s2sAckFrame,
 	serveHttp2,
 	withinDeadline,
@@ -200,7 +201,7 @@ describe.skipIf(!supportsHttp2())("access token overrides over HTTP/2", () => {
 			Buffer.from(
 				frameMessage({
 					terminal: false,
-					body: Proto.ReadBatch.toBinary({
+					body: encodeProto(Proto.ReadBatchSchema, {
 						records: [
 							{
 								seqNum: BigInt(seqNum),
@@ -214,7 +215,7 @@ describe.skipIf(!supportsHttp2())("access token overrides over HTTP/2", () => {
 				}),
 			);
 		const unaryAppendAck = Buffer.from(
-			Proto.AppendAck.toBinary({
+			encodeProto(Proto.AppendAckSchema, {
 				start: { seqNum: 0n, timestamp: 1n },
 				end: { seqNum: 1n, timestamp: 1n },
 				tail: { seqNum: 1n, timestamp: 1n },

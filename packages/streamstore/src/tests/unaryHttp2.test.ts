@@ -11,12 +11,17 @@ import {
 	supportsHttp2,
 } from "../lib/stream/runtime.js";
 import { AppendInput, AppendRecord } from "../types.js";
-import { cleanupAfterEach, serveHttp2, withinDeadline } from "./helpers.js";
+import {
+	cleanupAfterEach,
+	encodeProto,
+	serveHttp2,
+	withinDeadline,
+} from "./helpers.js";
 
 const cleanup = cleanupAfterEach();
 
 const appendAck = Buffer.from(
-	Proto.AppendAck.toBinary({
+	encodeProto(Proto.AppendAckSchema, {
 		start: { seqNum: 0n, timestamp: 1n },
 		end: { seqNum: 1n, timestamp: 1n },
 		tail: { seqNum: 1n, timestamp: 1n },
@@ -177,7 +182,7 @@ describe.skipIf(!supportsHttp2())("unary calls over HTTP/2", () => {
 					":status": 200,
 					"content-type": "application/protobuf",
 				});
-				const oneRecord = Proto.ReadBatch.toBinary({
+				const oneRecord = encodeProto(Proto.ReadBatchSchema, {
 					records: [
 						{
 							seqNum: 0n,

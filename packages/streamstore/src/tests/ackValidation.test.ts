@@ -16,6 +16,7 @@ import {
 } from "../lib/stream/transport/s2s/framing.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	serveHttp2,
 	waitFor,
 	withinDeadline,
@@ -75,7 +76,7 @@ function jsonAck(ack: Ack) {
 }
 
 function protoAck(ack: Ack) {
-	return Proto.AppendAck.toBinary(positions(ack, BigInt));
+	return encodeProto(Proto.AppendAckSchema, positions(ack, BigInt));
 }
 
 function input(count: number, match?: string, item: AppendRecord = record) {

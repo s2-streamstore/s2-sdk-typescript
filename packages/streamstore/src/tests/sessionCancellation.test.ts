@@ -17,6 +17,7 @@ import type { S2Stream } from "../stream.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	type LocalServer,
 	s2sAckFrame,
 	serveHttp1,
@@ -130,7 +131,7 @@ async function startH2Server(
 	const batchFrame = Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
+			body: encodeProto(Proto.ReadBatchSchema, {
 				records: [
 					{
 						seqNum: 0n,
@@ -146,7 +147,7 @@ async function startH2Server(
 	const boundedFrames = Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
+			body: encodeProto(Proto.ReadBatchSchema, {
 				records: ["a", "b"].map((body, seqNum) => ({
 					seqNum: BigInt(seqNum),
 					timestamp: 1n,

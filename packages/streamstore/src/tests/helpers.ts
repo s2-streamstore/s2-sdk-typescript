@@ -19,6 +19,12 @@ import {
 	type Server as NetServer,
 	type Socket,
 } from "node:net";
+import {
+	create,
+	type DescMessage,
+	type MessageInitShape,
+	toBinary,
+} from "@bufbuild/protobuf";
 import { afterEach } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
 import type { S2 } from "../index.js";
@@ -121,6 +127,13 @@ export function cleanupAfterEach(): (cleanup: () => Promise<unknown>) => void {
 	};
 }
 
+export function encodeProto<Desc extends DescMessage>(
+	schema: Desc,
+	init: MessageInitShape<Desc>,
+): Uint8Array {
+	return toBinary(schema, create(schema, init));
+}
+
 /** An s2s frame acking the records from `start` up to `end`. */
 export function s2sAckFrame(start: number, end: number): Buffer {
 	const position = (seqNum: number) => ({
@@ -130,7 +143,7 @@ export function s2sAckFrame(start: number, end: number): Buffer {
 	return Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.AppendAck.toBinary({
+			body: encodeProto(Proto.AppendAckSchema, {
 				start: position(start),
 				end: position(end),
 				tail: position(end),

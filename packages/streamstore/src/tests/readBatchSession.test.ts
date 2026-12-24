@@ -15,6 +15,7 @@ import type {
 import type { ReadBatch } from "../types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	type LocalServer,
 	serveHttp1,
 	serveHttp2,
@@ -54,7 +55,7 @@ function s2sEventFrame(event: WireEvent): Buffer {
 		return Buffer.from(
 			frameMessage({
 				terminal: false,
-				body: Proto.ReadBatch.toBinary({
+				body: encodeProto(Proto.ReadBatchSchema, {
 					records: [],
 					tail: {
 						seqNum: BigInt(event.tail.seqNum),
@@ -67,7 +68,7 @@ function s2sEventFrame(event: WireEvent): Buffer {
 	return Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
+			body: encodeProto(Proto.ReadBatchSchema, {
 				records: event.records.map((rec) => ({
 					seqNum: BigInt(rec.seqNum),
 					timestamp: BigInt(rec.timestamp ?? 1000 + rec.seqNum),

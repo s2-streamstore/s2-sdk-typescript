@@ -2,6 +2,7 @@
 
 import type { OutgoingHttpHeaders } from "node:http";
 import type { ClientHttp2Stream } from "node:http2";
+import { fromBinary } from "@bufbuild/protobuf";
 import createDebug from "debug";
 import { scheduleTimeout } from "../../../../internal/timer.js";
 
@@ -660,7 +661,8 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 									cancel();
 									return;
 								}
-								const proto = Proto.ReadBatch.fromBinary(
+								const proto = fromBinary(
+									Proto.ReadBatchSchema,
 									decodeFrameBody(frame, compression),
 								);
 								const tail = proto.tail
@@ -1046,7 +1048,7 @@ class S2SAppendSession implements TransportAppendSession {
 							}
 						}
 						const ackBytes = decodeFrameBody(frame, this.compression);
-						const protoAck = Proto.AppendAck.fromBinary(ackBytes);
+						const protoAck = fromBinary(Proto.AppendAckSchema, ackBytes);
 						const ack = protoAppendAckToJson(protoAck);
 
 						// Resolve the pending ack promise (FIFO)

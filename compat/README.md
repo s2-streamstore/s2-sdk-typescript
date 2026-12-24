@@ -93,6 +93,8 @@ they depend on timing.
 ## Not covered
 
 - Deno. The SDK dropped Deno support in #409.
+- Parcel. Parcel 2 requires `"@parcel/resolver-default": { "packageExports": true }`
+  to resolve `@bufbuild/protobuf/codegenv2`.
 - The other packages in this repository (`resumable-stream`, `patterns`) are
   not packed and installed.
 - Fixture dependencies are pinned in each `package.json` but have no lockfile.

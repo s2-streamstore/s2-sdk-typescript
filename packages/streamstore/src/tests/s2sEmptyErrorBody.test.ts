@@ -26,6 +26,7 @@ import { S2STransport } from "../lib/stream/transport/s2s/index.js";
 import { AppendInput, AppendRecord } from "../types.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	s2sAckFrame,
 	serveHttp1,
 	serveHttp2,
@@ -108,7 +109,7 @@ const s2sReadBatch = (seqNum: number, body: string) =>
 	Buffer.from(
 		frameMessage({
 			terminal: false,
-			body: Proto.ReadBatch.toBinary({
+			body: encodeProto(Proto.ReadBatchSchema, {
 				records: [
 					{
 						seqNum: BigInt(seqNum),

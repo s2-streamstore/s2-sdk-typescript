@@ -13,6 +13,7 @@ import {
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import {
 	cleanupAfterEach,
+	encodeProto,
 	serveHttp1,
 	serveHttp2,
 	waitFor,
@@ -117,7 +118,7 @@ function send(out: Writable, step: Step, s2s: boolean) {
 			seqNum: BigInt(p.seq_num),
 			timestamp: BigInt(p.timestamp),
 		});
-		const body = Proto.ReadBatch.toBinary({
+		const body = encodeProto(Proto.ReadBatchSchema, {
 			records: records.map((r) => ({
 				...position(r),
 				headers: [],

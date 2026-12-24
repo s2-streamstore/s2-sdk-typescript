@@ -1,4 +1,5 @@
 import type { ServerHttp2Stream } from "node:http2";
+import { fromBinary } from "@bufbuild/protobuf";
 import { describe, expect, it, vi } from "vitest";
 import type { RetryConfig } from "../common.js";
 import * as Proto from "../generated/proto/s2.js";
@@ -51,7 +52,8 @@ async function sessionOnServer({
 				frame;
 				frame = parser.parseFrame()
 			) {
-				const input = Proto.AppendInput.fromBinary(
+				const input = fromBinary(
+					Proto.AppendInputSchema,
 					decompressFrameBody(frame.body, frame.compression),
 				);
 				for (const record of input.records) {
