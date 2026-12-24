@@ -84,7 +84,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runtime: node, version: "20" }
           - { runtime: node, version: "22" }
           - { runtime: node, version: "24" }
           - { runtime: node, version: "26" }

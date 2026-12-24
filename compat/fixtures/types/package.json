@@ -5,6 +5,6 @@
     "typescript-oldest": "npm:typescript@5.0.4",
     "typescript-5": "npm:typescript@5.9.3",
     "typescript-current": "npm:typescript@7.1.2",
-    "@types/node": "20.19.0"
+    "@types/node": "22.13.14"
   }
 }

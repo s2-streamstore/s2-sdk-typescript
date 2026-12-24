@@ -27,6 +27,7 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # caches
 .eslintcache
 .cache
+.vitest
 *.tsbuildinfo
 
 # IntelliJ based IDEs
