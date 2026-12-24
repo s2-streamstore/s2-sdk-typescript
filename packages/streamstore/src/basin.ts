@@ -1,7 +1,8 @@
 import { validateBasinName } from "./basins.js";
 import type { RetryConfig, S2Compression } from "./common.js";
 import type { Client } from "./generated/client/types.gen.js";
-import { createApiClient } from "./lib/client.js";
+import { resolveAccessToken } from "./lib/access-token.js";
+import { cloneApiClientWithAuth, createApiClient } from "./lib/client.js";
 import type { EncryptionKeyInput } from "./lib/encryption.js";
 import { resolveEncryptionKey } from "./lib/encryption.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
@@ -74,29 +75,75 @@ export class S2Basin {
 	}
 
 	/**
+	 * Return a new basin handle authenticating with `accessToken` while sharing
+	 * the parent client's connection pool and `close()` lifecycle.
+	 *
+	 * All other settings are inherited from this handle. Parent handles, sibling
+	 * handles, and already-opened sessions keep their own access tokens.
+	 *
+	 * @throws {ValidationError} If `accessToken` is empty or invalid in an HTTP header.
+	 */
+	public withAccessToken(accessToken: string): S2Basin {
+		const token = resolveAccessToken(accessToken);
+		return new S2Basin(this.name, {
+			accessToken: token,
+			lifecycle: this.transportConfig.lifecycle,
+			baseUrl: this.transportConfig.baseUrl,
+			includeBasinHeader: this.transportConfig.basinName !== undefined,
+			retryConfig: this.retryConfig,
+			compression: this.transportConfig.compression,
+			http2: this.transportConfig.http2,
+			forceTransport: this.transportConfig.forceTransport,
+		});
+	}
+
+	/**
 	 * Create a stream-scoped helper bound to `this` basin.
 	 * @param name Stream name (1-253 bytes, no NUL bytes)
-	 * @throws {ValidationError} If the stream name, `encryptionKey`, or `streamConfig` is invalid.
+	 * @throws {ValidationError} If the stream name, `accessToken`, `encryptionKey`, or `streamConfig` is invalid.
 	 */
 	public stream(name: string, options?: StreamOptions) {
 		validateStreamName(name);
+		const rawToken = options?.accessToken;
+		const accessToken =
+			rawToken !== undefined
+				? resolveAccessToken(rawToken)
+				: this.transportConfig.accessToken;
 		const streamConfig = resolveStreamConfig(options?.streamConfig);
-		return new S2Stream(
-			name,
-			this.client,
-			{
-				...this.transportConfig,
-				encryptionKey: resolveEncryptionKey(options?.encryptionKey),
-				...(streamConfig !== undefined ? { streamConfig } : {}),
-				forceTransport:
-					options?.forceTransport ?? this.transportConfig.forceTransport,
-			},
-			this.retryConfig,
-		);
+		const transportConfig: TransportConfig = {
+			...this.transportConfig,
+			accessToken,
+			encryptionKey: resolveEncryptionKey(options?.encryptionKey),
+			...(streamConfig !== undefined ? { streamConfig } : {}),
+			forceTransport:
+				options?.forceTransport ?? this.transportConfig.forceTransport,
+		};
+		const client =
+			rawToken !== undefined
+				? (cloneApiClientWithAuth(this.client, () =>
+						Redacted.value(accessToken),
+					) ?? this.client)
+				: this.client;
+		return new S2Stream(name, client, transportConfig, this.retryConfig);
 	}
 }
 
+export interface BasinOptions {
+	/**
+	 * Override the access token used by this basin handle and any stream handles
+	 * or sessions derived from it, while sharing the parent client's connection
+	 * pool and `close()` lifecycle.
+	 */
+	accessToken?: string;
+}
+
 export interface StreamOptions {
+	/**
+	 * Override the access token used by this stream handle and any sessions
+	 * opened from it, while sharing the parent client's connection pool and
+	 * `close()` lifecycle.
+	 */
+	accessToken?: string;
 	forceTransport?: SessionTransports;
 	/**
 	 * Client-supplied encryption key for record data-plane calls (`append()`,

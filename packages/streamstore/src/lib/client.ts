@@ -476,6 +476,23 @@ export type ApiClient = Client & {
 	readonly onSend?: WeakMap<AbortSignal, () => void>;
 };
 
+type ApiClientOptions = Pick<
+	TransportConfig,
+	| "compression"
+	| "connectionTimeoutMillis"
+	| "lifecycle"
+	| "http2"
+	| "forceTransport"
+>;
+
+type ApiClientFactoryConfig = {
+	baseUrl: string;
+	headers: Record<string, string>;
+	options: ApiClientOptions;
+};
+
+const apiClientConfigs = new WeakMap<Client, ApiClientFactoryConfig>();
+
 /** A client for the generated API with normalized errors and abort handling. */
 export function createApiClient(
 	baseUrl: string,
@@ -487,14 +504,7 @@ export function createApiClient(
 		lifecycle,
 		http2,
 		forceTransport,
-	}: Pick<
-		TransportConfig,
-		| "compression"
-		| "connectionTimeoutMillis"
-		| "lifecycle"
-		| "http2"
-		| "forceTransport"
-	>,
+	}: ApiClientOptions,
 ): ApiClient {
 	// Runtimes with usable HTTP/2 send unary calls over the client's pool when they can.
 	const unaryHttp2: UnaryHttp2 | undefined =
@@ -540,5 +550,27 @@ export function createApiClient(
 			return request;
 		});
 	}
-	return Object.assign(client, { lifecycle, onSend });
+	const apiClient = Object.assign(client, { lifecycle, onSend });
+	apiClientConfigs.set(apiClient, {
+		baseUrl,
+		headers: { ...headers },
+		options: {
+			compression,
+			connectionTimeoutMillis,
+			lifecycle,
+			http2,
+			forceTransport,
+		},
+	});
+	return apiClient;
+}
+
+/** Create a sibling API client with a different auth callback and identical transport settings. */
+export function cloneApiClientWithAuth(
+	client: Client,
+	auth: () => string,
+): ApiClient | undefined {
+	const config = apiClientConfigs.get(client);
+	if (!config) return undefined;
+	return createApiClient(config.baseUrl, auth, config.headers, config.options);
 }

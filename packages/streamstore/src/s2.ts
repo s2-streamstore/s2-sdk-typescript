@@ -1,5 +1,5 @@
 import { S2AccessTokens } from "./accessTokens.js";
-import { S2Basin } from "./basin.js";
+import { type BasinOptions, S2Basin } from "./basin.js";
 import { S2Basins, validateBasinName } from "./basins.js";
 import {
 	type RetryConfig,
@@ -10,6 +10,7 @@ import {
 import { S2Endpoints } from "./endpoints.js";
 import { ValidationError } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
+import { resolveAccessToken } from "./lib/access-token.js";
 import { createApiClient } from "./lib/client.js";
 import { ClientLifecycle } from "./lib/lifecycle.js";
 import * as Redacted from "./lib/redacted.js";
@@ -21,11 +22,18 @@ import { S2Locations } from "./locations.js";
 import { S2Metrics } from "./metrics.js";
 import { S2NetworkPolicies } from "./networkPolicies.js";
 
-/**
- * Characters valid in an HTTP header value, which the token is sent in,
- * with no trailing space or tab (invalid in HTTP/2 per RFC 9113 §8.2.1).
- */
-const ACCESS_TOKEN_REGEX = /^[\t\x20-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff]$/;
+interface DerivedS2Init {
+	accessToken: Redacted.Redacted;
+	lifecycle: ClientLifecycle;
+	endpoints: S2Endpoints;
+	retryConfig: Required<RetryConfig>;
+	compression: S2Compression;
+	http2: Http2Settings;
+	forceTransport?: SessionTransports;
+}
+
+// Handoff for `S2.prototype.withAccessToken` so the public constructor signature stays clean.
+let pendingDerivedInit: DerivedS2Init | undefined;
 
 function resolveRetryConfig(options: S2ClientOptions): Required<RetryConfig> {
 	const { retry = {} } = options;
@@ -101,9 +109,9 @@ function validateCompression(compression: S2Compression): void {
 export class S2 implements Disposable {
 	private readonly accessToken: Redacted.Redacted;
 	private readonly client: Client;
-	private readonly lifecycle = new ClientLifecycle();
+	private readonly lifecycle: ClientLifecycle;
 	private readonly endpoints: S2Endpoints;
-	private readonly retryConfig: RetryConfig;
+	private readonly retryConfig: Required<RetryConfig>;
 	private readonly compression: S2Compression;
 	private readonly http2: Http2Settings;
 	private readonly forceTransport?: SessionTransports;
@@ -133,38 +141,43 @@ export class S2 implements Disposable {
 
 	/** @throws {ValidationError} If a client setting is invalid. */
 	constructor(options: S2ClientOptions) {
-		const {
-			accessToken,
-			endpoints,
-			compression = "none",
-			http2,
-			forceTransport,
-		} = options ?? {};
-		if (
-			typeof accessToken !== "string" ||
-			!ACCESS_TOKEN_REGEX.test(accessToken)
-		) {
-			throw new ValidationError(
-				"Invalid access token: it must be non-empty and valid in an HTTP header.",
+		const derived = pendingDerivedInit;
+		if (derived) {
+			pendingDerivedInit = undefined;
+			this.accessToken = derived.accessToken;
+			this.lifecycle = derived.lifecycle;
+			this.endpoints = derived.endpoints;
+			this.retryConfig = derived.retryConfig;
+			this.compression = derived.compression;
+			this.http2 = derived.http2;
+			this.forceTransport = derived.forceTransport;
+		} else {
+			const {
+				accessToken,
+				endpoints,
+				compression = "none",
+				http2,
+				forceTransport,
+			} = options ?? {};
+			this.accessToken = resolveAccessToken(accessToken);
+			this.lifecycle = new ClientLifecycle();
+			this.retryConfig = resolveRetryConfig(options);
+			this.endpoints = new S2Endpoints(
+				endpoints instanceof S2Endpoints
+					? { account: endpoints.account.raw, basin: endpoints.basin.raw }
+					: endpoints,
 			);
+			validateCompression(compression);
+			this.compression = compression;
+			this.http2 = resolveHttp2Settings(http2);
+			if (
+				forceTransport !== undefined &&
+				forceTransport !== "fetch" &&
+				forceTransport !== "s2s"
+			)
+				throw new ValidationError('forceTransport must be "fetch" or "s2s"');
+			this.forceTransport = forceTransport;
 		}
-		this.accessToken = Redacted.make(accessToken);
-		this.retryConfig = resolveRetryConfig(options);
-		this.endpoints = new S2Endpoints(
-			endpoints instanceof S2Endpoints
-				? { account: endpoints.account.raw, basin: endpoints.basin.raw }
-				: endpoints,
-		);
-		validateCompression(compression);
-		this.compression = compression;
-		this.http2 = resolveHttp2Settings(http2);
-		if (
-			forceTransport !== undefined &&
-			forceTransport !== "fetch" &&
-			forceTransport !== "s2s"
-		)
-			throw new ValidationError('forceTransport must be "fetch" or "s2s"');
-		this.forceTransport = forceTransport;
 		this.client = createApiClient(
 			this.endpoints.accountBaseUrl(),
 			() => Redacted.value(this.accessToken),
@@ -185,6 +198,35 @@ export class S2 implements Disposable {
 		this.metrics = new S2Metrics(this.client, this.retryConfig);
 	}
 
+	/**
+	 * Return a new client authenticating with `accessToken` while sharing this
+	 * client's connection pool and {@link close} lifecycle.
+	 *
+	 * Endpoints, retry settings, timeouts, compression, and transport settings
+	 * are inherited from this client. Calling `close()` on either client closes
+	 * the shared client and pool. Parent handles, sibling handles, and
+	 * already-opened sessions keep their own access tokens.
+	 *
+	 * @throws {ValidationError} If `accessToken` is empty or invalid in an HTTP header.
+	 */
+	public withAccessToken(accessToken: string): S2 {
+		const token = resolveAccessToken(accessToken);
+		pendingDerivedInit = {
+			accessToken: token,
+			lifecycle: this.lifecycle,
+			endpoints: this.endpoints,
+			retryConfig: { ...this.retryConfig },
+			compression: this.compression,
+			http2: { ...this.http2 },
+			forceTransport: this.forceTransport,
+		};
+		try {
+			return new S2(undefined as unknown as S2ClientOptions);
+		} finally {
+			pendingDerivedInit = undefined;
+		}
+	}
+
 	/** Abort outstanding calls and sessions and release this client's connections. */
 	public close(): void {
 		this.lifecycle.close();
@@ -198,12 +240,16 @@ export class S2 implements Disposable {
 	 * Create a basin-scoped client bound to a specific basin name.
 	 *
 	 * @param name Basin name (8-48 characters, lowercase alphanumeric and hyphens, no leading/trailing hyphens).
-	 * @throws {ValidationError} If the basin name is invalid.
+	 * @param options Optional basin handle overrides (such as `accessToken`).
+	 * @throws {ValidationError} If the basin name or `options.accessToken` is invalid.
 	 */
-	public basin(name: string) {
+	public basin(name: string, options?: BasinOptions) {
 		validateBasinName(name);
+		const rawToken = options?.accessToken;
+		const accessToken =
+			rawToken !== undefined ? resolveAccessToken(rawToken) : this.accessToken;
 		return new S2Basin(name, {
-			accessToken: this.accessToken,
+			accessToken,
 			lifecycle: this.lifecycle,
 			baseUrl: this.endpoints.basinBaseUrl(name),
 			includeBasinHeader: this.endpoints.includeBasinHeader,
