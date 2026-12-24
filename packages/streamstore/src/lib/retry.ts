@@ -77,9 +77,7 @@ const debugSession = createDebug("s2:retry:session");
 
 /** Type for ReadableStream with optional async iterator support. */
 type ReadableStreamWithAsyncIterator<T> = ReadableStream<T> & {
-	[Symbol.asyncIterator]?: (options?: {
-		preventCancel?: boolean;
-	}) => AsyncIterableIterator<T>;
+	values?: (options?: { preventCancel?: boolean }) => AsyncIterableIterator<T>;
 };
 
 /**
@@ -1055,7 +1053,8 @@ abstract class BaseRetryReadSession<
 	}): AsyncIterableIterator<Item> {
 		const proto =
 			ReadableStream.prototype as ReadableStreamWithAsyncIterator<Item>;
-		const fn = proto[Symbol.asyncIterator];
+		// Bun before 1.4 ignores the options of [Symbol.asyncIterator]().
+		const fn = proto.values;
 		if (typeof fn === "function") {
 			try {
 				return fn.call(this, options);
