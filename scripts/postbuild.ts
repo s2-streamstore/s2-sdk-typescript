@@ -32,7 +32,7 @@ const cjsNodeBuiltinPath = join(
 );
 const cjsNodeBuiltin = readFileSync(cjsNodeBuiltinPath, "utf-8");
 const downleveledDynamicImport =
-	/Promise\.resolve\(`\$\{(\s*\/\* webpackIgnore: true \*\/\s*\/\* @vite-ignore \*\/\s*specifier)\}`\)\.then\(s => require\(s\)\)/;
+	/Promise\.resolve\(`\$\{(\s*\/\* webpackIgnore: true \*\/\s*\/\* @vite-ignore \*\/\s*specifier)\}`\)\.then\(s => (?:__importStar\(require\(s\)\)|require\(s\))\)/;
 if (!downleveledDynamicImport.test(cjsNodeBuiltin)) {
 	throw new Error(
 		`Expected TypeScript-downleveled dynamic import in ${cjsNodeBuiltinPath}`,

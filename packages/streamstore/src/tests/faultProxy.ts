@@ -121,18 +121,24 @@ export async function startFaultProxy(target: {
 			upstream.pause();
 		}
 		client.on("data", (chunk) => {
+			const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
 			// The preface may arrive split over several chunks.
 			if (conn.http2 === undefined) {
-				conn.first = Buffer.concat([conn.first, chunk]);
+				conn.first = Buffer.concat([conn.first, buf]);
 				if (conn.first.length >= H2_PREFACE.length) {
 					conn.http2 = conn.first
 						.subarray(0, H2_PREFACE.length)
 						.equals(H2_PREFACE);
 				}
 			}
-			upstream.write(chunk);
+			upstream.write(buf);
 		});
-		upstream.on("data", (chunk) => forwardFromServer(conn, chunk));
+		upstream.on("data", (chunk) =>
+			forwardFromServer(
+				conn,
+				typeof chunk === "string" ? Buffer.from(chunk) : chunk,
+			),
+		);
 		client.on("end", () => upstream.end());
 		upstream.on("end", () => client.end());
 		for (const socket of [client, upstream]) {

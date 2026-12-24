@@ -8,6 +8,7 @@ import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import type {
 	ReadRecord as InternalReadRecord,
 	SessionTransports,
+	StreamAsyncIterator,
 	TransportReadEvent,
 	TransportReadSession,
 } from "../lib/stream/types.js";
@@ -615,9 +616,7 @@ class ManualBatchTransport
 		return undefined;
 	}
 
-	[Symbol.asyncIterator](): AsyncIterableIterator<
-		TransportReadEvent<"string">
-	> {
+	[Symbol.asyncIterator](): StreamAsyncIterator<TransportReadEvent<"string">> {
 		const fn = (ReadableStream.prototype as any)[Symbol.asyncIterator];
 		if (typeof fn === "function") return fn.call(this);
 		throw new Error("not supported");

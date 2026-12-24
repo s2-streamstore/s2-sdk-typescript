@@ -2,6 +2,7 @@
   "compilerOptions": {
     "lib": ["ESNext", "DOM"],
     "target": "ESNext",
+    "types": ["node", "bun"],
     "module": "NodeNext",
     "moduleDetection": "force",
     "jsx": "react-jsx",
