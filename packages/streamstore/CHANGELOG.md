@@ -1,5 +1,18 @@
 # @s2-dev/streamstore
 
+## 0.36.5
+
+### Patch Changes
+
+- 7bb0acf: Add `withAccessToken()` on `S2`, `S2Basin`, and `S2Stream`, plus an optional `accessToken` option on `s2.basin()` and `basin.stream()`, to derive handles with a different access token while sharing the parent client's connection pool and `close()` lifecycle.
+- 681dfcb: Add client ergonomics improvements:
+  
+  - Add `S2Endpoints.single(endpoint)` to configure one direct endpoint for both account and basin requests (sending `s2-basin`, useful for single-host deployments such as `s2-lite`).
+  - Report a clearer `ValidationError` when an endpoint includes a path (explaining to pass the origin only because the SDK adds `/v1`), without echoing the input.
+  - Implement `Disposable` (`[Symbol.dispose]()`) on `S2`, delegating to `close()` so short-lived clients can use `using`.
+- e40901e: Fix browser bundling with esbuild (and eliminate Vite/webpack warnings about `node:http2`) and preserve Node built-in resolution when bundling the CommonJS entry with webpack by loading Node built-ins (`node:http2`, `node:zlib`, `node:http`, `node:https`, `node:stream`) through a shared helper that prefers `process.getBuiltinModule` and keeps native `import()` in CommonJS output.
+- e442c5b: Fix `TS2320` declaration conflicts on `AcksStream`, `ReadSession`, `ReadBatchSession`, and internal stream types when `ReadableStream` already declares async iteration (TypeScript 6/7 DOM types, TypeScript 5 with `dom.asynciterable`, or `@types/node` without `dom`), so published `.d.ts` files typecheck cleanly with `skipLibCheck: false` across TypeScript 5.0–7.0. Also declare `values()` on `ReadSession` and `ReadBatchSession` when omitted from DOM libs and implement `[Symbol.asyncDispose]()` on fallback stream iterators.
+
 ## 0.36.4
 
 ### Patch Changes
