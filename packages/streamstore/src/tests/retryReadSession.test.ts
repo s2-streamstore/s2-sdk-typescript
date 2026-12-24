@@ -5,6 +5,7 @@ import { RetryReadSession } from "../lib/retry.js";
 import type {
 	ReadRecord as InternalReadRecord,
 	ReadArgs,
+	StreamAsyncIterator,
 	TransportReadEvent,
 	TransportReadSession,
 } from "../lib/stream/types.js";
@@ -107,11 +108,11 @@ class FakeReadSession<Format extends "string" | "bytes" = "string">
 	}
 
 	// Implement AsyncIterable (for await...of support)
-	[Symbol.asyncIterator](): AsyncIterableIterator<TransportReadEvent<Format>> {
+	[Symbol.asyncIterator](): StreamAsyncIterator<TransportReadEvent<Format>> {
 		const fn = (ReadableStream.prototype as any)[Symbol.asyncIterator];
 		if (typeof fn === "function") return fn.call(this);
 		const reader = this.getReader();
-		return {
+		const iterator: any = {
 			next: async () => {
 				const r = await reader.read();
 				if (r.done) return { done: true, value: undefined };
@@ -129,6 +130,12 @@ class FakeReadSession<Format extends "string" | "bytes" = "string">
 				return this;
 			},
 		};
+		if (typeof Symbol.asyncDispose === "symbol") {
+			iterator[Symbol.asyncDispose] = async () => {
+				await iterator.return();
+			};
+		}
+		return iterator as StreamAsyncIterator<TransportReadEvent<Format>>;
 	}
 
 	// Implement AsyncDisposable (using Disposable)
@@ -157,11 +164,11 @@ class ThrowingReadSession<Format extends "string" | "bytes" = "string">
 		return undefined;
 	}
 
-	[Symbol.asyncIterator](): AsyncIterableIterator<TransportReadEvent<Format>> {
+	[Symbol.asyncIterator](): StreamAsyncIterator<TransportReadEvent<Format>> {
 		const fn = (ReadableStream.prototype as any)[Symbol.asyncIterator];
 		if (typeof fn === "function") return fn.call(this);
 		const reader = this.getReader();
-		return {
+		const iterator: any = {
 			next: async () => {
 				const r = await reader.read();
 				if (r.done) return { done: true, value: undefined };
@@ -179,6 +186,12 @@ class ThrowingReadSession<Format extends "string" | "bytes" = "string">
 				return this;
 			},
 		};
+		if (typeof Symbol.asyncDispose === "symbol") {
+			iterator[Symbol.asyncDispose] = async () => {
+				await iterator.return();
+			};
+		}
+		return iterator as StreamAsyncIterator<TransportReadEvent<Format>>;
 	}
 
 	async [Symbol.asyncDispose](): Promise<void> {
@@ -235,9 +248,7 @@ class ManualReadSession
 		this.tail = tail;
 	}
 
-	[Symbol.asyncIterator](): AsyncIterableIterator<
-		TransportReadEvent<"string">
-	> {
+	[Symbol.asyncIterator](): StreamAsyncIterator<TransportReadEvent<"string">> {
 		const fn = (ReadableStream.prototype as any)[Symbol.asyncIterator];
 		if (typeof fn === "function") return fn.call(this);
 		throw new Error("not supported");

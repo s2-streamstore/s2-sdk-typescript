@@ -178,7 +178,8 @@ export async function serveHttp2(
 		open++;
 		stream.on("close", () => open--);
 		stream.on("error", () => {});
-		onStream(stream, headers);
+		// `@types/node` 26 picks `Http2ServerEventMap["stream"]` from `Http2SessionEventMap` (`Http2Stream`) instead of `ServerHttp2Stream`.
+		onStream(stream as ServerHttp2Stream, headers);
 	});
 	return {
 		origin: await listen(server),

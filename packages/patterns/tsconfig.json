@@ -10,7 +10,6 @@
 		"esModuleInterop": true,
 		"skipLibCheck": true,
 		"forceConsistentCasingInFileNames": true,
-		"baseUrl": ".",
 		"paths": {
 			"@s2-dev/streamstore": ["../streamstore/dist/esm/index.d.ts"]
 		}
