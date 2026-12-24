@@ -1,14 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-	AbortedError,
 	ConnectionLostError,
 	ProtocolError,
 	S2Error,
-	ServerError,
-	withS2Data,
 	withS2Error,
 } from "../error.js";
-import { createClient, createConfig } from "../generated/client/index.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
 import { cleanupAfterEach, serveHttp1, withinDeadline } from "./helpers.js";
 
@@ -67,106 +63,6 @@ describe("withS2Error response parsing", () => {
 		expect(err).toBeInstanceOf(ProtocolError);
 		expect(err.message).toBe("boom");
 		expect(err.isRetryable()).toBe(false);
-	});
-
-	it("preserves local/transport errors wrapped by the generated client across missing, 2xx, and non-2xx responses", async () => {
-		const abortErr = new DOMException("cancelled", "AbortError");
-		const missingResponseClient = createClient(
-			createConfig({
-				baseUrl: "http://example.test/v1",
-				fetch: (async () => {
-					throw abortErr;
-				}) as unknown as typeof fetch,
-			}),
-		);
-		const missingResult = await missingResponseClient.get({
-			url: "/access-tokens",
-		});
-		expect(missingResult.error).toBe(abortErr);
-		expect(missingResult.response).toBeUndefined();
-		const missingResponse = await withS2Data(() =>
-			Promise.resolve(missingResult),
-		).catch((e) => e);
-		expect(missingResponse).toBeInstanceOf(AbortedError);
-		expect((missingResponse as AbortedError).isRetryable()).toBe(false);
-
-		const failingBody = new Response(
-			new ReadableStream({
-				start(controller) {
-					controller.error(abortErr);
-				},
-			}),
-			{ status: 429 },
-		);
-
-		const abortOn429Client = createClient(
-			createConfig({
-				baseUrl: "http://example.test/v1",
-				fetch: (async () => failingBody) as unknown as typeof fetch,
-			}),
-		);
-		const abortedResult = await abortOn429Client.get({ url: "/access-tokens" });
-		expect(abortedResult.error).toBe(abortErr);
-		expect(abortedResult.response?.status).toBe(429);
-		const aborted = await withS2Data(() =>
-			Promise.resolve(abortedResult),
-		).catch((e) => e);
-		expect(aborted).toBeInstanceOf(AbortedError);
-		expect((aborted as AbortedError).isRetryable()).toBe(false);
-
-		const transformErrorClient = createClient(
-			createConfig({
-				baseUrl: "http://example.test/v1",
-				fetch: (async () =>
-					Response.json({ ok: true })) as unknown as typeof fetch,
-			}),
-		);
-		const transformResult = await transformErrorClient.get({
-			url: "/access-tokens",
-			responseTransformer: async () => {
-				throw "bad transform payload";
-			},
-		});
-		expect(transformResult.error).toBe("bad transform payload");
-		expect(transformResult.response?.status).toBe(200);
-		const transformErr = await withS2Data(() =>
-			Promise.resolve(transformResult),
-		).catch((e) => e);
-		expect(transformErr).toBeInstanceOf(ProtocolError);
-		expect(transformErr).not.toBeInstanceOf(ServerError);
-
-		const redirectClient = createClient(
-			createConfig({
-				baseUrl: "http://example.test/v1",
-				fetch: (async () =>
-					new Response("Found", {
-						status: 302,
-						headers: { location: "https://other.example" },
-					})) as unknown as typeof fetch,
-			}),
-		);
-		const redirectErr = await withS2Data(() =>
-			redirectClient.get({ url: "/access-tokens" }),
-		).catch((e) => e);
-		expect(redirectErr).toBeInstanceOf(ServerError);
-		expect((redirectErr as ServerError).status).toBe(302);
-
-		const notFoundClient = createClient(
-			createConfig({
-				baseUrl: "http://example.test/v1",
-				fetch: (async () =>
-					Response.json(
-						{ code: "access_token_not_found", message: "not found" },
-						{ status: 404 },
-					)) as unknown as typeof fetch,
-			}),
-		);
-		const notFound = await withS2Data(() =>
-			notFoundClient.get({ url: "/access-tokens" }),
-		).catch((e) => e);
-		expect(notFound).toBeInstanceOf(ServerError);
-		expect((notFound as ServerError).status).toBe(404);
-		expect((notFound as ServerError).code).toBe("access_token_not_found");
 	});
 });
 

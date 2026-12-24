@@ -109,6 +109,10 @@ export interface ErrorContext {
 	readonly attempts: number;
 }
 
+// BASE_MESSAGE, NO_SIDE_EFFECTS, and RECONNECT_ADVISED are tagged @hidden
+// (not @internal) so stripInternal keeps them in emitted .d.ts files,
+// preserving structural type-guard narrowing across subclasses and mixed
+// ESM/CJS S2Error instances while hiding them from TypeDoc.
 const ERROR_CONTEXT = Symbol("s2.errorContext");
 const BASE_MESSAGE = Symbol("s2.baseMessage");
 const FORMAT_DETAIL = Symbol("s2.formatDetail");
@@ -1158,24 +1162,14 @@ export function s2Error(error: unknown, source?: "transport"): S2Error {
 	);
 }
 
-function hasNonOkResponse(
-	response: { ok?: boolean; status?: number } | undefined,
-): boolean {
-	if (!response) return false;
-	if (response.ok !== undefined) return !response.ok;
-	return (
-		typeof response.status === "number" &&
-		(response.status < 200 || response.status >= 300)
-	);
-}
-
 /**
  * Normalize an error returned by the generated client in `{ error, response }`
  * mode into a typed {@link S2Error}.
  *
  * Uses `s2Error` when no `response` was received so pre-request `TypeError`s
- * (such as invalid headers) stay non-retryable `ProtocolError` while typed
- * `S2Error`s from `fetchReportingAborts` pass through unchanged.
+ * (such as invalid headers or foreign `AbortSignal`s) fail fast as
+ * non-retryable `ProtocolError`, while typed `S2Error`s from
+ * `fetchReportingAborts` pass through unchanged.
  *
  * @internal
  */
@@ -1193,13 +1187,9 @@ export function clientCallError(
 	if (!response) {
 		return s2Error(error ?? new ProtocolError("Missing HTTP response"));
 	}
-	if (
-		!hasNonOkResponse(response) ||
-		(error instanceof Error && !(error instanceof ServerError))
-	) {
-		return responseError(error);
-	}
-	return makeServerError(response, error);
+	return error instanceof Error && !(error instanceof ServerError)
+		? responseError(error)
+		: makeServerError(response, error);
 }
 
 /** @internal */
@@ -1212,9 +1202,8 @@ export async function withS2Error<T>(fn: () => Promise<T>): Promise<T> {
 		if (
 			result &&
 			typeof result === "object" &&
-			((Object.prototype.hasOwnProperty.call(result, "error") &&
-				result.error !== undefined) ||
-				hasNonOkResponse(result.response))
+			Object.prototype.hasOwnProperty.call(result, "error") &&
+			result.error !== undefined
 		) {
 			throw clientCallError(result.response, result.error);
 		}
@@ -1252,7 +1241,7 @@ export async function withS2Data<T>(
 				Object.prototype.hasOwnProperty.call(res, "response"))
 		) {
 			const status = (res.response?.status as number | undefined) ?? 500;
-			if (res.error !== undefined || hasNonOkResponse(res.response)) {
+			if (res.error !== undefined) {
 				throw clientCallError(res.response, res.error);
 			}
 			if (typeof res.data !== "undefined") return res.data as T;
