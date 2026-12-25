@@ -650,6 +650,8 @@ it("emits Producer onAppend once per batch and isolates A5d packing from slow ob
 	const order: string[] = [];
 	const states: Array<{ ackedRecords: number; unackedRecords: number }> = [];
 	let producer!: ProducerImpl;
+	let t0!: Awaited<ReturnType<ProducerImpl["submit"]>>;
+	let ticketRaceDuringCb: unknown;
 
 	const session = await RetryAppendSession.create(
 		async () => ({
@@ -683,14 +685,22 @@ it("emits Producer onAppend once per batch and isolates A5d packing from slow ob
 					unackedRecords: st.unackedRecords,
 				});
 				order.push(`cb:${ev.ack.start.seqNum}`);
-				// Slow observer must not inflate batch 2's A5d completion timestamp.
-				if (ev.ack.start.seqNum === 0) vi.advanceTimersByTime(100);
+				if (ev.ack.start.seqNum === 0) {
+					// Ticket must still be unsettled while onAppend is running (A10).
+					void Promise.race([t0.ack(), Promise.resolve("pending")]).then(
+						(winner) => {
+							ticketRaceDuringCb = winner;
+						},
+					);
+					// Slow observer must not inflate batch 2's A5d completion timestamp.
+					vi.advanceTimersByTime(100);
+				}
 			},
 		},
 	);
 	producer = new ProducerImpl(new Batcher({ lingerMillis: 5 }), session);
 
-	const t0 = await producer.submit(AppendRecord.string({ body: "w0" }));
+	t0 = await producer.submit(AppendRecord.string({ body: "w0" }));
 	const p0 = t0.ack().then((ack) => {
 		order.push(`ticket:${ack.seqNum}`);
 		return ack;
@@ -741,6 +751,7 @@ it("emits Producer onAppend once per batch and isolates A5d packing from slow ob
 		{ ackedRecords: 3, unackedRecords: 0 },
 	]);
 	expect(order.indexOf("cb:0")).toBe(0);
+	expect(ticketRaceDuringCb).toBe("pending");
 	expect(order.indexOf("cb:1")).toBeGreaterThan(0);
 	expect(order.indexOf("cb:1")).toBeLessThan(order.indexOf("ticket:1"));
 	expect(order.indexOf("cb:1")).toBeLessThan(order.indexOf("flush"));
@@ -906,6 +917,8 @@ it("wires public fetch sessions, isolates ack mutation, avoids extra clock reads
 
 	let nextSeq = 0;
 	const postReleases: Array<() => void> = [];
+	const fetchObservedAt: number[] = [];
+	let trackFetchAt = true;
 	vi.stubGlobal(
 		"fetch",
 		async (input: Request | string, init?: RequestInit) => {
@@ -918,6 +931,7 @@ it("wires public fetch sessions, isolates ack mutation, avoids extra clock reads
 					headers: { "content-type": "text/event-stream" },
 				});
 			}
+			if (trackFetchAt) fetchObservedAt.push(performance.now());
 			await new Promise<void>((resolve) => postReleases.push(resolve));
 			const start = nextSeq;
 			const parsed = (await req.json()) as { records: unknown[] };
@@ -957,17 +971,31 @@ it("wires public fetch sessions, isolates ack mutation, avoids extra clock reads
 		.stream("fetch-stream", { timing: timingOpts });
 	expect(appendReads).toBe(1);
 
-	// 1. Public fetch AppendSession + ack isolation.
-	const session = await stream.appendSession();
-	const sTicket = await session.submit(
-		AppendInput.create([AppendRecord.string({ body: "s0" })]),
-	);
-	await vi.advanceTimersByTimeAsync(10);
-	postReleases.shift()!();
-	const sAck = await sTicket.ack();
-	expect(sAck.start.seqNum).toBe(0);
-	expect(session.state().lastAck?.start.seqNum).toBe(0);
-	await session.close();
+	// 1. Public fetch AppendSession + ack isolation + sentAt recorded after serialization.
+	const origStringify = JSON.stringify;
+	const stringifySpy = vi
+		.spyOn(JSON, "stringify")
+		.mockImplementation((...a) => {
+			vi.advanceTimersByTime(3);
+			return origStringify(...(a as [unknown]));
+		});
+	try {
+		const session = await stream.appendSession();
+		const sTicket = await session.submit(
+			AppendInput.create([AppendRecord.string({ body: "s0" })]),
+		);
+		await vi.advanceTimersByTimeAsync(10);
+		postReleases.shift()!();
+		const sAck = await sTicket.ack();
+		expect(sAck.start.seqNum).toBe(0);
+		expect(session.state().lastAck?.start.seqNum).toBe(0);
+		// sentAt must match fetch() handoff (after 3ms serialization), not pre-serialization submit.
+		expect(appendEvents[0]!.sentAt).toBe(fetchObservedAt[0]);
+		expect(appendEvents[0]!.sentAt - appendEvents[0]!.acceptedAt).toBe(3);
+		await session.close();
+	} finally {
+		stringifySpy.mockRestore();
+	}
 
 	// 2. Public fetch Producer under maxUnackedBytes backpressure + ack isolation.
 	const producer = await stream.producer({
@@ -1022,7 +1050,30 @@ it("wires public fetch sessions, isolates ack mutation, avoids extra clock reads
 		"readBatchSession",
 	]);
 
+	// 3b. Unary plain-fetch append() also records sentAt after serialization.
+	const unaryStringifySpy = vi
+		.spyOn(JSON, "stringify")
+		.mockImplementation((...a) => {
+			vi.advanceTimersByTime(4);
+			return origStringify(...(a as [unknown]));
+		});
+	try {
+		const unaryPromise = stream.append(
+			AppendInput.create([AppendRecord.string({ body: "u0" })]),
+		);
+		await vi.advanceTimersByTimeAsync(10);
+		postReleases.shift()!();
+		await unaryPromise;
+		const unaryEv = appendEvents.at(-1)!;
+		expect(unaryEv.operation).toBe("append");
+		expect(unaryEv.sentAt).toBe(fetchObservedAt.at(-1));
+		expect(unaryEv.sentAt - unaryEv.acceptedAt).toBe(4);
+	} finally {
+		unaryStringifySpy.mockRestore();
+	}
+
 	// 4. Disabled Producer reads no more clocks than an unconfigured baseline.
+	trackFetchAt = false;
 	const countClockCalls = async (target: typeof stream) => {
 		const spy = vi.spyOn(performance, "now");
 		try {
