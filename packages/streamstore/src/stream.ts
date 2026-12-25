@@ -26,6 +26,7 @@ import {
 } from "./lib/encryption.js";
 import * as Redacted from "./lib/redacted.js";
 import { withRetries } from "./lib/retry.js";
+import { copyAck } from "./lib/stream/append-state.js";
 import { createSessionTransport } from "./lib/stream/factory.js";
 import {
 	streamAppend,
@@ -44,12 +45,18 @@ import {
 	streamConfigHeaders,
 } from "./lib/stream-config.js";
 import {
+	computeSeqNumRanges,
+	invokeTimingCallback,
+	resolveTimingConfig,
+	type TimingConfig,
+} from "./lib/timing.js";
+import {
 	type Producer,
 	ProducerImpl,
 	type ProducerOptions,
 } from "./producer.js";
 import * as Types from "./types.js";
-import { isCommandRecord } from "./utils.js";
+import { isCommandRecord, meteredBytes } from "./utils.js";
 
 type RequestOptionsWithHeaders = S2RequestOptions & {
 	headers?: Record<string, string>;
@@ -279,6 +286,40 @@ export class S2Stream {
 	}
 
 	/**
+	 * Return a new stream handle configured with opt-in monotonic timing
+	 * callbacks (`onAppend`, `onRead`; A10, R11) while sharing the parent
+	 * client's connection pool and `close()` lifecycle (C13).
+	 *
+	 * Callbacks omitted (`undefined`) inherit from this handle; functions replace
+	 * any inherited callback (never chained); `null` explicitly suppresses
+	 * inheritance with zero timing overhead. Preserves `accessToken`,
+	 * `encryptionKey`, and `streamConfig`. Sibling handles and already-opened
+	 * sessions are unaffected.
+	 *
+	 * @throws {ValidationError} If `timing` or either callback is invalid.
+	 * @throws {ClientClosedError} If the stream or client is closed.
+	 */
+	public withTiming(timing: TimingConfig): S2Stream {
+		const op = this.opScope("withTiming", true);
+		const resolvedTiming = withOpScope(op, () => {
+			if (!timing || typeof timing !== "object" || Array.isArray(timing)) {
+				throw new ValidationError("timing must be an object");
+			}
+			return resolveTimingConfig(timing, this.transportConfig.timing);
+		});
+		this.ensureOpen(op);
+		return new S2Stream(
+			this.name,
+			this.client,
+			{
+				...this.transportConfig,
+				timing: resolvedTiming,
+			},
+			this.retryConfig,
+		);
+	}
+
+	/**
 	 * Check the tail position of the stream.
 	 *
 	 * Returns the next sequence number and timestamp to be assigned (`tail`).
@@ -339,11 +380,12 @@ export class S2Stream {
 			this.toReadArgs(input, as),
 		);
 		const waitMillis = (readArgs.wait ?? 0) * 1000;
+		const onRead = this.transportConfig.timing?.onRead;
 		return await withRetries(
 			retry_policy === "unbounded"
 				? { ...this.retryConfig, maxAttempts: Infinity }
 				: this.retryConfig,
-			async (signal, headers) => {
+			async (signal, headers, attempt) => {
 				const genBatch = await streamRead(this.name, this.client, readArgs, {
 					...callOptions,
 					headers: { ...callOptions?.headers, ...headers },
@@ -355,6 +397,25 @@ export class S2Stream {
 						? fromAPIReadBatchBytes(genBatch)
 						: fromAPIReadBatchString(genBatch)
 				) as Types.ReadBatch<Format>;
+				if (onRead && batch.records.length > 0) {
+					const receivedAt = performance.now();
+					invokeTimingCallback(
+						onRead,
+						() => ({
+							operation: "read" as const,
+							...(this.basinName !== undefined
+								? { basin: this.basinName }
+								: {}),
+							stream: this.name,
+							seqNumRanges: computeSeqNumRanges(batch.records),
+							numRecords: batch.records.length,
+							meteredBytes: meteredBytes({ records: batch.records }),
+							attempt,
+							receivedAt,
+						}),
+						"onRead",
+					);
+				}
 				if (!readArgs.ignore_command_records) {
 					return batch;
 				}
@@ -393,6 +454,11 @@ export class S2Stream {
 		this.ensureOpen(op);
 		input = withOpScope(op, () => Types.snapshotAppendInput(input));
 		const callOptions = this.withDataPlaneHeaders(options);
+		const onAppend = this.transportConfig.timing?.onAppend;
+		const submittedAt = onAppend ? performance.now() : 0;
+		let firstSentAt: number | undefined;
+		let sentAt: number | undefined;
+		let sendAttempts = 0;
 		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
@@ -402,9 +468,56 @@ export class S2Stream {
 					signal,
 				});
 				validateAppendAck(ack, input);
+				if (onAppend) {
+					const rawAckedAt = performance.now();
+					const resolvedFirstSentAt =
+						firstSentAt !== undefined && firstSentAt >= submittedAt
+							? firstSentAt
+							: submittedAt;
+					const resolvedSentAt =
+						sentAt !== undefined && sentAt >= resolvedFirstSentAt
+							? sentAt
+							: resolvedFirstSentAt;
+					const ackedAt =
+						rawAckedAt >= resolvedSentAt ? rawAckedAt : resolvedSentAt;
+					invokeTimingCallback(
+						onAppend,
+						() => ({
+							operation: "append" as const,
+							...(this.basinName !== undefined
+								? { basin: this.basinName }
+								: {}),
+							stream: this.name,
+							ack: copyAck(ack),
+							meteredBytes: input.meteredBytes,
+							numRecords: input.records.length,
+							submittedAt,
+							acceptedAt: submittedAt,
+							firstSentAt: resolvedFirstSentAt,
+							sentAt: resolvedSentAt,
+							ackedAt,
+							sendAttempts: Math.max(1, sendAttempts),
+						}),
+						"onAppend",
+					);
+				}
 				return ack;
 			},
-			{ client: this.client, signal: options?.signal, op },
+			{
+				client: this.client,
+				signal: options?.signal,
+				op,
+				onSend: onAppend
+					? () => {
+							const now = performance.now();
+							if (firstSentAt === undefined) {
+								firstSentAt = now;
+							}
+							sentAt = now;
+							sendAttempts += 1;
+						}
+					: undefined,
+			},
 			(config, error) => {
 				if ((config.appendRetryPolicy ?? "all") === "noSideEffects") {
 					return error.hasNoSideEffects();

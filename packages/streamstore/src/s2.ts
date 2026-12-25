@@ -18,6 +18,11 @@ import { DEFAULT_RETRY_CONFIG } from "./lib/retry.js";
 import { resolveHttp2Settings } from "./lib/stream/http2-settings.js";
 import { detectRuntime } from "./lib/stream/runtime.js";
 import type { Http2Settings, SessionTransports } from "./lib/stream/types.js";
+import {
+	type ResolvedTimingConfig,
+	resolveTimingConfig,
+	type TimingConfig,
+} from "./lib/timing.js";
 import { S2Locations } from "./locations.js";
 import { S2Metrics } from "./metrics.js";
 import { S2NetworkPolicies } from "./networkPolicies.js";
@@ -30,6 +35,7 @@ interface DerivedS2Init {
 	compression: S2Compression;
 	http2: Http2Settings;
 	forceTransport?: SessionTransports;
+	timing?: ResolvedTimingConfig;
 }
 
 // Handoff for `S2.prototype.withAccessToken` so the public constructor signature stays clean.
@@ -115,6 +121,7 @@ export class S2 implements Disposable {
 	private readonly compression: S2Compression;
 	private readonly http2: Http2Settings;
 	private readonly forceTransport?: SessionTransports;
+	private readonly timing?: ResolvedTimingConfig;
 
 	/**
 	 * Account-scoped basin management operations.
@@ -151,6 +158,7 @@ export class S2 implements Disposable {
 			this.compression = derived.compression;
 			this.http2 = derived.http2;
 			this.forceTransport = derived.forceTransport;
+			this.timing = derived.timing;
 		} else {
 			const {
 				accessToken,
@@ -158,6 +166,7 @@ export class S2 implements Disposable {
 				compression = "none",
 				http2,
 				forceTransport,
+				timing,
 			} = options ?? {};
 			this.accessToken = resolveAccessToken(accessToken);
 			this.lifecycle = new ClientLifecycle();
@@ -177,6 +186,7 @@ export class S2 implements Disposable {
 			)
 				throw new ValidationError('forceTransport must be "fetch" or "s2s"');
 			this.forceTransport = forceTransport;
+			this.timing = resolveTimingConfig(timing);
 		}
 		this.client = createApiClient(
 			this.endpoints.accountBaseUrl(),
@@ -222,6 +232,40 @@ export class S2 implements Disposable {
 			compression: this.compression,
 			http2: { ...this.http2 },
 			forceTransport: this.forceTransport,
+			timing: this.timing,
+		};
+		try {
+			return new S2(undefined as unknown as S2ClientOptions);
+		} finally {
+			pendingDerivedInit = undefined;
+		}
+	}
+
+	/**
+	 * Return a new client configured with opt-in monotonic timing callbacks
+	 * (`onAppend`, `onRead`; A10, R11) while sharing this client's connection
+	 * pool and {@link close} lifecycle (C13).
+	 *
+	 * Callbacks omitted (`undefined`) inherit from this client; functions replace
+	 * any inherited callback (never chained); `null` explicitly suppresses
+	 * inheritance with zero timing overhead.
+	 *
+	 * @throws {ValidationError} If `timing` or either callback is invalid.
+	 */
+	public withTiming(timing: TimingConfig): S2 {
+		if (!timing || typeof timing !== "object" || Array.isArray(timing)) {
+			throw new ValidationError("timing must be an object");
+		}
+		const resolvedTiming = resolveTimingConfig(timing, this.timing);
+		pendingDerivedInit = {
+			accessToken: this.accessToken,
+			lifecycle: this.lifecycle,
+			endpoints: this.endpoints,
+			retryConfig: { ...this.retryConfig },
+			compression: this.compression,
+			http2: { ...this.http2 },
+			forceTransport: this.forceTransport,
+			timing: resolvedTiming,
 		};
 		try {
 			return new S2(undefined as unknown as S2ClientOptions);
@@ -251,6 +295,7 @@ export class S2 implements Disposable {
 		const rawToken = options?.accessToken;
 		const accessToken =
 			rawToken !== undefined ? resolveAccessToken(rawToken) : this.accessToken;
+		const timing = resolveTimingConfig(options?.timing, this.timing);
 		return new S2Basin(name, {
 			accessToken,
 			lifecycle: this.lifecycle,
@@ -260,6 +305,7 @@ export class S2 implements Disposable {
 			compression: this.compression,
 			http2: this.http2,
 			forceTransport: this.forceTransport,
+			timing,
 		});
 	}
 }

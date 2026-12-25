@@ -672,6 +672,7 @@ export class FetchTransport implements SessionTransport {
 				signal: requestOptions?.signal,
 				sessions: this.sessions,
 				singleFlight: true,
+				onAppend: this.transportConfig.timing?.onAppend,
 				op: {
 					operation,
 					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
@@ -731,6 +732,7 @@ export class FetchTransport implements SessionTransport {
 			{
 				signal: options?.signal,
 				sessions: this.sessions,
+				onRead: this.transportConfig.timing?.onRead,
 				op: {
 					operation: "readSession",
 					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
@@ -754,6 +756,7 @@ export class FetchTransport implements SessionTransport {
 			{
 				signal: options?.signal,
 				sessions: this.sessions,
+				onRead: this.transportConfig.timing?.onRead,
 				op: {
 					operation: "readBatchSession",
 					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
