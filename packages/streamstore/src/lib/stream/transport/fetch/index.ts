@@ -709,10 +709,12 @@ export class FetchTransport implements SessionTransport {
 			attempt: number,
 		) => {
 			const deadline = createAttemptTimeout(timeout, signal);
-			const opening = FetchReadSession.create(
+			const opening = FetchReadSession.create<Format | "bytes">(
 				this.client,
 				stream,
-				myArgs,
+				this.transportConfig.timing?.onRead
+					? { ...myArgs, as: "bytes" }
+					: myArgs,
 				{ ...options, signal: deadline.signal },
 				attempt,
 				deadline.abort,

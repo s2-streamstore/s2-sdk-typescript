@@ -338,11 +338,13 @@ export class S2STransport implements SessionTransport {
 				? Math.max(0, rawRequestTimeout)
 				: DEFAULT_RETRY_CONFIG.requestTimeoutMillis;
 		return (myArgs: ReadArgs<Format>, signal: AbortSignal, attempt: number) =>
-			S2SReadSession.create(
+			S2SReadSession.create<Format | "bytes">(
 				this.transportConfig.baseUrl,
 				this.transportConfig.accessToken,
 				stream,
-				myArgs,
+				this.transportConfig.timing?.onRead
+					? { ...myArgs, as: "bytes" }
+					: myArgs,
 				(headers) => this.openH2Stream(headers, signal),
 				this.transportConfig.basinName,
 				this.transportConfig.encryptionKey,

@@ -74,6 +74,23 @@ const rec = (
 	body,
 	...(headers ? { headers } : {}),
 });
+function readResponse(records: ReturnType<typeof rec>[], tail: bigint) {
+	const bytes = encodeProto(Proto.ReadBatchSchema, {
+		records: records.map(({ seq_num, timestamp, body, headers }) => ({
+			seqNum: BigInt(seq_num),
+			timestamp: BigInt(timestamp),
+			body: Buffer.from(body),
+			headers: headers?.map(([name, value]) => ({
+				name: Buffer.from(name),
+				value: Buffer.from(value),
+			})),
+		})),
+		tail: { seqNum: tail, timestamp: tail },
+	});
+	return new Response(Uint8Array.from(bytes), {
+		headers: { "content-type": "application/protobuf" },
+	});
+}
 const batchEvent = (
 	records: ReturnType<typeof rec>[],
 	tailSeq: number,
@@ -166,6 +183,8 @@ it("validates, snapshots, inherits, replaces, and suppresses timing configs", as
 		async (input: Request | string, init?: RequestInit) => {
 			const req = input instanceof Request ? input : new Request(input, init);
 			if (req.method === "POST") return jsonAck(0, 1);
+			if (req.headers.get("accept") === "application/protobuf")
+				return readResponse([rec(0, "hi")], 1n);
 			return Response.json({
 				records: [rec(0, "hi")],
 				tail: { seq_num: 1, timestamp: 1 },
@@ -339,22 +358,13 @@ it("emits unary append() and read() timing across retries, sparse batches, late 
 					{ status: 503 },
 				);
 			}
-			if (readCalls === 2) {
-				return Response.json({
-					records: [rec(10, "a"), rec(12, "bc"), rec(13, "d")],
-					tail: { seq_num: 14, timestamp: 14 },
-				});
-			}
-			if (readCalls === 3) {
-				return Response.json({
-					records: [],
-					tail: { seq_num: 14, timestamp: 14 },
-				});
-			}
-			return Response.json({
-				records: [rec(0, "a"), rec(1, "f", [["", "fence"]]), rec(2, "b")],
-				tail: { seq_num: 3, timestamp: 3 },
-			});
+			if (readCalls === 2)
+				return readResponse([rec(10, "a"), rec(12, "bc"), rec(13, "d")], 14n);
+			if (readCalls === 3) return readResponse([], 14n);
+			return readResponse(
+				[rec(0, "a"), rec(1, "f", [["", "fence"]]), rec(2, "b")],
+				3n,
+			);
 		},
 	);
 
@@ -925,7 +935,7 @@ it("wires public fetch sessions, isolates ack mutation, avoids extra clock reads
 			const req = input instanceof Request ? input : new Request(input, init);
 			if (req.headers.get("accept") === "text/event-stream") {
 				const sse =
-					'event: batch\ndata: {"records":[{"seq_num":0,"timestamp":1,"body":"hi"}],"tail":{"seq_num":1,"timestamp":1}}\n\nevent: done\ndata: [DONE]\n\n';
+					'event: batch\ndata: {"records":[{"seq_num":0,"timestamp":1,"body":"aGk="}],"tail":{"seq_num":1,"timestamp":1}}\n\nevent: done\ndata: [DONE]\n\n';
 				return new Response(sse, {
 					status: 200,
 					headers: { "content-type": "text/event-stream" },
