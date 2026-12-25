@@ -55,6 +55,7 @@ async function runSeed(seed: number): Promise<void> {
 			}
 		};
 
+		const sentByStart = new Map<number, number[]>();
 		const makeTransport = (): TransportAppendSession => ({
 			singleFlight: true,
 			async close() {
@@ -70,9 +71,26 @@ async function runSeed(seed: number): Promise<void> {
 					const first = ids[0]!;
 					const end = first + ids.length;
 					if (first !== acked) fail(`sent ${first}, expected ${acked}`);
+					if (!ids.every((id, i) => id === first + i)) {
+						fail(`non-contiguous batch ids: ${ids.join(",")}`);
+					}
+					const prior = sentByStart.get(first);
+					if (prior) {
+						if (
+							prior.length !== ids.length ||
+							prior.some((id, i) => id !== ids[i])
+						) {
+							fail(
+								`retry changed membership at ${first}: ${prior.join(",")} vs ${ids.join(",")}`,
+							);
+						}
+					} else {
+						sentByStart.set(first, ids);
+					}
 					if (end > sentEnd) {
 						const full = !big && input.records.length === 4;
-						const overflow = big && ids.length >= 3;
+						// Each big record is ~150 KiB; 3 fit in 512 KiB and a 4th overflows.
+						const overflow = big && ids.length === 3;
 						const flushed = flushCut >= end;
 						if (!full && !overflow && !flushed) {
 							if (accepted.length > end) {
@@ -201,6 +219,7 @@ async function runSeed(seed: number): Promise<void> {
 				);
 			}
 			let closed = false;
+			let closeError: unknown;
 			const closing =
 				ending === 1
 					? producer.close()
@@ -209,7 +228,8 @@ async function runSeed(seed: number): Promise<void> {
 				() => {
 					closed = true;
 				},
-				() => {
+				(err) => {
+					closeError = err;
 					closed = true;
 				},
 			);
@@ -221,6 +241,9 @@ async function runSeed(seed: number): Promise<void> {
 				fail(
 					`ending ${ending}: ${submitted - completed} tickets unsettled, closed=${closed}`,
 				);
+			}
+			if (ending === 1 && closeError !== undefined) {
+				fail(`close() rejected: ${String(closeError)}`);
 			}
 			if (ending === 1 && settled !== accepted.length) {
 				fail(`close lost ${accepted.length - settled} accepted records`);

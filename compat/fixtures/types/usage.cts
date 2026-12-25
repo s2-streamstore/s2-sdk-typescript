@@ -17,7 +17,10 @@ import {
 
 export async function usage(): Promise<ReadRecord<"bytes">[]> {
 	const timing: TimingConfig = {
-		onAppend: (ev: AppendTimingEvent) => void ev.ackedAt,
+		onAppend: (ev: AppendTimingEvent) => {
+			if (ev.operation === "producer") void ev.records.length;
+			else void ev.ackedAt;
+		},
 		onRead: (ev: ReadTimingEvent) => void ev.seqNumRanges,
 	};
 	const s2 = new S2({ accessToken: "token", timing });
