@@ -5,6 +5,7 @@ import type * as Types from "../../types.js";
 import type { ClientLifecycle } from "../lifecycle.js";
 import type * as Redacted from "../redacted.js";
 import type * as Result from "../result.js";
+import type { ResolvedTimingConfig } from "../timing.js";
 import type { AppendSessionState } from "./append-state.js";
 import { waitForAck } from "./append-wait.js";
 import type { CompressionType } from "./transport/s2s/framing.js";
@@ -486,4 +487,8 @@ export interface TransportConfig {
 	 * HTTP/2 flow-control settings for the s2s transport.
 	 */
 	http2?: Http2Settings;
+	/**
+	 * Opt-in monotonic timing callbacks inherited from the client or handle (A10, R11).
+	 */
+	timing?: ResolvedTimingConfig;
 }

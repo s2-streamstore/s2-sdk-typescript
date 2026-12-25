@@ -1,5 +1,6 @@
 import { validateBasinName } from "./basins.js";
 import type { RetryConfig, S2Compression } from "./common.js";
+import { ValidationError } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { resolveAccessToken } from "./lib/access-token.js";
 import { cloneApiClientWithAuth, createApiClient } from "./lib/client.js";
@@ -13,6 +14,11 @@ import type {
 	TransportConfig,
 } from "./lib/stream/types.js";
 import { resolveStreamConfig } from "./lib/stream-config.js";
+import {
+	type ResolvedTimingConfig,
+	resolveTimingConfig,
+	type TimingConfig,
+} from "./lib/timing.js";
 import { S2Stream } from "./stream.js";
 import { S2Streams, validateStreamName } from "./streams.js";
 import type * as Types from "./types.js";
@@ -42,6 +48,7 @@ export class S2Basin {
 			compression?: S2Compression;
 			http2?: Http2Settings;
 			forceTransport?: SessionTransports;
+			timing?: ResolvedTimingConfig;
 		},
 	) {
 		validateBasinName(name);
@@ -59,6 +66,7 @@ export class S2Basin {
 			compression: options.compression,
 			http2: options.http2 && { ...options.http2 },
 			forceTransport: options.forceTransport,
+			timing: options.timing,
 		};
 		const headers: Record<string, string> = {};
 		if (options.includeBasinHeader) {
@@ -94,6 +102,39 @@ export class S2Basin {
 			compression: this.transportConfig.compression,
 			http2: this.transportConfig.http2,
 			forceTransport: this.transportConfig.forceTransport,
+			timing: this.transportConfig.timing,
+		});
+	}
+
+	/**
+	 * Return a new basin handle configured with opt-in monotonic timing callbacks
+	 * (`onAppend`, `onRead`; A10, R11) while sharing the parent client's
+	 * connection pool and `close()` lifecycle (C13).
+	 *
+	 * Callbacks omitted (`undefined`) inherit from this handle; functions replace
+	 * any inherited callback (never chained); `null` explicitly suppresses
+	 * inheritance with zero timing overhead.
+	 *
+	 * @throws {ValidationError} If `timing` or either callback is invalid.
+	 */
+	public withTiming(timing: TimingConfig): S2Basin {
+		if (!timing || typeof timing !== "object" || Array.isArray(timing)) {
+			throw new ValidationError("timing must be an object");
+		}
+		const resolvedTiming = resolveTimingConfig(
+			timing,
+			this.transportConfig.timing,
+		);
+		return new S2Basin(this.name, {
+			accessToken: this.transportConfig.accessToken,
+			lifecycle: this.transportConfig.lifecycle,
+			baseUrl: this.transportConfig.baseUrl,
+			includeBasinHeader: this.transportConfig.basinName !== undefined,
+			retryConfig: this.retryConfig,
+			compression: this.transportConfig.compression,
+			http2: this.transportConfig.http2,
+			forceTransport: this.transportConfig.forceTransport,
+			timing: resolvedTiming,
 		});
 	}
 
@@ -110,6 +151,10 @@ export class S2Basin {
 				? resolveAccessToken(rawToken)
 				: this.transportConfig.accessToken;
 		const streamConfig = resolveStreamConfig(options?.streamConfig);
+		const timing = resolveTimingConfig(
+			options?.timing,
+			this.transportConfig.timing,
+		);
 		const transportConfig: TransportConfig = {
 			...this.transportConfig,
 			accessToken,
@@ -117,6 +162,7 @@ export class S2Basin {
 			...(streamConfig !== undefined ? { streamConfig } : {}),
 			forceTransport:
 				options?.forceTransport ?? this.transportConfig.forceTransport,
+			timing,
 		};
 		const client =
 			rawToken !== undefined
@@ -135,6 +181,11 @@ export interface BasinOptions {
 	 * pool and `close()` lifecycle.
 	 */
 	accessToken?: string;
+	/**
+	 * Override opt-in monotonic timing callbacks (`onAppend`, `onRead`; A10, R11)
+	 * on this basin handle and any stream handles or sessions derived from it.
+	 */
+	timing?: TimingConfig;
 }
 
 export interface StreamOptions {
@@ -145,6 +196,11 @@ export interface StreamOptions {
 	 */
 	accessToken?: string;
 	forceTransport?: SessionTransports;
+	/**
+	 * Override opt-in monotonic timing callbacks (`onAppend`, `onRead`; A10, R11)
+	 * on this stream handle and any sessions opened from it.
+	 */
+	timing?: TimingConfig;
 	/**
 	 * Client-supplied encryption key for record data-plane calls (`append()`,
 	 * `read()`, and sessions opened from this handle).
