@@ -26,7 +26,10 @@ import {
 } from "../error.js";
 import type * as API from "../generated/types.gen.js";
 import { validateAppendAck } from "../internal/ack.js";
-import { fromAPIStreamPosition } from "../internal/mappers.js";
+import {
+	decodeReadFields,
+	fromAPIStreamPosition,
+} from "../internal/mappers.js";
 import { integer, responseInteger } from "../internal/numbers.js";
 import { scheduleTimeout } from "../internal/timer.js";
 import { MAX_APPEND_BYTES } from "../limits.js";
@@ -541,7 +544,7 @@ type ReadSessionGenerator<Format extends "string" | "bytes"> = (
 	args: ReadArgs<Format>,
 	signal: AbortSignal,
 	attempt: number,
-) => Promise<TransportReadSession<Format>>;
+) => Promise<TransportReadSession<"string" | "bytes">>;
 
 type BufferedBatch<Format extends "string" | "bytes"> = {
 	records: ReadRecord<Format>[];
@@ -554,7 +557,7 @@ type BufferedBatch<Format extends "string" | "bytes"> = {
 type BatchDeliveryCallbacks<Format extends "string" | "bytes"> = {
 	applyTail: (tail: API.StreamPosition | null | undefined) => void;
 	advanceRecord: (record: ReadRecord<Format>) => void;
-	isFiltered: (record: ReadRecord<Format>) => boolean;
+	isFiltered: (record: ReadRecord<"string" | "bytes">) => boolean;
 	format: Format;
 };
 
@@ -733,7 +736,9 @@ abstract class BaseRetryReadSession<
 	private readonly controller: ReadableStreamDefaultController<Item>;
 	private readonly release: () => void;
 	private readonly callbacks: BatchDeliveryCallbacks<Format>;
-	private reader?: ReadableStreamDefaultReader<TransportReadEvent<Format>>;
+	private reader?: ReadableStreamDefaultReader<
+		TransportReadEvent<"string" | "bytes">
+	>;
 	private position?: API.StreamPosition;
 	private tail?: API.StreamPosition;
 	private failure?: S2Error;
@@ -934,7 +939,7 @@ abstract class BaseRetryReadSession<
 	private acceptBatch({
 		records,
 		tail: rawTail,
-	}: ReadBatch<Format>): ReadTimingEvent | undefined {
+	}: ReadBatch<"string" | "bytes">): ReadTimingEvent | undefined {
 		const tail = rawTail ?? undefined;
 		validateReadBatch(
 			records,
@@ -967,13 +972,18 @@ abstract class BaseRetryReadSession<
 				this.bytes = Math.max(0, this.bytes - meteredBytes(record));
 		}
 		if (this.exhausted()) this.endAttempt();
-		this.delivery.load(records, tail, boundary);
+		// Timed transports retain the original bytes through filtering and metering.
+		const output =
+			this.onRead && this.callbacks.format === "string"
+				? records.map((record) => ({ ...record, ...decodeReadFields(record) }))
+				: records;
+		this.delivery.load(output as ReadRecord<Format>[], tail, boundary);
 		return timing;
 	}
 
 	/** Call before the batch resets the retry budget, so `attempt` can exceed 1. */
 	private readTiming(
-		records: ReadRecord<Format>[],
+		records: ReadRecord<"string" | "bytes">[],
 	): ReadTimingEvent | undefined {
 		if (!records.length) return;
 		const receivedAt = performance.now();

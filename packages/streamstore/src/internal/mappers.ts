@@ -104,6 +104,29 @@ export function toAPIAppendRecord(
 // Record Mappers - Read
 // =============================================================================
 
+let recordDecoder: TextDecoder | undefined;
+
+function decodeField(value: string | Uint8Array): string {
+	if (typeof value === "string") return value;
+	// Preserve a leading U+FEFF, which is part of the record.
+	recordDecoder ??= new TextDecoder("utf-8", { ignoreBOM: true });
+	return recordDecoder.decode(value);
+}
+
+/** Convert lossless transport records to strings after metering (R11). */
+export function decodeReadFields(
+	record: Partial<Types.ReadRecord<"string" | "bytes">>,
+) {
+	return {
+		body: decodeField(record.body ?? ""),
+		headers:
+			record.headers?.map(([name, value]): [string, string] => [
+				decodeField(name),
+				decodeField(value),
+			]) ?? [],
+	};
+}
+
 /**
  * Convert API SequencedRecord to SDK ReadRecord (string format).
  */

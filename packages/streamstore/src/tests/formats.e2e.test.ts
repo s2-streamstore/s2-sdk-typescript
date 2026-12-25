@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import { type S2ClientOptions, S2Environment } from "../common.js";
 import { AppendInput, AppendRecord, S2 } from "../index.js";
 import type { SessionTransports } from "../lib/stream/types.js";
@@ -54,6 +54,40 @@ describeIf("Mixed format integration tests", () => {
 		s2 = new S2(env as S2ClientOptions);
 		basinName = basin;
 	});
+
+	// spec: r1 D3, R11
+	it.each(transports)(
+		"meters original bytes before lossy string decoding (%s)",
+		async (forceTransport) => {
+			const basin = s2.basin(basinName);
+			const name = `read-timing-${crypto.randomUUID()}`;
+			await basin.streams.create({ stream: name });
+			onTestFinished(() => basin.streams.delete({ stream: name }));
+			const sizes: number[] = [];
+			const stream = basin.stream(name, {
+				forceTransport,
+				timing: { onRead: (event) => sizes.push(event.meteredBytes) },
+			});
+			const binary = Uint8Array.of(0xff);
+			const data = AppendRecord.bytes({
+				body: binary,
+				headers: [[binary, binary]],
+			});
+			await stream.append(AppendInput.create([AppendRecord.trim(0), data]));
+			const input = {
+				start: { from: { seqNum: 0 } },
+				stop: { limits: { count: 2 } },
+				ignoreCommandRecords: true,
+			};
+			const expected = { body: "\uFFFD", headers: [["\uFFFD", "\uFFFD"]] };
+			expect((await stream.read(input)).records).toMatchObject([expected]);
+			for await (const record of await stream.readSession(input))
+				expect(record).toMatchObject(expected);
+			for await (const batch of await stream.readBatchSession(input))
+				expect(batch.records).toMatchObject([expected]);
+			expect(sizes).toEqual([13, 13, 13]);
+		},
+	);
 
 	it.each(transports)(
 		"supports mixed string/bytes across unary and session APIs (%s)",

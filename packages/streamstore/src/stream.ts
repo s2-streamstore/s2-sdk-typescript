@@ -12,6 +12,7 @@ import type { Client } from "./generated/client/types.gen.js";
 import { checkTail } from "./generated/index.js";
 import { validateAppendAck } from "./internal/ack.js";
 import {
+	decodeReadFields,
 	fromAPIReadBatchBytes,
 	fromAPIReadBatchString,
 	fromAPITailResponse,
@@ -374,11 +375,12 @@ export class S2Stream {
 		this.ensureOpen(op);
 		const { as, ...requestOptions } = options ?? {};
 		const callOptions = this.withDataPlaneHeaders(requestOptions);
+		// JSON strings can already contain replacement characters for invalid UTF-8.
+		const onRead = this.transportConfig.timing?.onRead;
 		const { retry_policy, ...readArgs } = withOpScope(op, () =>
-			this.toReadArgs(input, as),
+			this.toReadArgs(input, onRead ? "bytes" : as),
 		);
 		const waitMillis = (readArgs.wait ?? 0) * 1000;
-		const onRead = this.transportConfig.timing?.onRead;
 		const { batch, attempt, receivedAt } = await withRetries(
 			retry_policy === "unbounded"
 				? { ...this.retryConfig, maxAttempts: Infinity }
@@ -389,11 +391,10 @@ export class S2Stream {
 					headers: { ...callOptions?.headers, ...headers },
 					signal,
 				});
-				const batch = (
-					as === "bytes"
+				const batch =
+					readArgs.as === "bytes"
 						? fromAPIReadBatchBytes(genBatch)
-						: fromAPIReadBatchString(genBatch)
-				) as Types.ReadBatch<Format>;
+						: fromAPIReadBatchString(genBatch);
 				return {
 					batch,
 					attempt: Number(headers["s2-attempt"]),
@@ -405,12 +406,13 @@ export class S2Stream {
 			false,
 			waitMillis,
 		);
-		const visible = readArgs.ignore_command_records
-			? ({
-					...batch,
-					records: batch.records.filter((r) => !isCommandRecord(r)),
-				} as Types.ReadBatch<Format>)
-			: batch;
+		const visible: Types.ReadBatch<"string" | "bytes"> =
+			readArgs.ignore_command_records
+				? {
+						...batch,
+						records: batch.records.filter((r) => !isCommandRecord(r)),
+					}
+				: batch;
 		// Only the winning attempt reports, after cancellation is detached (R11).
 		if (onRead && visible.records.length > 0) {
 			notifyTiming(onRead, {
@@ -424,7 +426,17 @@ export class S2Stream {
 				receivedAt,
 			});
 		}
-		return visible;
+		const output: Types.ReadBatch<"string" | "bytes"> =
+			onRead && as !== "bytes"
+				? {
+						...visible,
+						records: visible.records.map((record) => ({
+							...record,
+							...decodeReadFields(record),
+						})),
+					}
+				: visible;
+		return output as Types.ReadBatch<Format>;
 	}
 	/**
 	 * Append a batch of records to the stream.
