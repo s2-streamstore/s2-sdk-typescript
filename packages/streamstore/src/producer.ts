@@ -384,28 +384,38 @@ export class ProducerImpl implements Producer {
 					// Recheck A5d before onAppend, which could delay the next batch.
 					if (!this.terminalError) this.#batcher.releaseExpired();
 
-					// Enqueue and resolve synchronously (Promise reactions run in later
-					// microtasks, after onAppend returns, with zero extra array allocations).
+					if (!this.#onAppend || !instants) {
+						for (let i = 0; i < recordCount; i++) {
+							const recordAck = { seqNum: ack.start.seqNum + i, batch: ack };
+							this.ackStream.enqueue(recordAck);
+							associatedRecords[i]!.resolveAck(recordAck);
+						}
+						return;
+					}
+					// Enqueue to readable before onAppend (preserving committed acks on
+					// reentrant abort), then settle tickets only after onAppend returns (A10).
+					const acks: RecordAck[] = new Array(recordCount);
 					for (let i = 0; i < recordCount; i++) {
 						const recordAck = { seqNum: ack.start.seqNum + i, batch: ack };
+						acks[i] = recordAck;
 						this.ackStream.enqueue(recordAck);
-						associatedRecords[i]!.resolveAck(recordAck);
 					}
-					if (this.#onAppend && instants) {
-						notifyTiming(this.#onAppend, {
-							operation: "producer",
-							basin: this.op?.basin,
-							stream: this.op?.stream ?? "unknown",
-							ack: copyAck(ack),
-							meteredBytes: batch.meteredBytes,
-							numRecords: recordCount,
-							...instants,
-							records: associatedRecords.map((record, i) => ({
-								seqNum: ack.start.seqNum + i,
-								submittedAt: record.submittedAt,
-								acceptedAt: record.acceptedAt,
-							})),
-						});
+					notifyTiming(this.#onAppend, {
+						operation: "producer",
+						basin: this.op?.basin,
+						stream: this.op?.stream ?? "unknown",
+						ack: copyAck(ack),
+						meteredBytes: batch.meteredBytes,
+						numRecords: recordCount,
+						...instants,
+						records: associatedRecords.map((record, i) => ({
+							seqNum: ack.start.seqNum + i,
+							submittedAt: record.submittedAt,
+							acceptedAt: record.acceptedAt,
+						})),
+					});
+					for (let i = 0; i < recordCount; i++) {
+						associatedRecords[i]!.resolveAck(acks[i]!);
 					}
 				};
 

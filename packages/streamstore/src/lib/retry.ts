@@ -230,7 +230,7 @@ function isOutOfBandError(error: S2Error): boolean {
 export function createAttemptTimeout(
 	timeoutMillis: number,
 	callerSignal?: AbortSignal,
-	client?: Pick<ApiClient, "onSend">,
+	client?: Pick<ApiClient, "onSend" | "onTimingSend">,
 	onSend?: () => void,
 ): AttemptTimeout {
 	const controller = new AbortController();
@@ -275,13 +275,23 @@ export function createAttemptTimeout(
 			Math.max(0, timeoutMillis),
 		);
 	};
-	const start = () => {
+	const recordSend = () => {
 		if (settled || controller.signal.aborted) return;
 		onSend?.();
-		startTimer();
 	};
-	if (client?.onSend) client.onSend.set(controller.signal, start);
-	else start();
+	if (client?.onSend) {
+		client.onSend.set(controller.signal, () => {
+			recordSend();
+			startTimer();
+		});
+	} else {
+		startTimer();
+		if (onSend) {
+			if (client?.onTimingSend)
+				client.onTimingSend.set(controller.signal, recordSend);
+			else recordSend();
+		}
+	}
 
 	return {
 		signal: controller.signal,
@@ -2114,9 +2124,12 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				entry.input,
 				() => {
 					entry.sent = true;
-					entry.timer?.onSend();
+					if (!session.separateTimingSend) entry.timer?.onSend();
 				},
 				this.currentAttempt + 1,
+				entry.timer && session.separateTimingSend
+					? () => entry.timer!.onSend()
+					: undefined,
 			);
 		} catch (e) {
 			result = Promise.reject(e);

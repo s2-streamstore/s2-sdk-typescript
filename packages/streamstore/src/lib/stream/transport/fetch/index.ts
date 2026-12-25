@@ -361,12 +361,16 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
  */
 export class FetchAppendSession implements TransportAppendSession {
 	readonly singleFlight = true;
+	get separateTimingSend(): boolean {
+		return !this.client.onSend;
+	}
 	// Unsent appends, sent one at a time.
 	private readonly pending = new FifoQueue<{
 		input: Types.AppendInput;
 		resolve: (result: AppendResult) => void;
 		onSend: () => void;
 		attempt: number;
+		onTimingSend?: () => void;
 	}>();
 	private readonly stream: string;
 	// Why the session sends nothing more: it closed, or an append failed.
@@ -447,6 +451,7 @@ export class FetchAppendSession implements TransportAppendSession {
 		input: Types.AppendInput,
 		onSend: () => void,
 		attempt: number,
+		onTimingSend?: () => void,
 	): Promise<AppendResult> {
 		debug(
 			"[%s] FetchAppendSession.submit: records=%d, match_seq_num=%s, queueLen=%d",
@@ -501,7 +506,7 @@ export class FetchAppendSession implements TransportAppendSession {
 
 		return new Promise((resolve) => {
 			this.connecting = !!this.client.onSend;
-			this.pending.push({ input, resolve, onSend, attempt });
+			this.pending.push({ input, resolve, onSend, attempt, onTimingSend });
 			debug(
 				"[%s] FetchAppendSession.submit: queued, queueLen=%d",
 				this.stream,
@@ -527,7 +532,8 @@ export class FetchAppendSession implements TransportAppendSession {
 				this.failPending(this.endedWith);
 				break;
 			}
-			const { input, resolve, onSend, attempt } = this.pending.shift()!;
+			const { input, resolve, onSend, attempt, onTimingSend } =
+				this.pending.shift()!;
 
 			debug(
 				"[%s] FetchAppendSession.processLoop: sending %d records, match_seq_num=%s",
@@ -544,7 +550,13 @@ export class FetchAppendSession implements TransportAppendSession {
 					this.onTimeoutReset?.();
 				});
 			} else {
+				// Mark sent unconditionally for retry safety; record A10 timing right before fetch().
 				onSend();
+				if (onTimingSend && this.client.onTimingSend) {
+					this.client.onTimingSend.set(requestAbort.signal, () => {
+						if (!requestAbort.signal.aborted) onTimingSend();
+					});
+				}
 			}
 			const onSessionAbort = () =>
 				requestAbort.abort(this.abortController.signal.reason);

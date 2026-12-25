@@ -444,6 +444,7 @@ async function fetchReportingAborts(
 		if (!response && encoded) {
 			response = await requestEncoded(request, connectionTimeoutMillis, onSend);
 		} else if (!response) {
+			request.signal?.throwIfAborted();
 			onSend?.();
 			if (runtime === "bun") {
 				const init = { redirect: "manual" as const, decompress: false };
@@ -482,6 +483,8 @@ export type ApiClient = Client & {
 	readonly lifecycle?: ClientLifecycle;
 	/** Start each request timer when the Node socket is ready to send. */
 	readonly onSend?: WeakMap<AbortSignal, () => void>;
+	/** Timing-only handoff hook for plain fetch (never used for timeout deferral or retry safety). */
+	readonly onTimingSend?: WeakMap<AbortSignal, () => void>;
 };
 
 type ApiClientOptions = Pick<
@@ -527,6 +530,10 @@ export function createApiClient(
 		(compression !== "none" && detectRuntime() === "node") || unaryHttp2
 			? new WeakMap<AbortSignal, () => void>()
 			: undefined;
+	const onTimingSend = onSend
+		? undefined
+		: new WeakMap<AbortSignal, () => void>();
+	const sendHooks = onSend ?? onTimingSend!;
 	const client = createClient(
 		createConfig({
 			baseUrl,
@@ -545,20 +552,18 @@ export function createApiClient(
 					request,
 					compression,
 					connectionTimeoutMillis,
-					onSend?.get(request.signal),
+					sendHooks.get(request.signal),
 					unaryHttp2,
 				)) as typeof fetch,
 		}),
 	);
-	if (onSend) {
-		// Request creates a new signal that follows the original attempt signal.
-		client.interceptors.request.use((request, options) => {
-			const start = options.signal && onSend.get(options.signal);
-			if (start) onSend.set(request.signal, start);
-			return request;
-		});
-	}
-	const apiClient = Object.assign(client, { lifecycle, onSend });
+	// Request creates a new signal that follows the original attempt signal.
+	client.interceptors.request.use((request, options) => {
+		const start = options.signal && sendHooks.get(options.signal);
+		if (start && request.signal) sendHooks.set(request.signal, start);
+		return request;
+	});
+	const apiClient = Object.assign(client, { lifecycle, onSend, onTimingSend });
 	apiClientConfigs.set(apiClient, {
 		baseUrl,
 		headers: { ...headers },

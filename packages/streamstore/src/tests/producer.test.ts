@@ -12,6 +12,7 @@ import {
 	AppendInput,
 	AppendRecord,
 	type AppendSessionState,
+	S2,
 } from "../index.js";
 import type { AppendResult, CloseResult } from "../lib/result.js";
 import { err, ok, okClose } from "../lib/result.js";
@@ -1625,6 +1626,57 @@ describe("Producer", () => {
 				expect(acks.map((a) => a.seqNum)).toEqual([10, 11, 12, 13, 14]);
 				await producer.close();
 			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("enables blocked-dispatch packing through the public fetch transport", async () => {
+			vi.useFakeTimers();
+			const waits: Array<() => void> = [];
+			const sizes: number[] = [];
+			let seq = 0;
+			vi.stubGlobal(
+				"fetch",
+				async (input: Request | string, init?: RequestInit) => {
+					const req =
+						input instanceof Request ? input : new Request(input, init);
+					const n = ((await req.json()) as { records: unknown[] }).records
+						.length;
+					sizes.push(n);
+					await new Promise<void>((r) => waits.push(r));
+					const start = seq;
+					seq += n;
+					return Response.json({
+						start: { seq_num: start, timestamp: 1 },
+						end: { seq_num: seq, timestamp: 1 },
+						tail: { seq_num: seq, timestamp: 1 },
+					});
+				},
+			);
+			const s2 = new S2({
+				accessToken: "t",
+				forceTransport: "fetch",
+				retry: { maxAttempts: 1 },
+			});
+			try {
+				const producer = await s2
+					.basin("test-basin")
+					.stream("s")
+					.producer({ lingerMillis: 5 });
+				for (let i = 0; i < 5; i++) {
+					await producer.submit(AppendRecord.string({ body: `r${i}` }));
+					await vi.advanceTimersByTimeAsync(15);
+				}
+				const closing = producer.close();
+				while (seq < 5) {
+					waits.shift()?.();
+					await vi.advanceTimersByTimeAsync(0);
+				}
+				await closing;
+				expect(sizes).toEqual([1, 4]);
+			} finally {
+				await s2.close();
+				vi.unstubAllGlobals();
 				vi.useRealTimers();
 			}
 		});
