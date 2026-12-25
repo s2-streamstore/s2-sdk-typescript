@@ -416,6 +416,14 @@ async function fetchReportingAborts(
 	let raw = encoded || runtime === "bun";
 	let response: Response | undefined;
 	let poison: (() => void) | undefined;
+	let sendNotified = false;
+	const notifySend = onSend
+		? () => {
+				if (sendNotified) return;
+				sendNotified = true;
+				onSend();
+			}
+		: undefined;
 	try {
 		request.signal?.throwIfAborted();
 		if (http2 && !streaming && prefersHttp2(request.url, http2)) {
@@ -429,7 +437,7 @@ async function fetchReportingAborts(
 				http2: http2.settings,
 				connectionTimeoutMillis,
 				fallback: !http2.forced,
-				onSend,
+				onSend: notifySend,
 			});
 			if (result) {
 				response = result.response;
@@ -442,9 +450,14 @@ async function fetchReportingAborts(
 		}
 		// Following a redirect could forward the encryption key to another host.
 		if (!response && encoded) {
-			response = await requestEncoded(request, connectionTimeoutMillis, onSend);
+			response = await requestEncoded(
+				request,
+				connectionTimeoutMillis,
+				notifySend,
+			);
 		} else if (!response) {
-			onSend?.();
+			request.signal?.throwIfAborted();
+			notifySend?.();
 			if (runtime === "bun") {
 				const init = { redirect: "manual" as const, decompress: false };
 				response = await fetch(request, init);
@@ -480,8 +493,10 @@ async function fetchReportingAborts(
 
 export type ApiClient = Client & {
 	readonly lifecycle?: ClientLifecycle;
-	/** Start each request timer when the Node socket is ready to send. */
+	/** Fires immediately before handing a request to the transport (socket/H2 stream/fetch). */
 	readonly onSend?: WeakMap<AbortSignal, () => void>;
+	/** Whether requestTimeoutMillis waits for `onSend` because a separate connect phase precedes it. */
+	readonly deferRequestTimeout?: boolean;
 };
 
 type ApiClientOptions = Pick<
@@ -523,10 +538,10 @@ export function createApiClient(
 					forced: forceTransport === "s2s",
 				}
 			: undefined;
-	const onSend =
-		(compression !== "none" && detectRuntime() === "node") || unaryHttp2
-			? new WeakMap<AbortSignal, () => void>()
-			: undefined;
+	const deferRequestTimeout =
+		(compression !== "none" && detectRuntime() === "node") ||
+		Boolean(unaryHttp2);
+	const onSend = new WeakMap<AbortSignal, () => void>();
 	const client = createClient(
 		createConfig({
 			baseUrl,
@@ -545,20 +560,22 @@ export function createApiClient(
 					request,
 					compression,
 					connectionTimeoutMillis,
-					onSend?.get(request.signal),
+					onSend.get(request.signal),
 					unaryHttp2,
 				)) as typeof fetch,
 		}),
 	);
-	if (onSend) {
-		// Request creates a new signal that follows the original attempt signal.
-		client.interceptors.request.use((request, options) => {
-			const start = options.signal && onSend.get(options.signal);
-			if (start) onSend.set(request.signal, start);
-			return request;
-		});
-	}
-	const apiClient = Object.assign(client, { lifecycle, onSend });
+	// Request creates a new signal that follows the original attempt signal.
+	client.interceptors.request.use((request, options) => {
+		const start = options.signal && onSend.get(options.signal);
+		if (start) onSend.set(request.signal, start);
+		return request;
+	});
+	const apiClient = Object.assign(client, {
+		lifecycle,
+		onSend,
+		deferRequestTimeout,
+	});
 	apiClientConfigs.set(apiClient, {
 		baseUrl,
 		headers: { ...headers },

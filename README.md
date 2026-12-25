@@ -288,6 +288,25 @@ const recordAck = await ticket.ack({ signal: AbortSignal.timeout(5_000) });
 
 If you cancel `submit()` before acceptance, the SDK rejects it with `AbortedError` and skips the record or batch. After acceptance, that signal has no effect. Canceling `ticket.ack()` stops only that wait. Call `ticket.ack()` again to get the outcome.
 
+### Timing callbacks
+
+Pass `timing` on `new S2(...)`, `basin(...)`, `stream(...)`, or derive a handle with `.withTiming(...)` to observe monotonic `performance.now()` timestamps for acknowledged appends (`onAppend`) and decoded non-empty read batches (`onRead`) without mutating records or wire types. Derived handles inherit unset callbacks, replace set ones, and suppress inheritance with `null`.
+
+```ts
+const observed = stream.withTiming({
+	onAppend: (ev) => {
+		const wireMs = ev.ackedAt - ev.sentAt;
+		for (const rec of ev.records ?? []) {
+			const packMs = ev.submittedAt - rec.acceptedAt;
+			console.log({ seqNum: rec.seqNum, packMs, wireMs });
+		}
+	},
+	onRead: (ev) => {
+		console.log({ ranges: ev.seqNumRanges, attempt: ev.attempt, receivedAt: ev.receivedAt });
+	},
+});
+```
+
 Use `await producer.flush()` to send a partial batch and wait for all accepted records to become durable. `await session.flush()` waits for accepted batches on an append session. Both keep the session open. Pass `{ signal }` to cancel just the wait.
 
 Await `submit()` or `writer.write()` to ensure a record is accepted before you flush or close. Direct `flush()` and `close()` exclude writes still queued in the writable. Use `writer.close()` to drain the queue and close.
