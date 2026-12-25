@@ -76,6 +76,7 @@ import {
 	type AppendTimingOperation,
 	computeSeqNumRanges,
 	invokeTimingCallback,
+	logTimingFallback,
 	type ReadTimingEvent,
 	type ReadTimingOperation,
 } from "./timing.js";
@@ -230,6 +231,7 @@ export function createAttemptTimeout(
 	timeoutMillis: number,
 	callerSignal?: AbortSignal,
 	onSend?: ApiClient["onSend"],
+	deferRequestTimeout?: boolean,
 	onAttemptSend?: () => void,
 ): AttemptTimeout {
 	const controller = new AbortController();
@@ -274,13 +276,21 @@ export function createAttemptTimeout(
 			Math.max(0, timeoutMillis),
 		);
 	};
-	const notifySend = () => {
-		if (settled || controller.signal.aborted) return;
-		onAttemptSend?.();
+	if (onSend && deferRequestTimeout) {
+		onSend.set(controller.signal, () => {
+			if (settled || controller.signal.aborted) return;
+			onAttemptSend?.();
+			startTimer();
+		});
+	} else {
 		startTimer();
-	};
-	if (onSend) onSend.set(controller.signal, notifySend);
-	else notifySend();
+		if (onSend && onAttemptSend) {
+			onSend.set(controller.signal, () => {
+				if (settled || controller.signal.aborted) return;
+				onAttemptSend();
+			});
+		}
+	}
 
 	return {
 		signal: controller.signal,
@@ -323,7 +333,7 @@ export async function withRetries<T>(
 		client?: ApiClient;
 		signal?: AbortSignal;
 		op?: OpScope;
-		onSend?: () => void;
+		onSend?: (attempt: number) => void;
 	},
 	isPolicyCompliant: (config: RetryConfig, error: S2Error) => boolean = () =>
 		true,
@@ -341,6 +351,7 @@ export async function withRetries<T>(
 			trackAppendUncertainty,
 			extraTimeoutMillis,
 			client?.onSend,
+			client?.deferRequestTimeout,
 			onAttemptSend,
 		);
 	try {
@@ -368,7 +379,8 @@ async function runAttempts<T>(
 	trackAppendUncertainty: boolean,
 	extraTimeoutMillis: number,
 	onSend?: ApiClient["onSend"],
-	onAttemptSend?: () => void,
+	deferRequestTimeout?: boolean,
+	onAttemptSend?: (attempt: number) => void,
 ): Promise<T> {
 	const config = {
 		...DEFAULT_RETRY_CONFIG,
@@ -411,7 +423,8 @@ async function runAttempts<T>(
 			timeoutMillis,
 			signal,
 			onSend,
-			onAttemptSend,
+			deferRequestTimeout,
+			onAttemptSend ? () => onAttemptSend(attemptNo) : undefined,
 		);
 		let outcome:
 			| { ok: true; value: T }
@@ -949,6 +962,9 @@ abstract class BaseRetryReadSession<
 			this.position?.timestamp,
 			this.tail,
 		);
+		// Capture receivedAt immediately after R6 validation (only for non-empty batches when observed).
+		const receivedAt =
+			records.length > 0 && this.onRead ? performance.now() : 0;
 		// Capture attempt before T5a resets retries so attempt > 1 flags post-retry recovery (R11).
 		const attempt = this.retries + 1;
 		this.retries = 0;
@@ -965,29 +981,34 @@ abstract class BaseRetryReadSession<
 			boundary?.markDelivered();
 			return;
 		}
-		const receivedAt = this.onRead ? performance.now() : 0;
 		this.fetchedRecords = true;
 		this.idleSince = performance.now();
 		if (this.count !== undefined)
 			this.count = Math.max(0, this.count - records.length);
-		let batchMeteredBytes: number | undefined;
-		if (this.bytes !== undefined || this.onRead) {
-			batchMeteredBytes = meteredBytes({ records });
-			if (this.bytes !== undefined) {
-				this.bytes = Math.max(0, this.bytes - batchMeteredBytes);
-			}
+		let rawMeteredBytes: number | undefined;
+		if (this.bytes !== undefined) {
+			rawMeteredBytes = meteredBytes({ records });
+			this.bytes = Math.max(0, this.bytes - rawMeteredBytes);
 		}
 		if (this.onRead) {
-			this.pendingReadTiming = {
-				operation: this.timingOperation,
-				...(this.op.basin !== undefined ? { basin: this.op.basin } : {}),
-				stream: this.op.stream ?? "unknown",
-				seqNumRanges: computeSeqNumRanges(records),
-				numRecords: records.length,
-				meteredBytes: batchMeteredBytes!,
-				attempt,
-				receivedAt,
-			};
+			const visibleRecords = this.args.ignore_command_records
+				? records.filter((r) => !this.callbacks.isFiltered(r))
+				: records;
+			if (visibleRecords.length > 0) {
+				this.pendingReadTiming = {
+					operation: this.timingOperation,
+					...(this.op.basin !== undefined ? { basin: this.op.basin } : {}),
+					stream: this.op.stream ?? "unknown",
+					seqNumRanges: computeSeqNumRanges(visibleRecords),
+					numRecords: visibleRecords.length,
+					meteredBytes:
+						visibleRecords === records && rawMeteredBytes !== undefined
+							? rawMeteredBytes
+							: meteredBytes({ records: visibleRecords }),
+					attempt,
+					receivedAt,
+				};
+			}
 		}
 		if (this.exhausted()) this.endAttempt();
 		this.delivery.load(records, tail, boundary);
@@ -1010,15 +1031,17 @@ abstract class BaseRetryReadSession<
 					if (!this.delivery.hasPending()) continue;
 				}
 				const item = this.delivery.deliverNext(this.callbacks);
-				if (this.pendingReadTiming) {
-					const readTiming = this.pendingReadTiming;
-					this.pendingReadTiming = undefined;
-					invokeTimingCallback(this.onRead, () => readTiming, "onRead");
-					// Closing or aborting inside onRead discards this item per R9.
-					if (!this.isOpen()) break;
-				}
+				const readTiming = this.pendingReadTiming;
+				this.pendingReadTiming = undefined;
+				// Enqueue before R9a finish() and before onRead so:
+				// 1. Exhausted final deliveries expose isOpen() === false inside onRead (R7/R11),
+				// 2. Reentrant abort/cancel inside onRead cannot drop the item already counted by nextSeqNum() (R7a),
+				// 3. The consumer still resumes in a later microtask, after onRead returns.
 				if (item !== undefined) emit(item);
 				if (this.exhausted() && !this.delivery.hasPending()) this.finish();
+				if (readTiming) {
+					invokeTimingCallback(this.onRead, () => readTiming, "onRead");
+				}
 				if (item !== undefined) return;
 			}
 		} catch (error) {
@@ -1926,6 +1949,14 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				let batchTiming: AppendBatchTiming | undefined;
 				if (this.onAppend && head.timing) {
 					const { submittedAt, acceptedAt } = head.timing;
+					if (
+						head.timing.firstSentAt === undefined ||
+						head.timing.sendAttempts === 0
+					) {
+						logTimingFallback(
+							`appendSession ack settled without onSend hook (stream=${this.streamName})`,
+						);
+					}
 					const firstSentAt =
 						head.timing.firstSentAt !== undefined &&
 						head.timing.firstSentAt >= acceptedAt
@@ -1947,6 +1978,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					};
 				}
 
+				const singleFlight = this.session.singleFlight;
 				this.ackStream.enqueue(ack);
 				if (batchTiming && !head.hasOwnerAck) {
 					const timing = batchTiming;
@@ -1972,9 +2004,10 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 					);
 				}
 				head.settle(ok(ack), batchTiming);
+				if (this.pumpStopped) return;
 
 				// Fetch sends each batch on a separate request.
-				madeProgress = !this.session.singleFlight;
+				madeProgress = !singleFlight;
 				this.consecutiveFailures = 0;
 				this.currentAttempt = 0;
 			} else {

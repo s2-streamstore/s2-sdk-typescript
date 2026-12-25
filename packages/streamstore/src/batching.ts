@@ -197,6 +197,7 @@ function* split(
 // A producer holds its reader for the whole session. Its pump supplies backpressure.
 type ProducerBatcherHooks = {
 	setGate: (isBlocked: () => boolean) => void;
+	setOnBatchComplete: (cb: (batch: AppendInput) => void) => void;
 	releaseExpired: () => void;
 	stop: () => void;
 };
@@ -206,6 +207,7 @@ const producerHooks = new WeakMap<Batcher, ProducerBatcherHooks>();
 export function bindProducerBatcher(
 	batcher: Batcher,
 	isBlocked?: () => boolean,
+	onBatchComplete?: (batch: AppendInput) => void,
 ): {
 	reader: ReadableStreamDefaultReader<AppendInput>;
 	releaseExpired: () => void;
@@ -214,6 +216,7 @@ export function bindProducerBatcher(
 	owned.add(batcher);
 	const hooks = producerHooks.get(batcher);
 	if (hooks && isBlocked) hooks.setGate(isBlocked);
+	if (hooks && onBatchComplete) hooks.setOnBatchComplete(onBatchComplete);
 	return {
 		reader: batcher.readable.getReader(),
 		releaseExpired: () => hooks?.releaseExpired(),
@@ -273,6 +276,7 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		let deadlineExpired = false;
 		let stopped = false;
 		let isDispatchBlocked: (() => boolean) | undefined;
+		let onBatchComplete: ((batch: AppendInput) => void) | undefined;
 		const discard = () => {
 			stopped = true;
 			overflow = false;
@@ -288,7 +292,10 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 			deadlineExpired = false;
 			overflow = false;
 			const input = batch.take();
-			if (input) controller.enqueue(input);
+			if (input) {
+				onBatchComplete?.(input);
+				controller.enqueue(input);
+			}
 		};
 		const flushSafely = () => {
 			try {
@@ -356,6 +363,9 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		producerHooks.set(this, {
 			setGate: (gate) => {
 				isDispatchBlocked = gate;
+			},
+			setOnBatchComplete: (cb) => {
+				onBatchComplete = cb;
 			},
 			releaseExpired,
 			stop: discard,

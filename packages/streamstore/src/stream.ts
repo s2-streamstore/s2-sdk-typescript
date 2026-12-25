@@ -47,6 +47,7 @@ import {
 import {
 	computeSeqNumRanges,
 	invokeTimingCallback,
+	logTimingFallback,
 	resolveTimingConfig,
 	type TimingConfig,
 } from "./lib/timing.js";
@@ -381,7 +382,7 @@ export class S2Stream {
 		);
 		const waitMillis = (readArgs.wait ?? 0) * 1000;
 		const onRead = this.transportConfig.timing?.onRead;
-		return await withRetries(
+		const winning = await withRetries(
 			retry_policy === "unbounded"
 				? { ...this.retryConfig, maxAttempts: Infinity }
 				: this.retryConfig,
@@ -397,38 +398,39 @@ export class S2Stream {
 						? fromAPIReadBatchBytes(genBatch)
 						: fromAPIReadBatchString(genBatch)
 				) as Types.ReadBatch<Format>;
-				if (onRead && batch.records.length > 0) {
-					const receivedAt = performance.now();
-					invokeTimingCallback(
-						onRead,
-						() => ({
-							operation: "read" as const,
-							...(this.basinName !== undefined
-								? { basin: this.basinName }
-								: {}),
-							stream: this.name,
-							seqNumRanges: computeSeqNumRanges(batch.records),
-							numRecords: batch.records.length,
-							meteredBytes: meteredBytes({ records: batch.records }),
-							attempt,
-							receivedAt,
-						}),
-						"onRead",
-					);
-				}
-				if (!readArgs.ignore_command_records) {
-					return batch;
-				}
-				return {
-					...batch,
-					records: batch.records.filter((r) => !isCommandRecord(r)),
-				};
+				const receivedAt =
+					onRead && batch.records.length > 0 ? performance.now() : 0;
+				const visibleBatch = readArgs.ignore_command_records
+					? ({
+							...batch,
+							records: batch.records.filter((r) => !isCommandRecord(r)),
+						} as Types.ReadBatch<Format>)
+					: batch;
+				return { batch: visibleBatch, attempt, receivedAt };
 			},
 			{ client: this.client, signal: options?.signal, op },
 			undefined,
 			false,
 			waitMillis,
 		);
+		// Invoke onRead only after withRetries commits the winning attempt and detaches cancellation (R11).
+		if (onRead && winning.batch.records.length > 0) {
+			invokeTimingCallback(
+				onRead,
+				() => ({
+					operation: "read" as const,
+					...(this.basinName !== undefined ? { basin: this.basinName } : {}),
+					stream: this.name,
+					seqNumRanges: computeSeqNumRanges(winning.batch.records),
+					numRecords: winning.batch.records.length,
+					meteredBytes: meteredBytes({ records: winning.batch.records }),
+					attempt: winning.attempt,
+					receivedAt: winning.receivedAt,
+				}),
+				"onRead",
+			);
+		}
+		return winning.batch;
 	}
 	/**
 	 * Append a batch of records to the stream.
@@ -457,63 +459,31 @@ export class S2Stream {
 		const onAppend = this.transportConfig.timing?.onAppend;
 		const submittedAt = onAppend ? performance.now() : 0;
 		let firstSentAt: number | undefined;
-		let sentAt: number | undefined;
+		const attemptSentAt = onAppend ? new Map<number, number>() : undefined;
 		let sendAttempts = 0;
-		return await withRetries(
+		const winning = await withRetries(
 			this.retryConfig,
-			async (signal, headers) => {
+			async (signal, headers, attemptNo) => {
 				const ack = await streamAppend(this.name, this.client, input, {
 					...callOptions,
 					headers: { ...callOptions?.headers, ...headers },
 					signal,
 				});
 				validateAppendAck(ack, input);
-				if (onAppend) {
-					const rawAckedAt = performance.now();
-					const resolvedFirstSentAt =
-						firstSentAt !== undefined && firstSentAt >= submittedAt
-							? firstSentAt
-							: submittedAt;
-					const resolvedSentAt =
-						sentAt !== undefined && sentAt >= resolvedFirstSentAt
-							? sentAt
-							: resolvedFirstSentAt;
-					const ackedAt =
-						rawAckedAt >= resolvedSentAt ? rawAckedAt : resolvedSentAt;
-					invokeTimingCallback(
-						onAppend,
-						() => ({
-							operation: "append" as const,
-							...(this.basinName !== undefined
-								? { basin: this.basinName }
-								: {}),
-							stream: this.name,
-							ack: copyAck(ack),
-							meteredBytes: input.meteredBytes,
-							numRecords: input.records.length,
-							submittedAt,
-							acceptedAt: submittedAt,
-							firstSentAt: resolvedFirstSentAt,
-							sentAt: resolvedSentAt,
-							ackedAt,
-							sendAttempts: Math.max(1, sendAttempts),
-						}),
-						"onAppend",
-					);
-				}
-				return ack;
+				const ackedAt = onAppend ? performance.now() : 0;
+				return { ack, ackedAt, attemptNo };
 			},
 			{
 				client: this.client,
 				signal: options?.signal,
 				op,
 				onSend: onAppend
-					? () => {
+					? (attemptNo) => {
 							const now = performance.now();
 							if (firstSentAt === undefined) {
 								firstSentAt = now;
 							}
-							sentAt = now;
+							attemptSentAt!.set(attemptNo, now);
 							sendAttempts += 1;
 						}
 					: undefined,
@@ -526,6 +496,48 @@ export class S2Stream {
 			},
 			true,
 		);
+		// Invoke onAppend only after withRetries commits the winning attempt and detaches cancellation (A10).
+		if (onAppend) {
+			const winningSentAt = attemptSentAt!.get(winning.attemptNo);
+			if (
+				firstSentAt === undefined ||
+				winningSentAt === undefined ||
+				sendAttempts === 0
+			) {
+				logTimingFallback(
+					`unary append settled without onSend hook (stream=${this.name})`,
+				);
+			}
+			const resolvedFirstSentAt =
+				firstSentAt !== undefined && firstSentAt >= submittedAt
+					? firstSentAt
+					: submittedAt;
+			const resolvedSentAt =
+				winningSentAt !== undefined && winningSentAt >= resolvedFirstSentAt
+					? winningSentAt
+					: resolvedFirstSentAt;
+			const ackedAt =
+				winning.ackedAt >= resolvedSentAt ? winning.ackedAt : resolvedSentAt;
+			invokeTimingCallback(
+				onAppend,
+				() => ({
+					operation: "append" as const,
+					...(this.basinName !== undefined ? { basin: this.basinName } : {}),
+					stream: this.name,
+					ack: copyAck(winning.ack),
+					meteredBytes: input.meteredBytes,
+					numRecords: input.records.length,
+					submittedAt,
+					acceptedAt: submittedAt,
+					firstSentAt: resolvedFirstSentAt,
+					sentAt: resolvedSentAt,
+					ackedAt,
+					sendAttempts: Math.max(1, sendAttempts),
+				}),
+				"onAppend",
+			);
+		}
+		return winning.ack;
 	}
 	private toReadArgs<Format extends "string" | "bytes">(
 		input?: Types.ReadInput,

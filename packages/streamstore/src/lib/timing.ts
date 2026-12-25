@@ -103,12 +103,13 @@ export type ReadTimingEvent = {
 	readonly stream: string;
 	/**
 	 * Ordered, maximal contiguous half-open `[start, end)` ranges of the batch's
-	 * delivered sequence numbers (normally a single range).
+	 * delivered sequence numbers (normally a single range). When
+	 * `ignoreCommandRecords` is set, hidden command records are excluded.
 	 */
 	readonly seqNumRanges: readonly SeqNumRange[];
-	/** Count of records in the batch (`>= 1`). */
+	/** Count of records in the batch (`>= 1`, excluding records hidden by `ignoreCommandRecords`). */
 	readonly numRecords: number;
-	/** Total metered bytes of the batch (D3). */
+	/** Total metered bytes of those records (D3). */
 	readonly meteredBytes: number;
 	/**
 	 * 1-based attempt number (`T4`, `E7`) that delivered this batch, captured
@@ -220,6 +221,11 @@ export function invokeTimingCallback<T>(
 	} catch (err) {
 		debugTiming("%s callback threw; ignoring: %O", label, err);
 	}
+}
+
+/** @internal Log at debug level when a defensive monotonic fallback clamp is used. */
+export function logTimingFallback(reason: string): void {
+	debugTiming("timing fallback applied: %s", reason);
 }
 
 /** @internal Build ordered maximal contiguous half-open `[start, end)` ranges from non-empty sorted records. */

@@ -1,6 +1,8 @@
+import { connect, createServer as createNetServer } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Batcher } from "../batching.js";
 import {
+	AbortedError,
 	ClientClosedError,
 	ConnectionLostError,
 	ServerError,
@@ -779,10 +781,13 @@ it("emits ReadSession and ReadBatchSession R11 events once per batch, preserves 
 	// On single-record caught-up batch [5] with tail 6, R7 is already caught up inside onRead.
 	expect(stateAtCallback[2]).toEqual({ nextSeqNum: 6, isCaughtUp: true });
 
-	// ReadBatchSession emits operation = "readBatchSession" and respects abort inside onRead.
+	// ReadBatchSession: exhausted final batch (count: 2) sets isOpen() === false inside onRead
+	// before delivery, and aborting inside onRead has no effect (R7, R9, R11).
 	const batchEvents: ReadTimingEvent[] = [];
+	const batchOpenInsideCb: boolean[] = [];
 	const abortController = new AbortController();
-	const batchSession = await RetryReadBatchSession.create(
+	let batchSession!: RetryReadBatchSession<"string">;
+	batchSession = await RetryReadBatchSession.create(
 		async () =>
 			makeMockReadTransport([
 				{
@@ -808,24 +813,586 @@ it("emits ReadSession and ReadBatchSession R11 events once per batch, preserves 
 			},
 			onRead: (ev) => {
 				batchEvents.push(ev);
-				abortController.abort(new Error("abort in onRead"));
+				batchOpenInsideCb.push(batchSession.isOpen());
+				abortController.abort(new Error("abort on exhausted batch"));
 			},
 		},
 	);
 
-	const batches: unknown[] = [];
-	await expect(
-		(async () => {
-			for await (const b of batchSession) batches.push(b);
-		})(),
-	).rejects.toThrow();
+	const batches: number[][] = [];
+	for await (const b of batchSession) {
+		batches.push(b.records.map((r) => r.seqNum));
+	}
 	expect(batchEvents).toHaveLength(1);
 	expect(batchEvents[0]!.operation).toBe("readBatchSession");
-	expect(batches).toHaveLength(0);
+	expect(batchOpenInsideCb).toEqual([false]);
+	expect(batches).toEqual([[0, 1]]);
+	expect(batchSession.nextSeqNum()).toBe(2);
+
+	// Non-exhausting ReadSession and ReadBatchSession: aborting inside onRead must still deliver
+	// the item already counted by nextSeqNum() (R7a), discarding only remaining buffered records.
+	const recordAbort = new AbortController();
+	const recSession = await RetryReadSession.create(
+		async () =>
+			makeMockReadTransport([
+				{
+					ok: true,
+					batch: {
+						records: [
+							{ seq_num: 0, timestamp: 1, body: "a" },
+							{ seq_num: 1, timestamp: 2, body: "b" },
+							{ seq_num: 2, timestamp: 3, body: "c" },
+						],
+						tail: { seq_num: 3, timestamp: 3 },
+					},
+				},
+			]),
+		{ seq_num: 0 },
+		{ maxAttempts: 1 },
+		{
+			signal: recordAbort.signal,
+			op: { operation: "readSession", stream: "events", readOnly: true },
+			onRead: () => {
+				recordAbort.abort(new Error("abort mid-batch"));
+			},
+		},
+	);
+	const recDelivered: number[] = [];
+	await expect(
+		(async () => {
+			for await (const rec of recSession) recDelivered.push(rec.seqNum);
+		})(),
+	).rejects.toThrow(AbortedError);
+	expect(recDelivered).toEqual([0]);
+	expect(recSession.nextSeqNum()).toBe(1);
+
+	const batchAbort = new AbortController();
+	const nonExhaustBatch = await RetryReadBatchSession.create(
+		async () =>
+			makeMockReadTransport([
+				{
+					ok: true,
+					batch: {
+						records: [
+							{ seq_num: 0, timestamp: 1, body: "a" },
+							{ seq_num: 1, timestamp: 2, body: "b" },
+							{ seq_num: 2, timestamp: 3, body: "c" },
+						],
+						tail: { seq_num: 3, timestamp: 3 },
+					},
+				},
+			]),
+		{ seq_num: 0 },
+		{ maxAttempts: 1 },
+		{
+			signal: batchAbort.signal,
+			op: { operation: "readBatchSession", stream: "events", readOnly: true },
+			onRead: () => {
+				batchAbort.abort(new Error("abort after batch"));
+			},
+		},
+	);
+	const batchDelivered: number[][] = [];
+	await expect(
+		(async () => {
+			for await (const b of nonExhaustBatch) {
+				batchDelivered.push(b.records.map((r) => r.seqNum));
+			}
+		})(),
+	).rejects.toThrow(AbortedError);
+	expect(batchDelivered).toEqual([[0, 1, 2]]);
+	expect(nonExhaustBatch.nextSeqNum()).toBe(3);
+
+	// ignoreCommandRecords excludes hidden command records from R11 events and skips command-only batches.
+	const filteredEvents: ReadTimingEvent[] = [];
+	const filteredSession = await RetryReadSession.create(
+		async () =>
+			makeMockReadTransport([
+				{
+					ok: true,
+					batch: {
+						records: [
+							{ seq_num: 0, timestamp: 1, body: "d0" },
+							{
+								seq_num: 1,
+								timestamp: 2,
+								body: "tok",
+								headers: [["", "fence"]],
+							},
+							{ seq_num: 2, timestamp: 3, body: "d2" },
+						],
+						tail: { seq_num: 3, timestamp: 3 },
+					},
+				},
+				{
+					ok: true,
+					batch: {
+						records: [
+							{
+								seq_num: 3,
+								timestamp: 4,
+								body: "tok2",
+								headers: [["", "fence"]],
+							},
+						],
+						tail: { seq_num: 4, timestamp: 4 },
+					},
+				},
+			]),
+		{ seq_num: 0, count: 4, ignore_command_records: true },
+		{ maxAttempts: 1 },
+		{
+			op: { operation: "readSession", stream: "events", readOnly: true },
+			onRead: (ev) => filteredEvents.push(ev),
+		},
+	);
+	const visibleSeqs: number[] = [];
+	for await (const rec of filteredSession) visibleSeqs.push(rec.seqNum);
+	expect(visibleSeqs).toEqual([0, 2]);
+	expect(filteredEvents).toHaveLength(1);
+	expect(filteredEvents[0]!.seqNumRanges).toEqual([
+		{ start: 0, end: 1 },
+		{ start: 2, end: 3 },
+	]);
+	expect(filteredEvents[0]!.numRecords).toBe(2);
+});
+
+// spec: r1 A10, R11
+it("fires unary onAppend and onRead at most once for the committed winner, ignoring late timed-out attempts and post-commit callback aborts", async () => {
+	vi.useFakeTimers();
+
+	// 1. Late timed-out attempt 1 resolves AFTER attempt 2 already won -> only 1 onAppend event.
+	let appendAttempt = 0;
+	let releaseLateAttempt1!: () => void;
+	vi.stubGlobal(
+		"fetch",
+		async (input: Request | string, init?: RequestInit) => {
+			const req = input instanceof Request ? input : new Request(input, init);
+			if (req.method === "POST") {
+				appendAttempt += 1;
+				if (appendAttempt === 1) {
+					// Intentionally ignore req.signal to simulate a response arriving right after timeout.
+					await new Promise<void>((resolve) => {
+						releaseLateAttempt1 = resolve;
+					});
+					return Response.json({
+						start: { seq_num: 0, timestamp: 1 },
+						end: { seq_num: 1, timestamp: 1 },
+						tail: { seq_num: 1, timestamp: 1 },
+					});
+				}
+				await new Promise((r) => setTimeout(r, 15));
+				return Response.json({
+					start: { seq_num: 1, timestamp: 2 },
+					end: { seq_num: 2, timestamp: 2 },
+					tail: { seq_num: 2, timestamp: 2 },
+				});
+			}
+			// Unary read with mixed command record.
+			return Response.json({
+				records: [
+					{ seq_num: 0, timestamp: 1, body: "a" },
+					{ seq_num: 1, timestamp: 2, body: "f", headers: [["", "fence"]] },
+					{ seq_num: 2, timestamp: 3, body: "b" },
+				],
+				tail: { seq_num: 3, timestamp: 3 },
+			});
+		},
+	);
+
+	const appendEvents: AppendTimingEvent[] = [];
+	const readEvents: ReadTimingEvent[] = [];
+	const appendAc = new AbortController();
+	const readAc = new AbortController();
+
+	const s2 = new S2({
+		accessToken: "test-token",
+		forceTransport: "fetch",
+		requestTimeoutMillis: 40,
+		retry: {
+			maxAttempts: 2,
+			minBaseDelayMillis: 10,
+			maxBaseDelayMillis: 10,
+		},
+		timing: {
+			onAppend: (ev) => {
+				appendEvents.push(ev);
+				// Aborting the caller signal inside onAppend must not reject the committed append().
+				appendAc.abort(new Error("abort after commit"));
+			},
+			onRead: (ev) => {
+				readEvents.push(ev);
+				readAc.abort(new Error("abort after read commit"));
+			},
+		},
+	});
+	cleanup(async () => s2.close());
+	const stream = s2.basin("test-basin").stream("events");
+
+	const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0);
+	try {
+		const appendPromise = stream.append(
+			AppendInput.create([AppendRecord.string({ body: "hi" })]),
+			{ signal: appendAc.signal },
+		);
+		// Let attempt 1 time out at 40ms, back off 10ms, and attempt 2 finish 15ms later.
+		await vi.advanceTimersByTimeAsync(100);
+		const ack = await appendPromise;
+		expect(ack.start.seqNum).toBe(1);
+
+		// Now release the abandoned attempt 1 response — must NOT fire a second onAppend.
+		releaseLateAttempt1();
+		await vi.advanceTimersByTimeAsync(10);
+
+		expect(appendEvents).toHaveLength(1);
+		expect(appendEvents[0]!.ack.start.seqNum).toBe(1);
+		expect(appendEvents[0]!.sendAttempts).toBe(2);
+		expect(appendEvents[0]!.ackedAt - appendEvents[0]!.sentAt).toBe(15);
+	} finally {
+		randomSpy.mockRestore();
+	}
+
+	// Unary read: callback abort does not reject the committed read(), and ignoreCommandRecords filters R11.
+	const readBatch = await stream.read(
+		{ start: { from: { seqNum: 0 } }, ignoreCommandRecords: true },
+		{ signal: readAc.signal },
+	);
+	expect(readBatch.records.map((r) => r.seqNum)).toEqual([0, 2]);
+	expect(readEvents).toHaveLength(1);
+	expect(readEvents[0]!.seqNumRanges).toEqual([
+		{ start: 0, end: 1 },
+		{ start: 2, end: 3 },
+	]);
+	expect(readEvents[0]!.numRecords).toBe(2);
+});
+
+// spec: r1 C10, A5d, A10, R11
+it("wires public fetch transport sessions (AppendSession, Producer under backpressure + A5d, ReadSession/ReadBatchSession), isolates ack mutation, snapshots getters, and avoids clock calls when disabled", async () => {
+	vi.useFakeTimers();
+
+	let nextSeq = 0;
+	const postReleases: Array<() => void> = [];
+	const fetchObservedAt: number[] = [];
+	let recordFetchTime = true;
+
+	vi.stubGlobal(
+		"fetch",
+		async (input: Request | string, init?: RequestInit) => {
+			const req = input instanceof Request ? input : new Request(input, init);
+			if (req.headers.get("accept") === "text/event-stream") {
+				const sse =
+					'event: batch\ndata: {"records":[{"seq_num":0,"timestamp":1,"body":"hi"}],"tail":{"seq_num":1,"timestamp":1}}\n\nevent: done\ndata: [DONE]\n\n';
+				return new Response(sse, {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				});
+			}
+			if (recordFetchTime) fetchObservedAt.push(performance.now());
+			await new Promise<void>((resolve) => postReleases.push(resolve));
+			const start = nextSeq;
+			const parsed = (await req.json()) as { records: unknown[] };
+			nextSeq += parsed.records.length;
+			return Response.json({
+				start: { seq_num: start, timestamp: 1 },
+				end: { seq_num: nextSeq, timestamp: 1 },
+				tail: { seq_num: nextSeq, timestamp: 1 },
+			});
+		},
+	);
+
+	// Getter snapshotting on TimingConfig (C10).
+	const appendEvents: AppendTimingEvent[] = [];
+	const readEvents: ReadTimingEvent[] = [];
+	let appendReads = 0;
+	const timingOpts: TimingConfig = {
+		get onAppend() {
+			appendReads += 1;
+			return appendReads === 1
+				? (ev: AppendTimingEvent) => {
+						appendEvents.push(ev);
+						// Mutating event.ack must not leak into tickets or session state.
+						(ev.ack.start as { seqNum: number }).seqNum = 9999;
+						// Advancing clock inside onAppend must NOT inflate the next A5d batch's submittedAt.
+						if (ev.operation === "producer" && ev.ack.start.seqNum === 9999) {
+							vi.advanceTimersByTime(100);
+						}
+					}
+				: () => {
+						throw new Error("should have been snapshotted");
+					};
+		},
+		onRead: (ev) => readEvents.push(ev),
+	};
+
+	const s2 = new S2({
+		accessToken: "test-token",
+		forceTransport: "fetch",
+		retry: { maxAttempts: 1 },
+		requestTimeoutMillis: 10_000,
+	});
+	cleanup(async () => s2.close());
+
+	const stream = s2.basin("test-basin").stream("fetch-stream", {
+		timing: timingOpts,
+	});
+	expect(appendReads).toBe(1);
+
+	// 1. Public fetch AppendSession
+	const session = await stream.appendSession();
+	const sTicket = await session.submit(
+		AppendInput.create([AppendRecord.string({ body: "s0" })]),
+	);
+	await vi.advanceTimersByTimeAsync(0);
+	expect(postReleases).toHaveLength(1);
+	await vi.advanceTimersByTimeAsync(10);
+	postReleases.shift()!();
+	const sAck = await sTicket.ack();
+	expect(sAck.start.seqNum).toBe(0); // isolated from callback mutation
+	expect(session.state().lastAck?.start.seqNum).toBe(0);
+	await session.close();
+
+	// 2. Public fetch Producer under maxUnackedBytes backpressure + A5d packing
+	const producer = await stream.producer({
+		lingerMillis: 5,
+		maxBatchBytes: 512 * 1024,
+		maxUnackedBytes: 1024 * 1024,
+	});
+	const big = "x".repeat(400 * 1024);
+	// r1 fills 400 KiB -> lingers 5ms -> dispatches over single-flight fetch.
+	const pt1 = await producer.submit(AppendRecord.string({ body: big }));
+	await vi.advanceTimersByTimeAsync(5);
+	expect(postReleases).toHaveLength(1);
+
+	// r2 (400 KiB) accepted immediately while r1 is in flight (packs past linger under A5d).
+	const pt2 = await producer.submit(AppendRecord.string({ body: big }));
+	await vi.advanceTimersByTimeAsync(20);
+	// r3 (400 KiB) exceeds remaining 224 KiB capacity -> blocks on A4a backpressure!
+	const pt3Pending = producer.submit(AppendRecord.string({ body: big }));
+	await vi.advanceTimersByTimeAsync(35);
+
+	// Ack r1 (triggers A5d release of r2 BEFORE onAppend advances fake clock by 100ms,
+	// and releases 400 KiB capacity so r3 is accepted!).
+	postReleases.shift()!();
+	const pack1 = await pt1.ack();
+	expect(pack1.seqNum).toBe(1); // isolated from callback mutation
+	const pt3 = await pt3Pending;
+	await vi.advanceTimersByTimeAsync(0);
+
+	// Drain r2 and r3.
+	const closing = producer.close();
+	for (let i = 0; i < 4 && postReleases.length > 0; i++) {
+		postReleases.shift()!();
+		await vi.advanceTimersByTimeAsync(10);
+	}
+	await closing;
+	const [pack2, pack3] = await Promise.all([pt2.ack(), pt3.ack()]);
+	expect([pack2.seqNum, pack3.seqNum]).toEqual([2, 3]);
+
+	const prodEvents = appendEvents.filter((e) => e.operation === "producer");
+	expect(prodEvents.length).toBeGreaterThanOrEqual(2);
+	// r2 sealed immediately when r1 acked (before onAppend's 100ms fake-clock jump):
+	// packing wait is 55ms (20ms + 35ms), NOT 155ms!
+	const r2Event = prodEvents.find((e) =>
+		e.records?.some((r) => r.seqNum === 2),
+	)!;
+	const r2Rec = r2Event.records!.find((r) => r.seqNum === 2)!;
+	expect(r2Event.submittedAt - r2Rec.acceptedAt).toBe(55);
+
+	// r3 experienced 35ms of A4a backpressure (acceptedAt - submittedAt >= 35).
+	const r3Event = prodEvents.find((e) =>
+		e.records?.some((r) => r.seqNum === 3),
+	)!;
+	const r3Rec = r3Event.records!.find((r) => r.seqNum === 3)!;
+	expect(r3Rec.acceptedAt - r3Rec.submittedAt).toBeGreaterThanOrEqual(35);
+
+	// Every fetch event's sentAt matched the actual fetch() handoff instant.
+	for (const [idx, ev] of appendEvents.entries()) {
+		expect(ev.sentAt).toBe(fetchObservedAt[idx]);
+	}
+
+	// 3. Public fetch ReadSession & ReadBatchSession (SSE)
+	const readSess = await stream.readSession({
+		start: { from: { seqNum: 0 } },
+		stop: { limits: { count: 1 } },
+	});
+	for await (const _ of readSess) {
+		// drain
+	}
+	const readBatchSess = await stream.readBatchSession({
+		start: { from: { seqNum: 0 } },
+		stop: { limits: { count: 1 } },
+	});
+	for await (const _ of readBatchSess) {
+		// drain
+	}
+	expect(readEvents.map((e) => e.operation)).toEqual([
+		"readSession",
+		"readBatchSession",
+	]);
+
+	// 4. Disabled Producer over fetch must not call performance.now() for timing.
+	recordFetchTime = false;
+	const disabled = stream.withTiming({ onAppend: null, onRead: null });
+	const nowSpy = vi.spyOn(performance, "now");
+	const dProd = await disabled.producer({ lingerMillis: 0 });
+	const dt = await dProd.submit(AppendRecord.string({ body: "no-timing" }));
+	await vi.advanceTimersByTimeAsync(0);
+	postReleases.shift()!();
+	await dt.ack();
+	await dProd.close();
+	// Only RetryAppendSession's waitForHead timeout start reads performance.now (1 call); zero A10 calls.
+	expect(nowSpy.mock.calls.length).toBe(1);
+	nowSpy.mockRestore();
+
+	// 5. Reentrant abort inside Producer's onAppend commits batch 1 without crashing the pump and aborts batch 2.
+	const abortEvents: AppendTimingEvent[] = [];
+	const prodAbort = new AbortController();
+	const abortStream = stream.withTiming({
+		onAppend: (ev) => {
+			abortEvents.push(ev);
+			prodAbort.abort(new Error("abort producer on batch 1"));
+		},
+	});
+	const aProd = await abortStream.producer(
+		{ lingerMillis: 0, maxBatchRecords: 1 },
+		{ signal: prodAbort.signal },
+	);
+	const at1 = await aProd.submit(AppendRecord.string({ body: "p0" }));
+	const at2 = await aProd.submit(AppendRecord.string({ body: "p1" }));
+	await vi.advanceTimersByTimeAsync(0);
+	postReleases.shift()!();
+	const pAck1 = await at1.ack();
+	expect(pAck1.seqNum).toBe(nextSeq - 1);
+	await expect(at2.ack()).rejects.toThrow();
+	await expect(aProd.close()).rejects.toThrow();
+	expect(abortEvents).toHaveLength(1);
+	expect(abortEvents[0]!.operation).toBe("producer");
 });
 
 // spec: r1 C13, A10, R11
 describe.skipIf(!supportsHttp2())("timing callbacks over HTTP/2 (s2s)", () => {
+	it("excludes pre-send connection failures from sendAttempts on unary append() and s2s AppendSession", async () => {
+		const h2Server = await serveHttp2((stream, headers) => {
+			if (headers["content-type"] === "s2s/proto") {
+				stream.respond({ ":status": 200, "content-type": "s2s/proto" });
+				let seq = 0;
+				stream.on("data", () => {
+					const start = seq;
+					seq += 1;
+					stream.write(s2sAckFrame(start, seq));
+				});
+				return;
+			}
+			// Unary HTTP/2 append
+			stream.on("data", () => {});
+			stream.on("end", () => {
+				stream.respond({
+					":status": 200,
+					"content-type": "application/json",
+				});
+				stream.end(
+					JSON.stringify({
+						start: { seq_num: 0, timestamp: 1 },
+						end: { seq_num: 1, timestamp: 1 },
+						tail: { seq_num: 1, timestamp: 1 },
+					}),
+				);
+			});
+		});
+		cleanup(() => h2Server.close());
+
+		const h2Port = Number(new URL(h2Server.origin).port);
+		// TCP proxy that drops the first connection before HTTP/2 handshake completes (pre-send failure),
+		// then forwards subsequent connections cleanly to h2Server.
+		let connections = 0;
+		const proxy = createNetServer((clientSocket) => {
+			connections += 1;
+			if (connections === 1 || connections === 3) {
+				clientSocket.destroy();
+				return;
+			}
+			const upstream = connect(h2Port, "127.0.0.1");
+			clientSocket.pipe(upstream);
+			upstream.pipe(clientSocket);
+			clientSocket.on("error", () => upstream.destroy());
+			upstream.on("error", () => clientSocket.destroy());
+		});
+		const proxyOrigin = await new Promise<string>((resolve) => {
+			proxy.listen(0, "127.0.0.1", () => {
+				const addr = proxy.address();
+				const port = typeof addr === "object" && addr ? addr.port : 0;
+				resolve(`http://127.0.0.1:${port}`);
+			});
+		});
+		cleanup(
+			() =>
+				new Promise<void>((resolve) => {
+					proxy.close(() => resolve());
+				}),
+		);
+
+		const unaryEvents: AppendTimingEvent[] = [];
+		const s2Unary = new S2({
+			accessToken: "test-token",
+			endpoints: S2Endpoints.single(proxyOrigin),
+			forceTransport: "s2s",
+			retry: {
+				maxAttempts: 3,
+				minBaseDelayMillis: 25,
+				maxBaseDelayMillis: 25,
+			},
+			timing: { onAppend: (ev) => unaryEvents.push(ev) },
+		});
+		cleanup(async () => s2Unary.close());
+
+		await withinDeadline(
+			s2Unary
+				.basin("test-basin")
+				.stream("pre-send-unary")
+				.append(AppendInput.create([AppendRecord.string({ body: "u0" })])),
+		);
+		expect(unaryEvents).toHaveLength(1);
+		expect(unaryEvents[0]!.operation).toBe("append");
+		expect(unaryEvents[0]!.sendAttempts).toBe(1);
+		expect(unaryEvents[0]!.firstSentAt).toBe(unaryEvents[0]!.sentAt);
+		expect(
+			unaryEvents[0]!.firstSentAt - unaryEvents[0]!.acceptedAt,
+		).toBeGreaterThanOrEqual(20);
+
+		// Connection #3 will be dropped pre-send for the s2s AppendSession; #4 succeeds.
+		const sessionEvents: AppendTimingEvent[] = [];
+		const s2Session = new S2({
+			accessToken: "test-token",
+			endpoints: S2Endpoints.single(proxyOrigin),
+			forceTransport: "s2s",
+			retry: {
+				maxAttempts: 3,
+				minBaseDelayMillis: 25,
+				maxBaseDelayMillis: 25,
+			},
+			timing: { onAppend: (ev) => sessionEvents.push(ev) },
+		});
+		cleanup(async () => s2Session.close());
+
+		const sess = await s2Session
+			.basin("test-basin")
+			.stream("pre-send-sess")
+			.appendSession();
+		const ticket = await sess.submit(
+			AppendInput.create([AppendRecord.string({ body: "s0" })]),
+		);
+		await withinDeadline(ticket.ack());
+		await sess.close();
+
+		expect(sessionEvents).toHaveLength(1);
+		expect(sessionEvents[0]!.operation).toBe("appendSession");
+		expect(sessionEvents[0]!.sendAttempts).toBe(1);
+		expect(sessionEvents[0]!.firstSentAt).toBe(sessionEvents[0]!.sentAt);
+		expect(
+			sessionEvents[0]!.firstSentAt - sessionEvents[0]!.acceptedAt,
+		).toBeGreaterThanOrEqual(20);
+	});
+
 	it("shares the parent connection pool on withTiming and correlates same-process Producer + ReadBatchSession E2E timings", async () => {
 		const readFrame = (seqNum: number, body: string) =>
 			Buffer.from(

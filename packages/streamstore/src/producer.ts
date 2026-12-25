@@ -181,6 +181,7 @@ export class ProducerImpl implements Producer {
 	readonly #transformReader: ReadableStreamDefaultReader<AppendInput>;
 	readonly #releaseExpiredBatch: () => void;
 	readonly #stopBatcher: () => void;
+	readonly #batchCompletedAt?: WeakMap<AppendInput, number>;
 	readonly #pump: Promise<void>;
 	readonly #appendSession: AppendSession;
 
@@ -244,9 +245,18 @@ export class ProducerImpl implements Producer {
 		this.debugName = debugName ?? `producer-${Date.now()}`;
 		this.#batcher = batcher;
 		this.#transformWriter = batcher.writable.getWriter();
+		const batchCompletedAt = session?.onAppend
+			? new WeakMap<AppendInput, number>()
+			: undefined;
+		this.#batchCompletedAt = batchCompletedAt;
 		const { reader, releaseExpired, stop } = bindProducerBatcher(
 			batcher,
 			session ? () => session.isDispatchBlocked : undefined,
+			batchCompletedAt
+				? (batch) => {
+						batchCompletedAt.set(batch, performance.now());
+					}
+				: undefined,
 		);
 		this.#transformReader = reader;
 		this.#releaseExpiredBatch = releaseExpired;
@@ -385,8 +395,10 @@ export class ProducerImpl implements Producer {
 							maxAcceptedAt = rec.acceptedAt;
 						}
 					}
-					const now = performance.now();
-					batchSubmittedAt = now >= maxAcceptedAt ? now : maxAcceptedAt;
+					const completedAt =
+						this.#batchCompletedAt?.get(batch) ?? performance.now();
+					batchSubmittedAt =
+						completedAt >= maxAcceptedAt ? completedAt : maxAcceptedAt;
 				}
 
 				const onAck = (ack: AppendAck, batchTiming?: AppendBatchTiming) => {
@@ -399,15 +411,20 @@ export class ProducerImpl implements Producer {
 						record.release();
 					}
 					this.admitWaiters();
-
-					const recordAcks: RecordAck[] = new Array(recordCount);
-					for (let i = 0; i < recordCount; i++) {
-						const recordAck = { seqNum: ack.start.seqNum + i, batch: ack };
-						recordAcks[i] = recordAck;
-						this.ackStream.enqueue(recordAck);
+					// Recheck A5d dispatch immediately once the owned session is idle,
+					// before user callback execution can delay or skew the next batch's
+					// completion timestamp.
+					if (!this.terminalError) {
+						this.#releaseExpiredBatch();
 					}
 
 					if (onAppend && batchTiming && ownedSession) {
+						const recordAcks: RecordAck[] = new Array(recordCount);
+						for (let i = 0; i < recordCount; i++) {
+							const recordAck = { seqNum: ack.start.seqNum + i, batch: ack };
+							recordAcks[i] = recordAck;
+							this.ackStream.enqueue(recordAck);
+						}
 						const records: RecordTiming[] = associatedRecords.map((rec, i) => ({
 							seqNum: ack.start.seqNum + i,
 							submittedAt: rec.submittedAt,
@@ -434,13 +451,15 @@ export class ProducerImpl implements Producer {
 							}),
 							"onAppend",
 						);
-					}
-
-					for (let i = 0; i < recordCount; i++) {
-						associatedRecords[i]!.resolveAck(recordAcks[i]!);
-					}
-					if (!this.terminalError) {
-						this.#releaseExpiredBatch();
+						for (let i = 0; i < recordCount; i++) {
+							associatedRecords[i]!.resolveAck(recordAcks[i]!);
+						}
+					} else {
+						for (let i = 0; i < recordCount; i++) {
+							const recordAck = { seqNum: ack.start.seqNum + i, batch: ack };
+							this.ackStream.enqueue(recordAck);
+							associatedRecords[i]!.resolveAck(recordAck);
+						}
 					}
 				};
 
@@ -537,18 +556,22 @@ export class ProducerImpl implements Producer {
 		}
 		validateRecordSize(record, this.#batcher.maxBatchBytes);
 		if (signal?.aborted) throw submitAborted(signal, this.op);
-		const submittedAt = this.hasAppendTiming ? performance.now() : 0;
-		const immediate =
-			this.capacityWaiters.length === 0 &&
-			this.hasCapacity(record) &&
-			this.operationChain === undefined;
+		const hasTiming = this.hasAppendTiming;
+		const submittedAt = hasTiming ? performance.now() : 0;
+		const waitedForCapacity = hasTiming
+			? !(
+					this.capacityWaiters.length === 0 &&
+					this.hasCapacity(record) &&
+					this.operationChain === undefined
+				)
+			: false;
 		return new Promise((resolve, reject) => {
 			const id = ++this.submitCounter;
 			const waiter: CapacityWaiter = {
 				id,
 				record,
 				submittedAt,
-				waitedForCapacity: !immediate,
+				waitedForCapacity,
 				signal,
 				resolve,
 				reject,
