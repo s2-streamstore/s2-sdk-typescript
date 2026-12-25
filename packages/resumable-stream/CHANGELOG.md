@@ -1,5 +1,12 @@
 # @s2-dev/resumable-stream
 
+## 6.0.2
+
+### Patch Changes
+
+- 7c22942: Allow `@s2-dev/streamstore` `^0.37.0` alongside `^0.36.0` in `peerDependencies`.
+- 01267ee: Update `eventsource-parser` dependency from `^3.0.8` to `^3.1.1`.
+
 ## 6.0.1
 
 ### Patch Changes

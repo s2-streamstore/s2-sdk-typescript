@@ -1,5 +1,20 @@
 # @s2-dev/streamstore
 
+## 0.37.0
+
+### Minor Changes
+
+- 7c22942: **Breaking:** Remove the internal `@hey-api/openapi-ts` `Client` type from the package root exports and public TypeScript declarations, make `.client` private on `S2AccessTokens`, `S2Metrics`, and `S2NetworkPolicies` (matching `S2Basins`, `S2Streams`, `S2Locations`, `S2Basin`, `S2Stream`, and `S2`), and make the constructors of `S2AccessTokens`, `S2Basins`, `S2Locations`, `S2Metrics`, `S2NetworkPolicies`, `S2Streams`, and `S2Stream` private (obtain instances from `S2` and `S2Basin`).
+  
+  Regenerate the internal OpenAPI client with `@hey-api/openapi-ts@0.99.0`, updating `generated/core/params.gen.ts` for CVE-2026-48819 (`GHSA-hhx9-57xq-r5rw`; `@s2-dev/streamstore` never calls `buildClientParams`, so earlier releases were not affected). Pre-request `TypeError`s on unary calls (such as invalid headers or a foreign `AbortSignal`) now fail fast as non-retryable `ProtocolError` instead of retrying as `ConnectionLostError`.
+
+### Patch Changes
+
+- 7dbd83e: Cancel shared HTTP/2 connection attempts on `AbortSignal` once all waiting calls abort, and force-close idle or stalled HTTP/2 connections instead of hanging during `stream.close()` (fixing hangs on Bun 1.4.x after cancelling a read session and releasing stalled sockets so the process can exit).
+- 255a2d5: Replace `@protobuf-ts/runtime` with `@bufbuild/protobuf` for internal protobuf encoding and decoding.
+  
+  Bundlers and resolvers must support `package.json` `exports` for `@bufbuild/protobuf/codegenv2` (for example, Parcel 2 requires `"@parcel/resolver-default": { "packageExports": true }`).
+
 ## 0.36.5
 
 ### Patch Changes
