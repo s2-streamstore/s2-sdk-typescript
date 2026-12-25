@@ -47,7 +47,7 @@ jobs:
 
       - name: Install Dependencies
         if: ${{ steps.submodules.outputs['s2-specs--updated'] }}
-        run: bun install
+        run: bun install --frozen-lockfile
 
       - name: Regenerate Proto and OpenAPI files
         if: ${{ steps.submodules.outputs['s2-specs--updated'] }}
