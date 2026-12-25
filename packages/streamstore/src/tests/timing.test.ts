@@ -1,4 +1,8 @@
-import { connect, createServer as createNetServer } from "node:net";
+import {
+	connect,
+	createServer as createNetServer,
+	type Socket,
+} from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Batcher } from "../batching.js";
 import {
@@ -1311,6 +1315,7 @@ describe.skipIf(!supportsHttp2())("timing callbacks over HTTP/2 (s2s)", () => {
 		// TCP proxy that drops the first connection before HTTP/2 handshake completes (pre-send failure),
 		// then forwards subsequent connections cleanly to h2Server.
 		let connections = 0;
+		const proxySockets = new Set<Socket>();
 		const proxy = createNetServer((clientSocket) => {
 			connections += 1;
 			if (connections === 1 || connections === 3) {
@@ -1318,10 +1323,15 @@ describe.skipIf(!supportsHttp2())("timing callbacks over HTTP/2 (s2s)", () => {
 				return;
 			}
 			const upstream = connect(h2Port, "127.0.0.1");
+			for (const sock of [clientSocket, upstream]) {
+				proxySockets.add(sock);
+				sock.on("error", () => {});
+				sock.on("close", () => proxySockets.delete(sock));
+			}
+			clientSocket.on("close", () => upstream.destroy());
+			upstream.on("close", () => clientSocket.destroy());
 			clientSocket.pipe(upstream);
 			upstream.pipe(clientSocket);
-			clientSocket.on("error", () => upstream.destroy());
-			upstream.on("error", () => clientSocket.destroy());
 		});
 		const proxyOrigin = await new Promise<string>((resolve) => {
 			proxy.listen(0, "127.0.0.1", () => {
@@ -1333,6 +1343,7 @@ describe.skipIf(!supportsHttp2())("timing callbacks over HTTP/2 (s2s)", () => {
 		cleanup(
 			() =>
 				new Promise<void>((resolve) => {
+					for (const sock of proxySockets) sock.destroy();
 					proxy.close(() => resolve());
 				}),
 		);

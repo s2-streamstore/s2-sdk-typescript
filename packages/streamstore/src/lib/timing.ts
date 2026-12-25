@@ -145,7 +145,7 @@ export type TimingConfig = {
 	readonly onRead?: ((event: ReadTimingEvent) => void) | null;
 };
 
-/** @internal Normalized timing callbacks with `null` already resolved to `undefined`. */
+/** @hidden Normalized timing callbacks with `null` already resolved to `undefined`. */
 export type ResolvedTimingConfig = {
 	readonly onAppend?: (event: AppendTimingEvent) => void;
 	readonly onRead?: (event: ReadTimingEvent) => void;
