@@ -32,6 +32,11 @@ import {
 	waitForAppend,
 } from "./lib/stream/append-wait.js";
 import type { AppendSession } from "./lib/stream/types.js";
+import {
+	type AppendInstants,
+	notifyTiming,
+	type TimingConfig,
+} from "./lib/timing.js";
 import { WriteSnapshots } from "./lib/write-snapshots.js";
 import {
 	type AppendAck,
@@ -90,6 +95,7 @@ export interface ProducerOptions extends BatcherOptions {
 type CapacityWaiter = {
 	id: number;
 	record: AppendRecord;
+	submittedAt: number;
 	signal?: AbortSignal;
 	detach?: () => void;
 	resolve: (ticket: RecordSubmitTicket) => void;
@@ -98,7 +104,10 @@ type CapacityWaiter = {
 
 /** Record state shared by FIFO batch association and acknowledgement tracking. */
 type InflightRecord = {
+	submittedAt: number;
+	acceptedAt: number;
 	ackPromise: Promise<RecordAck>;
+	release: () => void;
 	resolveAck: (ack: RecordAck) => void;
 	rejectAck: (err: S2Error) => void;
 };
@@ -169,6 +178,9 @@ export class ProducerImpl implements Producer {
 	readonly #batcher: Batcher;
 	readonly #transformWriter: WritableStreamDefaultWriter<AppendRecord>;
 	readonly #transformReader: ReadableStreamDefaultReader<AppendInput>;
+	readonly #retrySession?: RetryAppendSession;
+	readonly #onAppend: TimingConfig["onAppend"];
+	readonly #completedAt?: WeakMap<AppendInput, number>;
 	readonly #pump: Promise<void>;
 	readonly #appendSession: AppendSession;
 
@@ -232,6 +244,14 @@ export class ProducerImpl implements Producer {
 		this.debugName = debugName ?? `producer-${Date.now()}`;
 		this.#batcher = batcher;
 		this.#transformWriter = batcher.writable.getWriter();
+		this.#retrySession = session;
+		this.#onAppend = session?.onAppend;
+		batcher.isDispatchBlocked = session && (() => session.isDispatchBlocked);
+		if (this.#onAppend) {
+			const completedAt = new WeakMap<AppendInput, number>();
+			this.#completedAt = completedAt;
+			batcher.onBatch = (batch) => completedAt.set(batch, performance.now());
+		}
 		this.#transformReader = producerReader(batcher);
 
 		this.#appendSession = appendSession;
@@ -354,28 +374,64 @@ export class ProducerImpl implements Producer {
 					);
 				}
 				const associatedRecords = this.inflightRecords.splice(0, recordCount);
-
-				const onAck = (ack: AppendAck) => {
+				const onAck = (ack: AppendAck, instants?: AppendInstants) => {
 					if (!this.terminalError) {
 						this.lastAck = copyAck(ack);
 						this.ackedRecords += recordCount;
 					}
-					for (const [i, record] of associatedRecords.entries()) {
+					for (const record of associatedRecords) record.release();
+					this.admitWaiters();
+					// Recheck A5d before onAppend, which could delay the next batch.
+					if (!this.terminalError) this.#batcher.releaseExpired();
+
+					if (!this.#onAppend || !instants) {
+						for (let i = 0; i < recordCount; i++) {
+							const recordAck = { seqNum: ack.start.seqNum + i, batch: ack };
+							this.ackStream.enqueue(recordAck);
+							associatedRecords[i]!.resolveAck(recordAck);
+						}
+						return;
+					}
+					// Enqueue to readable before onAppend (preserving committed acks on
+					// reentrant abort), then settle tickets only after onAppend returns (A10).
+					const acks: RecordAck[] = new Array(recordCount);
+					for (let i = 0; i < recordCount; i++) {
 						const recordAck = { seqNum: ack.start.seqNum + i, batch: ack };
-						record.resolveAck(recordAck);
+						acks[i] = recordAck;
 						this.ackStream.enqueue(recordAck);
+					}
+					notifyTiming(this.#onAppend, {
+						operation: "producer",
+						basin: this.op?.basin,
+						stream: this.op?.stream ?? "unknown",
+						ack: copyAck(ack),
+						meteredBytes: batch.meteredBytes,
+						numRecords: recordCount,
+						...instants,
+						records: associatedRecords.map((record, i) => ({
+							seqNum: ack.start.seqNum + i,
+							submittedAt: record.submittedAt,
+							acceptedAt: record.acceptedAt,
+						})),
+					});
+					for (let i = 0; i < recordCount; i++) {
+						associatedRecords[i]!.resolveAck(acks[i]!);
 					}
 				};
 
 				let pending: Promise<unknown>;
 				try {
-					const session = this.#appendSession;
-					if (session instanceof RetryAppendSession) {
-						const ticket = await session.submitOwned(batch, onAck);
+					if (this.#retrySession) {
+						const ticket = await this.#retrySession.submitOwned(
+							batch,
+							onAck,
+							undefined,
+							this.#completedAt?.get(batch),
+						);
 						pending = ticket.ack();
 					} else {
-						const ticket = await session.submit(batch);
-						pending = ticket.ack().then(onAck);
+						const ticket = await this.#appendSession.submit(batch);
+						pending = ticket.ack().then((ack) => onAck(ack));
 					}
 				} catch (err) {
 					// Never sent: fail() rejects these with the records still waiting.
@@ -435,8 +491,8 @@ export class ProducerImpl implements Producer {
 	}
 
 	private get op() {
-		return this.#appendSession instanceof RetryAppendSession
-			? { ...this.#appendSession.op, operation: "producer" }
+		return this.#retrySession
+			? { ...this.#retrySession.op, operation: "producer" }
 			: undefined;
 	}
 
@@ -449,9 +505,17 @@ export class ProducerImpl implements Producer {
 		}
 		validateRecordSize(record, this.#batcher.maxBatchBytes);
 		if (signal?.aborted) throw submitAborted(signal, this.op);
+		const submittedAt = this.#onAppend ? performance.now() : 0;
 		return new Promise((resolve, reject) => {
 			const id = ++this.submitCounter;
-			const waiter: CapacityWaiter = { id, record, signal, resolve, reject };
+			const waiter: CapacityWaiter = {
+				id,
+				record,
+				submittedAt,
+				signal,
+				resolve,
+				reject,
+			};
 			this.capacityWaiters.push(waiter);
 			if (signal) {
 				waiter.detach = onAbort(signal, () => {
@@ -500,7 +564,9 @@ export class ProducerImpl implements Producer {
 		this.reservedBytes -= waiter.record.meteredBytes;
 		waiter.detach?.();
 		try {
-			waiter.resolve(await this.submitInternal(waiter.record, id));
+			waiter.resolve(
+				await this.submitInternal(waiter.record, id, waiter.submittedAt),
+			);
 		} catch (error) {
 			waiter.reject(error);
 			this.admitWaiters();
@@ -534,6 +600,7 @@ export class ProducerImpl implements Producer {
 	private async submitInternal(
 		record: AppendRecord,
 		submitId: number,
+		submittedAt: number,
 	): Promise<RecordSubmitTicket> {
 		debugProducer(
 			"[%s] submit #%d: inflightRecords=%d",
@@ -546,6 +613,7 @@ export class ProducerImpl implements Producer {
 		if (this.terminalError) throw this.submissionError(this.terminalError);
 		if (this.aborted) throw producerClosedError();
 		this.#batcher.validateNext(record);
+		const acceptedAt = this.#onAppend ? performance.now() : 0;
 
 		// Create the ack promise (resolved later by pump)
 		let resolveAck!: (ack: RecordAck) => void;
@@ -561,17 +629,17 @@ export class ProducerImpl implements Producer {
 		const release = () => {
 			if (!this.pendingAckEntries.delete(entry)) return;
 			this.unackedBytes -= bytes;
-			this.admitWaiters();
 		};
 		const entry: InflightRecord = {
+			submittedAt,
+			acceptedAt,
 			ackPromise,
-			resolveAck: (ack) => {
-				release();
-				resolveAck(ack);
-			},
+			release,
+			resolveAck,
 			rejectAck: (err) => {
 				this.recordFailed = true;
 				release();
+				this.admitWaiters();
 				rejectAck(err);
 			},
 		};

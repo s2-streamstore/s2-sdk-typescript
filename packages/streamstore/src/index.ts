@@ -184,6 +184,15 @@ export type {
 	S2RequestOptions,
 } from "./common.js";
 export type { S2EndpointsInit } from "./endpoints.js";
+export type {
+	AppendTimingEvent,
+	AppendTimingOperation,
+	ReadTimingEvent,
+	ReadTimingOperation,
+	RecordTiming,
+	SeqNumRange,
+	TimingConfig,
+} from "./lib/timing.js";
 
 // =============================================================================
 // Error Types

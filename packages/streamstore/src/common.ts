@@ -2,6 +2,7 @@ import { S2Endpoints, type S2EndpointsInit } from "./endpoints.js";
 import { ValidationError } from "./error.js";
 import type { CompressionType } from "./lib/stream/transport/s2s/framing.js";
 import type { Http2Settings, SessionTransports } from "./lib/stream/types.js";
+import type { TimingConfig } from "./lib/timing.js";
 
 /**
  * Compression for unary requests and sessions on Node.js and Bun.
@@ -185,6 +186,13 @@ export type S2ClientOptions = {
 	 * for unary calls (on Bun below 1.4.0, `"s2s"` still forces sessions).
 	 */
 	forceTransport?: SessionTransports;
+	/**
+	 * Opt-in monotonic timing callbacks (`onAppend` and `onRead`).
+	 *
+	 * Unset by default (no timing clocks are read). Inherited by derived handles
+	 * when omitted, replaced when set, and suppressed when set to `null`.
+	 */
+	timing?: TimingConfig;
 };
 
 /**

@@ -26,6 +26,7 @@ import {
 } from "./lib/encryption.js";
 import * as Redacted from "./lib/redacted.js";
 import { withRetries } from "./lib/retry.js";
+import { copyAck } from "./lib/stream/append-state.js";
 import { createSessionTransport } from "./lib/stream/factory.js";
 import {
 	streamAppend,
@@ -44,12 +45,19 @@ import {
 	streamConfigHeaders,
 } from "./lib/stream-config.js";
 import {
+	AppendTimer,
+	notifyTiming,
+	resolveTimingConfig,
+	seqNumRanges,
+	type TimingConfig,
+} from "./lib/timing.js";
+import {
 	type Producer,
 	ProducerImpl,
 	type ProducerOptions,
 } from "./producer.js";
 import * as Types from "./types.js";
-import { isCommandRecord } from "./utils.js";
+import { isCommandRecord, meteredBytes } from "./utils.js";
 
 type RequestOptionsWithHeaders = S2RequestOptions & {
 	headers?: Record<string, string>;
@@ -279,6 +287,37 @@ export class S2Stream {
 	}
 
 	/**
+	 * Return a new stream handle configured with opt-in monotonic timing
+	 * callbacks (`onAppend`, `onRead`) while sharing the parent client's
+	 * connection pool and `close()` lifecycle.
+	 *
+	 * Callbacks omitted (`undefined`) inherit from this handle; functions replace
+	 * any inherited callback (never chained); `null` explicitly suppresses
+	 * inheritance without reading timing clocks. Preserves `accessToken`,
+	 * `encryptionKey`, and `streamConfig`. Sibling handles and already-opened
+	 * sessions are unaffected.
+	 *
+	 * @throws {ValidationError} If `timing` or either callback is invalid.
+	 * @throws {ClientClosedError} If the stream or client is closed.
+	 */
+	public withTiming(timing: TimingConfig): S2Stream {
+		const op = this.opScope("withTiming", true);
+		const resolvedTiming = withOpScope(op, () =>
+			resolveTimingConfig(timing, this.transportConfig.timing, true),
+		);
+		this.ensureOpen(op);
+		return new S2Stream(
+			this.name,
+			this.client,
+			{
+				...this.transportConfig,
+				timing: resolvedTiming,
+			},
+			this.retryConfig,
+		);
+	}
+
+	/**
 	 * Check the tail position of the stream.
 	 *
 	 * Returns the next sequence number and timestamp to be assigned (`tail`).
@@ -339,7 +378,8 @@ export class S2Stream {
 			this.toReadArgs(input, as),
 		);
 		const waitMillis = (readArgs.wait ?? 0) * 1000;
-		return await withRetries(
+		const onRead = this.transportConfig.timing?.onRead;
+		const { batch, attempt, receivedAt } = await withRetries(
 			retry_policy === "unbounded"
 				? { ...this.retryConfig, maxAttempts: Infinity }
 				: this.retryConfig,
@@ -349,18 +389,15 @@ export class S2Stream {
 					headers: { ...callOptions?.headers, ...headers },
 					signal,
 				});
-				// Convert from API to SDK ReadBatch
 				const batch = (
 					as === "bytes"
 						? fromAPIReadBatchBytes(genBatch)
 						: fromAPIReadBatchString(genBatch)
 				) as Types.ReadBatch<Format>;
-				if (!readArgs.ignore_command_records) {
-					return batch;
-				}
 				return {
-					...batch,
-					records: batch.records.filter((r) => !isCommandRecord(r)),
+					batch,
+					attempt: Number(headers["s2-attempt"]),
+					receivedAt: onRead && batch.records.length ? performance.now() : 0,
 				};
 			},
 			{ client: this.client, signal: options?.signal, op },
@@ -368,6 +405,26 @@ export class S2Stream {
 			false,
 			waitMillis,
 		);
+		const visible = readArgs.ignore_command_records
+			? ({
+					...batch,
+					records: batch.records.filter((r) => !isCommandRecord(r)),
+				} as Types.ReadBatch<Format>)
+			: batch;
+		// Only the winning attempt reports, after cancellation is detached (R11).
+		if (onRead && visible.records.length > 0) {
+			notifyTiming(onRead, {
+				operation: "read",
+				basin: op.basin,
+				stream: this.name,
+				seqNumRanges: seqNumRanges(visible.records.map((r) => r.seqNum)),
+				numRecords: visible.records.length,
+				meteredBytes: meteredBytes(visible),
+				attempt,
+				receivedAt,
+			});
+		}
+		return visible;
 	}
 	/**
 	 * Append a batch of records to the stream.
@@ -393,7 +450,9 @@ export class S2Stream {
 		this.ensureOpen(op);
 		input = withOpScope(op, () => Types.snapshotAppendInput(input));
 		const callOptions = this.withDataPlaneHeaders(options);
-		return await withRetries(
+		const onAppend = this.transportConfig.timing?.onAppend;
+		const timer = onAppend ? new AppendTimer() : undefined;
+		const { ack, instants } = await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
 				const ack = await streamAppend(this.name, this.client, input, {
@@ -402,9 +461,14 @@ export class S2Stream {
 					signal,
 				});
 				validateAppendAck(ack, input);
-				return ack;
+				return { ack, instants: timer?.acked() };
 			},
-			{ client: this.client, signal: options?.signal, op },
+			{
+				client: this.client,
+				signal: options?.signal,
+				op,
+				onSend: timer && (() => timer.onSend()),
+			},
 			(config, error) => {
 				if ((config.appendRetryPolicy ?? "all") === "noSideEffects") {
 					return error.hasNoSideEffects();
@@ -413,6 +477,19 @@ export class S2Stream {
 			},
 			true,
 		);
+		// Only the winning attempt reports, after cancellation is detached (A10).
+		if (onAppend && instants) {
+			notifyTiming(onAppend, {
+				operation: "append",
+				basin: op.basin,
+				stream: this.name,
+				ack: copyAck(ack),
+				meteredBytes: input.meteredBytes,
+				numRecords: input.records.length,
+				...instants,
+			});
+		}
+		return ack;
 	}
 	private toReadArgs<Format extends "string" | "bytes">(
 		input?: Types.ReadInput,

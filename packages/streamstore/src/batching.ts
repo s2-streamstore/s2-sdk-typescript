@@ -27,7 +27,10 @@ export interface BatchOptions {
 }
 
 export interface BatcherOptions extends BatchOptions {
-	/** How long to wait for more records after the first arrives. Defaults to 5 ms. */
+	/** How long a partial batch waits for more records before sending when idle. Defaults to 5 ms.
+	 * On single-flight transports (`fetch`), a `Producer` keeps packing an expired partial batch
+	 * until earlier batches are acknowledged (including when set to `0`; use `maxBatchRecords: 1`
+	 * to force single-record batches). */
 	readonly lingerMillis?: number;
 }
 
@@ -232,6 +235,12 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 	private readonly batch: BatchBuffer;
 	/** Emit any partial batch. Use Producer.flush() to wait for acknowledgment. */
 	readonly flush: () => void;
+	/** @internal True while the owning producer cannot send another batch (A5d). */
+	isDispatchBlocked?: () => boolean;
+	/** @internal Called as each batch completes. */
+	onBatch?: (batch: AppendInput) => void;
+	/** @internal Emit a partial batch held past its linger, now that dispatch may be free. */
+	readonly releaseExpired: () => void;
 
 	constructor(options?: BatcherOptions) {
 		const batch = new BatchBuffer(options);
@@ -247,20 +256,33 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		let controller!: TransformStreamDefaultController<AppendInput>;
 		let cancelTimer: (() => void) | undefined;
 		let overflow = false;
+		let expired = false;
 		const discard = () => {
 			overflow = false;
+			expired = false;
 			writes.clear();
 			cancelTimer?.();
+			cancelTimer = undefined;
 			batch.clear();
 		};
 		const flush = () => {
 			cancelTimer?.();
 			cancelTimer = undefined;
+			expired = false;
 			overflow = false;
 			const input = batch.take();
-			if (input) controller.enqueue(input);
+			if (input) {
+				this.onBatch?.(input);
+				controller.enqueue(input);
+			}
 		};
 		const onLinger = () => {
+			cancelTimer = undefined;
+			expired = true;
+			releaseExpired();
+		};
+		const releaseExpired = () => {
+			if (!expired || this.isDispatchBlocked?.()) return;
 			try {
 				flush();
 			} catch (error) {
@@ -305,6 +327,7 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		};
 		this.flush = flush;
 		this.batch = batch;
+		this.releaseExpired = releaseExpired;
 	}
 
 	get maxBatchBytes(): number {
