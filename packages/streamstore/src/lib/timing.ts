@@ -4,14 +4,14 @@ import type { AppendAck } from "../types.js";
 
 const debugTiming = createDebug("s2:timing");
 
-/** Operation kind reported on an {@link AppendTimingEvent} (A10). */
+/** Operation kind reported on an {@link AppendTimingEvent}. */
 export type AppendTimingOperation = "append" | "appendSession" | "producer";
 
-/** Operation kind reported on a {@link ReadTimingEvent} (R11). */
+/** Operation kind reported on a {@link ReadTimingEvent}. */
 export type ReadTimingOperation = "read" | "readSession" | "readBatchSession";
 
 /**
- * Per-record monotonic instants captured on a {@link Producer} (A10).
+ * Per-record monotonic instants captured on a {@link Producer}.
  *
  * Instants are millisecond readings from `performance.now()` (comparable within
  * one JavaScript realm/worker) and satisfy `submittedAt <= acceptedAt <= event.submittedAt`.
@@ -25,42 +25,32 @@ export type RecordTiming = {
 	readonly acceptedAt: number;
 };
 
-/**
- * Monotonic lifecycle timing event emitted once per durably acknowledged logical
- * batch by {@link TimingConfig.onAppend} (A10).
- *
- * Instants are millisecond readings from `performance.now()` (comparable within
- * one JavaScript realm/worker) and satisfy
- * `submittedAt <= acceptedAt <= firstSentAt <= sentAt <= ackedAt`.
- */
-export type AppendTimingEvent = {
-	/** Operation that produced this ack (`"append"`, `"appendSession"`, or `"producer"`). */
-	readonly operation: AppendTimingOperation;
+type AppendTimingEventBase = {
 	/** Basin name, when known on the handle. */
 	readonly basin?: string;
 	/** Stream name. */
 	readonly stream: string;
 	/** Validated acknowledgment for this batch (`start`, `end`, `tail`). */
 	readonly ack: AppendAck;
-	/** Total metered bytes of the batch (D3). */
+	/** Total metered bytes of the batch. */
 	readonly meteredBytes: number;
 	/** Number of records in the batch. */
 	readonly numRecords: number;
 	/**
 	 * Monotonic instant when the batch was submitted:
 	 * - on `append()` and `AppendSession`: when `submit()` / `append()` took effect (before capacity wait);
-	 * - on `Producer`: when the batch completed under A5 / A5d and was handed to the owned `AppendSession`.
+	 * - on `Producer`: when the batch completed (including blocked-dispatch packing) and was handed to the owned `AppendSession`.
 	 */
 	readonly submittedAt: number;
 	/**
-	 * Monotonic instant when the batch was accepted after A4a capacity was granted
+	 * Monotonic instant when the batch was accepted after `maxUnackedBytes` capacity was granted
 	 * (`submittedAt === acceptedAt` on `append()` and `Producer` batches).
 	 */
 	readonly acceptedAt: number;
 	/**
 	 * Monotonic instant captured immediately before the SDK first handed any of
 	 * the batch's bytes to the transport on any attempt (on unary calls and
-	 * `fetch`, handoff to the HTTP stack).
+	 * `fetch`, before handoff to the HTTP stack).
 	 */
 	readonly firstSentAt: number;
 	/**
@@ -68,18 +58,38 @@ export type AppendTimingEvent = {
 	 * the batch's bytes to the transport on the winning attempt whose ack settled it.
 	 */
 	readonly sentAt: number;
-	/** Monotonic instant when the valid `AppendAck` was received and passed A1 validation. */
+	/** Monotonic instant when the valid `AppendAck` was received and validated. */
 	readonly ackedAt: number;
 	/**
 	 * Number of attempts on which the batch was handed to the transport (`>= 1`;
-	 * counts resends from both retries and T6b handovers).
+	 * counts resends from retries and reconnect handovers).
 	 */
 	readonly sendAttempts: number;
-	/** Per-record timings in batch order (populated on `Producer` only). */
-	readonly records?: readonly RecordTiming[];
 };
 
-/** Half-open `[start, end)` contiguous sequence-number range (R11). */
+/**
+ * Monotonic lifecycle timing event emitted once per durably acknowledged logical
+ * batch by {@link TimingConfig.onAppend}.
+ *
+ * Instants are millisecond readings from `performance.now()` (comparable within
+ * one JavaScript realm/worker) and satisfy
+ * `submittedAt <= acceptedAt <= firstSentAt <= sentAt <= ackedAt`.
+ */
+export type AppendTimingEvent =
+	| (AppendTimingEventBase & {
+			/** Operation that produced this ack (`"append"` or `"appendSession"`). */
+			readonly operation: "append" | "appendSession";
+			/** Populated on `Producer` events only. */
+			readonly records?: undefined;
+	  })
+	| (AppendTimingEventBase & {
+			/** Operation that produced this ack (`"producer"`). */
+			readonly operation: "producer";
+			/** Per-record timings in batch order. */
+			readonly records: readonly RecordTiming[];
+	  });
+
+/** Half-open `[start, end)` contiguous sequence-number range. */
 export type SeqNumRange = {
 	/** First sequence number in the contiguous range (inclusive). */
 	readonly start: number;
@@ -89,7 +99,7 @@ export type SeqNumRange = {
 
 /**
  * Monotonic delivery timing event emitted once per decoded non-empty batch by
- * {@link TimingConfig.onRead} (R11).
+ * {@link TimingConfig.onRead}.
  *
  * `receivedAt` is a millisecond reading from the same `performance.now()` clock
  * as {@link AppendTimingEvent} (comparable within one JavaScript realm/worker).
@@ -109,24 +119,24 @@ export type ReadTimingEvent = {
 	readonly seqNumRanges: readonly SeqNumRange[];
 	/** Count of records in the batch (`>= 1`, excluding records hidden by `ignoreCommandRecords`). */
 	readonly numRecords: number;
-	/** Total metered bytes of those records (D3). */
+	/** Total metered bytes of those records. */
 	readonly meteredBytes: number;
 	/**
-	 * 1-based attempt number (`T4`, `E7`) that delivered this batch, captured
-	 * before `T5a` resets the session budget (`> 1` on the first batch delivered
-	 * after one or more retries).
+	 * 1-based attempt number that delivered this batch, captured before the
+	 * retry budget resets (`> 1` on the first batch delivered after one or more
+	 * retries).
 	 */
 	readonly attempt: number;
-	/** Monotonic instant when the batch finished decoding (and passed R6 validation on sessions). */
+	/** Monotonic instant when the batch finished decoding (and passed session validation). */
 	readonly receivedAt: number;
 };
 
 /**
- * Opt-in synchronous timing observer configuration (A10, R11).
+ * Opt-in synchronous timing observer configuration.
  *
  * Inherited by derived handles when left unset (`undefined`), replaced (never
- * chained) when set to a function, and explicitly suppressed with zero timing
- * overhead when set to `null` (C13).
+ * chained) when set to a function, and explicitly suppressed (avoiding timing
+ * clock reads) when set to `null`.
  */
 export type TimingConfig = {
 	/**
@@ -145,111 +155,103 @@ export type TimingConfig = {
 	readonly onRead?: ((event: ReadTimingEvent) => void) | null;
 };
 
-/** @hidden Normalized timing callbacks with `null` already resolved to `undefined`. */
-export type ResolvedTimingConfig = {
-	readonly onAppend?: (event: AppendTimingEvent) => void;
-	readonly onRead?: (event: ReadTimingEvent) => void;
-};
-
-/** @internal Validate and merge a {@link TimingConfig} override against an optional parent. */
+/** @internal Validate `timing` and fill callbacks left unset from `parent`. */
 export function resolveTimingConfig(
 	timing: TimingConfig | undefined,
-	parent?: ResolvedTimingConfig,
-): ResolvedTimingConfig | undefined {
+	parent?: TimingConfig,
+	required = false,
+): TimingConfig | undefined {
 	if (timing === undefined) {
+		if (required) throw new ValidationError("timing must be an object");
 		return parent;
 	}
 	if (!timing || typeof timing !== "object" || Array.isArray(timing)) {
 		throw new ValidationError("timing must be an object");
 	}
-	const { onAppend: rawAppend, onRead: rawRead } = timing;
-	if (
-		rawAppend !== undefined &&
-		rawAppend !== null &&
-		typeof rawAppend !== "function"
-	) {
-		throw new ValidationError(
-			"timing.onAppend must be a function, null, or undefined",
-		);
+	const { onAppend = parent?.onAppend, onRead = parent?.onRead } = timing;
+	for (const [key, callback] of Object.entries({ onAppend, onRead })) {
+		if (callback != null && typeof callback !== "function") {
+			throw new ValidationError(`timing.${key} must be a function or null`);
+		}
 	}
-	if (
-		rawRead !== undefined &&
-		rawRead !== null &&
-		typeof rawRead !== "function"
-	) {
-		throw new ValidationError(
-			"timing.onRead must be a function, null, or undefined",
-		);
-	}
-	const onAppend =
-		rawAppend === undefined
-			? parent?.onAppend
-			: rawAppend === null
-				? undefined
-				: rawAppend;
-	const onRead =
-		rawRead === undefined
-			? parent?.onRead
-			: rawRead === null
-				? undefined
-				: rawRead;
-	if (!onAppend && !onRead) {
-		return undefined;
-	}
-	return { onAppend, onRead };
+	if (!onAppend && !onRead) return undefined;
+	return {
+		onAppend: onAppend ?? undefined,
+		onRead: onRead ?? undefined,
+	};
 }
 
-/** @internal Invoke an opt-in timing callback safely per T11/E8/A10/R11. */
-export function invokeTimingCallback<T>(
-	callback: ((event: T) => void) | undefined,
-	makeEvent: () => NoInfer<T>,
-	label: "onAppend" | "onRead",
-): void {
-	if (!callback) return;
-	const event = makeEvent();
+/** @internal Invoke an observer; sync and async failures never reach the SDK (T11, E8). */
+export function notifyTiming<T>(callback: (event: T) => void, event: T): void {
+	const ignore = (error: unknown) =>
+		debugTiming("callback failed; ignoring: %O", error);
 	try {
 		const result: unknown = callback(event);
 		if (
 			result !== null &&
-			(typeof result === "object" || typeof result === "function") &&
-			typeof (result as { then?: unknown }).then === "function"
+			(typeof result === "object" || typeof result === "function")
 		) {
-			void Promise.resolve(result).catch((err) => {
-				debugTiming("%s async callback rejected; ignoring: %O", label, err);
-			});
+			// Assimilate through an SDK-owned Promise so `result.then` is read once
+			// and an overridden `result.catch` cannot escape.
+			new Promise((resolve) => resolve(result)).then(undefined, ignore);
 		}
-	} catch (err) {
-		debugTiming("%s callback threw; ignoring: %O", label, err);
+	} catch (error) {
+		ignore(error);
 	}
 }
 
-/** @internal Log at debug level when a defensive monotonic fallback clamp is used. */
-export function logTimingFallback(reason: string): void {
-	debugTiming("timing fallback applied: %s", reason);
+/** @internal The batch instants of an {@link AppendTimingEvent}. */
+export type AppendInstants = Pick<
+	AppendTimingEventBase,
+	| "submittedAt"
+	| "acceptedAt"
+	| "firstSentAt"
+	| "sentAt"
+	| "ackedAt"
+	| "sendAttempts"
+>;
+
+/** @internal Monotonic clock for one logical append batch (A10). */
+export class AppendTimer {
+	private firstSentAt?: number;
+	private sentAt?: number;
+	private sendAttempts = 0;
+
+	constructor(
+		readonly submittedAt = performance.now(),
+		readonly acceptedAt = submittedAt,
+	) {}
+
+	onSend(): void {
+		this.sentAt = performance.now();
+		this.firstSentAt ??= this.sentAt;
+		this.sendAttempts++;
+	}
+
+	acked(): AppendInstants {
+		if (this.sendAttempts === 0) {
+			debugTiming("append settled without onSend hook");
+		}
+		const { submittedAt, acceptedAt } = this;
+		const { firstSentAt = acceptedAt, sentAt = firstSentAt } = this;
+		return {
+			submittedAt,
+			acceptedAt,
+			firstSentAt,
+			sentAt,
+			ackedAt: performance.now(),
+			sendAttempts: Math.max(1, this.sendAttempts),
+		};
+	}
 }
 
-/** @internal Build ordered maximal contiguous half-open `[start, end)` ranges from non-empty sorted records. */
-export function computeSeqNumRanges(
-	records: readonly { readonly seq_num?: number; readonly seqNum?: number }[],
-): SeqNumRange[] {
-	const ranges: SeqNumRange[] = [];
-	let start = -1;
-	let end = -1;
-	for (const record of records) {
-		const seq = record.seq_num ?? record.seqNum!;
-		if (start === -1) {
-			start = seq;
-			end = seq + 1;
-		} else if (seq === end) {
-			end = seq + 1;
-		} else {
-			ranges.push({ start, end });
-			start = seq;
-			end = seq + 1;
-		}
-	}
-	if (start !== -1) {
-		ranges.push({ start, end });
+/** @internal Ordered, maximal contiguous half-open ranges covering ascending `seqNums`. */
+export function seqNumRanges(seqNums: Iterable<number>): SeqNumRange[] {
+	const ranges: { start: number; end: number }[] = [];
+	for (const seqNum of seqNums) {
+		const last = ranges.at(-1);
+		if (last?.end === seqNum) last.end++;
+		else ranges.push({ start: seqNum, end: seqNum + 1 });
 	}
 	return ranges;
 }

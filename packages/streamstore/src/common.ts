@@ -187,10 +187,10 @@ export type S2ClientOptions = {
 	 */
 	forceTransport?: SessionTransports;
 	/**
-	 * Opt-in monotonic timing callbacks (`onAppend` and `onRead`, A10/R11).
+	 * Opt-in monotonic timing callbacks (`onAppend` and `onRead`).
 	 *
-	 * Unset by default (zero timing overhead). Inherited by derived handles when
-	 * omitted, replaced when set, and suppressed when set to `null`.
+	 * Unset by default (no timing clocks are read). Inherited by derived handles
+	 * when omitted, replaced when set, and suppressed when set to `null`.
 	 */
 	timing?: TimingConfig;
 };

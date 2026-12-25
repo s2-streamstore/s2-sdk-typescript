@@ -500,7 +500,7 @@ export class FetchAppendSession implements TransportAppendSession {
 		}
 
 		return new Promise((resolve) => {
-			this.connecting = Boolean(this.client.deferRequestTimeout);
+			this.connecting = !!this.client.onSend;
 			this.pending.push({ input, resolve, onSend, attempt });
 			debug(
 				"[%s] FetchAppendSession.submit: queued, queueLen=%d",
@@ -539,12 +539,9 @@ export class FetchAppendSession implements TransportAppendSession {
 			const requestAbort = new AbortController();
 			if (this.client.onSend) {
 				this.client.onSend.set(requestAbort.signal, () => {
-					if (requestAbort.signal.aborted) return;
 					this.connecting = false;
 					onSend();
-					if (this.client.deferRequestTimeout) {
-						this.onTimeoutReset?.();
-					}
+					this.onTimeoutReset?.();
 				});
 			} else {
 				onSend();

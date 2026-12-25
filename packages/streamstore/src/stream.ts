@@ -45,10 +45,10 @@ import {
 	streamConfigHeaders,
 } from "./lib/stream-config.js";
 import {
-	computeSeqNumRanges,
-	invokeTimingCallback,
-	logTimingFallback,
+	AppendTimer,
+	notifyTiming,
 	resolveTimingConfig,
+	seqNumRanges,
 	type TimingConfig,
 } from "./lib/timing.js";
 import {
@@ -288,12 +288,12 @@ export class S2Stream {
 
 	/**
 	 * Return a new stream handle configured with opt-in monotonic timing
-	 * callbacks (`onAppend`, `onRead`; A10, R11) while sharing the parent
-	 * client's connection pool and `close()` lifecycle (C13).
+	 * callbacks (`onAppend`, `onRead`) while sharing the parent client's
+	 * connection pool and `close()` lifecycle.
 	 *
 	 * Callbacks omitted (`undefined`) inherit from this handle; functions replace
 	 * any inherited callback (never chained); `null` explicitly suppresses
-	 * inheritance with zero timing overhead. Preserves `accessToken`,
+	 * inheritance without reading timing clocks. Preserves `accessToken`,
 	 * `encryptionKey`, and `streamConfig`. Sibling handles and already-opened
 	 * sessions are unaffected.
 	 *
@@ -302,12 +302,9 @@ export class S2Stream {
 	 */
 	public withTiming(timing: TimingConfig): S2Stream {
 		const op = this.opScope("withTiming", true);
-		const resolvedTiming = withOpScope(op, () => {
-			if (!timing || typeof timing !== "object" || Array.isArray(timing)) {
-				throw new ValidationError("timing must be an object");
-			}
-			return resolveTimingConfig(timing, this.transportConfig.timing);
-		});
+		const resolvedTiming = withOpScope(op, () =>
+			resolveTimingConfig(timing, this.transportConfig.timing, true),
+		);
 		this.ensureOpen(op);
 		return new S2Stream(
 			this.name,
@@ -382,55 +379,52 @@ export class S2Stream {
 		);
 		const waitMillis = (readArgs.wait ?? 0) * 1000;
 		const onRead = this.transportConfig.timing?.onRead;
-		const winning = await withRetries(
+		const { batch, attempt, receivedAt } = await withRetries(
 			retry_policy === "unbounded"
 				? { ...this.retryConfig, maxAttempts: Infinity }
 				: this.retryConfig,
-			async (signal, headers, attempt) => {
+			async (signal, headers) => {
 				const genBatch = await streamRead(this.name, this.client, readArgs, {
 					...callOptions,
 					headers: { ...callOptions?.headers, ...headers },
 					signal,
 				});
-				// Convert from API to SDK ReadBatch
 				const batch = (
 					as === "bytes"
 						? fromAPIReadBatchBytes(genBatch)
 						: fromAPIReadBatchString(genBatch)
 				) as Types.ReadBatch<Format>;
-				const receivedAt =
-					onRead && batch.records.length > 0 ? performance.now() : 0;
-				const visibleBatch = readArgs.ignore_command_records
-					? ({
-							...batch,
-							records: batch.records.filter((r) => !isCommandRecord(r)),
-						} as Types.ReadBatch<Format>)
-					: batch;
-				return { batch: visibleBatch, attempt, receivedAt };
+				return {
+					batch,
+					attempt: Number(headers["s2-attempt"]),
+					receivedAt: onRead && batch.records.length ? performance.now() : 0,
+				};
 			},
 			{ client: this.client, signal: options?.signal, op },
 			undefined,
 			false,
 			waitMillis,
 		);
-		// Invoke onRead only after withRetries commits the winning attempt and detaches cancellation (R11).
-		if (onRead && winning.batch.records.length > 0) {
-			invokeTimingCallback(
-				onRead,
-				() => ({
-					operation: "read" as const,
-					...(this.basinName !== undefined ? { basin: this.basinName } : {}),
-					stream: this.name,
-					seqNumRanges: computeSeqNumRanges(winning.batch.records),
-					numRecords: winning.batch.records.length,
-					meteredBytes: meteredBytes({ records: winning.batch.records }),
-					attempt: winning.attempt,
-					receivedAt: winning.receivedAt,
-				}),
-				"onRead",
-			);
+		const visible = readArgs.ignore_command_records
+			? ({
+					...batch,
+					records: batch.records.filter((r) => !isCommandRecord(r)),
+				} as Types.ReadBatch<Format>)
+			: batch;
+		// Only the winning attempt reports, after cancellation is detached (R11).
+		if (onRead && visible.records.length > 0) {
+			notifyTiming(onRead, {
+				operation: "read",
+				basin: op.basin,
+				stream: this.name,
+				seqNumRanges: seqNumRanges(visible.records.map((r) => r.seqNum)),
+				numRecords: visible.records.length,
+				meteredBytes: meteredBytes(visible),
+				attempt,
+				receivedAt,
+			});
 		}
-		return winning.batch;
+		return visible;
 	}
 	/**
 	 * Append a batch of records to the stream.
@@ -457,36 +451,23 @@ export class S2Stream {
 		input = withOpScope(op, () => Types.snapshotAppendInput(input));
 		const callOptions = this.withDataPlaneHeaders(options);
 		const onAppend = this.transportConfig.timing?.onAppend;
-		const submittedAt = onAppend ? performance.now() : 0;
-		let firstSentAt: number | undefined;
-		const attemptSentAt = onAppend ? new Map<number, number>() : undefined;
-		let sendAttempts = 0;
-		const winning = await withRetries(
+		const timer = onAppend ? new AppendTimer() : undefined;
+		const { ack, instants } = await withRetries(
 			this.retryConfig,
-			async (signal, headers, attemptNo) => {
+			async (signal, headers) => {
 				const ack = await streamAppend(this.name, this.client, input, {
 					...callOptions,
 					headers: { ...callOptions?.headers, ...headers },
 					signal,
 				});
 				validateAppendAck(ack, input);
-				const ackedAt = onAppend ? performance.now() : 0;
-				return { ack, ackedAt, attemptNo };
+				return { ack, instants: timer?.acked() };
 			},
 			{
 				client: this.client,
 				signal: options?.signal,
 				op,
-				onSend: onAppend
-					? (attemptNo) => {
-							const now = performance.now();
-							if (firstSentAt === undefined) {
-								firstSentAt = now;
-							}
-							attemptSentAt!.set(attemptNo, now);
-							sendAttempts += 1;
-						}
-					: undefined,
+				onSend: timer && (() => timer.onSend()),
 			},
 			(config, error) => {
 				if ((config.appendRetryPolicy ?? "all") === "noSideEffects") {
@@ -496,48 +477,19 @@ export class S2Stream {
 			},
 			true,
 		);
-		// Invoke onAppend only after withRetries commits the winning attempt and detaches cancellation (A10).
-		if (onAppend) {
-			const winningSentAt = attemptSentAt!.get(winning.attemptNo);
-			if (
-				firstSentAt === undefined ||
-				winningSentAt === undefined ||
-				sendAttempts === 0
-			) {
-				logTimingFallback(
-					`unary append settled without onSend hook (stream=${this.name})`,
-				);
-			}
-			const resolvedFirstSentAt =
-				firstSentAt !== undefined && firstSentAt >= submittedAt
-					? firstSentAt
-					: submittedAt;
-			const resolvedSentAt =
-				winningSentAt !== undefined && winningSentAt >= resolvedFirstSentAt
-					? winningSentAt
-					: resolvedFirstSentAt;
-			const ackedAt =
-				winning.ackedAt >= resolvedSentAt ? winning.ackedAt : resolvedSentAt;
-			invokeTimingCallback(
-				onAppend,
-				() => ({
-					operation: "append" as const,
-					...(this.basinName !== undefined ? { basin: this.basinName } : {}),
-					stream: this.name,
-					ack: copyAck(winning.ack),
-					meteredBytes: input.meteredBytes,
-					numRecords: input.records.length,
-					submittedAt,
-					acceptedAt: submittedAt,
-					firstSentAt: resolvedFirstSentAt,
-					sentAt: resolvedSentAt,
-					ackedAt,
-					sendAttempts: Math.max(1, sendAttempts),
-				}),
-				"onAppend",
-			);
+		// Only the winning attempt reports, after cancellation is detached (A10).
+		if (onAppend && instants) {
+			notifyTiming(onAppend, {
+				operation: "append",
+				basin: op.basin,
+				stream: this.name,
+				ack: copyAck(ack),
+				meteredBytes: input.meteredBytes,
+				numRecords: input.records.length,
+				...instants,
+			});
 		}
-		return winning.ack;
+		return ack;
 	}
 	private toReadArgs<Format extends "string" | "bytes">(
 		input?: Types.ReadInput,
