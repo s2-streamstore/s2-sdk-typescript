@@ -28,7 +28,10 @@ import {
 	RetryReadBatchSession,
 	RetryReadSession,
 } from "../lib/retry.js";
-import { supportsHttp2 } from "../lib/stream/runtime.js";
+import {
+	refillsHttp2StreamsLate,
+	supportsHttp2,
+} from "../lib/stream/runtime.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import type {
 	TransportAppendSession,
@@ -1447,6 +1450,14 @@ describe.skipIf(!supportsHttp2())("timing callbacks over HTTP/2 (s2s)", () => {
 		let seq = 0;
 
 		const server = await serveHttp2((stream, headers) => {
+			if (headers[":method"] === "GET" && headers[":path"]?.endsWith("/tail")) {
+				stream.respond({
+					":status": 200,
+					"content-type": "application/json",
+				});
+				stream.end(JSON.stringify({ tail: { seq_num: seq, timestamp: 100 } }));
+				return;
+			}
 			if (headers[":method"] === "GET") {
 				stream.respond({ ":status": 200, "content-type": "s2s/proto" });
 				// Immediate heartbeat so untilCaughtUp() completes cleanly at tail 0.
@@ -1483,6 +1494,11 @@ describe.skipIf(!supportsHttp2())("timing callbacks over HTTP/2 (s2s)", () => {
 			onRead: (ev) => readEvents.push(ev),
 		});
 
+		// Derived withTiming stream shares the parent handle's pooled HTTP/2 connection (C13).
+		await withinDeadline(baseStream.checkTail());
+		await withinDeadline(observed.checkTail());
+		expect(server.sessionCount()).toBe(1);
+
 		const reader = await observed.readBatchSession({
 			start: { from: { tailOffset: 0 } },
 		});
@@ -1505,8 +1521,9 @@ describe.skipIf(!supportsHttp2())("timing callbacks over HTTP/2 (s2s)", () => {
 		await producer.close();
 		await iterator.return?.();
 
-		// Derived withTiming stream shares the single pooled HTTP/2 connection (C13).
-		expect(server.sessionCount()).toBe(1);
+		// All unary calls and concurrent sessions share one pooled connection on Node / Bun >= 1.5
+		// (Bun < 1.5 isolates each s2s session onto its own connection while unary calls share one).
+		expect(server.sessionCount()).toBe(refillsHttp2StreamsLate() ? 3 : 1);
 		expect(appendEvents).toHaveLength(1);
 		expect(readEvents).toHaveLength(1);
 
