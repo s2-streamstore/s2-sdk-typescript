@@ -585,6 +585,11 @@ it("fires onAppend once per Producer batch (never double-firing) and isolates A5
 				order.push(
 					`cb:${ev.ack.start.seqNum}-${ev.ack.end.seqNum}:acked=${producer.state().ackedRecords}:unacked=${producer.state().unackedRecords}`,
 				);
+				// Advancing the clock inside batch 1's onAppend must NOT inflate batch 2's
+				// A5d completion timestamp (sealed via #releaseExpiredBatch() before onAppend runs).
+				if (ev.ack.start.seqNum === 0) {
+					vi.advanceTimersByTime(100);
+				}
 			},
 		},
 	);
@@ -1174,7 +1179,8 @@ it("wires public fetch transport sessions (AppendSession, Producer under backpre
 	// and releases 400 KiB capacity so r3 is accepted!).
 	postReleases.shift()!();
 	const pack1 = await pt1.ack();
-	expect(pack1.seqNum).toBe(1); // isolated from callback mutation
+	expect(pack1.seqNum).toBe(1);
+	expect(pack1.batch.start.seqNum).toBe(1); // isolated from callback mutation of event.ack
 	const pt3 = await pt3Pending;
 	await vi.advanceTimersByTimeAsync(0);
 
