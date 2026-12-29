@@ -61,6 +61,12 @@ const duration = millis(values.duration);
 if (!duration) throw new Error("Duration must be positive");
 const warmup = millis(values.warmup);
 const catchupDelay = millis(values["catchup-delay"]);
+// Keep sequence zero through replay. Allow 15 minutes for the two
+// five-minute read timeouts and producer shutdown.
+const retentionSecs = Math.max(
+	3600,
+	Math.ceil((warmup + duration + catchupDelay) / 1000) + 15 * 60,
+);
 const recordsPerSecond = (target * MiB) / recordSize;
 const lingerMillis =
 	values.linger === undefined
@@ -329,7 +335,7 @@ try {
 		stream,
 		config: {
 			storageClass: values["storage-class"],
-			retentionPolicy: { ageSecs: 3600 },
+			retentionPolicy: { ageSecs: retentionSecs },
 			deleteOnEmpty: { minAgeSecs: 60 },
 			timestamping: { mode: "arrival" },
 		},
