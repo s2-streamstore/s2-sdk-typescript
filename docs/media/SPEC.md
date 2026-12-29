@@ -297,7 +297,7 @@ Connection settings and environment defaults:
 
 - **Error handling:** `null` represents stream state only; S2 errors reject the returned promise. The exception is `createNewResumableStream` (which the AI SDK's `consumeSseStream` does not await): it reports S2 errors to `onPersistError` and returns `null`.
 - **`makeStream()`:** Invoked only after the claim commits; must return a `ReadableStream<string>`. If it throws or returns an invalid value, the writer appends an `error-` terminal fence and rethrows.
-- **Lazy readers:** Readers returned by `resumableStream` and `createNewResumableStream` read the generation back from S2 without opening a read session until first pulled (R10), so discarding an unread stream (as in `consumeSseStream`) incurs no read traffic. On an `error-` fence, the lazy reader fails with the source's error when available.
+- **Lazy readers:** Readers returned by `resumableStream`, `createNewResumableStream`, `resumeExistingStream`, and `resumeStream` open no live S2 read session until first pulled (R10), so discarding an unread stream (as in `consumeSseStream`) leaks no open read session or handle (state checks in `resumeExistingStream`, `resumeStream`, and rejoin perform only bounded metadata probes that close before returning). If a resumed generation expires between that probe and the first pull, the first pull fails closed with `StreamExpiredError`. On an `error-` fence, the lazy reader fails with the source's error when available.
 - **`skip`:** Skips that many leading UTF-16 code units of the generation's text.
 
 ### 7.3 Chat adapter
