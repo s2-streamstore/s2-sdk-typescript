@@ -170,9 +170,15 @@ export interface SubscribeOptions {
 }
 
 const DEFAULT_BACKOFF_MS = [0, 250, 500, 1000, 2000, 5000] as const;
-/** Incarnation prefix emitted in session mode when record 0 cannot be read. */
-export const UNVERIFIED_INCARNATION = "unknown";
-const VALID_CURSOR_RE = /^(?:(?:[0-9a-f]+|unknown):)?\d+$/;
+/**
+ * Incarnation prefix emitted in session mode when record 0 cannot be read.
+ * Uses a single hex character (`"0"`) rather than 16 hex chars so it can never
+ * collide with a real SHA-256 incarnation digest while still matching the
+ * cursor regex of already-released subscribers (which then send `?from=0:<N>`
+ * on disconnect and receive `204` instead of replaying from the start).
+ */
+export const UNVERIFIED_INCARNATION = "0";
+const VALID_CURSOR_RE = /^(?:[0-9a-f]+:)?\d+$/;
 /** Terminal SSE control event emitted when a live tail rejects an unverifiable incarnation. */
 export const SSE_EXPIRED_EVENT = "s2-expired";
 
@@ -283,7 +289,7 @@ export async function* subscribeSse<T>(
 
 		if (signal.aborted) return;
 		if (backoffMs.length === 0) return;
-		// A session stream without a readable record 0 emits `unknown:<seqNum>`
+		// A session stream without a readable record 0 emits `0:<seqNum>`
 		// cursors. Fail closed on disconnect rather than reconnecting into a
 		// potentially recreated stream (SPEC A5/I5/D4).
 		if (cursor?.startsWith(`${UNVERIFIED_INCARNATION}:`)) return;

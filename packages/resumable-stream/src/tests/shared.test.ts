@@ -1063,8 +1063,8 @@ describe("replaySessionStringRecords", () => {
 			}),
 		);
 		expect(records).toEqual([
-			{ body: "old", nextSeqNum: 1, cursor: "unknown:1" },
-			{ body: "live", nextSeqNum: 3, cursor: "unknown:3" },
+			{ body: "old", nextSeqNum: 1, cursor: "0:1" },
+			{ body: "live", nextSeqNum: 3, cursor: "0:3" },
 		]);
 	});
 });
@@ -1133,7 +1133,7 @@ describe("tailStringRecords: delete-and-recreate without record 0 (bug_3d484a0d)
 
 		const records = await drainAsyncIterable(tailStringRecords(handle as any));
 		expect(records).toEqual([
-			{ body: "old-chunk", nextSeqNum: 6, cursor: "unknown:6" },
+			{ body: "old-chunk", nextSeqNum: 6, cursor: "0:6" },
 		]);
 	});
 
@@ -1192,7 +1192,7 @@ describe("tailStringRecords: delete-and-recreate without record 0 (bug_3d484a0d)
 
 		const records = await drainAsyncIterable(tailStringRecords(handle as any));
 		expect(records).toEqual([
-			{ body: "old-chunk", nextSeqNum: 6, cursor: "unknown:6" },
+			{ body: "old-chunk", nextSeqNum: 6, cursor: "0:6" },
 		]);
 	});
 
@@ -1390,8 +1390,9 @@ describe("tailStringRecords: delete-and-recreate without record 0 (bug_3d484a0d)
 		expect(urls).toEqual(["/stream"]);
 
 		// Even if the HTTP connection drops before the terminal s2-expired event
-		// arrives, the unverified `unknown:6` cursor causes both subscribe() and
-		// direct replay() requests to fail closed rather than splicing.
+		// arrives, the unverified `0:6` cursor causes both subscribe() and
+		// direct/legacy replay() requests to fail closed rather than splicing
+		// or replaying from 0.
 		recreated = false;
 		const dropUrls: string[] = [];
 		const droppingFetch: typeof fetch = async (input) => {
@@ -1440,10 +1441,12 @@ describe("tailStringRecords: delete-and-recreate without record 0 (bug_3d484a0d)
 		expect(droppedReceived).toEqual([{ type: "old", seq: 5 }]);
 		expect(dropUrls).toEqual(["/stream"]);
 
-		// A custom client passing `?from=unknown:6` directly also fails closed.
+		// A previously released subscriber matches `0:6` with `/^(?:[0-9a-f]+:)?\d+$/`,
+		// sends `?from=0:6` on reconnect, and receives 204 instead of replaying from 0.
+		expect(/^(?:[0-9a-f]+:)?\d+$/.test("0:6")).toBe(true);
 		const directRes = await chat.replay("s", {
 			live: true,
-			fromSeqNum: "unknown:6",
+			fromSeqNum: "0:6",
 		});
 		expect(directRes.status).toBe(204);
 	});
@@ -1666,7 +1669,7 @@ describe("tailStringRecords: delete-and-recreate without record 0 (bug_3d484a0d)
 			},
 		);
 		const aiBody = await (await aiChat.replay("s", { live: true })).text();
-		expect(aiBody).toContain("id: unknown:6");
+		expect(aiBody).toContain("id: 0:6");
 		expect(aiBody).toContain("data: [DONE]");
 		expect(aiBody).not.toContain("event: s2-expired");
 		expect(aiBody).not.toContain("leaked");

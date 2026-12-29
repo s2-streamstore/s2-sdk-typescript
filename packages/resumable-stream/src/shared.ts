@@ -36,7 +36,7 @@ export {
 };
 
 const STALE_CHECK_MAX_MS = 5_000;
-const CURSOR_RE = /^(?:([0-9a-f]+|unknown):)?(\d+)$/;
+const CURSOR_RE = /^(?:([0-9a-f]+):)?(\d+)$/;
 
 export class StreamExpiredError extends Error {
 	constructor(message = "Stream expired") {
