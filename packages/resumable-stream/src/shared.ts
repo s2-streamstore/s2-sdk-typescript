@@ -403,7 +403,9 @@ export async function openGenerationSession(
 		);
 	} catch (error) {
 		options.signal?.removeEventListener("abort", forwardAbort);
-		if (isMissingStreamError(error)) return null;
+		if (isMissingStreamError(error) || error instanceof ReadUnwrittenError) {
+			return null;
+		}
 		throw error;
 	}
 
@@ -454,9 +456,12 @@ export async function openGenerationSession(
 			result = await first;
 		}
 	} catch (error) {
+		const aborted = abort.signal.aborted;
 		await cleanup();
-		if (abort.signal.aborted) return null;
-		if (isMissingStreamError(error)) return null;
+		if (aborted) return null;
+		if (isMissingStreamError(error) || error instanceof ReadUnwrittenError) {
+			return null;
+		}
 		throw error;
 	}
 
@@ -844,6 +849,7 @@ export async function* readGenerationRecords(
 export async function resolveOpeningClaim(
 	stream: S2Stream,
 	fence: LastFence,
+	signal?: AbortSignal,
 ): Promise<{ seqNum: number; token: string } | null> {
 	if (!fence.active) return null;
 	if (stoppingGenerationStart(fence.body) === undefined) {
@@ -856,7 +862,7 @@ export async function resolveOpeningClaim(
 				start: { from: { seqNum: fence.seqNum } },
 				stop: { limits: { count: 1 }, waitSecs: 0 },
 			},
-			{ as: "string" },
+			{ as: "string", signal },
 		)
 		.catch((error: unknown) => {
 			if (isMissingStreamError(error) || error instanceof ReadUnwrittenError) {
@@ -1322,8 +1328,11 @@ export async function* replayActiveGenerationStringRecords(
 ): AsyncIterable<TailedStringRecord> {
 	const { fence, nextSeqNum } = state ?? (await readLastFence(stream));
 	if (!fence?.active) return;
-	const claim = await resolveOpeningClaim(stream, fence);
-	if (!claim) return;
+	const claim = await resolveOpeningClaim(stream, fence, signal);
+	if (!claim) {
+		// Fail closed when a stop- fence's opening claim cannot be verified (SPEC R7/D1).
+		throw new StreamExpiredError("Stream expired");
+	}
 
 	const parsed = parseCursor(fromSeqNum);
 	const startSeq = Math.max(
@@ -1565,10 +1574,12 @@ export async function* replaySessionStringRecords(
 
 	const activeFence =
 		replayState.activeFence ?? (await readLastFence(stream)).fence;
-	const claim = activeFence?.active
-		? await resolveOpeningClaim(stream, activeFence)
-		: null;
-	if (!claim) return;
+	if (!activeFence?.active) return;
+	const claim = await resolveOpeningClaim(stream, activeFence, signal);
+	if (!claim) {
+		// Fail closed when a stop- fence's opening claim cannot be verified (SPEC R7/D1).
+		throw new StreamExpiredError("Stream expired");
+	}
 	yield* readGenerationRecords(stream, {
 		claimSeqNum: claim.seqNum,
 		claimToken: claim.token,

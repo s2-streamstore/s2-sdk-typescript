@@ -131,6 +131,20 @@ function isOwnAbortError(error: unknown, reason: unknown): boolean {
 	return !sawCause;
 }
 
+function matchesAbortReason(error: unknown, reason: unknown): boolean {
+	if (Object.is(error, reason)) return true;
+	if (reason === undefined) {
+		return !(error instanceof Error) || error.cause === undefined;
+	}
+	let current: unknown = error;
+	for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
+		const cause = (current as { cause?: unknown }).cause;
+		if (cause !== undefined && Object.is(cause, reason)) return true;
+		current = cause;
+	}
+	return false;
+}
+
 function hasSessionFailed(session: AppendSession): boolean {
 	const stateFn = (session as { state?: () => { status?: string } }).state;
 	return (
@@ -149,6 +163,10 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 	private dedupeSeq?: number;
 	private writerId: string;
 	private writer?: WritableStreamDefaultWriter<any>;
+	private enqueueChain: Promise<void> = Promise.resolve();
+	private queuedCount = 0;
+	private aborted = false;
+	private abortReason: unknown;
 
 	constructor(
 		session: AppendSession,
@@ -159,43 +177,48 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 		let closing = false;
 		let abortInitiated = false;
 		let hasUnderlyingError = false;
+		let writerClosedError: unknown;
+		let hasWriterClosedError = false;
 		let effectiveAbortReason: unknown;
 		let abortPromise: Promise<unknown> | undefined;
+
+		const attachWriterClosed = (writer: WritableStreamDefaultWriter<any>) => {
+			void writer.closed.catch((err) => {
+				if (!hasWriterClosedError) {
+					hasWriterClosedError = true;
+					writerClosedError = err;
+				}
+				if (!abortInitiated) {
+					hasUnderlyingError = true;
+				}
+			});
+		};
+
 		const abortUnderlying = (reason: unknown): Promise<unknown> => {
 			if (!abortPromise) {
 				effectiveAbortReason = reason;
-				if (self && hasSessionFailed(self.session)) {
-					hasUnderlyingError = true;
-				}
-				abortPromise = (async () => {
-					if (!self) return undefined;
-					try {
-						let target = self.writer;
-						if (!target && !self.session.writable.locked) {
-							target = self.session.writable.getWriter();
-							self.writer = target;
-							void target.closed.catch(() => {
-								if (!abortInitiated) {
-									hasUnderlyingError = true;
-								}
-							});
-						}
-						// Yield one microtask so an already-rejected `target.closed`
-						// (from an independent failure on older peers without state())
-						// runs its catch handler before we initiate our own abort.
-						await Promise.resolve();
-						if (hasSessionFailed(self.session)) {
-							hasUnderlyingError = true;
-						}
-						abortInitiated = true;
-						if (target) {
-							await target.abort(reason);
-						}
-						return undefined;
-					} catch (err) {
-						return err;
+				if (self) {
+					self.aborted = true;
+					self.abortReason = reason;
+					if (hasSessionFailed(self.session)) {
+						hasUnderlyingError = true;
 					}
-				})();
+				}
+				// Acquire and call target.abort(reason) synchronously so no late
+				// submit() or write() in the same turn can enqueue after abort() begins.
+				let target = self?.writer;
+				if (self && !target && !self.session.writable.locked) {
+					target = self.session.writable.getWriter();
+					self.writer = target;
+					attachWriterClosed(target);
+				}
+				abortInitiated = true;
+				abortPromise = target
+					? target.abort(reason).then(
+							() => undefined,
+							(err) => err,
+						)
+					: Promise.resolve(undefined);
 			}
 			return abortPromise;
 		};
@@ -217,37 +240,38 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 				if (!self) {
 					throw new Error("SerializingAppendSession sink not initialized");
 				}
-				const records = self.toRecords(message);
-				// Lazily acquire a writer to the underlying AppendSession writable.
-				if (!self.writer) {
-					const acquired = self.session.writable.getWriter();
-					void acquired.closed.catch(() => {
-						if (!abortInitiated) {
-							hasUnderlyingError = true;
-						}
-					});
-					self.writer = acquired;
-				}
-				const writer = self.writer;
-
-				// A large message exceeds the batch size limit. One that fits is
-				// a single batch, so it is appended whole or not at all.
-				for (const batch of splitBatches(records)) {
-					const current = self.matchSeqNum;
-					if (current !== undefined) {
-						self.matchSeqNum = current + batch.length;
+				const instance = self;
+				const records = instance.frameMessage(message);
+				await instance.enqueue(async () => {
+					instance.stampDedupe(records);
+					// Lazily acquire a writer to the underlying AppendSession writable.
+					if (!instance.writer) {
+						const acquired = instance.session.writable.getWriter();
+						attachWriterClosed(acquired);
+						instance.writer = acquired;
 					}
-					await writer.write(
-						AppendInput.create(
-							batch,
-							current !== undefined ? { matchSeqNum: current } : {},
-						),
-					);
-				}
+					const writer = instance.writer;
+
+					// A large message exceeds the batch size limit. One that fits is
+					// a single batch, so it is appended whole or not at all.
+					for (const batch of splitBatches(records)) {
+						const current = instance.matchSeqNum;
+						if (current !== undefined) {
+							instance.matchSeqNum = current + batch.length;
+						}
+						await writer.write(
+							AppendInput.create(
+								batch,
+								current !== undefined ? { matchSeqNum: current } : {},
+							),
+						);
+					}
+				});
 			},
 			close: async () => {
 				if (!self) return;
 				closing = true;
+				await self.enqueueChain;
 				if (self.writer) {
 					await self.writer.close();
 				}
@@ -256,6 +280,13 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 			abort: async (reason) => {
 				if (!self) return;
 				const abortError = await abortUnderlying(reason);
+				if (self.writer) {
+					await self.writer.closed.catch(() => {});
+				}
+				const independentWriterFailure =
+					hasWriterClosedError &&
+					!matchesAbortReason(writerClosedError, effectiveAbortReason);
+				await self.enqueueChain;
 				try {
 					await self.session.close();
 				} catch (err) {
@@ -264,6 +295,7 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 					// while still surfacing an independent underlying failure.
 					if (
 						hasUnderlyingError ||
+						independentWriterFailure ||
 						abortError !== undefined ||
 						!isOwnAbortError(err, effectiveAbortReason)
 					) {
@@ -286,6 +318,20 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 		this.writerId = randomWriterId();
 	}
 
+	private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+		const run = this.queuedCount === 0 ? fn() : this.enqueueChain.then(fn);
+		this.queuedCount += 1;
+		this.enqueueChain = run.then(
+			() => {
+				this.queuedCount -= 1;
+			},
+			() => {
+				this.queuedCount -= 1;
+			},
+		);
+		return run;
+	}
+
 	private nextDedupeSeq(): number | undefined {
 		if (this.dedupeSeq === undefined) return undefined;
 		const current = this.dedupeSeq;
@@ -293,7 +339,7 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 		return current;
 	}
 
-	private toRecords(message: Message): AppendRecord[] {
+	private frameMessage(message: Message): AppendRecord[] {
 		const serialized = this.serializer(message);
 		if (serialized.byteLength === 0) {
 			throw new ValidationError(
@@ -305,20 +351,25 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 				`Serialized message is ${serialized.byteLength} bytes, exceeding maxFrameBytes (${this.maxFrameBytes}); readers would reject it. Raise maxFrameBytes on both sessions to allow larger messages`,
 			);
 		}
-		const chunks = chunkBytes(serialized, this.chunkSize);
-		const records = frameChunksToRecords(chunks);
+		// chunkBytes returns views; copy unconditionally (including for older
+		// streamstore peers before #465) so callers can reuse the buffer once
+		// submit() returns or once the write() promise resolves.
+		const chunks = chunkBytes(serialized, this.chunkSize).map(
+			(chunk) => new Uint8Array(chunk),
+		);
+		return frameChunksToRecords(chunks);
+	}
 
+	private stampDedupe(records: AppendRecord[]): void {
 		const dedupeSeq = this.nextDedupeSeq();
 		if (dedupeSeq !== undefined) {
 			this.dedupeSeq = injectDedupeHeaders(records, this.writerId, dedupeSeq);
 		}
-
-		return records;
 	}
 
-	async submit(message: Message): Promise<MessageRange> {
-		// Queue every chunk before waiting, so overlapping calls can't interleave.
-		const submissions = this.toRecords(message).map((record) => {
+	private submitRecords(records: AppendRecord[]) {
+		this.stampDedupe(records);
+		return records.map((record) => {
 			const matchSeqNum = this.matchSeqNum;
 			if (matchSeqNum !== undefined) this.matchSeqNum = matchSeqNum + 1;
 			return this.session.submit(
@@ -328,7 +379,25 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 				),
 			);
 		});
-		const tickets = await Promise.all(submissions);
+	}
+
+	async submit(message: Message): Promise<MessageRange> {
+		if (this.aborted) {
+			throw this.abortReason instanceof Error
+				? this.abortReason
+				: new Error("SerializingAppendSession aborted");
+		}
+		const records = this.frameMessage(message);
+		// When no stream write (or queued submit behind one) is active, submit
+		// all records synchronously without holding the queue so back-to-back
+		// unawaited submit() calls followed by underlying session.close() all
+		// land in FIFO order.
+		const tickets =
+			this.queuedCount === 0
+				? await Promise.all(this.submitRecords(records))
+				: await this.enqueue(async () => {
+						return await Promise.all(this.submitRecords(records));
+					});
 
 		const durable = await Promise.all(tickets.map((ticket) => ticket.ack()));
 		const start = durable[0]!.start.seqNum;
