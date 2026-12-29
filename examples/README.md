@@ -29,6 +29,14 @@ npx tsx producer.ts
 
 Some examples require additional variables
 
+### Stream benchmark
+
+Benchmark producer append latency, live end-to-end latency, and catch-up replay throughput using monotonic timing callbacks (`bun run bench` uses Bun's native XXH3; Node.js falls back to SHA-256):
+
+```bash
+bun run bench "${S2_BASIN}" -b 8192 -t 1 --warmup 2s -d 10s -w 1s
+```
+
 ### Storage classes
 
 List locations, their available storage classes, and their defaults:
