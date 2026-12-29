@@ -99,6 +99,8 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 	private dedupeSeq?: number;
 	private writerId: string;
 	private writer?: WritableStreamDefaultWriter<any>;
+	private enqueueChain: Promise<void> = Promise.resolve();
+	private queuedCount = 0;
 
 	constructor(
 		session: AppendSession,
@@ -111,28 +113,34 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 				if (!self) {
 					throw new Error("SerializingAppendSession sink not initialized");
 				}
-				const records = self.toRecords(message);
-				// Lazily acquire a writer to the underlying AppendSession writable.
-				const writer = self.writer ?? self.session.writable.getWriter();
-				self.writer = writer;
+				const instance = self;
+				const records = instance.frameMessage(message);
+				await instance.enqueue(async () => {
+					instance.stampDedupe(records);
+					// Lazily acquire a writer to the underlying AppendSession writable.
+					const writer =
+						instance.writer ?? instance.session.writable.getWriter();
+					instance.writer = writer;
 
-				// A large message exceeds the batch size limit. One that fits is
-				// a single batch, so it is appended whole or not at all.
-				for (const batch of splitBatches(records)) {
-					const current = self.matchSeqNum;
-					if (current !== undefined) {
-						self.matchSeqNum = current + batch.length;
+					// A large message exceeds the batch size limit. One that fits is
+					// a single batch, so it is appended whole or not at all.
+					for (const batch of splitBatches(records)) {
+						const current = instance.matchSeqNum;
+						if (current !== undefined) {
+							instance.matchSeqNum = current + batch.length;
+						}
+						await writer.write(
+							AppendInput.create(
+								batch,
+								current !== undefined ? { matchSeqNum: current } : {},
+							),
+						);
 					}
-					await writer.write(
-						AppendInput.create(
-							batch,
-							current !== undefined ? { matchSeqNum: current } : {},
-						),
-					);
-				}
+				});
 			},
 			close: async () => {
 				if (!self) return;
+				await self.enqueueChain;
 				if (self.writer) {
 					await self.writer.close();
 				}
@@ -157,6 +165,20 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 		this.writerId = randomWriterId();
 	}
 
+	private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+		const run = this.queuedCount === 0 ? fn() : this.enqueueChain.then(fn);
+		this.queuedCount += 1;
+		this.enqueueChain = run.then(
+			() => {
+				this.queuedCount -= 1;
+			},
+			() => {
+				this.queuedCount -= 1;
+			},
+		);
+		return run;
+	}
+
 	private nextDedupeSeq(): number | undefined {
 		if (this.dedupeSeq === undefined) return undefined;
 		const current = this.dedupeSeq;
@@ -164,7 +186,7 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 		return current;
 	}
 
-	private toRecords(message: Message): AppendRecord[] {
+	private frameMessage(message: Message): AppendRecord[] {
 		const serialized = this.serializer(message);
 		if (serialized.byteLength === 0) {
 			throw new ValidationError(
@@ -176,20 +198,25 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 				`Serialized message is ${serialized.byteLength} bytes, exceeding maxFrameBytes (${this.maxFrameBytes}); readers would reject it. Raise maxFrameBytes on both sessions to allow larger messages`,
 			);
 		}
-		const chunks = chunkBytes(serialized, this.chunkSize);
-		const records = frameChunksToRecords(chunks);
+		// chunkBytes returns views; copy unconditionally (including for older
+		// streamstore peers before #465) so callers can reuse the buffer once
+		// submit() returns or once the write() promise resolves.
+		const chunks = chunkBytes(serialized, this.chunkSize).map(
+			(chunk) => new Uint8Array(chunk),
+		);
+		return frameChunksToRecords(chunks);
+	}
 
+	private stampDedupe(records: AppendRecord[]): void {
 		const dedupeSeq = this.nextDedupeSeq();
 		if (dedupeSeq !== undefined) {
 			this.dedupeSeq = injectDedupeHeaders(records, this.writerId, dedupeSeq);
 		}
-
-		return records;
 	}
 
-	async submit(message: Message): Promise<MessageRange> {
-		// Queue every chunk before waiting, so overlapping calls can't interleave.
-		const submissions = this.toRecords(message).map((record) => {
+	private submitRecords(records: AppendRecord[]) {
+		this.stampDedupe(records);
+		return records.map((record) => {
 			const matchSeqNum = this.matchSeqNum;
 			if (matchSeqNum !== undefined) this.matchSeqNum = matchSeqNum + 1;
 			return this.session.submit(
@@ -199,7 +226,20 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 				),
 			);
 		});
-		const tickets = await Promise.all(submissions);
+	}
+
+	async submit(message: Message): Promise<MessageRange> {
+		const records = this.frameMessage(message);
+		// When no stream write (or queued submit behind one) is active, submit
+		// all records synchronously without holding the queue so back-to-back
+		// unawaited submit() calls followed by underlying session.close() all
+		// land in FIFO order.
+		const tickets =
+			this.queuedCount === 0
+				? await Promise.all(this.submitRecords(records))
+				: await this.enqueue(async () => {
+						return await Promise.all(this.submitRecords(records));
+					});
 
 		const durable = await Promise.all(tickets.map((ticket) => ticket.ack()));
 		const start = durable[0]!.start.seqNum;

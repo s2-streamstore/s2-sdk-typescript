@@ -527,4 +527,181 @@ describe("serialization patterns", () => {
 		const reader = deserializing.getReader();
 		await expect(reader.read()).rejects.toThrow(FrameSizeError);
 	});
+
+	// Detail bug_4060b163: write() suspends between batches of a multi-batch
+	// message, so a concurrent submit() could land mid-frame and cause the
+	// reader to drop the torn message. Also ensure submit() snapshots mutable
+	// payloads synchronously even when queued behind an in-flight write().
+	it("does not interleave frames when mixing multi-batch write() and submit()", async () => {
+		let markFirstBatchStarted!: () => void;
+		const firstBatchStarted = new Promise<void>((resolve) => {
+			markFirstBatchStarted = resolve;
+		});
+		let releaseFirstBatch!: () => void;
+		let batchCount = 0;
+		const fakeSession = new FakeAppendSession();
+		const origSubmit = fakeSession.submit.bind(fakeSession);
+		fakeSession.submit = async (input: AppendInput) => {
+			batchCount += 1;
+			if (batchCount === 1) {
+				markFirstBatchStarted();
+				await new Promise<void>((resolve) => {
+					releaseFirstBatch = resolve;
+				});
+			}
+			return await origSubmit(input);
+		};
+
+		const session = new SerializingAppendSession<Uint8Array>(
+			fakeSession as any,
+			(m) => m,
+			{ matchSeqNum: 0, dedupeSeq: 0, chunkSize: 400 * 1024 },
+		);
+
+		const bigPayload = new Uint8Array(MAX_RECORD_BYTES * 2 + 1).fill(0x2a);
+		const reusableBuffer = new Uint8Array([1, 2, 3, 4]);
+
+		const writer = session.getWriter();
+		const writePromise = writer.write(bigPayload);
+		await firstBatchStarted;
+		const submitPromise = session.submit(reusableBuffer);
+		// Mutate the buffer immediately after submit() while it is queued.
+		reusableBuffer.fill(0xff);
+
+		releaseFirstBatch();
+		await Promise.all([writePromise, submitPromise]);
+		await writer.close();
+
+		const readStream = new ReadableStream<any>({
+			start(controller) {
+				for (const { record } of fakeSession.submitted) {
+					controller.enqueue({
+						headers: record.headers ?? [],
+						body: record.body ?? undefined,
+					});
+				}
+				controller.close();
+			},
+		});
+		const deserializing = new DeserializingReadSession<Uint8Array>(
+			readStream as any,
+			(bytes) => bytes,
+		);
+		const decoded: Uint8Array[] = [];
+		for await (const msg of deserializing) {
+			decoded.push(msg);
+		}
+
+		expect(decoded.length).toBe(2);
+		expect(Buffer.compare(decoded[0]!, bigPayload)).toBe(0);
+		expect(Array.from(decoded[1]!)).toEqual([1, 2, 3, 4]);
+	});
+
+	it("submits back-to-back submit() calls synchronously before underlying close() and copies Node Buffers", async () => {
+		let closed = false;
+		const fakeSession = new FakeAppendSession();
+		const origSubmit = fakeSession.submit.bind(fakeSession);
+		fakeSession.submit = async (input: AppendInput) => {
+			if (closed) throw new Error("SessionClosedError");
+			return await origSubmit(input);
+		};
+		fakeSession.close = async () => {
+			closed = true;
+		};
+
+		const session = new SerializingAppendSession<Uint8Array>(
+			fakeSession as any,
+			(m) => m,
+			{ matchSeqNum: 0, dedupeSeq: 0 },
+		);
+
+		// Two back-to-back unawaited submit() calls followed immediately by
+		// underlying close() must both be submitted synchronously in order,
+		// with Node Buffers copied unconditionally before returning.
+		const buf1 = Buffer.from([10, 11]);
+		const buf2 = Buffer.from([20, 21]);
+		const s1 = session.submit(buf1);
+		buf1.fill(0xff);
+		const s2 = session.submit(buf2);
+		buf2.fill(0xff);
+		await fakeSession.close();
+		await Promise.all([s1, s2]);
+
+		const readStream = new ReadableStream<any>({
+			start(controller) {
+				for (const { record } of fakeSession.submitted) {
+					controller.enqueue({
+						headers: record.headers ?? [],
+						body: record.body ?? undefined,
+					});
+				}
+				controller.close();
+			},
+		});
+		const decoded: number[][] = [];
+		for await (const msg of new DeserializingReadSession<Uint8Array>(
+			readStream as any,
+			(bytes) => bytes,
+		)) {
+			decoded.push(Array.from(msg));
+		}
+		expect(decoded).toEqual([
+			[10, 11],
+			[20, 21],
+		]);
+	});
+
+	it("preserves earlier queued writes when a later write fails serialization", async () => {
+		let releaseFirst!: () => void;
+		const firstGate = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		let calls = 0;
+		const slowSession = new FakeAppendSession();
+		const origSubmit = slowSession.submit.bind(slowSession);
+		slowSession.submit = async (input: AppendInput) => {
+			calls += 1;
+			if (calls === 1) {
+				await firstGate;
+			}
+			return await origSubmit(input);
+		};
+
+		const session = new SerializingAppendSession<string>(
+			slowSession as any,
+			(m) => textEncoder.encode(m),
+		);
+		const writer = session.getWriter();
+		const w1 = writer.write("a");
+		const w2 = writer.write("b");
+		const w3 = writer.write("c");
+		// Empty serialized payload fails in frameMessage; must not discard w1..w3.
+		const wBad = writer.write("");
+		releaseFirst();
+
+		await expect(w1).resolves.toBeUndefined();
+		await expect(w2).resolves.toBeUndefined();
+		await expect(w3).resolves.toBeUndefined();
+		await expect(wBad).rejects.toThrow();
+
+		const readStream = new ReadableStream<any>({
+			start(controller) {
+				for (const { record } of slowSession.submitted) {
+					controller.enqueue({
+						headers: record.headers ?? [],
+						body: record.body ?? undefined,
+					});
+				}
+				controller.close();
+			},
+		});
+		const decoded: string[] = [];
+		for await (const msg of new DeserializingReadSession<string>(
+			readStream as any,
+			(bytes) => textDecoder.decode(bytes),
+		)) {
+			decoded.push(msg);
+		}
+		expect(decoded).toEqual(["a", "b", "c"]);
+	});
 });
