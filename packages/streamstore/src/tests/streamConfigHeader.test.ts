@@ -227,6 +227,10 @@ describe("s2-stream-config header", () => {
 			{ retentionPolicy: {} },
 			{ retentionPolicy: { unknown: {} } },
 			{ retentionPolicy: { ageSecs: 60, infinite: {} } },
+			// Unknown keys (e.g. snake_case REST keys or typos) must not be silently dropped (bug_d2f43fe2).
+			{ retention_policy: { age: 3600 } },
+			{ deleteOnEmpty: { min_age_secs: 300 } },
+			{ timestamping: { uncap: true } },
 			"not-an-object",
 		];
 

@@ -124,3 +124,36 @@ it("reads new network kinds and rejects each unsupported policy before sending",
 	}
 	expect(fetch).toHaveBeenCalledTimes(2);
 });
+
+it("drops unknown server fields on getConfig() so the returned streamConfig still round-trips (bug_d2f43fe2)", async () => {
+	fetch
+		.mockResolvedValueOnce(
+			Response.json({
+				storage_class: "express",
+				delete_on_empty: { min_age_secs: 300, future_nested: 1 },
+				timestamping: { mode: "arrival", uncapped: true, future_flag: true },
+				future_field: null,
+				future_object: { nested: "value" },
+			}),
+		)
+		.mockResolvedValueOnce(
+			Response.json({ tail: { seq_num: 0, timestamp: 0 } }),
+		);
+
+	const basin = sdk.basin("test-basin");
+	const config = await basin.streams.getConfig({ stream: "source" });
+	expect(config).toEqual({
+		storageClass: "express",
+		deleteOnEmpty: { minAgeSecs: 300 },
+		timestamping: { mode: "arrival", uncapped: true },
+	});
+
+	await basin.stream("target", { streamConfig: config }).checkTail();
+	expect(
+		JSON.parse(fetch.mock.calls[1]![0].headers.get("s2-stream-config")!),
+	).toEqual({
+		storage_class: "express",
+		delete_on_empty: { min_age_secs: 300 },
+		timestamping: { mode: "arrival", uncapped: true },
+	});
+});
