@@ -136,10 +136,14 @@
     }
 
     async function loadHistory() {
-      const res = await fetch(`${API}/history?id=${encodeURIComponent(chatId)}`);
-      if (!res.ok) return [];
-      const json = await res.json();
-      return Array.isArray(json?.messages) ? json.messages : [];
+      try {
+        const res = await fetch(`${API}/history?id=${encodeURIComponent(chatId)}`);
+        if (!res.ok) return null;
+        const json = await res.json();
+        return Array.isArray(json?.messages) ? json.messages : [];
+      } catch {
+        return null;
+      }
     }
 
     async function* streamSse(body, signal) {
@@ -162,7 +166,8 @@
       }
     }
 
-    // Drains the active-turn replay (if any) into a streaming bubble. Resolves once the turn ends.
+    // Drains the active-turn replay (if any) into a streaming bubble.
+    // Reports whether the stream ran to completion and whether any output rendered.
     async function renderActiveTurn() {
       const controller = new AbortController();
       let bodyEl = null;
@@ -173,7 +178,9 @@
           `${API}/stream?id=${encodeURIComponent(chatId)}`,
           { signal: controller.signal },
         );
-        if (res.status === 204 || !res.body) return false;
+        if (res.status === 204 || !res.ok || !res.body) {
+          return { resumed: false, hadOutput: false };
+        }
         setStatus('replaying');
 
         for await (const frame of streamSse(res.body, controller.signal)) {
@@ -201,22 +208,33 @@
             bodyEl.textContent = text;
           }
         }
-        return true;
+        return { resumed: true, hadOutput: bodyEl !== null };
       } catch (err) {
         if (!controller.signal.aborted) console.error(err);
-        return false;
+        return { resumed: false, hadOutput: bodyEl !== null };
       } finally {
         bodyEl?.classList.remove('streaming');
       }
     }
 
-    async function renderInitial() {
-      chatEl.innerHTML = '';
+    let lastRenderedRole = null;
+
+    async function renderInitial(options = {}) {
       const messages = await loadHistory();
+      if (messages === null) {
+        ensureEmptyState();
+        return false;
+      }
+      if (options.onlyIfAnswered && messages.at(-1)?.role !== 'assistant') {
+        return false;
+      }
+      chatEl.innerHTML = '';
+      lastRenderedRole = messages.at(-1)?.role ?? null;
       for (const m of messages) {
         appendMessage(m.role, extractText(m.content));
       }
       ensureEmptyState();
+      return true;
     }
 
     async function send() {
@@ -228,30 +246,36 @@
 
       // Optimistic; the server persists it to the history stream on POST.
       appendMessage('user', text);
+      lastRenderedRole = 'user';
 
       try {
-        const res = await fetch(API, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: chatId, message: text }),
-        });
-        if (!res.ok) {
-          appendMessage('assistant', `[error: ${res.status} ${res.statusText}]`);
-          setStatus('idle');
-          setInputEnabled(true);
+        try {
+          const res = await fetch(API, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: chatId, message: text }),
+          });
+          if (!res.ok) {
+            appendMessage('assistant', `[error: ${res.status} ${res.statusText}]`);
+            return;
+          }
+        } catch (err) {
+          appendMessage('assistant', `[error: ${err?.message || 'request failed'}]`);
           return;
         }
-      } catch (err) {
-        appendMessage('assistant', `[error: ${err?.message || 'request failed'}]`);
+
+        const { resumed: streamed } = await renderActiveTurn();
+        if (!streamed) {
+          // The turn may have finished (or entered pending-history state) before
+          // /stream connected; sync from /history only when an assistant reply is
+          // present so a mid-stream drop never wipes partial streamed text.
+          await renderInitial({ onlyIfAnswered: true });
+        }
+      } finally {
         setStatus('idle');
         setInputEnabled(true);
-        return;
+        inputEl.focus();
       }
-
-      await renderActiveTurn();
-      setStatus('idle');
-      setInputEnabled(true);
-      inputEl.focus();
     }
 
     sendBtn.addEventListener('click', send);
@@ -266,14 +290,25 @@
 
     syncChatUrl();
     (async () => {
-      await renderInitial();
-      // If a turn was in flight when the user last left, /stream returns 200
-      // with the replay and we pick up where we left off. Otherwise 204.
       setInputEnabled(false);
-      const resumed = await renderActiveTurn();
-      setStatus('idle');
-      setInputEnabled(true);
-      if (!resumed) inputEl.focus();
+      let resumed = false;
+      try {
+        const loaded = await renderInitial();
+        // If a turn was in flight when the user last left, /stream returns 200
+        // with the replay and we pick up where we left off. Otherwise 204.
+        const active = await renderActiveTurn();
+        resumed = active.resumed;
+        if (!resumed || !loaded) {
+          // Retry /history after a failed initial load (even when /stream
+          // replayed a live turn) or on 204/error without requiring the initial
+          // snapshot to end in 'user'. Keep partial streamed output intact if any rendered.
+          await renderInitial({ onlyIfAnswered: loaded || active.hadOutput });
+        }
+      } finally {
+        setStatus('idle');
+        setInputEnabled(true);
+        if (!resumed) inputEl.focus();
+      }
     })();
   </script>
 </body>
