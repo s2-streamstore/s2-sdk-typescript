@@ -75,6 +75,8 @@
     const copyLinkEl = document.getElementById('copy-link');
 
     let streaming = false;
+    let committedHistoryCount = 0;
+    let historyBaselineReliable = false;
 
     function isValidChatId(value) {
       return typeof value === 'string' && CHAT_ID_PATTERN.test(value);
@@ -169,13 +171,17 @@
       const reader = events.getReader();
       let fullText = '';
       let errorText = '';
+      let completed = false;
 
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           if (!value || typeof value.data !== 'string') continue;
-          if (value.data === '[DONE]') continue;
+          if (value.data === '[DONE]') {
+            completed = true;
+            continue;
+          }
 
           let chunk;
           try {
@@ -191,25 +197,32 @@
           }
           if (chunk.type === 'error' && chunk.errorText) {
             errorText = chunk.errorText;
+            completed = true;
+          }
+          if (chunk.type === 'finish' || chunk.type === 'abort') {
+            completed = true;
           }
         }
       } finally {
         reader.releaseLock();
       }
 
-      return { fullText, errorText };
+      return { fullText, errorText, completed };
     }
 
-    async function loadHistory() {
+    async function fetchHistory() {
+      historyBaselineReliable = false;
       const res = await fetch(`${HISTORY_API}?id=${encodeURIComponent(chatId)}`);
-      if (!res.ok) {
-        showEmptyState();
-        return null;
-      }
+      if (!res.ok) return null;
 
       const payload = await res.json();
-      const history = Array.isArray(payload.messages) ? payload.messages : [];
+      return Array.isArray(payload.messages) ? payload.messages : [];
+    }
+
+    function renderHistory(history) {
       chatEl.innerHTML = '';
+      committedHistoryCount = history.length;
+      historyBaselineReliable = true;
 
       if (history.length === 0) {
         showEmptyState();
@@ -222,16 +235,51 @@
       return history;
     }
 
+    async function loadHistory() {
+      const history = await fetchHistory();
+      if (history === null) return null;
+      return renderHistory(history);
+    }
+
+    async function syncHistoryCount() {
+      const history = await fetchHistory().catch(() => null);
+      if (history !== null) {
+        committedHistoryCount = history.length;
+        historyBaselineReliable = true;
+      } else {
+        historyBaselineReliable = false;
+      }
+      return history;
+    }
+
+    function findSubmittedTurnIndex(history, prevCount, text) {
+      if (prevCount === null || !Array.isArray(history) || history.length <= prevCount) {
+        return -1;
+      }
+      for (let i = prevCount; i < history.length; i += 1) {
+        if (history[i]?.role === 'user' && history[i]?.content === text) {
+          return i;
+        }
+      }
+      return -1;
+    }
+
+    function historyTurnIsAnswered(history, prevCount, text) {
+      const userIndex = findSubmittedTurnIndex(history, prevCount, text);
+      if (userIndex === -1) return false;
+      return history[userIndex + 1]?.role === 'assistant';
+    }
+
     async function consumeSseInto(res) {
       const bubble = addMessage('assistant', '', { streaming: true });
       try {
-        const { fullText, errorText } = await readSse(res, bubble);
+        const { fullText, errorText, completed } = await readSse(res, bubble);
         if (errorText) {
           bubble.textContent = fullText
             ? `${fullText}\n\n[error] ${errorText}`
             : `[error] ${errorText}`;
         }
-        return bubble;
+        return { bubble, fullText, errorText, completed };
       } catch (error) {
         bubble.parentElement?.remove();
         throw error;
@@ -244,15 +292,50 @@
       return await consumeSseInto(res);
     }
 
-    const initPromise = loadHistory().catch(() => {
-      showEmptyState();
-    });
+    const initPromise = loadHistory()
+      .then((history) => {
+        if (history === null) showEmptyState();
+      })
+      .catch(() => {
+        showEmptyState();
+      });
+
+    async function recoverAcceptedTurn(prevCount, text) {
+      const history = await fetchHistory().catch(() => null);
+      if (history !== null) {
+        renderHistory(history);
+        if (historyTurnIsAnswered(history, prevCount, text)) return;
+      }
+      const recovered = await reconnectToActiveStream().catch(() => null);
+      if (recovered) {
+        recovered.bubble.classList.remove('streaming');
+        if (recovered.completed) {
+          await syncHistoryCount();
+          return;
+        }
+        recovered.bubble.parentElement?.remove();
+      } else {
+        // The turn may have finished between the initial /history check and /stream.
+        const finalHistory = await fetchHistory().catch(() => null);
+        if (finalHistory !== null) {
+          renderHistory(finalHistory);
+          if (historyTurnIsAnswered(finalHistory, prevCount, text)) return;
+        }
+      }
+      // Outcome remains unresolved (the accepted turn may still commit later).
+      historyBaselineReliable = false;
+      addMessage(
+        'assistant',
+        '[error] Connection interrupted. Refresh to check the completed response.',
+      );
+    }
 
     async function send() {
       await initPromise;
       const text = inputEl.value.trim();
       if (!text || streaming) return;
 
+      const prevCount = historyBaselineReliable ? committedHistoryCount : null;
       inputEl.value = '';
       streaming = true;
       setInputEnabled(false);
@@ -268,12 +351,43 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ id: chatId, message: userMessage }),
           });
-        } catch (error) {
-          userBubble.parentElement?.remove();
-          inputEl.value = text;
+        } catch {
+          // A rejected fetch has no HTTP status, so the server may still have
+          // claimed the turn even before history reflects it. Reconcile what we
+          // can, and retain an explicitly uncertain state rather than blindly
+          // restoring the draft when acceptance cannot be established.
+          let active = null;
+          try {
+            active = await reconnectToActiveStream();
+            if (active) active.bubble.classList.remove('streaming');
+          } catch {
+            // Best-effort stream check; inspect history next.
+          }
+          const history = await fetchHistory().catch(() => null);
+          if (
+            history !== null &&
+            findSubmittedTurnIndex(history, prevCount, text) !== -1
+          ) {
+            if (!active?.errorText) {
+              renderHistory(history);
+              if (!historyTurnIsAnswered(history, prevCount, text)) {
+                addMessage(
+                  'assistant',
+                  '[error] Connection interrupted after your message was accepted. Refresh to check the response.',
+                );
+              }
+            } else {
+              committedHistoryCount = history.length;
+              historyBaselineReliable = true;
+            }
+            return;
+          }
+          // Acceptance could not be established; keep the baseline unreliable so
+          // a delayed commit of this turn cannot be mistaken for a later identical send.
+          historyBaselineReliable = false;
           addMessage(
             'assistant',
-            `[error] ${error instanceof Error ? error.message : 'Request failed'}`,
+            '[error] Network error before the server confirmed your message. Refresh to check whether it was accepted before resending.',
           );
           return;
         }
@@ -289,21 +403,37 @@
               'assistant',
               `[busy] ${detail || 'Another response is already in progress.'} Rejoining active stream; your draft is preserved in the input box.`,
             );
-            let rejoined = false;
+            let rejoined = null;
             try {
-              const activeBubble = await reconnectToActiveStream();
-              if (activeBubble) {
-                activeBubble.classList.remove('streaming');
-                rejoined = true;
+              rejoined = await reconnectToActiveStream();
+              if (rejoined) {
+                rejoined.bubble.classList.remove('streaming');
               }
             } catch {
               // Best-effort rejoin; fall through to history reload.
             }
-            const history = await loadHistory().catch(() => null);
-            notice.textContent = rejoined || history?.at(-1)?.role === 'assistant'
-              ? '[busy] The previous turn finished. Your draft is still in the input box — send it when ready.'
-              : '[busy] Another response was in progress. Your draft is still in the input box — try sending again.';
-            chatEl.appendChild(notice.parentElement);
+            if (rejoined?.errorText) {
+              await syncHistoryCount();
+              notice.textContent =
+                '[busy] The previous turn failed. Your draft is still in the input box — send it when ready.';
+            } else {
+              const history = await loadHistory().catch(() => null);
+              const completedNewReply =
+                Boolean(rejoined?.completed) ||
+                (prevCount !== null &&
+                  history !== null &&
+                  history.length > prevCount &&
+                  history.at(-1)?.role === 'assistant');
+              if (!completedNewReply) {
+                // The competing turn could not be confirmed complete and may
+                // still commit later; do not trust the history baseline.
+                historyBaselineReliable = false;
+              }
+              notice.textContent = completedNewReply
+                ? '[busy] The previous turn finished. Your draft is still in the input box — send it when ready.'
+                : '[busy] Another response was in progress. Your draft is still in the input box — try sending again.';
+              chatEl.appendChild(notice.parentElement);
+            }
             chatEl.scrollTop = chatEl.scrollHeight;
           } else {
             addMessage(
@@ -315,22 +445,20 @@
         }
 
         // POST succeeded (200): the server claimed the turn, so a mid-stream
-        // drop must reconnect rather than rolling back or asking to resend.
+        // error or truncated EOF must recover rather than asking to resend.
         try {
-          const bubble = await consumeSseInto(res);
-          if (bubble) bubble.classList.remove('streaming');
-        } catch {
-          const history = await loadHistory().catch(() => null);
-          if (history?.at(-1)?.role === 'assistant') return;
-          const recovered = await reconnectToActiveStream().catch(() => null);
-          if (recovered) {
-            recovered.classList.remove('streaming');
-          } else {
-            addMessage(
-              'assistant',
-              '[error] Connection interrupted. Refresh to check the completed response.',
-            );
+          const result = await consumeSseInto(res);
+          if (result) {
+            result.bubble.classList.remove('streaming');
+            if (!result.completed) {
+              result.bubble.parentElement?.remove();
+              await recoverAcceptedTurn(prevCount, text);
+            } else {
+              await syncHistoryCount();
+            }
           }
+        } catch {
+          await recoverAcceptedTurn(prevCount, text);
         }
       } finally {
         streaming = false;
@@ -348,8 +476,11 @@
         streaming = true;
         setInputEnabled(false);
 
-        const bubble = await reconnectToActiveStream();
-        if (bubble) bubble.classList.remove('streaming');
+        const result = await reconnectToActiveStream();
+        if (result) {
+          result.bubble.classList.remove('streaming');
+          await syncHistoryCount();
+        }
       } catch {
         // best-effort reconnect
       } finally {
