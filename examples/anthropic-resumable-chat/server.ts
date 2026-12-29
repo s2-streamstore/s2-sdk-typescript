@@ -30,6 +30,8 @@ import {
 	AppendRecord,
 	S2,
 	S2Environment,
+	S2Error,
+	SeqNumMismatchError,
 	ServerError,
 } from "@s2-dev/streamstore";
 import { createResumableChat } from "@s2-dev/resumable-stream/anthropic";
@@ -91,7 +93,9 @@ function isChatMessage(value: unknown): value is ChatMessage {
 	return false;
 }
 
-async function readHistory(chatId: string): Promise<ChatMessage[]> {
+async function readHistory(
+	chatId: string,
+): Promise<{ messages: ChatMessage[]; nextSeqNum: number }> {
 	const stream = basinClient.stream(historyStreamName(chatId));
 	const messages: ChatMessage[] = [];
 	try {
@@ -110,17 +114,17 @@ async function readHistory(chatId: string): Promise<ChatMessage[]> {
 					if (isChatMessage(parsed)) messages.push(parsed);
 				} catch {}
 			}
+			return { messages, nextSeqNum: session.nextSeqNum() ?? 0 };
 		} finally {
 			await session[Symbol.asyncDispose]?.();
 		}
-		return messages;
 	} catch (err: unknown) {
 		if (
 			messages.length === 0 &&
 			err instanceof ServerError &&
 			err.status === 404
 		) {
-			return [];
+			return { messages: [], nextSeqNum: 0 };
 		}
 		throw err;
 	} finally {
@@ -128,20 +132,143 @@ async function readHistory(chatId: string): Promise<ChatMessage[]> {
 	}
 }
 
+const INLINE_HISTORY_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000];
+const BACKGROUND_HISTORY_RETRY_DELAYS_MS = [
+	2_000, 4_000, 8_000, 16_000, 30_000,
+];
+
+interface PendingAssistantTurn {
+	message: AssistantMessage;
+	matchSeqNum: number;
+}
+
+const pendingAssistantTurns = new Map<string, PendingAssistantTurn>();
+
+const sleep = (ms: number, unref = false) =>
+	new Promise<void>((resolve) => {
+		const timer = setTimeout(resolve, ms);
+		if (unref) timer.unref?.();
+	});
+
+function isSeqNumMismatch(error: unknown): boolean {
+	const root = error instanceof S2Error ? error.rootCause() : error;
+	return root instanceof SeqNumMismatchError;
+}
+
+function isRetryableHistoryError(error: unknown): boolean {
+	if (error instanceof S2Error) return error.isRetryable();
+	return true;
+}
+
 async function appendHistoryMessage(
 	chatId: string,
 	message: ChatMessage,
-): Promise<void> {
+	matchSeqNum?: number,
+): Promise<number> {
 	const stream = basinClient.stream(historyStreamName(chatId));
 	try {
-		await stream.append(
-			AppendInput.create([
-				AppendRecord.string({ body: JSON.stringify(message) }),
-			]),
+		const ack = await stream.append(
+			AppendInput.create(
+				[AppendRecord.string({ body: JSON.stringify(message) })],
+				matchSeqNum !== undefined ? { matchSeqNum } : {},
+			),
 		);
+		return ack.end.seqNum;
 	} finally {
 		await stream.close();
 	}
+}
+
+async function hasRecordAtSeqNum(
+	chatId: string,
+	seqNum: number,
+	expectedBody: string,
+): Promise<boolean> {
+	const stream = basinClient.stream(historyStreamName(chatId));
+	try {
+		const batch = await stream.read(
+			{
+				start: { from: { seqNum } },
+				stop: { limits: { count: 1 }, waitSecs: 0 },
+			},
+			{ as: "string" },
+		);
+		const record = batch.records[0];
+		return record?.seqNum === seqNum && record.body === expectedBody;
+	} catch {
+		return false;
+	} finally {
+		await stream.close();
+	}
+}
+
+async function tryAppendAssistantHistory(
+	chatId: string,
+	message: AssistantMessage,
+	matchSeqNum: number,
+	retryDelaysMs: readonly number[],
+	unrefTimers = false,
+): Promise<{ persisted: boolean; retryable: boolean; lastError?: unknown }> {
+	const encoded = JSON.stringify(message);
+	let lastError: unknown;
+	for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+		try {
+			await appendHistoryMessage(chatId, message, matchSeqNum);
+			return { persisted: true, retryable: false };
+		} catch (error: unknown) {
+			if (isSeqNumMismatch(error)) {
+				// A previous attempt may have committed before its reply was lost.
+				if (await hasRecordAtSeqNum(chatId, matchSeqNum, encoded)) {
+					return { persisted: true, retryable: false };
+				}
+				return { persisted: false, retryable: false, lastError: error };
+			}
+			if (!isRetryableHistoryError(error)) {
+				return { persisted: false, retryable: false, lastError: error };
+			}
+			lastError = error;
+			const delay = retryDelaysMs[attempt];
+			if (delay !== undefined) {
+				await sleep(delay, unrefTimers);
+			}
+		}
+	}
+	return { persisted: false, retryable: true, lastError };
+}
+
+function clearPendingTurn(chatId: string, pending: PendingAssistantTurn): void {
+	if (pendingAssistantTurns.get(chatId) === pending) {
+		pendingAssistantTurns.delete(chatId);
+	}
+}
+
+async function flushPendingAssistantTurn(chatId: string): Promise<void> {
+	const pending = pendingAssistantTurns.get(chatId);
+	if (!pending) return;
+	const { persisted, retryable, lastError } = await tryAppendAssistantHistory(
+		chatId,
+		pending.message,
+		pending.matchSeqNum,
+		INLINE_HISTORY_RETRY_DELAYS_MS,
+	);
+	if (persisted) {
+		clearPendingTurn(chatId, pending);
+		return;
+	}
+	if (!retryable) {
+		// Another server instance already moved history forward (or error is
+		// permanent); drop the stale pending entry so future turns are not blocked.
+		console.warn(
+			`[anthropic-chat] Dropping unrecoverable pending assistant turn for ${chatId}:`,
+			lastError,
+		);
+		clearPendingTurn(chatId, pending);
+		return;
+	}
+	throw (
+		lastError ??
+		new Error(`Failed to persist pending assistant turn for ${chatId}`)
+	);
 }
 
 // Yields each event through to S2 unchanged while folding content blocks on
@@ -149,6 +276,7 @@ async function appendHistoryMessage(
 // history stream so it survives independently of the live stream.
 function persistCompletedTurn(
 	chatId: string,
+	afterUserSeqNum: number,
 	source: AsyncIterable<RawMessageStreamEvent>,
 ): AsyncIterable<RawMessageStreamEvent> {
 	return (async function* () {
@@ -158,7 +286,46 @@ function persistCompletedTurn(
 		for await (const event of source) {
 			handleEvent(content, jsonBuf, event);
 			if (event.type === "message_stop") {
-				await appendHistoryMessage(chatId, { role: "assistant", content });
+				const message: AssistantMessage = { role: "assistant", content };
+				const { persisted, retryable, lastError } =
+					await tryAppendAssistantHistory(
+						chatId,
+						message,
+						afterUserSeqNum,
+						INLINE_HISTORY_RETRY_DELAYS_MS,
+					);
+				if (!persisted) {
+					console.error(
+						`[anthropic-chat] Failed to persist completed assistant turn for ${chatId}:`,
+						lastError,
+					);
+					if (retryable) {
+						// Keep the pending turn so the next user turn flushes it first
+						// instead of displacing it at afterUserSeqNum, and keep retrying
+						// in the background without fencing this completed turn as errored.
+						const pending: PendingAssistantTurn = {
+							message,
+							matchSeqNum: afterUserSeqNum,
+						};
+						pendingAssistantTurns.set(chatId, pending);
+						void tryAppendAssistantHistory(
+							chatId,
+							message,
+							afterUserSeqNum,
+							BACKGROUND_HISTORY_RETRY_DELAYS_MS,
+							true,
+						).then((result) => {
+							if (result.persisted) {
+								clearPendingTurn(chatId, pending);
+							} else {
+								console.error(
+									`[anthropic-chat] Exhausted background history retries for ${chatId}:`,
+									result.lastError,
+								);
+							}
+						});
+					}
+				}
 			}
 			yield event;
 		}
@@ -251,14 +418,21 @@ async function handleChat(req: Request): Promise<Response> {
 		liveStreamName(chatId),
 		async function* (signal) {
 			let messages: MessageParam[];
+			let afterUserSeqNum = 0;
 			try {
+				// Flush any pending assistant turn before appending the next user
+				// message so it cannot be displaced at its pinned matchSeqNum.
+				await flushPendingAssistantTurn(chatId);
 				// Only the winning claim may mutate history or start the provider.
-				const history = await readHistory(chatId);
+				const { messages: history } = await readHistory(chatId);
 				messages = [
 					...toMessageParams(history),
 					{ role: "user", content: userText },
 				];
-				await appendHistoryMessage(chatId, { role: "user", content: userText });
+				afterUserSeqNum = await appendHistoryMessage(chatId, {
+					role: "user",
+					content: userText,
+				});
 				historyReady = true;
 			} finally {
 				// Release the POST even if history could not be written.
@@ -266,6 +440,7 @@ async function handleChat(req: Request): Promise<Response> {
 			}
 			yield* persistCompletedTurn(
 				chatId,
+				afterUserSeqNum,
 				anthropic.messages.stream(
 					{ model: MODEL, max_tokens: MAX_TOKENS, messages },
 					{ signal },
@@ -285,7 +460,7 @@ async function handleChat(req: Request): Promise<Response> {
 }
 
 async function handleStream(chatId: string): Promise<Response> {
-	const history = await readHistory(chatId);
+	const { messages: history } = await readHistory(chatId);
 	// History can finish before the live stream's terminal fence is persisted.
 	if (history.at(-1)?.role === "assistant") {
 		return new Response(null, {
@@ -297,8 +472,15 @@ async function handleStream(chatId: string): Promise<Response> {
 }
 
 async function handleHistory(chatId: string): Promise<Response> {
-	const messages = await readHistory(chatId);
-	return Response.json({ messages }, { headers: { "Cache-Control": "no-store" } });
+	const { messages, nextSeqNum } = await readHistory(chatId);
+	const pending = pendingAssistantTurns.get(chatId);
+	if (pending && nextSeqNum === pending.matchSeqNum) {
+		messages.push(pending.message);
+	}
+	return Response.json(
+		{ messages },
+		{ headers: { "Cache-Control": "no-store" } },
+	);
 }
 
 const corsHeaders = {
