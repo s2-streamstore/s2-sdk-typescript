@@ -116,6 +116,17 @@ const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+// Bun < 1.4.0 omits WritableStreamDefaultController.signal, so abort() cannot
+// fire synchronously or interrupt a write() blocked inside the sink.
+const hasWritableAbortSignal = (() => {
+	let supported = false;
+	new WritableStream({
+		start(controller) {
+			supported = controller.signal !== undefined;
+		},
+	});
+	return supported;
+})();
 
 type Message = {
 	id: number;
@@ -527,6 +538,464 @@ describe("serialization patterns", () => {
 		const reader = deserializing.getReader();
 		await expect(reader.read()).rejects.toThrow(FrameSizeError);
 	});
+
+	// Detail bug_83d92f08: aborting SerializingAppendSession re-threw the
+	// underlying session's ABORTED error from close() and discarded the abort
+	// reason (breaking pipeTo({ signal }) and writer.abort(reason)).
+	it("fulfills abort() and preserves the caller's abort reason across pipeTo", async () => {
+		const makeAbortedError = (cause?: unknown) =>
+			Object.assign(new Error("AppendSession aborted", { cause }), {
+				name: "AbortedError",
+				code: "ABORTED",
+			});
+
+		const abortReasons: unknown[] = [];
+		let closed = false;
+		let fatalError: Error | undefined;
+		const underlying = {
+			writable: new WritableStream<AppendInput>({
+				write: async () => {},
+				abort: async (reason) => {
+					abortReasons.push(reason);
+					fatalError = makeAbortedError(reason);
+				},
+			}),
+			close: async () => {
+				closed = true;
+				if (fatalError) throw fatalError;
+			},
+			submit: async () => {
+				throw new Error("not used");
+			},
+		};
+
+		const session = new SerializingAppendSession<string>(
+			underlying as any,
+			(m) => textEncoder.encode(m),
+		);
+		const writer = session.getWriter();
+		await writer.write("hello");
+
+		const reason = new Error("user cancelled");
+		await expect(writer.abort(reason)).resolves.toBeUndefined();
+		expect(abortReasons).toEqual([reason]);
+		expect(closed).toBe(true);
+
+		// Also verify pipeTo({ signal }) rejects with the signal's reason, not
+		// the underlying session's aborted error, when aborted before any write.
+		const pipeReasons: unknown[] = [];
+		let pipeFatal: Error | undefined;
+		const pipeUnderlying = {
+			writable: new WritableStream<AppendInput>({
+				write: async () => {},
+				abort: async (r) => {
+					pipeReasons.push(r);
+					pipeFatal = makeAbortedError(r);
+				},
+			}),
+			close: async () => {
+				if (pipeFatal) throw pipeFatal;
+			},
+			submit: async () => {
+				throw new Error("not used");
+			},
+		};
+		const pipeSession = new SerializingAppendSession<string>(
+			pipeUnderlying as any,
+			(m) => textEncoder.encode(m),
+		);
+		const ac = new AbortController();
+		const signalReason = new Error("stop pipe");
+		const source = new ReadableStream<string>({
+			start() {},
+		});
+		const piping = source.pipeTo(pipeSession, { signal: ac.signal });
+		ac.abort(signalReason);
+		await expect(piping).rejects.toBe(signalReason);
+		expect(pipeReasons).toEqual([signalReason]);
+	});
+
+	it("does not interrupt an in-flight close() when abort() arrives while draining", async () => {
+		let releaseDrain!: () => void;
+		const draining = new Promise<void>((resolve) => {
+			releaseDrain = resolve;
+		});
+		let closeStarted!: () => void;
+		const closeInFlight = new Promise<void>((resolve) => {
+			closeStarted = resolve;
+		});
+		let underlyingAborted = false;
+		let drainFinished = false;
+		const underlying = {
+			writable: new WritableStream<AppendInput>({
+				// Mirror RetryAppendSession: react to controller.signal immediately.
+				start(controller) {
+					controller.signal?.addEventListener(
+						"abort",
+						() => {
+							underlyingAborted = true;
+							releaseDrain();
+						},
+						{ once: true },
+					);
+				},
+				write: async () => {},
+				close: async () => {
+					closeStarted();
+					await draining;
+					if (underlyingAborted) {
+						throw new Error("underlying session aborted mid-close");
+					}
+					drainFinished = true;
+				},
+				abort: async () => {
+					underlyingAborted = true;
+				},
+			}),
+			close: async () => {
+				if (underlyingAborted) {
+					throw new Error("underlying session aborted mid-close");
+				}
+			},
+			submit: async () => {
+				throw new Error("not used");
+			},
+		};
+
+		const session = new SerializingAppendSession<string>(
+			underlying as any,
+			(m) => textEncoder.encode(m),
+		);
+		const writer = session.getWriter();
+		await writer.write("accepted");
+
+		const closing = writer.close();
+		await closeInFlight;
+		const aborting = writer.abort(new Error("late cancel"));
+		releaseDrain();
+
+		await expect(closing).resolves.toBeUndefined();
+		await expect(aborting).resolves.toBeUndefined();
+		expect(underlyingAborted).toBe(false);
+		expect(drainFinished).toBe(true);
+	});
+
+	it.skipIf(!hasWritableAbortSignal)(
+		"aborts the underlying session immediately when abort() interrupts a blocked write()",
+		async () => {
+			let writeStarted!: () => void;
+			const writeBlocked = new Promise<void>((resolve) => {
+				writeStarted = resolve;
+			});
+			let releaseWrite!: (err: Error) => void;
+			const abortedReasons: unknown[] = [];
+			let fatalError: Error | undefined;
+			const underlying = {
+				writable: new WritableStream<AppendInput>({
+					start(controller) {
+						controller.signal?.addEventListener(
+							"abort",
+							() => {
+								const reason = controller.signal.reason;
+								abortedReasons.push(reason);
+								fatalError = Object.assign(
+									new Error("AppendSession aborted", { cause: reason }),
+									{ name: "AbortedError", code: "ABORTED" },
+								);
+								releaseWrite(fatalError);
+							},
+							{ once: true },
+						);
+					},
+					write: async () => {
+						writeStarted();
+						await new Promise<void>((_resolve, reject) => {
+							releaseWrite = reject;
+						});
+					},
+				}),
+				close: async () => {
+					if (fatalError) throw fatalError;
+				},
+				submit: async () => {
+					throw new Error("not used");
+				},
+			};
+
+			const session = new SerializingAppendSession<string>(
+				underlying as any,
+				(m) => textEncoder.encode(m),
+			);
+			const writer = session.getWriter();
+			const pendingWrite = writer.write("blocked");
+			await writeBlocked;
+
+			const reason = new Error("cancel blocked write");
+			await expect(writer.abort(reason)).resolves.toBeUndefined();
+			await expect(pendingWrite).rejects.toThrow("AppendSession aborted");
+			expect(abortedReasons).toEqual([reason]);
+		},
+	);
+
+	it("surfaces an independent underlying session failure or earlier cancellation from abort()", async () => {
+		// Case 1: non-abort ServerError already errored the underlying session.
+		const independentFailure = new Error("upstream append failed");
+		let underlyingController!: WritableStreamDefaultController;
+		const underlying = {
+			writable: new WritableStream<AppendInput>({
+				start(controller) {
+					underlyingController = controller;
+				},
+				write: async () => {},
+			}),
+			close: async () => {
+				throw independentFailure;
+			},
+			submit: async () => {
+				throw new Error("not used");
+			},
+		};
+
+		const session = new SerializingAppendSession<string>(
+			underlying as any,
+			(m) => textEncoder.encode(m),
+		);
+		const writer = session.getWriter();
+		await writer.write("accepted");
+		underlyingController.error(independentFailure);
+		await expect(writer.abort(new Error("user cancelled"))).rejects.toBe(
+			independentFailure,
+		);
+
+		// Case 2: an independent AbortSignal already aborted the underlying session
+		// with an AbortedError carrying a different cause.
+		const independentCancel = Object.assign(
+			new Error("AppendSession aborted", {
+				cause: new Error("session signal aborted"),
+			}),
+			{ name: "AbortedError", code: "ABORTED" },
+		);
+		let signalController!: WritableStreamDefaultController;
+		const signalUnderlying = {
+			writable: new WritableStream<AppendInput>({
+				start(controller) {
+					signalController = controller;
+				},
+				write: async () => {},
+			}),
+			close: async () => {
+				throw independentCancel;
+			},
+			submit: async () => {
+				throw new Error("not used");
+			},
+		};
+
+		const signalSession = new SerializingAppendSession<string>(
+			signalUnderlying as any,
+			(m) => textEncoder.encode(m),
+		);
+		const signalWriter = signalSession.getWriter();
+		await signalWriter.write("accepted");
+		signalController.error(independentCancel);
+		await expect(
+			signalWriter.abort(new Error("different caller reason")),
+		).rejects.toBe(independentCancel);
+
+		// Case 3: a cause-less independent AbortedError (such as an older peer or
+		// client-close abort) that already errored the underlying writable in the
+		// same synchronous turn right before abort() must still surface.
+		const causelessCancel = Object.assign(new Error("Client closed"), {
+			name: "AbortedError",
+			code: "ABORTED",
+		});
+		let causelessController!: WritableStreamDefaultController;
+		const causelessUnderlying = {
+			writable: new WritableStream<AppendInput>({
+				start(controller) {
+					causelessController = controller;
+				},
+				write: async () => {},
+			}),
+			close: async () => {
+				throw causelessCancel;
+			},
+			submit: async () => {
+				throw new Error("not used");
+			},
+		};
+		const causelessSession = new SerializingAppendSession<string>(
+			causelessUnderlying as any,
+			(m) => textEncoder.encode(m),
+		);
+		const causelessWriter = causelessSession.getWriter();
+		await causelessWriter.write("accepted");
+		// No microtask yield between erroring the underlying session and abort().
+		causelessController.error(causelessCancel);
+		await expect(
+			causelessWriter.abort(new Error("caller cancel")),
+		).rejects.toBe(causelessCancel);
+
+		// Case 4: underlying session reports status "failed" synchronously (as
+		// RetryAppendSession does on lifecycle.close() while a write is settling)
+		// even before writable.closed has settled.
+		let failed = false;
+		const stateCancel = Object.assign(new Error("Client closed"), {
+			name: "AbortedError",
+			code: "ABORTED",
+		});
+		const stateUnderlying = {
+			writable: new WritableStream<AppendInput>({
+				write: async () => {},
+			}),
+			state: () => ({ status: failed ? "failed" : "active" }),
+			close: async () => {
+				if (failed) throw stateCancel;
+			},
+			submit: async () => {
+				throw new Error("not used");
+			},
+		};
+		const stateSession = new SerializingAppendSession<string>(
+			stateUnderlying as any,
+			(m) => textEncoder.encode(m),
+		);
+		const stateWriter = stateSession.getWriter();
+		const pendingWrite = stateWriter.write("inflight");
+		failed = true;
+		await expect(stateWriter.abort(new Error("caller cancel"))).rejects.toBe(
+			stateCancel,
+		);
+		await pendingWrite.catch(() => {});
+	});
+
+	it("fulfills no-argument abort() when controller.signal supplies a default AbortError", async () => {
+		let fatalError: Error | undefined;
+		const underlying = {
+			writable: new WritableStream<AppendInput>({
+				// Mirror RetryAppendSession: capture controller.signal.reason, which
+				// is a default AbortError DOMException when writer.abort() has no arg,
+				// with sink.abort fallback on runtimes without controller.signal.
+				start(controller) {
+					controller.signal?.addEventListener(
+						"abort",
+						() => {
+							if (!fatalError) {
+								fatalError = Object.assign(
+									new Error("AppendSession aborted", {
+										cause: controller.signal.reason,
+									}),
+									{ name: "AbortedError", code: "ABORTED" },
+								);
+							}
+						},
+						{ once: true },
+					);
+				},
+				write: async () => {},
+				abort: async (reason) => {
+					if (!fatalError) {
+						fatalError = Object.assign(
+							new Error("AppendSession aborted", { cause: reason }),
+							{ name: "AbortedError", code: "ABORTED" },
+						);
+					}
+				},
+			}),
+			close: async () => {
+				if (fatalError) throw fatalError;
+			},
+			submit: async () => {
+				throw new Error("not used");
+			},
+		};
+
+		const session = new SerializingAppendSession<string>(
+			underlying as any,
+			(m) => textEncoder.encode(m),
+		);
+		const writer = session.getWriter();
+		await writer.write("inflight");
+
+		await expect(writer.abort()).resolves.toBeUndefined();
+		expect(fatalError).toBeDefined();
+	});
+
+	it.skipIf(!hasWritableAbortSignal)(
+		"aborts the underlying session synchronously so an immediate submit() is rejected",
+		async () => {
+			let aborted = false;
+			const underlying = {
+				writable: new WritableStream<AppendInput>({
+					start(controller) {
+						controller.signal?.addEventListener(
+							"abort",
+							() => {
+								aborted = true;
+							},
+							{ once: true },
+						);
+					},
+					write: async () => {},
+					abort: async () => {
+						aborted = true;
+					},
+				}),
+				close: async () => {},
+				submit: async () => {
+					if (aborted) throw new Error("SessionAborted");
+					return {
+						ack: async () => ({
+							start: { seqNum: 0, timestamp: new Date() },
+							end: { seqNum: 1, timestamp: new Date() },
+							tail: { seqNum: 1, timestamp: new Date() },
+						}),
+					};
+				},
+			};
+
+			const session = new SerializingAppendSession<string>(
+				underlying as any,
+				(m) => textEncoder.encode(m),
+			);
+			const writer = session.getWriter();
+			const stopped = writer.abort(new Error("stop now"));
+			const late = session.submit("must not enqueue");
+			await expect(late).rejects.toThrow("stop now");
+			await expect(stopped).resolves.toBeUndefined();
+
+			// Also verify immediate submit() rejects even when the underlying writable
+			// was already externally locked before abort() ran.
+			let externalSubmitted = false;
+			const lockedUnderlying = {
+				writable: new WritableStream<AppendInput>({ write: async () => {} }),
+				close: async () => {},
+				submit: async () => {
+					externalSubmitted = true;
+					return {
+						ack: async () => ({
+							start: { seqNum: 0, timestamp: new Date() },
+							end: { seqNum: 1, timestamp: new Date() },
+							tail: { seqNum: 1, timestamp: new Date() },
+						}),
+					};
+				},
+			};
+			const externalLock = lockedUnderlying.writable.getWriter();
+			const lockedSession = new SerializingAppendSession<string>(
+				lockedUnderlying as any,
+				(m) => textEncoder.encode(m),
+			);
+			const lockedWriter = lockedSession.getWriter();
+			const lockedStopped = lockedWriter.abort(new Error("locked stop"));
+			await expect(lockedSession.submit("too late")).rejects.toThrow(
+				"locked stop",
+			);
+			await expect(lockedStopped).resolves.toBeUndefined();
+			expect(externalSubmitted).toBe(false);
+			externalLock.releaseLock();
+		},
+	);
 
 	// Detail bug_4060b163: write() suspends between batches of a multi-batch
 	// message, so a concurrent submit() could land mid-frame and cause the
