@@ -1,5 +1,15 @@
 # @s2-dev/streamstore
 
+## 0.37.1
+
+### Patch Changes
+
+- 0269c64: Switch string-only unary and `fetch` session appends to `application/protobuf` when JSON escaping would expand the serialized request body past S2's 2 MiB HTTP body limit, avoiding non-retryable 413 failures on escape-heavy batches.
+- a674557: Keep packing a `Producer`'s partial batch while a single-flight transport (`fetch`) has an earlier batch pending, rather than sealing small batches on `lingerMillis` while blocked, and dispatch the expired partial batch as soon as earlier batches are acknowledged.
+- 36cffac: Reject unrecognized keys, non-config built-in objects, invalid field types, and `null` for `createStreamOnAppend`/`createStreamOnRead` on create/ensure across stream and basin management configs (`streams.create`/`ensure`/`reconfigure`, `basins.create`/`ensure`/`reconfigure`) with `ValidationError`, validate decoded config responses while omitting unknown server fields so `getConfig()` output round-trips cleanly, and enforce compile-time exhaustiveness between OpenAPI and SDK config codecs.
+- 69663bd: Reject unrecognized keys in `streamConfig` (including nested `deleteOnEmpty` and `timestamping` objects) eagerly with `ValidationError` during handle construction instead of silently dropping them when encoding the `s2-stream-config` header, and omit unknown server fields when decoding `StreamConfig` responses so `getConfig()` output continues to round-trip safely.
+- a674557: Add opt-in monotonic timing callbacks (`TimingConfig` with `onAppend` and `onRead`, configurable on `S2`, `S2Basin`, and `S2Stream` via `timing` options or `.withTiming()`), avoiding timing clock reads when unset or suppressed via `null`.
+
 ## 0.37.0
 
 ### Minor Changes
