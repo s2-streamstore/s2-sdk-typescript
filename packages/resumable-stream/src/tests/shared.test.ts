@@ -16,6 +16,7 @@ import {
 	isMissingStreamError,
 	replayActiveGenerationStringRecords,
 	replaySessionStringRecords,
+	StreamExpiredError,
 	tailStringRecords,
 	toAbortableAsyncIterable,
 } from "../shared.js";
@@ -1065,6 +1066,58 @@ describe("replaySessionStringRecords", () => {
 			{ body: "old", nextSeqNum: 1 },
 			{ body: "live", nextSeqNum: 3 },
 		]);
+	});
+
+	// Detail bug_eb2cba79: when an active stop- fence's opening claim record
+	// has been trimmed or expired, replay must fail closed with
+	// StreamExpiredError rather than silently ending cleanly.
+	it("fails closed with StreamExpiredError when a stop- fence's opening claim is unreadable", async () => {
+		// Opening claim at seqNum 0 is gone; only data (seq 1) and stop-0-xxxx (seq 2) remain.
+		const remaining: ReadRecord<"string">[] = [
+			readRecord({ seqNum: 1, body: "still-readable", timestamp: ts }),
+			readRecord({
+				seqNum: 2,
+				body: "stop-0-abcd",
+				headers: [["", "fence"]],
+				timestamp: ts,
+			}),
+		];
+		const trimmedHandle = {
+			async checkTail() {
+				return { tail: { seqNum: 3 } };
+			},
+			async read(input?: {
+				start?: { from?: { seqNum?: number; tailOffset?: number } };
+				stop?: { limits?: { count?: number } };
+			}) {
+				const from = input?.start?.from;
+				const count = input?.stop?.limits?.count ?? remaining.length;
+				const slice =
+					from?.tailOffset !== undefined
+						? remaining.slice(-from.tailOffset)
+						: remaining.filter((r) => r.seqNum >= (from?.seqNum ?? 0));
+				return { records: slice.slice(0, count) };
+			},
+			async readSession() {
+				return new ReadableStream<ReadRecord<"string">>({
+					start(controller) {
+						for (const r of remaining) controller.enqueue(r);
+						controller.close();
+					},
+				});
+			},
+			async close() {},
+		};
+
+		await expect(
+			drainAsyncIterable(
+				replayActiveGenerationStringRecords(trimmedHandle as any),
+			),
+		).rejects.toBeInstanceOf(StreamExpiredError);
+
+		await expect(
+			drainAsyncIterable(replaySessionStringRecords(trimmedHandle as any)),
+		).rejects.toBeInstanceOf(StreamExpiredError);
 	});
 });
 
