@@ -13,6 +13,7 @@
     "packages/*"
   ],
   "scripts": {
+    "bench": "bun examples/bench.ts",
     "build": "bun run build:core && bun run build:patterns && bun run build:resumable-stream",
     "build:core": "bun run --cwd packages/streamstore build",
     "build:patterns": "bun run --cwd packages/patterns build",

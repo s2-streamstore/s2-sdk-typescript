@@ -12,6 +12,24 @@ ln -sf "$(pwd)/scripts/pre-commit" .git/hooks/pre-commit
 
 This runs `biome check --write` on staged files. If biome finds issues it cannot fix, the commit will be blocked.
 
+## Benchmarking a stream
+
+With Bun, set `S2_ACCESS_TOKEN` and choose an existing basin. For local
+`s2 lite --port 8080`, use a dummy token and set both `S2_ACCOUNT_ENDPOINT`
+and `S2_BASIN_ENDPOINT` to `http://127.0.0.1:8080`.
+
+```sh
+bun run bench my-basin -b 8192 -t 1 --warmup 2s -d 10s -w 1s
+bun run bench --help
+```
+
+Like `s2 bench`, this creates a temporary stream, verifies a live read and
+a catch-up read against a rolling hash, then deletes the stream. Throughput
+includes warmup and drain. Latencies count each record submitted after warmup.
+Total starts at producer submission and wire starts at the winning send. Both
+end at ack validation or live read delivery. TypeScript submission includes
+capacity wait, which the Rust CLI excludes by reserving first.
+
 ## Maintaining documentation snippets
 
 - Run `bun run snippets` whenever you touch `README.md` or the snippet source files under `examples/`.
