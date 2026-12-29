@@ -8,6 +8,7 @@ import {
 	type S2EndpointsInit,
 	type S2Stream,
 } from "@s2-dev/streamstore";
+import { UNVERIFIED_INCARNATION } from "./client-utils.js";
 import {
 	appendFenceCommand,
 	dataRecords,
@@ -20,6 +21,7 @@ import {
 	incarnationIdForToken,
 	isExpectedTakeover,
 	isFencingTakeover,
+	isUnverifiedCursor,
 	readAvailableDataRecords,
 	readGenerationRecords,
 	readLastFence,
@@ -292,6 +294,7 @@ export function createChat<T>(
 		handle: S2Stream,
 		source: (signal: AbortSignal) => AsyncIterable<TailedStringRecord>,
 		prime = false,
+		isExpired?: () => boolean,
 	): Response | Promise<Response> => {
 		const readAbort = new AbortController();
 		let started = false;
@@ -302,8 +305,9 @@ export function createChat<T>(
 				yield* source(readAbort.signal);
 			})(),
 		);
+		const sseOptions = isExpired ? { ...adapter, isExpired } : adapter;
 		const respond = prime ? replayResponse : tailAsSse;
-		return respond(records, adapter, async () => {
+		return respond(records, sseOptions, async () => {
 			readAbort.abort();
 			// A generator cancelled before its first pull never enters finally.
 			if (!started) await handle.close();
@@ -344,7 +348,8 @@ export function createChat<T>(
 						});
 					}
 					const incarnation = isSession
-						? await readStreamIncarnation(rejoinHandle)
+						? ((await readStreamIncarnation(rejoinHandle)) ??
+							UNVERIFIED_INCARNATION)
 						: undefined;
 					const response = await streamResponse(rejoinHandle, (signal) =>
 						readGenerationRecords(rejoinHandle, {
@@ -449,7 +454,8 @@ export function createChat<T>(
 					const incarnation = isSession
 						? generationStartSeqNum === 0
 							? await incarnationIdForToken(fencingToken)
-							: await readStreamIncarnation(handle, signal)
+							: ((await readStreamIncarnation(handle, signal)) ??
+								UNVERIFIED_INCARNATION)
 						: undefined;
 					yield* readGenerationRecords(handle, {
 						claimSeqNum: generationStartSeqNum,
@@ -473,12 +479,31 @@ export function createChat<T>(
 			const handle = s2.basin(basin).stream(streamName);
 
 			if (isSession) {
+				if (isUnverifiedCursor(options?.fromSeqNum)) {
+					await handle.close();
+					return new Response(null, {
+						status: 204,
+						headers: { "Cache-Control": "no-store" },
+					});
+				}
 				if (options?.live) {
-					return streamResponse(handle, (signal) =>
-						tailStringRecords(handle, options.fromSeqNum, signal, {
-							leaseDurationMs,
-							reapErrorRecords,
-						}),
+					let incarnationRejected = false;
+					// Only emit the empty-data `s2-expired` SSE control event on
+					// adapters without a data terminator (Anthropic); AI SDK's
+					// DefaultChatTransport JSON-parses every non-[DONE] frame.
+					const supportsExpiredEvent = !adapter.sseTerminator;
+					return streamResponse(
+						handle,
+						(signal) =>
+							tailStringRecords(handle, options.fromSeqNum, signal, {
+								leaseDurationMs,
+								reapErrorRecords,
+								onIncarnationMismatch: () => {
+									incarnationRejected = true;
+								},
+							}),
+						false,
+						supportsExpiredEvent ? () => incarnationRejected : undefined,
 					);
 				}
 				const state = await readSessionReplayState(handle).catch(

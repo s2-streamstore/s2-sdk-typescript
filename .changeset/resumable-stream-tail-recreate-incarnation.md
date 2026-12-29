@@ -2,4 +2,4 @@
 "@s2-dev/resumable-stream": patch
 ---
 
-Run `tailStringRecords`'s reconnect incarnation check even when record 0 was initially unreadable, failing closed if the reconnected stream's incarnation cannot be verified (SPEC A5/I5/D4).
+Run `tailStringRecords`'s reconnect incarnation check even when record 0 was initially unreadable, tag unverified session cursors as `unknown:<seqNum>`, and emit a terminal `s2-expired` SSE event for Anthropic live tails so subscribers fail closed instead of splicing across recreated streams while preserving verified-incarnation D2 restarts (SPEC A5/I5/D2/D4).

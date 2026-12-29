@@ -10,6 +10,7 @@ import {
 	type S2Stream,
 	SeqNumMismatchError,
 } from "@s2-dev/streamstore";
+import { SSE_EXPIRED_EVENT, UNVERIFIED_INCARNATION } from "./client-utils.js";
 import {
 	createPartAssembler,
 	fenceTokenOf,
@@ -35,7 +36,7 @@ export {
 };
 
 const STALE_CHECK_MAX_MS = 5_000;
-const CURSOR_RE = /^(?:([0-9a-f]+):)?(\d+)$/;
+const CURSOR_RE = /^(?:([0-9a-f]+|unknown):)?(\d+)$/;
 
 export class StreamExpiredError extends Error {
 	constructor(message = "Stream expired") {
@@ -61,6 +62,12 @@ export interface SseOptions {
 	formatSseFrame?: (storedBody: string) => SseFrame;
 	/** Protocol marker sent only on clean EOF, never stored as a chunk. */
 	sseTerminator?: string;
+	/**
+	 * Optional predicate checked when the source iterator finishes; when true,
+	 * emits a terminal `s2-expired` SSE control event instead of `sseTerminator`
+	 * so reconnecting subscribers stop rather than splicing streams.
+	 */
+	isExpired?: () => boolean;
 }
 
 /** Converts a `ReadableStream` or `AsyncIterable` into an abort-cancellable async iterable. */
@@ -173,6 +180,12 @@ export function parseCursor(
 	return { incarnation: match[1], seqNum };
 }
 
+export function isUnverifiedCursor(
+	cursor: number | string | undefined,
+): boolean {
+	return parseCursor(cursor)?.incarnation === UNVERIFIED_INCARNATION;
+}
+
 export async function readStreamIncarnation(
 	stream: S2Stream,
 	signal?: AbortSignal,
@@ -230,7 +243,7 @@ function sseLines(
 
 export function tailAsSse(
 	source: AsyncIterable<TailedStringRecord>,
-	{ responseHeaders, formatSseFrame, sseTerminator }: SseOptions,
+	{ responseHeaders, formatSseFrame, sseTerminator, isExpired }: SseOptions,
 	cancelRead?: () => void | Promise<void>,
 ): Response {
 	const iterator = source[Symbol.asyncIterator]();
@@ -243,8 +256,13 @@ export function tailAsSse(
 					const next = await iterator.next();
 					if (cancelled) return;
 					if (next.done) {
-						if (sseTerminator)
+						if (isExpired?.()) {
+							controller.enqueue(
+								encoder.encode(`event: ${SSE_EXPIRED_EVENT}\ndata:\n\n`),
+							);
+						} else if (sseTerminator) {
 							controller.enqueue(encoder.encode(sseTerminator));
+						}
 						controller.close();
 						return;
 					}
@@ -1311,6 +1329,7 @@ export interface SessionReadOptions {
 	leaseDurationMs?: number;
 	reapErrorRecords?: () => ReadonlyArray<AppendRecord>;
 	now?: () => number;
+	onIncarnationMismatch?: () => void;
 }
 
 export async function* replayActiveGenerationStringRecords(
@@ -1359,8 +1378,13 @@ export async function* tailStringRecords(
 	options?: SessionReadOptions,
 ): AsyncIterable<TailedStringRecord> {
 	signal?.throwIfAborted();
+	if (isUnverifiedCursor(fromSeqNum)) return;
 	const parsed = parseCursor(fromSeqNum);
 	let incarnation = await readStreamIncarnation(stream, signal);
+	let yieldedUnverified =
+		parsed !== undefined &&
+		parsed.incarnation === undefined &&
+		parsed.seqNum > 0;
 	let nextSeqNum = 0;
 	if (parsed && (parsed.seqNum > 0 || parsed.incarnation !== undefined)) {
 		if (typeof stream.checkTail === "function") {
@@ -1468,6 +1492,12 @@ export async function* tailStringRecords(
 							currentIncarnation === undefined ||
 							currentIncarnation !== incarnation
 						) {
+							// Only emit a terminal expiry signal when the client holds no
+							// verified `<incarnation>:<seqNum>` cursor; verified cursors
+							// reconnect and restart from 0 on the new incarnation (SPEC D2).
+							if (yieldedUnverified) {
+								options?.onIncarnationMismatch?.();
+							}
 							return;
 						}
 					}
@@ -1496,13 +1526,15 @@ export async function* tailStringRecords(
 				const body = assembler.push(record);
 				if (body !== undefined) {
 					const nextSeqNumOut = record.seqNum + 1;
-					yield incarnation
-						? {
-								body,
-								nextSeqNum: nextSeqNumOut,
-								cursor: formatCursor(nextSeqNumOut, incarnation),
-							}
-						: { body, nextSeqNum: nextSeqNumOut };
+					yieldedUnverified = incarnation === undefined;
+					yield {
+						body,
+						nextSeqNum: nextSeqNumOut,
+						cursor: formatCursor(
+							nextSeqNumOut,
+							incarnation ?? UNVERIFIED_INCARNATION,
+						),
+					};
 				}
 			}
 		} finally {
@@ -1543,6 +1575,7 @@ export async function* replaySessionStringRecords(
 	signal?: AbortSignal,
 	options?: SessionReadOptions,
 ): AsyncIterable<TailedStringRecord> {
+	if (isUnverifiedCursor(fromSeqNum)) return;
 	const replayState = state ?? (await readSessionReplayState(stream));
 	const incarnation = replayState.incarnation;
 	const startSeq = resolveSessionStart(
@@ -1550,10 +1583,11 @@ export async function* replaySessionStringRecords(
 		incarnation,
 		replayState.nextSeqNum,
 	);
-	const withCursor = (record: TailedStringRecord): TailedStringRecord =>
-		incarnation
-			? { ...record, cursor: formatCursor(record.nextSeqNum, incarnation) }
-			: record;
+	const cursorIncarnation = incarnation ?? UNVERIFIED_INCARNATION;
+	const withCursor = (record: TailedStringRecord): TailedStringRecord => ({
+		...record,
+		cursor: formatCursor(record.nextSeqNum, cursorIncarnation),
+	});
 
 	if (!replayState.hasActiveGeneration) {
 		if (startSeq >= replayState.nextSeqNum) return;
@@ -1593,7 +1627,7 @@ export async function* replaySessionStringRecords(
 		onErrorFence: "end",
 		leaseDurationMs: options?.leaseDurationMs,
 		reapErrorRecords: options?.reapErrorRecords,
-		incarnation,
+		incarnation: cursorIncarnation,
 		now: options?.now,
 		signal,
 	});

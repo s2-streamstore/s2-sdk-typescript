@@ -368,9 +368,9 @@ Each SSE `id:` carries the resume cursor: `<nextSeqNum>` in `single-use` and `sh
 | `reconnectBackoffMs` | `[0, 250, 500, 1000, 2000, 5000]` | Delay schedule (ms) between reconnects. Repeats the last entry; resets to index `0` on any data event. Pass `[]` to disable reconnects. |
 
 Behavior:
-- **Requests and cursor:** Sends `GET` requests and tracks the latest valid SSE `id:` cursor (`<incarnation>:<seqNum>` or `<seqNum>`) as `cursor` (allowing resets when a server restarts a stale cursor or new incarnation at `0`).
+- **Requests and cursor:** Sends `GET` requests and tracks the latest valid SSE `id:` cursor (`<incarnation>:<seqNum>`, `unknown:<seqNum>`, or `<seqNum>`) as `cursor` (allowing resets when a server restarts a stale cursor or new incarnation at `0`).
 - **Reconnects:** Reconnects from `cursor` when the response body ends or drops, or on transient errors (network errors, HTTP `408`, `429`, `5xx`), following `reconnectBackoffMs`.
-- **Termination:** Ends cleanly on HTTP `204` (or an empty body), when `signal` aborts, or when the body ends with reconnects disabled (`[]`). Fails immediately on permanent HTTP errors (other `4xx`) or errors thrown by `url`/`headers` factories.
+- **Termination:** Ends cleanly on HTTP `204` (or an empty body), on a terminal `s2-expired` SSE control event (emitted when a live tail rejects an unverifiable incarnation), on disconnect after an `unknown:<seqNum>` unverified-incarnation cursor, when `signal` aborts, or when the body ends with reconnects disabled (`[]`). Fails immediately on permanent HTTP errors (other `4xx`) or errors thrown by `url`/`headers` factories.
 - **Consumer errors:** Errors thrown by the consumer into the async iterator propagate directly to the consumer and never trigger a reconnect.
 
 ### 7.5 TanStack AI

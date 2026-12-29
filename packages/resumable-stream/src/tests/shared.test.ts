@@ -10,6 +10,7 @@ import {
 } from "@s2-dev/streamstore";
 import { describe, expect, it, vi } from "vitest";
 import { createChat } from "../adapter.js";
+import { subscribe } from "../anthropic/client.js";
 import { createResumableStreamContext } from "../index.js";
 import {
 	claimStream,
@@ -1062,8 +1063,8 @@ describe("replaySessionStringRecords", () => {
 			}),
 		);
 		expect(records).toEqual([
-			{ body: "old", nextSeqNum: 1 },
-			{ body: "live", nextSeqNum: 3 },
+			{ body: "old", nextSeqNum: 1, cursor: "unknown:1" },
+			{ body: "live", nextSeqNum: 3, cursor: "unknown:3" },
 		]);
 	});
 });
@@ -1131,7 +1132,9 @@ describe("tailStringRecords: delete-and-recreate without record 0 (bug_3d484a0d)
 		};
 
 		const records = await drainAsyncIterable(tailStringRecords(handle as any));
-		expect(records).toEqual([{ body: "old-chunk", nextSeqNum: 6 }]);
+		expect(records).toEqual([
+			{ body: "old-chunk", nextSeqNum: 6, cursor: "unknown:6" },
+		]);
 	});
 
 	it("fails closed on reconnect when record 0 is unreadable both before and after reconnect", async () => {
@@ -1188,7 +1191,9 @@ describe("tailStringRecords: delete-and-recreate without record 0 (bug_3d484a0d)
 		};
 
 		const records = await drainAsyncIterable(tailStringRecords(handle as any));
-		expect(records).toEqual([{ body: "old-chunk", nextSeqNum: 6 }]);
+		expect(records).toEqual([
+			{ body: "old-chunk", nextSeqNum: 6, cursor: "unknown:6" },
+		]);
 	});
 
 	it("does not drop a fresh stream that reconnects before its initial record 0 arrives", async () => {
@@ -1252,6 +1257,419 @@ describe("tailStringRecords: delete-and-recreate without record 0 (bug_3d484a0d)
 				cursor: expect.stringMatching(/^[0-9a-f]{16}:2$/),
 			},
 		]);
+	});
+
+	it("terminates subscribe() via replay({ live: true }) instead of reconnecting into a recreated stream", async () => {
+		const ts = new Date(1_700_000_000_000);
+		let recreated = false;
+		const makeHandle = () => {
+			let reconnectCount = 0;
+			let step = 0;
+			return {
+				async checkTail() {
+					return { tail: { seqNum: recreated ? 8 : 6, timestamp: ts } };
+				},
+				async read(input?: { start?: { from?: { seqNum?: number } } }) {
+					const from = input?.start?.from?.seqNum ?? 0;
+					if (!recreated) {
+						// Record 0 is trimmed; only seq 5 exists on the original stream.
+						return {
+							records: [
+								readRecord({
+									seqNum: 5,
+									body: JSON.stringify({ type: "old", seq: 5 }),
+									timestamp: ts,
+								}),
+							],
+						};
+					}
+					if (from === 0) {
+						return {
+							records: [
+								readRecord({
+									seqNum: 0,
+									body: "recreated-claim",
+									headers: [["", "fence"]],
+									timestamp: ts,
+								}),
+							],
+						};
+					}
+					return { records: [] };
+				},
+				async readSession(input?: { start?: { from?: { seqNum?: number } } }) {
+					const startSeq = input?.start?.from?.seqNum ?? 0;
+					if (recreated) {
+						const records = [
+							readRecord({
+								seqNum: Math.max(startSeq, 6),
+								body: JSON.stringify({ type: "new", seq: 6 }),
+								timestamp: ts,
+							}),
+						];
+						const stream = new ReadableStream<ReadRecord<"string">>({
+							start(controller) {
+								for (const record of records) controller.enqueue(record);
+								controller.close();
+							},
+						});
+						return Object.assign(stream, { reconnects: () => 0 });
+					}
+					const stream = new ReadableStream<ReadRecord<"string">>(
+						{
+							pull(controller) {
+								step += 1;
+								if (step === 1) {
+									controller.enqueue(
+										readRecord({
+											seqNum: 5,
+											body: JSON.stringify({ type: "old", seq: 5 }),
+											timestamp: ts,
+										}),
+									);
+									return;
+								}
+								if (step === 2) {
+									recreated = true;
+									reconnectCount = 1;
+									controller.enqueue(
+										readRecord({
+											seqNum: 6,
+											body: JSON.stringify({ type: "new", seq: 6 }),
+											timestamp: ts,
+										}),
+									);
+									return;
+								}
+								controller.close();
+							},
+						},
+						{ highWaterMark: 0 },
+					);
+					return Object.assign(stream, {
+						reconnects: () => reconnectCount,
+					});
+				},
+				async close() {},
+			};
+		};
+
+		const fakeS2 = {
+			basin: () => ({ stream: () => makeHandle() }),
+		} as unknown as S2;
+
+		const chat = createChat<{ type: string; seq: number }>(
+			{ waitUntil: null, basin: "test", s2: fakeS2, mode: "session" },
+			{
+				makeErrorChunk: (err) => ({ type: "error", seq: -1 }),
+				responseHeaders: { "Content-Type": "text/event-stream" },
+			},
+		);
+
+		const urls: string[] = [];
+		const fetchMock: typeof fetch = async (input) => {
+			const url = String(input);
+			urls.push(url);
+			const from = new URL(url, "http://example.test").searchParams.get("from");
+			return chat.replay("s", {
+				live: true,
+				fromSeqNum: from ?? undefined,
+			});
+		};
+
+		const received: unknown[] = [];
+		for await (const chunk of subscribe({
+			url: "/stream",
+			fetch: fetchMock,
+			reconnectBackoffMs: [0, 10],
+		})) {
+			received.push(chunk);
+		}
+
+		expect(received).toEqual([{ type: "old", seq: 5 }]);
+		expect(urls).toEqual(["/stream"]);
+
+		// Even if the HTTP connection drops before the terminal s2-expired event
+		// arrives, the unverified `unknown:6` cursor causes both subscribe() and
+		// direct replay() requests to fail closed rather than splicing.
+		recreated = false;
+		const dropUrls: string[] = [];
+		const droppingFetch: typeof fetch = async (input) => {
+			const url = String(input);
+			dropUrls.push(url);
+			const from = new URL(url, "http://example.test").searchParams.get("from");
+			const res = await chat.replay("s", {
+				live: true,
+				fromSeqNum: from ?? undefined,
+			});
+			if (!res.body) return res;
+			const reader = res.body.getReader();
+			const decoder = new TextDecoder();
+			const encoder = new TextEncoder();
+			const truncated = new ReadableStream<Uint8Array>({
+				async pull(controller) {
+					const { done, value } = await reader.read();
+					if (done) {
+						controller.close();
+						return;
+					}
+					const text = decoder.decode(value, { stream: true });
+					if (text.includes("event: s2-expired")) {
+						// Simulate connection loss right before the expiry control frame.
+						await reader.cancel().catch(() => {});
+						controller.close();
+						return;
+					}
+					controller.enqueue(encoder.encode(text));
+				},
+			});
+			return new Response(truncated, {
+				status: res.status,
+				headers: res.headers,
+			});
+		};
+
+		const droppedReceived: unknown[] = [];
+		for await (const chunk of subscribe({
+			url: "/stream",
+			fetch: droppingFetch,
+			reconnectBackoffMs: [0, 10],
+		})) {
+			droppedReceived.push(chunk);
+		}
+		expect(droppedReceived).toEqual([{ type: "old", seq: 5 }]);
+		expect(dropUrls).toEqual(["/stream"]);
+
+		// A custom client passing `?from=unknown:6` directly also fails closed.
+		const directRes = await chat.replay("s", {
+			live: true,
+			fromSeqNum: "unknown:6",
+		});
+		expect(directRes.status).toBe(204);
+	});
+
+	it("preserves verified-incarnation D2 restart in subscribe() and keeps [DONE] for AI SDK", async () => {
+		const ts = new Date(1_700_000_000_000);
+		let phase: "inc1" | "inc2" = "inc1";
+		const makeHandle = () => {
+			let reconnectCount = 0;
+			let step = 0;
+			return {
+				async checkTail() {
+					return { tail: { seqNum: phase === "inc1" ? 2 : 3, timestamp: ts } };
+				},
+				async read(input?: { start?: { from?: { seqNum?: number } } }) {
+					const from = input?.start?.from?.seqNum ?? 0;
+					if (from === 0) {
+						return {
+							records: [
+								readRecord({
+									seqNum: 0,
+									body: phase === "inc1" ? "claim-inc1" : "claim-inc2",
+									headers: [["", "fence"]],
+									timestamp: ts,
+								}),
+							],
+						};
+					}
+					return { records: [] };
+				},
+				async readSession(input?: { start?: { from?: { seqNum?: number } } }) {
+					const startSeq = input?.start?.from?.seqNum ?? 0;
+					if (phase === "inc2") {
+						const all = [
+							readRecord({
+								seqNum: 0,
+								body: "claim-inc2",
+								headers: [["", "fence"]],
+								timestamp: ts,
+							}),
+							readRecord({
+								seqNum: 1,
+								body: JSON.stringify({ type: "inc2", seq: 1 }),
+								timestamp: ts,
+							}),
+							readRecord({
+								seqNum: 2,
+								body: JSON.stringify({ type: "inc2", seq: 2 }),
+								timestamp: ts,
+							}),
+						].filter((r) => r.seqNum >= startSeq);
+						const stream = new ReadableStream<ReadRecord<"string">>({
+							start(controller) {
+								for (const record of all) controller.enqueue(record);
+								controller.close();
+							},
+						});
+						return Object.assign(stream, { reconnects: () => 0 });
+					}
+					const stream = new ReadableStream<ReadRecord<"string">>(
+						{
+							pull(controller) {
+								step += 1;
+								if (step === 1) {
+									controller.enqueue(
+										readRecord({
+											seqNum: 1,
+											body: JSON.stringify({ type: "inc1", seq: 1 }),
+											timestamp: ts,
+										}),
+									);
+									return;
+								}
+								if (step === 2) {
+									phase = "inc2";
+									reconnectCount = 1;
+									controller.enqueue(
+										readRecord({
+											seqNum: 2,
+											body: JSON.stringify({ type: "inc2", seq: 2 }),
+											timestamp: ts,
+										}),
+									);
+									return;
+								}
+								controller.close();
+							},
+						},
+						{ highWaterMark: 0 },
+					);
+					return Object.assign(stream, {
+						reconnects: () => reconnectCount,
+					});
+				},
+				async close() {},
+			};
+		};
+
+		const fakeS2 = {
+			basin: () => ({ stream: () => makeHandle() }),
+		} as unknown as S2;
+
+		const anthropicChat = createChat<{ type: string; seq: number }>(
+			{ waitUntil: null, basin: "test", s2: fakeS2, mode: "session" },
+			{
+				makeErrorChunk: () => ({ type: "error", seq: -1 }),
+				responseHeaders: { "Content-Type": "text/event-stream" },
+			},
+		);
+
+		const urls: string[] = [];
+		const fetchMock: typeof fetch = async (input) => {
+			const url = String(input);
+			urls.push(url);
+			if (urls.length > 2) return new Response(null, { status: 204 });
+			const from = new URL(url, "http://example.test").searchParams.get("from");
+			return anthropicChat.replay("s", {
+				live: true,
+				fromSeqNum: from ?? undefined,
+			});
+		};
+
+		const received: unknown[] = [];
+		for await (const chunk of subscribe({
+			url: "/stream",
+			fetch: fetchMock,
+			reconnectBackoffMs: [0],
+		})) {
+			received.push(chunk);
+		}
+		expect(received).toEqual([
+			{ type: "inc1", seq: 1 },
+			{ type: "inc2", seq: 1 },
+			{ type: "inc2", seq: 2 },
+		]);
+		expect(urls).toHaveLength(3);
+		expect(urls[1]).toMatch(/^\/stream\?from=[0-9a-f]{16}%3A2$/);
+
+		// AI SDK adapter (sseTerminator: "data: [DONE]\n\n") must NOT emit an
+		// empty-data `event: s2-expired` frame on unverified incarnation mismatch.
+		let aiRecreated = false;
+		const aiS2 = {
+			basin: () => ({
+				stream: () => ({
+					async read() {
+						return aiRecreated
+							? {
+									records: [
+										readRecord({
+											seqNum: 0,
+											body: "new-claim",
+											headers: [["", "fence"]],
+											timestamp: ts,
+										}),
+									],
+								}
+							: {
+									records: [
+										readRecord({
+											seqNum: 5,
+											body: JSON.stringify({ type: "text-delta", delta: "hi" }),
+											timestamp: ts,
+										}),
+									],
+								};
+					},
+					async readSession() {
+						let step = 0;
+						let reconnects = 0;
+						const stream = new ReadableStream<ReadRecord<"string">>(
+							{
+								pull(controller) {
+									step += 1;
+									if (step === 1) {
+										controller.enqueue(
+											readRecord({
+												seqNum: 5,
+												body: JSON.stringify({
+													type: "text-delta",
+													delta: "hi",
+												}),
+												timestamp: ts,
+											}),
+										);
+										return;
+									}
+									if (step === 2) {
+										aiRecreated = true;
+										reconnects = 1;
+										controller.enqueue(
+											readRecord({
+												seqNum: 6,
+												body: JSON.stringify({
+													type: "text-delta",
+													delta: "leaked",
+												}),
+												timestamp: ts,
+											}),
+										);
+										return;
+									}
+									controller.close();
+								},
+							},
+							{ highWaterMark: 0 },
+						);
+						return Object.assign(stream, { reconnects: () => reconnects });
+					},
+					async close() {},
+				}),
+			}),
+		} as unknown as S2;
+
+		const aiChat = createChat<{ type: string; delta: string }>(
+			{ waitUntil: null, basin: "test", s2: aiS2, mode: "session" },
+			{
+				makeErrorChunk: () => ({ type: "error", delta: "" }),
+				responseHeaders: { "Content-Type": "text/event-stream" },
+				sseTerminator: "data: [DONE]\n\n",
+			},
+		);
+		const aiBody = await (await aiChat.replay("s", { live: true })).text();
+		expect(aiBody).toContain("id: unknown:6");
+		expect(aiBody).toContain("data: [DONE]");
+		expect(aiBody).not.toContain("event: s2-expired");
+		expect(aiBody).not.toContain("leaked");
 	});
 });
 

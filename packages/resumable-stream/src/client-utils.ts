@@ -170,7 +170,11 @@ export interface SubscribeOptions {
 }
 
 const DEFAULT_BACKOFF_MS = [0, 250, 500, 1000, 2000, 5000] as const;
-const VALID_CURSOR_RE = /^(?:[0-9a-f]+:)?\d+$/;
+/** Incarnation prefix emitted in session mode when record 0 cannot be read. */
+export const UNVERIFIED_INCARNATION = "unknown";
+const VALID_CURSOR_RE = /^(?:(?:[0-9a-f]+|unknown):)?\d+$/;
+/** Terminal SSE control event emitted when a live tail rejects an unverifiable incarnation. */
+export const SSE_EXPIRED_EVENT = "s2-expired";
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 	if (ms <= 0 || signal.aborted) return Promise.resolve();
@@ -249,6 +253,9 @@ export async function* subscribeSse<T>(
 		let atYield = false;
 		try {
 			for await (const frame of pipeSseFrames(response.body, signal)) {
+				if (frame.event === SSE_EXPIRED_EVENT) {
+					return;
+				}
 				if (frame.id && VALID_CURSOR_RE.test(frame.id)) {
 					// Not only forward: the server restarts a stale cursor from 0 or a new incarnation.
 					cursor = frame.id;
@@ -276,6 +283,10 @@ export async function* subscribeSse<T>(
 
 		if (signal.aborted) return;
 		if (backoffMs.length === 0) return;
+		// A session stream without a readable record 0 emits `unknown:<seqNum>`
+		// cursors. Fail closed on disconnect rather than reconnecting into a
+		// potentially recreated stream (SPEC A5/I5/D4).
+		if (cursor?.startsWith(`${UNVERIFIED_INCARNATION}:`)) return;
 		needsReconnect = true;
 	}
 }
