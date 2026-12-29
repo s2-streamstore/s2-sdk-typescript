@@ -233,7 +233,9 @@ Streams can support up to 200 appended batches per second (per single stream), b
 
 For throughput, you typically want fewer, but larger batches.
 
-`stream.producer()` batches records and owns its append session. Both producers and append sessions default to 5 MiB of unacknowledged records. Set `maxUnackedBytes` to change this limit. A producer needs room for at least two maximum-sized batches. The `lingerMillis` option sets how long a partial batch waits for more records (5 ms by default).
+`stream.producer()` batches records and owns its append session. Both producers and append sessions default to 5 MiB of unacknowledged records. Set `maxUnackedBytes` to change this limit. A producer needs room for at least two maximum-sized batches. The `lingerMillis` option sets how long a partial batch waits for more records when idle (5 ms by default).
+
+On single-flight transports (`fetch`), a producer keeps packing an expired partial batch until earlier batches are acknowledged, including when `lingerMillis` is `0` (use `maxBatchRecords: 1` for single-record batches). Larger batches mean more records share one atomic outcome, and on slow uplinks they can make `requestTimeoutMillis` more likely to trigger, so lower `maxBatchBytes` when needed. Don't rely on producer batch boundaries around fencing changes: call `await producer.flush()` after submitting a `fence` command before opening a producer with the new fencing token.
 
 Records count toward the limit as soon as the producer accepts them, including records waiting for a batch to fill. When capacity runs out, submissions wait in order until acknowledgments free space. Closing the producer rejects submissions still waiting for capacity and drains accepted records.
 
@@ -291,6 +293,32 @@ If you cancel `submit()` before acceptance, the SDK rejects it with `AbortedErro
 Use `await producer.flush()` to send a partial batch and wait for all accepted records to become durable. `await session.flush()` waits for accepted batches on an append session. Both keep the session open. Pass `{ signal }` to cancel just the wait.
 
 Await `submit()` or `writer.write()` to ensure a record is accepted before you flush or close. Direct `flush()` and `close()` exclude writes still queued in the writable. Use `writer.close()` to drain the queue and close.
+
+### Timing callbacks
+
+Pass `timing` on `new S2(...)`, `basin(...)`, `stream(...)`, or derive a handle with `.withTiming(...)` to observe monotonic `performance.now()` timestamps for acknowledged appends (`onAppend`) and decoded non-empty read batches (`onRead`) without mutating records or wire types. Derived handles inherit unset callbacks, replace set ones, and suppress inheritance with `null` (avoiding timing clock reads).
+
+Callbacks run synchronously inline—keep them fast and non-blocking; thrown errors and rejected promises are ignored. Timestamps are comparable within a single JavaScript realm or worker.
+
+```ts
+const observed = stream.withTiming({
+	onAppend: (ev) => {
+		const wireMs = ev.ackedAt - ev.sentAt;
+		if (ev.operation === "producer") {
+			for (const rec of ev.records) {
+				console.log({ seqNum: rec.seqNum, packMs: ev.submittedAt - rec.acceptedAt, wireMs });
+			}
+		} else {
+			console.log({ operation: ev.operation, sendAttempts: ev.sendAttempts, wireMs });
+		}
+	},
+	onRead: (ev) => {
+		console.log({ ranges: ev.seqNumRanges, attempt: ev.attempt, receivedAt: ev.receivedAt });
+	},
+});
+
+await observed.append(AppendInput.create([AppendRecord.string({ body: "hello" })]));
+```
 
 ### Standalone batching
 

@@ -5,6 +5,7 @@ import type * as Types from "../../types.js";
 import type { ClientLifecycle } from "../lifecycle.js";
 import type * as Redacted from "../redacted.js";
 import type * as Result from "../result.js";
+import type { TimingConfig } from "../timing.js";
 import type { AppendSessionState } from "./append-state.js";
 import { waitForAck } from "./append-wait.js";
 import type { CompressionType } from "./transport/s2s/framing.js";
@@ -127,6 +128,11 @@ export interface AcksStream
 export interface TransportAppendSession {
 	/** Wait for ack validation before starting the next request. */
 	readonly singleFlight?: boolean;
+	/**
+	 * When true, `onTimingSend` (rather than `onSend`) records the A10 send
+	 * instant right before HTTP handoff, keeping `onSend` conservative for retry safety.
+	 */
+	readonly separateTimingSend?: boolean;
 	/** The connection pool enforces its own timeout until the request opens. */
 	readonly connecting?: boolean;
 	/** Start timing the request when it opens, then the first ack on HTTP 200. */
@@ -142,6 +148,7 @@ export interface TransportAppendSession {
 		input: Types.AppendInput,
 		onSend: () => void,
 		attempt: number,
+		onTimingSend?: () => void,
 	): Promise<Result.AppendResult>;
 	/** Close the session. `cancel` ends it without letting the server finish. */
 	close(options?: { cancel?: boolean }): Promise<Result.CloseResult>;
@@ -486,4 +493,8 @@ export interface TransportConfig {
 	 * HTTP/2 flow-control settings for the s2s transport.
 	 */
 	http2?: Http2Settings;
+	/**
+	 * Opt-in monotonic timing callbacks inherited from the client or handle.
+	 */
+	timing?: TimingConfig;
 }

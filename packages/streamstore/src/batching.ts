@@ -27,7 +27,10 @@ export interface BatchOptions {
 }
 
 export interface BatcherOptions extends BatchOptions {
-	/** How long to wait for more records after the first arrives. Defaults to 5 ms. */
+	/** How long a partial batch waits for more records before sending when idle. Defaults to 5 ms.
+	 * On single-flight transports (`fetch`), a `Producer` keeps packing an expired partial batch
+	 * until earlier batches are acknowledged (including when set to `0`; use `maxBatchRecords: 1`
+	 * to force single-record batches). */
 	readonly lingerMillis?: number;
 }
 
@@ -192,10 +195,37 @@ function* split(
 }
 
 // A producer holds its reader for the whole session. Its pump supplies backpressure.
+type ProducerBatcherHooks = {
+	bind: (hooks: {
+		isBlocked?: () => boolean;
+		onBatch?: (batch: AppendInput) => void;
+	}) => void;
+	releaseExpired: () => void;
+	stop: () => void;
+};
 const owned = new WeakSet<Batcher>();
-export function producerReader(batcher: Batcher) {
+const producerHooks = new WeakMap<Batcher, ProducerBatcherHooks>();
+
+/** @internal Attach a Producer's A5d dispatch gate, completion observer, and teardown hooks. */
+export function bindProducerBatcher(
+	batcher: Batcher,
+	hooks?: {
+		isBlocked?: () => boolean;
+		onBatch?: (batch: AppendInput) => void;
+	},
+): {
+	reader: ReadableStreamDefaultReader<AppendInput>;
+	releaseExpired: () => void;
+	stop: () => void;
+} {
 	owned.add(batcher);
-	return batcher.readable.getReader();
+	const bound = producerHooks.get(batcher);
+	if (bound && hooks) bound.bind(hooks);
+	return {
+		reader: batcher.readable.getReader(),
+		releaseExpired: () => bound?.releaseExpired(),
+		stop: () => bound?.stop(),
+	};
 }
 
 /**
@@ -247,31 +277,68 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		let controller!: TransformStreamDefaultController<AppendInput>;
 		let cancelTimer: (() => void) | undefined;
 		let overflow = false;
+		let expired = false;
+		let deadline: number | undefined;
+		let stopped = false;
+		let isDispatchBlocked: (() => boolean) | undefined;
+		let onBatch: ((batch: AppendInput) => void) | undefined;
 		const discard = () => {
+			stopped = true;
 			overflow = false;
+			expired = false;
+			deadline = undefined;
 			writes.clear();
 			cancelTimer?.();
+			cancelTimer = undefined;
 			batch.clear();
 		};
 		const flush = () => {
 			cancelTimer?.();
 			cancelTimer = undefined;
+			expired = false;
+			deadline = undefined;
 			overflow = false;
 			const input = batch.take();
-			if (input) controller.enqueue(input);
+			if (input) {
+				onBatch?.(input);
+				controller.enqueue(input);
+			}
 		};
-		const onLinger = () => {
+		const releaseExpired = () => {
+			const due =
+				expired ||
+				(deadline !== undefined &&
+					(lingerMillis === 0 || performance.now() >= deadline));
+			if (stopped || batch.length === 0 || !due || isDispatchBlocked?.())
+				return;
 			try {
 				flush();
 			} catch (error) {
 				discard();
-				controller.error(error);
+				try {
+					controller.error(error);
+				} catch {
+					// Stream may already be errored or cancelled during teardown.
+				}
 			}
+		};
+		const onLinger = () => {
+			cancelTimer = undefined;
+			if (stopped || batch.length === 0) return;
+			expired = true;
+			releaseExpired();
 		};
 		const emitWhenReady = () => {
 			if (batch.isFull) flush();
-			else if (batch.length === 1)
+			else if (batch.length === 1) {
+				deadline =
+					lingerMillis === 0
+						? 0
+						: isDispatchBlocked
+							? performance.now() + lingerMillis
+							: undefined;
 				cancelTimer = scheduleTimeout(onLinger, lingerMillis);
+			}
 		};
 		const transformer: Transformer<AppendRecord, AppendInput> & {
 			cancel(): void;
@@ -305,6 +372,14 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		};
 		this.flush = flush;
 		this.batch = batch;
+		producerHooks.set(this, {
+			bind: (hooks) => {
+				isDispatchBlocked = hooks.isBlocked;
+				onBatch = hooks.onBatch;
+			},
+			releaseExpired,
+			stop: discard,
+		});
 	}
 
 	get maxBatchBytes(): number {

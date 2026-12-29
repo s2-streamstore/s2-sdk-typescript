@@ -13,6 +13,7 @@ import type {
 	TransportConfig,
 } from "./lib/stream/types.js";
 import { resolveStreamConfig } from "./lib/stream-config.js";
+import { resolveTimingConfig, type TimingConfig } from "./lib/timing.js";
 import { S2Stream } from "./stream.js";
 import { S2Streams, validateStreamName } from "./streams.js";
 import type * as Types from "./types.js";
@@ -42,6 +43,7 @@ export class S2Basin {
 			compression?: S2Compression;
 			http2?: Http2Settings;
 			forceTransport?: SessionTransports;
+			timing?: TimingConfig;
 		},
 	) {
 		validateBasinName(name);
@@ -59,6 +61,7 @@ export class S2Basin {
 			compression: options.compression,
 			http2: options.http2 && { ...options.http2 },
 			forceTransport: options.forceTransport,
+			timing: resolveTimingConfig(options.timing),
 		};
 		const headers: Record<string, string> = {};
 		if (options.includeBasinHeader) {
@@ -74,6 +77,27 @@ export class S2Basin {
 		this.streams = S2Streams._create(this.client, this.retryConfig, name);
 	}
 
+	private derive(overrides: {
+		accessToken?: Redacted.Redacted;
+		timing?: TimingConfig;
+	}): S2Basin {
+		return new S2Basin(this.name, {
+			accessToken:
+				overrides.accessToken !== undefined
+					? overrides.accessToken
+					: this.transportConfig.accessToken,
+			lifecycle: this.transportConfig.lifecycle,
+			baseUrl: this.transportConfig.baseUrl,
+			includeBasinHeader: this.transportConfig.basinName !== undefined,
+			retryConfig: this.retryConfig,
+			compression: this.transportConfig.compression,
+			http2: this.transportConfig.http2,
+			forceTransport: this.transportConfig.forceTransport,
+			timing:
+				"timing" in overrides ? overrides.timing : this.transportConfig.timing,
+		});
+	}
+
 	/**
 	 * Return a new basin handle authenticating with `accessToken` while sharing
 	 * the parent client's connection pool and `close()` lifecycle.
@@ -84,16 +108,23 @@ export class S2Basin {
 	 * @throws {ValidationError} If `accessToken` is empty or invalid in an HTTP header.
 	 */
 	public withAccessToken(accessToken: string): S2Basin {
-		const token = resolveAccessToken(accessToken);
-		return new S2Basin(this.name, {
-			accessToken: token,
-			lifecycle: this.transportConfig.lifecycle,
-			baseUrl: this.transportConfig.baseUrl,
-			includeBasinHeader: this.transportConfig.basinName !== undefined,
-			retryConfig: this.retryConfig,
-			compression: this.transportConfig.compression,
-			http2: this.transportConfig.http2,
-			forceTransport: this.transportConfig.forceTransport,
+		return this.derive({ accessToken: resolveAccessToken(accessToken) });
+	}
+
+	/**
+	 * Return a new basin handle configured with opt-in monotonic timing callbacks
+	 * (`onAppend`, `onRead`) while sharing the parent client's connection pool
+	 * and `close()` lifecycle.
+	 *
+	 * Callbacks omitted (`undefined`) inherit from this handle; functions replace
+	 * any inherited callback (never chained); `null` explicitly suppresses
+	 * inheritance without reading timing clocks.
+	 *
+	 * @throws {ValidationError} If `timing` or either callback is invalid.
+	 */
+	public withTiming(timing: TimingConfig): S2Basin {
+		return this.derive({
+			timing: resolveTimingConfig(timing, this.transportConfig.timing, true),
 		});
 	}
 
@@ -110,6 +141,10 @@ export class S2Basin {
 				? resolveAccessToken(rawToken)
 				: this.transportConfig.accessToken;
 		const streamConfig = resolveStreamConfig(options?.streamConfig);
+		const timing = resolveTimingConfig(
+			options?.timing,
+			this.transportConfig.timing,
+		);
 		const transportConfig: TransportConfig = {
 			...this.transportConfig,
 			accessToken,
@@ -117,6 +152,7 @@ export class S2Basin {
 			...(streamConfig !== undefined ? { streamConfig } : {}),
 			forceTransport:
 				options?.forceTransport ?? this.transportConfig.forceTransport,
+			timing,
 		};
 		const client =
 			rawToken !== undefined
@@ -135,6 +171,11 @@ export interface BasinOptions {
 	 * pool and `close()` lifecycle.
 	 */
 	accessToken?: string;
+	/**
+	 * Override opt-in monotonic timing callbacks (`onAppend`, `onRead`) on this
+	 * basin handle and any stream handles or sessions derived from it.
+	 */
+	timing?: TimingConfig;
 }
 
 export interface StreamOptions {
@@ -145,6 +186,11 @@ export interface StreamOptions {
 	 */
 	accessToken?: string;
 	forceTransport?: SessionTransports;
+	/**
+	 * Override opt-in monotonic timing callbacks (`onAppend`, `onRead`) on this
+	 * stream handle and any sessions opened from it.
+	 */
+	timing?: TimingConfig;
 	/**
 	 * Client-supplied encryption key for record data-plane calls (`append()`,
 	 * `read()`, and sessions opened from this handle).

@@ -8,13 +8,27 @@ import {
 	S2Error,
 	TimeoutError,
 	type AppendAck,
+	type AppendTimingEvent,
 	type ReadBatch,
 	type ReadRecord,
+	type ReadTimingEvent,
+	type TimingConfig,
 } from "@s2-dev/streamstore";
 
 export async function usage(): Promise<ReadRecord<"bytes">[]> {
-	const s2 = new S2({ accessToken: "token" });
-	const stream = s2.basin("my-basin").stream("my-stream");
+	const timing: TimingConfig = {
+		onAppend: (ev: AppendTimingEvent) => {
+			if (ev.operation === "producer") void ev.records.length;
+			else void ev.ackedAt;
+		},
+		onRead: (ev: ReadTimingEvent) => void ev.seqNumRanges,
+	};
+	const s2 = new S2({ accessToken: "token", timing });
+	const stream = s2
+		.basin("my-basin")
+		.withTiming({ onRead: null })
+		.stream("my-stream")
+		.withTiming({ onAppend: null });
 	await stream.append(AppendInput.create([AppendRecord.string({ body: "x" })]));
 
 	const appendSession = await stream.appendSession();
