@@ -1,5 +1,12 @@
 # @s2-dev/streamstore-patterns
 
+## 2.1.9
+
+### Patch Changes
+
+- 7c3c6fd: Fulfill `SerializingAppendSession` sink `abort(reason)` while forwarding the caller's abort reason and cancelling in-flight underlying writes (so `pipeTo({ signal })` preserves the signal's reason instead of rejecting with `AbortedError`).
+- dc69c3a: Serialize `SerializingAppendSession` stream writes against `submit()` to prevent frame interleaving, while preserving synchronous `submit()` payload snapshotting and ordering.
+
 ## 2.1.8
 
 ### Patch Changes
