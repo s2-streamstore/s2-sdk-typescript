@@ -166,7 +166,8 @@
       }
     }
 
-    // Drains the active-turn replay (if any) into a streaming bubble. Resolves once the turn ends.
+    // Drains the active-turn replay (if any) into a streaming bubble.
+    // Reports whether the stream ran to completion and whether any output rendered.
     async function renderActiveTurn() {
       const controller = new AbortController();
       let bodyEl = null;
@@ -177,7 +178,9 @@
           `${API}/stream?id=${encodeURIComponent(chatId)}`,
           { signal: controller.signal },
         );
-        if (res.status === 204 || !res.ok || !res.body) return false;
+        if (res.status === 204 || !res.ok || !res.body) {
+          return { resumed: false, hadOutput: false };
+        }
         setStatus('replaying');
 
         for await (const frame of streamSse(res.body, controller.signal)) {
@@ -205,10 +208,10 @@
             bodyEl.textContent = text;
           }
         }
-        return true;
+        return { resumed: true, hadOutput: bodyEl !== null };
       } catch (err) {
         if (!controller.signal.aborted) console.error(err);
-        return false;
+        return { resumed: false, hadOutput: bodyEl !== null };
       } finally {
         bodyEl?.classList.remove('streaming');
       }
@@ -261,7 +264,7 @@
           return;
         }
 
-        const streamed = await renderActiveTurn();
+        const { resumed: streamed } = await renderActiveTurn();
         if (!streamed) {
           // The turn may have finished (or entered pending-history state) before
           // /stream connected; sync from /history only when an assistant reply is
@@ -290,13 +293,16 @@
       setInputEnabled(false);
       let resumed = false;
       try {
-        await renderInitial();
+        const loaded = await renderInitial();
         // If a turn was in flight when the user last left, /stream returns 200
         // with the replay and we pick up where we left off. Otherwise 204.
-        resumed = await renderActiveTurn();
-        if (!resumed && lastRenderedRole === 'user') {
-          // The turn may have completed between /history and /stream.
-          await renderInitial({ onlyIfAnswered: true });
+        const active = await renderActiveTurn();
+        resumed = active.resumed;
+        if (!resumed || !loaded) {
+          // Retry /history after a failed initial load (even when /stream
+          // replayed a live turn) or on 204/error without requiring the initial
+          // snapshot to end in 'user'. Keep partial streamed output intact if any rendered.
+          await renderInitial({ onlyIfAnswered: loaded || active.hadOutput });
         }
       } finally {
         setStatus('idle');

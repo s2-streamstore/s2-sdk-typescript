@@ -285,4 +285,85 @@ describe("Anthropic resumable chat UI fallback refresh", () => {
 		expect(ui.input.disabled).toBe(false);
 		expect(ui.status.textContent).toBe("idle");
 	});
+
+	it("recovers conversation on startup when initial /history gets 503 and /stream returns 204", async () => {
+		let historyCalls = 0;
+		const ui = await createHarness(async (input) => {
+			const url = String(input);
+			if (url.includes("/history")) {
+				historyCalls += 1;
+				if (historyCalls === 1) {
+					return new Response("unavailable", { status: 503 });
+				}
+				return Response.json({
+					messages: [
+						{ role: "user", content: "q1" },
+						{
+							role: "assistant",
+							content: [{ type: "text", text: "pending-answer" }],
+						},
+					],
+				});
+			}
+			if (url.includes("/stream")) return new Response(null, { status: 204 });
+			throw new Error(`unexpected ${url}`);
+		});
+
+		expect(ui.bubbles().map((b) => b.text)).toEqual(["q1", "pending-answer"]);
+		expect(ui.input.disabled).toBe(false);
+		expect(ui.status.textContent).toBe("idle");
+	});
+
+	it("backfills transcript on startup when initial /history gets 503 and /stream completes with 200", async () => {
+		const encoder = new TextEncoder();
+		let historyCalls = 0;
+		const ui = await createHarness(async (input) => {
+			const url = String(input);
+			if (url.includes("/history")) {
+				historyCalls += 1;
+				if (historyCalls === 1) {
+					return new Response("unavailable", { status: 503 });
+				}
+				return Response.json({
+					messages: [
+						{ role: "user", content: "old" },
+						{
+							role: "assistant",
+							content: [{ type: "text", text: "oldans" }],
+						},
+						{ role: "user", content: "q" },
+						{ role: "assistant", content: [{ type: "text", text: "live" }] },
+					],
+				});
+			}
+			if (url.includes("/stream")) {
+				return new Response(
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(
+								encoder.encode(
+									`event: message_start\ndata: ${JSON.stringify({ type: "message_start" })}\n\n` +
+										`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "live" } })}\n\n` +
+										`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+								),
+							);
+							controller.close();
+						},
+					}),
+					{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+				);
+			}
+			throw new Error(`unexpected ${url}`);
+		});
+
+		expect(historyCalls).toBe(2);
+		expect(ui.bubbles().map((b) => b.text)).toEqual([
+			"old",
+			"oldans",
+			"q",
+			"live",
+		]);
+		expect(ui.input.disabled).toBe(false);
+		expect(ui.status.textContent).toBe("idle");
+	});
 });
