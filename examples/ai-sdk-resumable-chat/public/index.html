@@ -75,6 +75,7 @@
     const copyLinkEl = document.getElementById('copy-link');
 
     let streaming = false;
+    let lastRenderedCount = null;
 
     function isValidChatId(value) {
       return typeof value === 'string' && CHAT_ID_PATTERN.test(value);
@@ -169,13 +170,17 @@
       const reader = events.getReader();
       let fullText = '';
       let errorText = '';
+      let completed = false;
 
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           if (!value || typeof value.data !== 'string') continue;
-          if (value.data === '[DONE]') continue;
+          if (value.data === '[DONE]') {
+            completed = true;
+            continue;
+          }
 
           let chunk;
           try {
@@ -191,46 +196,81 @@
           }
           if (chunk.type === 'error' && chunk.errorText) {
             errorText = chunk.errorText;
+            completed = true;
+          }
+          if (chunk.type === 'finish' || chunk.type === 'abort') {
+            completed = true;
           }
         }
       } finally {
         reader.releaseLock();
       }
 
-      return { fullText, errorText };
+      return { fullText, errorText, completed };
     }
 
-    async function loadHistory() {
+    async function fetchHistory() {
+      lastRenderedCount = null;
       const res = await fetch(`${HISTORY_API}?id=${encodeURIComponent(chatId)}`);
-      if (!res.ok) {
-        showEmptyState();
-        return;
-      }
+      if (!res.ok) return null;
 
       const payload = await res.json();
-      const history = Array.isArray(payload.messages) ? payload.messages : [];
+      return Array.isArray(payload.messages) ? payload.messages : [];
+    }
+
+    function renderHistory(history) {
       chatEl.innerHTML = '';
+      lastRenderedCount = history.length;
 
       if (history.length === 0) {
         showEmptyState();
-        return;
+        return history;
       }
 
       for (const message of history) {
         addMessage(message.role, message.content);
       }
+      return history;
+    }
+
+    async function loadHistory() {
+      const history = await fetchHistory();
+      if (history === null) return null;
+      return renderHistory(history);
+    }
+
+    async function syncRenderedCount() {
+      const history = await fetchHistory().catch(() => null);
+      lastRenderedCount = history !== null ? history.length : null;
+      return history;
+    }
+
+    function findSubmittedTurnIndex(history, turnId) {
+      if (!Array.isArray(history) || !turnId) return -1;
+      for (let i = 0; i < history.length; i += 1) {
+        if (history[i]?.role === 'user' && history[i]?.id === turnId) {
+          return i;
+        }
+      }
+      return -1;
+    }
+
+    function historyTurnIsAnswered(history, turnId) {
+      const userIndex = findSubmittedTurnIndex(history, turnId);
+      if (userIndex === -1) return false;
+      return history[userIndex + 1]?.role === 'assistant';
     }
 
     async function consumeSseInto(res) {
       const bubble = addMessage('assistant', '', { streaming: true });
       try {
-        const { fullText, errorText } = await readSse(res, bubble);
+        const { fullText, errorText, completed } = await readSse(res, bubble);
         if (errorText) {
           bubble.textContent = fullText
             ? `${fullText}\n\n[error] ${errorText}`
             : `[error] ${errorText}`;
         }
-        return bubble;
+        return { bubble, fullText, errorText, completed };
       } catch (error) {
         bubble.parentElement?.remove();
         throw error;
@@ -243,33 +283,195 @@
       return await consumeSseInto(res);
     }
 
-    const initPromise = loadHistory().catch(() => {
-      showEmptyState();
-    });
+    const initPromise = loadHistory()
+      .then((history) => {
+        if (history === null) showEmptyState();
+      })
+      .catch(() => {
+        showEmptyState();
+      });
+
+    async function recoverAcceptedTurn(turnId) {
+      const history = await fetchHistory().catch(() => null);
+      // Only replace the optimistic prompt once history actually contains this
+      // turn; otherwise keep it visible while reconnecting to the live stream.
+      if (history !== null && findSubmittedTurnIndex(history, turnId) !== -1) {
+        renderHistory(history);
+        if (historyTurnIsAnswered(history, turnId)) return;
+      }
+      const recovered = await reconnectToActiveStream().catch(() => null);
+      if (recovered) {
+        recovered.bubble.classList.remove('streaming');
+        if (recovered.completed) {
+          const synced = await fetchHistory().catch(() => null);
+          if (synced !== null && findSubmittedTurnIndex(synced, turnId) !== -1) {
+            renderHistory(synced);
+            if (recovered.errorText) {
+              chatEl.appendChild(recovered.bubble.parentElement);
+              chatEl.scrollTop = chatEl.scrollHeight;
+            }
+          } else {
+            // Could not confirm the updated transcript count after recovery.
+            lastRenderedCount = null;
+          }
+          return;
+        }
+        recovered.bubble.parentElement?.remove();
+      } else {
+        // The turn may have finished between the initial /history check and /stream.
+        const finalHistory = await fetchHistory().catch(() => null);
+        if (
+          finalHistory !== null &&
+          findSubmittedTurnIndex(finalHistory, turnId) !== -1
+        ) {
+          renderHistory(finalHistory);
+          if (historyTurnIsAnswered(finalHistory, turnId)) return;
+        }
+      }
+      lastRenderedCount = null;
+      addMessage(
+        'assistant',
+        '[error] Connection interrupted. Refresh to check the completed response.',
+      );
+    }
 
     async function send() {
       await initPromise;
       const text = inputEl.value.trim();
       if (!text || streaming) return;
 
+      const prevRenderedCount = lastRenderedCount;
+      const turnId = crypto.randomUUID();
       inputEl.value = '';
       streaming = true;
       setInputEnabled(false);
       setStatus('streaming');
-      addMessage('user', text);
+      const userBubble = addMessage('user', text);
 
       try {
-        const userMessage = { role: 'user', content: text };
-        const res = await fetch(API, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: chatId, message: userMessage }),
-        });
+        const userMessage = { id: turnId, role: 'user', content: text };
+        let res;
+        try {
+          res = await fetch(API, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: chatId, message: userMessage }),
+          });
+        } catch {
+          // A rejected fetch has no HTTP status, so the server may still have
+          // claimed the turn even before history reflects it. Correlate strictly
+          // by turnId, and retain an explicitly uncertain state when this turn
+          // cannot be confirmed.
+          let active = null;
+          try {
+            active = await reconnectToActiveStream();
+            if (active) active.bubble.classList.remove('streaming');
+          } catch {
+            // Best-effort stream check; inspect history next.
+          }
+          const history = await fetchHistory().catch(() => null);
+          if (
+            history !== null &&
+            findSubmittedTurnIndex(history, turnId) !== -1
+          ) {
+            renderHistory(history);
+            if (active?.errorText) {
+              chatEl.appendChild(active.bubble.parentElement);
+              chatEl.scrollTop = chatEl.scrollHeight;
+            } else if (!historyTurnIsAnswered(history, turnId)) {
+              addMessage(
+                'assistant',
+                '[error] Connection interrupted after your message was accepted. Refresh to check the response.',
+              );
+            }
+            return;
+          }
+          // Our turnId is not confirmed in history. Remove any unconfirmed
+          // replay bubble so another tab's answer is never left attached under
+          // this tab's prompt (even when /history itself is unavailable).
+          active?.bubble.parentElement?.remove();
+          if (history !== null) {
+            renderHistory(history);
+            if (active?.errorText) {
+              chatEl.appendChild(active.bubble.parentElement);
+            }
+            chatEl.appendChild(userBubble.parentElement);
+          } else {
+            lastRenderedCount = null;
+          }
+          addMessage(
+            'assistant',
+            '[error] Network error before the server confirmed your message. Refresh to check whether it was accepted before resending.',
+          );
+          return;
+        }
 
-        if (!res.ok) return;
+        if (!res.ok) {
+          userBubble.parentElement?.remove();
+          inputEl.value = text;
+          const detail = (await res.text().catch(() => '')).trim();
+          if (res.status === 409) {
+            // Show busy feedback immediately and preserve the draft before
+            // rejoining the competing turn.
+            const notice = addMessage(
+              'assistant',
+              `[busy] ${detail || 'Another response is already in progress.'} Rejoining active stream; your draft is preserved in the input box.`,
+            );
+            let rejoined = null;
+            try {
+              rejoined = await reconnectToActiveStream();
+              if (rejoined) {
+                rejoined.bubble.classList.remove('streaming');
+              }
+            } catch {
+              // Best-effort rejoin; fall through to history reload.
+            }
+            const history = await loadHistory().catch(() => null);
+            if (rejoined?.errorText) {
+              // Refresh the transcript so any competing tab's prompt is visible,
+              // while keeping the replayed error bubble and busy notice intact.
+              chatEl.appendChild(rejoined.bubble.parentElement);
+              notice.textContent =
+                '[busy] The previous turn failed. Your draft is still in the input box — send it when ready.';
+              chatEl.appendChild(notice.parentElement);
+            } else {
+              const completedNewReply =
+                Boolean(rejoined?.completed) ||
+                (prevRenderedCount !== null &&
+                  history !== null &&
+                  history.length > prevRenderedCount &&
+                  history.at(-1)?.role === 'assistant');
+              notice.textContent = completedNewReply
+                ? '[busy] The previous turn finished. Your draft is still in the input box — send it when ready.'
+                : '[busy] Another response was in progress. Your draft is still in the input box — try sending again.';
+              chatEl.appendChild(notice.parentElement);
+            }
+            chatEl.scrollTop = chatEl.scrollHeight;
+          } else {
+            addMessage(
+              'assistant',
+              `[error] ${res.status} ${detail || res.statusText}`,
+            );
+          }
+          return;
+        }
 
-        const bubble = await consumeSseInto(res);
-        if (bubble) bubble.classList.remove('streaming');
+        // POST succeeded (200): the server claimed the turn, so a mid-stream
+        // error or truncated EOF must recover rather than asking to resend.
+        try {
+          const result = await consumeSseInto(res);
+          if (result) {
+            result.bubble.classList.remove('streaming');
+            if (!result.completed) {
+              result.bubble.parentElement?.remove();
+              await recoverAcceptedTurn(turnId);
+            } else {
+              await syncRenderedCount();
+            }
+          }
+        } catch {
+          await recoverAcceptedTurn(turnId);
+        }
       } finally {
         streaming = false;
         setInputEnabled(true);
@@ -286,8 +488,11 @@
         streaming = true;
         setInputEnabled(false);
 
-        const bubble = await reconnectToActiveStream();
-        if (bubble) bubble.classList.remove('streaming');
+        const result = await reconnectToActiveStream();
+        if (result) {
+          result.bubble.classList.remove('streaming');
+          await syncRenderedCount();
+        }
       } catch {
         // best-effort reconnect
       } finally {

@@ -16,6 +16,7 @@ const LIVE_STREAM_PREFIX =
 const CHAT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 
 type ChatMessage = {
+	id?: string;
 	role: "user" | "assistant";
 	content: string;
 };
@@ -53,13 +54,13 @@ function isValidChatId(value: unknown): value is string {
 }
 
 function isChatMessage(value: unknown): value is ChatMessage {
+	if (typeof value !== "object" || value === null) return false;
+	const v = value as { id?: unknown; role?: unknown; content?: unknown };
 	return (
-		typeof value === "object" &&
-		value !== null &&
-		(value as { role?: unknown }).role !== undefined &&
-		((value as { role?: unknown }).role === "user" ||
-			(value as { role?: unknown }).role === "assistant") &&
-		typeof (value as { content?: unknown }).content === "string"
+		(v.id === undefined ||
+			(typeof v.id === "string" && v.id.length > 0 && v.id.length <= 128)) &&
+		(v.role === "user" || v.role === "assistant") &&
+		typeof v.content === "string"
 	);
 }
 
@@ -149,24 +150,35 @@ async function handleChat(req: Request): Promise<Response> {
 		});
 	}
 
-	return chat.makeResumable(liveStreamName(id), async function* (abortSignal) {
-		// Only the request that claimed the chat can write history or start the model.
-		const { messages, nextSeqNum } = await readHistory(id);
-		const afterUser = await appendHistoryMessage(id, message, nextSeqNum);
-		const result = streamText({
-			model: openai("gpt-4o-mini"),
-			messages: [...messages, message],
-			abortSignal,
-		});
-		let content = "";
-		for await (const chunk of result.toUIMessageStream()) {
-			if (chunk.type === "text-delta") content += chunk.delta;
-			if (chunk.type === "finish") {
-				await appendHistoryMessage(id, { role: "assistant", content }, afterUser);
+	return chat.makeResumable(
+		liveStreamName(id),
+		async function* (abortSignal) {
+			// Only the request that claimed the chat can write history or start the model.
+			const { messages, nextSeqNum } = await readHistory(id);
+			const afterUser = await appendHistoryMessage(id, message, nextSeqNum);
+			const result = streamText({
+				model: openai("gpt-4o-mini"),
+				messages: [...messages, message].map(({ role, content }) => ({
+					role,
+					content,
+				})),
+				abortSignal,
+			});
+			let content = "";
+			for await (const chunk of result.toUIMessageStream()) {
+				if (chunk.type === "text-delta") content += chunk.delta;
+				if (chunk.type === "finish") {
+					await appendHistoryMessage(
+						id,
+						{ role: "assistant", content },
+						afterUser,
+					);
+				}
+				yield chunk;
 			}
-			yield chunk;
-		}
-	});
+		},
+		message.id ? { requestId: message.id } : undefined,
+	);
 }
 
 async function handleStream(chatId: string): Promise<Response> {
