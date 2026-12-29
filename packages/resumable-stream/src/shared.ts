@@ -69,7 +69,56 @@ export async function* toAbortableAsyncIterable<T>(
 	signal?: AbortSignal,
 ): AsyncIterable<T> {
 	if (!("getReader" in source)) {
-		yield* source;
+		if (!signal) {
+			yield* source;
+			return;
+		}
+		const iterator = source[Symbol.asyncIterator]();
+		let done = false;
+		let wake: (() => void) | undefined;
+		const onAbort = () => {
+			wake?.();
+			if (done) return;
+			done = true;
+			// Never awaited: return() can queue behind a stalled next() or hang itself.
+			void (async () => iterator.return?.())().catch(() => {});
+		};
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			while (!signal.aborted) {
+				let result: IteratorResult<T> | undefined;
+				try {
+					result = await new Promise<IteratorResult<T> | undefined>(
+						(resolve, reject) => {
+							wake = () => resolve(undefined);
+							Promise.resolve(iterator.next()).then(resolve, reject);
+						},
+					);
+				} catch (err) {
+					done = true;
+					throw err;
+				} finally {
+					wake = undefined;
+				}
+				if (result?.done) done = true;
+				if (!result || result.done || signal.aborted) return;
+				yield result.value;
+			}
+		} finally {
+			try {
+				if (!done) {
+					done = true;
+					await new Promise<void>((resolve, reject) => {
+						wake = () => resolve();
+						Promise.resolve(iterator.return?.()).then(() => resolve(), reject);
+					});
+				}
+			} finally {
+				wake = undefined;
+				signal.removeEventListener("abort", onAbort);
+			}
+		}
 		return;
 	}
 	// Even streams that implement AsyncIterable need an owned reader to

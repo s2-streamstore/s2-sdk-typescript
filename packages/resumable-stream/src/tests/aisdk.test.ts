@@ -58,6 +58,7 @@ function toText(value: string | Uint8Array): string {
 class InMemoryS2Stream {
 	readonly records: ReadRecord<"string">[] = [];
 	readonly rawAppendRecords: AppendRecordType[] = [];
+	openHandles = 0;
 	private readonly listeners = new Set<() => void>();
 
 	private notify(): void {
@@ -253,7 +254,9 @@ class InMemoryS2Stream {
 		});
 	}
 
-	async close(): Promise<void> {}
+	async close(): Promise<void> {
+		this.openHandles -= 1;
+	}
 }
 
 function makeFakeS2() {
@@ -270,7 +273,9 @@ function makeFakeS2() {
 		basin() {
 			return {
 				stream(name: string) {
-					return getStream(name);
+					const stream = getStream(name);
+					stream.openHandles += 1;
+					return stream;
 				},
 			};
 		},
@@ -569,6 +574,115 @@ describe("AI SDK v6 end-to-end integration (in-memory S2)", () => {
 		await bgPromise;
 		expect(modelAbortSignal?.aborted).toBe(true);
 		expect(await transport.reconnectToStream({ chatId })).toBeNull();
+	}, 5_000);
+
+	it("chat.stop() cancels a stalled plain AsyncIterable source and settles waitUntil (bug_60882f2b)", async () => {
+		const { s2, getStream } = makeFakeS2();
+		const onPersistError = vi.fn();
+		let bgPromise: Promise<unknown> | undefined;
+		const chat = createResumableChat({
+			waitUntil: (p) => {
+				bgPromise = p;
+			},
+			s2,
+			basin: "test-basin",
+			mode: "shared",
+			batchSize: 1,
+			lingerDuration: 0,
+			leaseDurationMs: 150,
+			onPersistError,
+		});
+
+		const stall = deferred();
+		let returnCalled = false;
+		let finallyRan = false;
+		let afterAbandonedYield = false;
+		const rawGen = (async function* (): AsyncGenerator<UIMessageChunk> {
+			try {
+				yield { type: "start" };
+				yield { type: "text-start", id: "t-1" };
+				yield { type: "text-delta", id: "t-1", delta: "Working..." };
+				await stall.promise;
+				yield { type: "text-delta", id: "t-1", delta: "should-not-appear" };
+				afterAbandonedYield = true;
+			} finally {
+				finallyRan = true;
+			}
+		})();
+		const source: AsyncIterable<UIMessageChunk> = {
+			[Symbol.asyncIterator]() {
+				return {
+					next: () => rawGen.next(),
+					return: (value) => {
+						returnCalled = true;
+						return rawGen.return(value);
+					},
+				};
+			},
+		};
+
+		const chatId = "chat-stop-plain-async-iterable";
+		const streamName = `chat-${chatId}`;
+		const transport = new DefaultChatTransport({
+			api: "/api/chat",
+			fetch: async (_input, init) => {
+				if (init?.method === "POST") {
+					return chat.makeResumable(streamName, source);
+				}
+				return chat.replay(streamName);
+			},
+		});
+
+		try {
+			const stream = await transport.sendMessages({
+				chatId,
+				messages: [],
+				trigger: "submit-message",
+				messageId: undefined,
+				abortSignal: undefined,
+			});
+			const reader = stream.getReader();
+			const chunks: UIMessageChunk[] = [];
+			while (!chunks.some((c) => c.type === "text-delta")) {
+				const { done, value } = await reader.read();
+				expect(done).toBe(false);
+				chunks.push(value!);
+			}
+
+			expect(await chat.stop(streamName)).toBe(true);
+
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				chunks.push(value!);
+			}
+			expect(chunks.at(-1)).toEqual({ type: "abort" });
+
+			// Fail fast if persistToS2 hangs waiting on the stalled AsyncIterable.
+			const outcome = await Promise.race([
+				bgPromise!.then(() => "settled" as const),
+				new Promise<"timed_out">((resolve) =>
+					setTimeout(() => resolve("timed_out"), 1_000),
+				),
+			]);
+			expect(outcome).toBe("settled");
+			expect(returnCalled).toBe(true);
+			expect(onPersistError).not.toHaveBeenCalled();
+			expect(getStream(streamName).openHandles).toBe(0);
+
+			// Once the stalled await resolves, the queued return() runs finally
+			// without advancing past the yield or persisting another chunk.
+			stall.resolve();
+			await vi.waitFor(() => expect(finallyRan).toBe(true), { timeout: 500 });
+			expect(afterAbandonedYield).toBe(false);
+			expect(
+				getStream(streamName).records.some((r) =>
+					r.body.includes("should-not-appear"),
+				),
+			).toBe(false);
+		} finally {
+			stall.resolve();
+		}
 	}, 5_000);
 
 	it("surfaces upstream errors via DefaultChatTransport and closes the generation cleanly", async () => {
