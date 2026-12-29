@@ -13,7 +13,10 @@ import {
 	toAPIAppendRecord,
 } from "../../../../internal/mappers.js";
 import type * as Types from "../../../../types.js";
-import { computeAppendRecordFormat } from "../../../../utils.js";
+import {
+	computeAppendRecordFormat,
+	utf8ByteLength,
+} from "../../../../utils.js";
 import type { ReadArgs, ReadBatch } from "../../types.js";
 
 const loadProtoCodec = async () => {
@@ -112,6 +115,12 @@ export async function streamRead<Format extends "string" | "bytes" = "string">(
 	return res as ReadBatch<Format>;
 }
 
+// S2 enforces a 2 MiB HTTP request-body limit (after decompression).
+// Escape-heavy string-only batches can fit within the 1 MiB metered-byte limit
+// yet serialize past 2 MiB as JSON; switch those batches to protobuf, which
+// encodes raw UTF-8 without escaping.
+const MAX_JSON_APPEND_BODY_BYTES = 2 * 1024 * 1024;
+
 type FetchAppendOptions = RequestOptionsWithHeaders & {
 	preferProtobuf?: boolean;
 };
@@ -131,7 +140,27 @@ export async function streamAppend(
 	const hasAnyBytesRecords = input.records.some(
 		(record) => computeAppendRecordFormat(record) === "bytes",
 	);
-	const useProtobuf = hasAnyBytesRecords || preferProtobuf === true;
+	let useProtobuf = hasAnyBytesRecords || preferProtobuf === true;
+	let serializedJson: string | undefined;
+
+	if (!useProtobuf) {
+		const encodedRecords: API.AppendRecord[] = [...input.records].map(
+			toAPIAppendRecord,
+		);
+		serializedJson = JSON.stringify({
+			fencing_token: input.fencingToken,
+			match_seq_num: input.matchSeqNum,
+			records: encodedRecords,
+		});
+		// UTF-8 byte length is at most 3x UTF-16 code-unit length, so small
+		// batches skip the full UTF-8 scan.
+		if (
+			serializedJson.length * 3 > MAX_JSON_APPEND_BODY_BYTES &&
+			utf8ByteLength(serializedJson) > MAX_JSON_APPEND_BODY_BYTES
+		) {
+			useProtobuf = true;
+		}
+	}
 
 	let response: any;
 
@@ -173,21 +202,14 @@ export async function streamAppend(
 		});
 	}
 
-	const encodedRecords: API.AppendRecord[] = [...input.records].map(
-		toAPIAppendRecord,
-	);
-
 	try {
 		response = await append({
 			client,
 			path: {
 				stream,
 			},
-			body: {
-				fencing_token: input.fencingToken,
-				match_seq_num: input.matchSeqNum,
-				records: encodedRecords,
-			},
+			body: serializedJson as unknown as API.AppendInput,
+			bodySerializer: null,
 			headers: customHeaders,
 			...requestOptions,
 		});
