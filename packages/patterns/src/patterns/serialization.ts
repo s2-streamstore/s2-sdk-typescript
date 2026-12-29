@@ -88,6 +88,56 @@ function* splitBatches(records: AppendRecord[]): Generator<AppendRecord[]> {
 	if (batch.length > 0) yield batch;
 }
 
+/**
+ * Check whether an error (or its cause chain) is an S2 abort error without
+ * requiring runtime exports introduced after `@s2-dev/streamstore` 0.21.0.
+ */
+function isAbortedError(error: unknown): boolean {
+	let current: unknown = error;
+	for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
+		if (
+			current.name === "AbortedError" ||
+			(current as { code?: unknown }).code === "ABORTED"
+		) {
+			return true;
+		}
+		current = (current as { cause?: unknown }).cause;
+	}
+	return false;
+}
+
+/**
+ * Whether `error` matches an abort triggered by our own `abort(reason)` call
+ * rather than an independent earlier cancellation of the underlying session.
+ */
+function isOwnAbortError(error: unknown, reason: unknown): boolean {
+	if (!isAbortedError(error)) return false;
+	if (reason === undefined) {
+		return !(error instanceof Error) || error.cause === undefined;
+	}
+	if (Object.is(error, reason)) return true;
+	let current: unknown = error;
+	let sawCause = false;
+	for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
+		const cause = (current as { cause?: unknown }).cause;
+		if (cause !== undefined) {
+			sawCause = true;
+			if (Object.is(cause, reason)) return true;
+		}
+		current = cause;
+	}
+	// Older `@s2-dev/streamstore` peers (<0.36) construct ABORTED S2Errors
+	// without attaching a cause.
+	return !sawCause;
+}
+
+function hasSessionFailed(session: AppendSession): boolean {
+	const stateFn = (session as { state?: () => { status?: string } }).state;
+	return (
+		typeof stateFn === "function" && stateFn.call(session)?.status === "failed"
+	);
+}
+
 // TODO: rework to use the Producer API
 export class SerializingAppendSession<Message> extends WritableStream<Message> {
 	private readonly session: AppendSession;
@@ -106,25 +156,58 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 		options?: SerializingAppendSessionOptions,
 	) {
 		let self: SerializingAppendSession<Message> | null = null;
-		const abortUnderlying = async (reason: unknown) => {
-			if (!self) return;
-			try {
-				if (self.writer) {
-					await self.writer.abort(reason);
-				} else if (!self.session.writable.locked) {
-					await self.session.writable.abort(reason);
+		let closing = false;
+		let abortInitiated = false;
+		let hasUnderlyingError = false;
+		let effectiveAbortReason: unknown;
+		let abortPromise: Promise<unknown> | undefined;
+		const abortUnderlying = (reason: unknown): Promise<unknown> => {
+			if (!abortPromise) {
+				effectiveAbortReason = reason;
+				if (self && hasSessionFailed(self.session)) {
+					hasUnderlyingError = true;
 				}
-			} catch {
-				// Teardown errors from our own abort must not surface to the aborter.
+				abortPromise = (async () => {
+					if (!self) return undefined;
+					try {
+						let target = self.writer;
+						if (!target && !self.session.writable.locked) {
+							target = self.session.writable.getWriter();
+							self.writer = target;
+							void target.closed.catch(() => {
+								if (!abortInitiated) {
+									hasUnderlyingError = true;
+								}
+							});
+						}
+						// Yield one microtask so an already-rejected `target.closed`
+						// (from an independent failure on older peers without state())
+						// runs its catch handler before we initiate our own abort.
+						await Promise.resolve();
+						if (hasSessionFailed(self.session)) {
+							hasUnderlyingError = true;
+						}
+						abortInitiated = true;
+						if (target) {
+							await target.abort(reason);
+						}
+						return undefined;
+					} catch (err) {
+						return err;
+					}
+				})();
 			}
+			return abortPromise;
 		};
 		super({
 			start: (controller) => {
 				// Abort the underlying session immediately even while write() is
 				// blocked on backpressure, whereas sink.abort() waits for write().
+				// Never interrupt a close() that is already draining accepted writes.
 				controller.signal?.addEventListener(
 					"abort",
 					() => {
+						if (closing) return;
 						void abortUnderlying(controller.signal.reason);
 					},
 					{ once: true },
@@ -136,8 +219,16 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 				}
 				const records = self.toRecords(message);
 				// Lazily acquire a writer to the underlying AppendSession writable.
-				const writer = self.writer ?? self.session.writable.getWriter();
-				self.writer = writer;
+				if (!self.writer) {
+					const acquired = self.session.writable.getWriter();
+					void acquired.closed.catch(() => {
+						if (!abortInitiated) {
+							hasUnderlyingError = true;
+						}
+					});
+					self.writer = acquired;
+				}
+				const writer = self.writer;
 
 				// A large message exceeds the batch size limit. One that fits is
 				// a single batch, so it is appended whole or not at all.
@@ -156,6 +247,7 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 			},
 			close: async () => {
 				if (!self) return;
+				closing = true;
 				if (self.writer) {
 					await self.writer.close();
 				}
@@ -163,10 +255,24 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 			},
 			abort: async (reason) => {
 				if (!self) return;
-				await abortUnderlying(reason);
-				// Wait for teardown without replacing the caller's abort reason
-				// (such as a pipeTo signal reason) with the session's aborted error.
-				await self.session.close().catch(() => {});
+				const abortError = await abortUnderlying(reason);
+				try {
+					await self.session.close();
+				} catch (err) {
+					// Wait for teardown without replacing the caller's abort reason
+					// (such as a pipeTo signal reason) with our own aborted error,
+					// while still surfacing an independent underlying failure.
+					if (
+						hasUnderlyingError ||
+						abortError !== undefined ||
+						!isOwnAbortError(err, effectiveAbortReason)
+					) {
+						throw err;
+					}
+				}
+				if (abortError !== undefined) {
+					throw abortError;
+				}
 			},
 		});
 		self = this;
