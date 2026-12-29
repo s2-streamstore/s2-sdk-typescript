@@ -136,10 +136,14 @@
     }
 
     async function loadHistory() {
-      const res = await fetch(`${API}/history?id=${encodeURIComponent(chatId)}`);
-      if (!res.ok) return [];
-      const json = await res.json();
-      return Array.isArray(json?.messages) ? json.messages : [];
+      try {
+        const res = await fetch(`${API}/history?id=${encodeURIComponent(chatId)}`);
+        if (!res.ok) return null;
+        const json = await res.json();
+        return Array.isArray(json?.messages) ? json.messages : [];
+      } catch {
+        return null;
+      }
     }
 
     async function* streamSse(body, signal) {
@@ -173,7 +177,7 @@
           `${API}/stream?id=${encodeURIComponent(chatId)}`,
           { signal: controller.signal },
         );
-        if (res.status === 204 || !res.body) return false;
+        if (res.status === 204 || !res.ok || !res.body) return false;
         setStatus('replaying');
 
         for await (const frame of streamSse(res.body, controller.signal)) {
@@ -210,13 +214,24 @@
       }
     }
 
-    async function renderInitial() {
-      chatEl.innerHTML = '';
+    let lastRenderedRole = null;
+
+    async function renderInitial(options = {}) {
       const messages = await loadHistory();
+      if (messages === null) {
+        ensureEmptyState();
+        return false;
+      }
+      if (options.onlyIfAnswered && messages.at(-1)?.role !== 'assistant') {
+        return false;
+      }
+      chatEl.innerHTML = '';
+      lastRenderedRole = messages.at(-1)?.role ?? null;
       for (const m of messages) {
         appendMessage(m.role, extractText(m.content));
       }
       ensureEmptyState();
+      return true;
     }
 
     async function send() {
@@ -228,30 +243,36 @@
 
       // Optimistic; the server persists it to the history stream on POST.
       appendMessage('user', text);
+      lastRenderedRole = 'user';
 
       try {
-        const res = await fetch(API, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: chatId, message: text }),
-        });
-        if (!res.ok) {
-          appendMessage('assistant', `[error: ${res.status} ${res.statusText}]`);
-          setStatus('idle');
-          setInputEnabled(true);
+        try {
+          const res = await fetch(API, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: chatId, message: text }),
+          });
+          if (!res.ok) {
+            appendMessage('assistant', `[error: ${res.status} ${res.statusText}]`);
+            return;
+          }
+        } catch (err) {
+          appendMessage('assistant', `[error: ${err?.message || 'request failed'}]`);
           return;
         }
-      } catch (err) {
-        appendMessage('assistant', `[error: ${err?.message || 'request failed'}]`);
+
+        const streamed = await renderActiveTurn();
+        if (!streamed) {
+          // The turn may have finished (or entered pending-history state) before
+          // /stream connected; sync from /history only when an assistant reply is
+          // present so a mid-stream drop never wipes partial streamed text.
+          await renderInitial({ onlyIfAnswered: true });
+        }
+      } finally {
         setStatus('idle');
         setInputEnabled(true);
-        return;
+        inputEl.focus();
       }
-
-      await renderActiveTurn();
-      setStatus('idle');
-      setInputEnabled(true);
-      inputEl.focus();
     }
 
     sendBtn.addEventListener('click', send);
@@ -266,14 +287,22 @@
 
     syncChatUrl();
     (async () => {
-      await renderInitial();
-      // If a turn was in flight when the user last left, /stream returns 200
-      // with the replay and we pick up where we left off. Otherwise 204.
       setInputEnabled(false);
-      const resumed = await renderActiveTurn();
-      setStatus('idle');
-      setInputEnabled(true);
-      if (!resumed) inputEl.focus();
+      let resumed = false;
+      try {
+        await renderInitial();
+        // If a turn was in flight when the user last left, /stream returns 200
+        // with the replay and we pick up where we left off. Otherwise 204.
+        resumed = await renderActiveTurn();
+        if (!resumed && lastRenderedRole === 'user') {
+          // The turn may have completed between /history and /stream.
+          await renderInitial({ onlyIfAnswered: true });
+        }
+      } finally {
+        setStatus('idle');
+        setInputEnabled(true);
+        if (!resumed) inputEl.focus();
+      }
     })();
   </script>
 </body>

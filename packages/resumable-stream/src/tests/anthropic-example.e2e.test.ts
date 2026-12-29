@@ -18,13 +18,13 @@ import { describe, expect, it } from "vitest";
 
 const describeIf = process.env.S2_ACCESS_TOKEN ? describe : describe.skip;
 
-async function within<T>(promise: Promise<T>): Promise<T> {
+async function within<T>(promise: Promise<T>, timeoutMs = 5000): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		return await Promise.race([
 			promise,
 			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => reject(new Error("timed out")), 5000);
+				timer = setTimeout(() => reject(new Error("timed out")), timeoutMs);
 			}),
 		]);
 	} finally {
@@ -340,6 +340,8 @@ describeIf("Anthropic example routes", () => {
 			const proxyPort = (proxy.address() as { port: number }).port;
 
 			let turnNum = 0;
+			let holdFirstProviderOpen = false;
+			let heldProviderResponse: ServerResponse | undefined;
 			const provider = createServer((_request, response) => {
 				turnNum += 1;
 				response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -373,6 +375,10 @@ describeIf("Anthropic example routes", () => {
 					usage: { output_tokens: 1 },
 				});
 				emit(response, { type: "message_stop" });
+				if (turnNum === 1 && holdFirstProviderOpen) {
+					heldProviderResponse = response;
+					return;
+				}
 				response.end();
 			});
 			provider.listen(0, "127.0.0.1");
@@ -424,9 +430,11 @@ describeIf("Anthropic example routes", () => {
 						server.once("exit", () => reject(new Error(diagnostics)));
 					}),
 				);
-				// Fail all inline assistant history appends on turn 1 so it must finish
-				// cleanly and defer to pending-turn flush / background retry.
+				// Fail all inline assistant history appends on turn 1 and hold the
+				// provider open after message_stop so the live stream stays active
+				// while the pending turn is recorded.
 				failAssistantHistory = true;
+				holdFirstProviderOpen = true;
 				const post1 = await within(
 					fetch(`${url}/api/chat`, {
 						method: "POST",
@@ -439,10 +447,62 @@ describeIf("Anthropic example routes", () => {
 
 				const replay1 = await within(fetch(`${url}/api/chat/stream?id=chat`));
 				expect(replay1.status).toBe(200);
-				const sse1 = await replay1.text();
+				const reader = replay1.body!.getReader();
+				const decoder = new TextDecoder();
+				let sse1 = "";
+				// Wait until message_stop arrives on /stream: persistCompletedTurn
+				// registers the pending turn right before yielding message_stop,
+				// while the open provider response keeps the live stream active.
+				while (!sse1.includes('"type":"message_stop"')) {
+					const chunk = await within(reader.read(), 15_000);
+					if (chunk.done) break;
+					sse1 += decoder.decode(chunk.value, { stream: true });
+				}
 				expect(sse1).toContain('"type":"message_stop"');
 				expect(sse1).not.toContain('"type":"error"');
-				expect(failedHistoryAttempts).toBeGreaterThanOrEqual(4);
+				expect(failedHistoryAttempts).toBeGreaterThanOrEqual(5);
+
+				// Once pending is registered (even while the provider is still held
+				// open before the terminal fence lands), /history serves the pending
+				// assistant reply and /stream returns 204 so a refresh neither
+				// duplicates nor omits it (including across the fence transition).
+				const pendingHistoryWhileOpen = (await within(
+					fetch(`${url}/api/chat/history?id=chat`).then((r) => r.json()),
+				)) as { messages: Array<{ role: string }> };
+				expect(pendingHistoryWhileOpen.messages.map((m) => m.role)).toEqual([
+					"user",
+					"assistant",
+				]);
+				const refreshWhileOpen = await within(
+					fetch(`${url}/api/chat/stream?id=chat`),
+				);
+				expect(refreshWhileOpen.status).toBe(204);
+				await refreshWhileOpen.text();
+
+				// Release the provider so the terminal fence lands while the outage is
+				// still active: /stream continues returning 204 and /history still
+				// serves the pending assistant reply.
+				heldProviderResponse?.end();
+				while (true) {
+					const chunk = await within(reader.read());
+					if (chunk.done) break;
+					sse1 += decoder.decode(chunk.value, { stream: true });
+				}
+				reader.releaseLock();
+				expect(sse1).not.toContain('"type":"error"');
+
+				const refreshAfterFence = await within(
+					fetch(`${url}/api/chat/stream?id=chat`),
+				);
+				expect(refreshAfterFence.status).toBe(204);
+				await refreshAfterFence.text();
+				const pendingHistoryAfterFence = (await within(
+					fetch(`${url}/api/chat/history?id=chat`).then((r) => r.json()),
+				)) as { messages: Array<{ role: string }> };
+				expect(pendingHistoryAfterFence.messages.map((m) => m.role)).toEqual([
+					"user",
+					"assistant",
+				]);
 
 				// Lift the outage and immediately start turn 2: the server must flush
 				// answer-1 to history before appending q2.
@@ -519,6 +579,7 @@ describeIf("Anthropic example routes", () => {
 					cause: error,
 				});
 			} finally {
+				heldProviderResponse?.end();
 				server.kill("SIGTERM");
 				await within(once(server, "close")).catch(() => {});
 				upstreamClient.destroy();

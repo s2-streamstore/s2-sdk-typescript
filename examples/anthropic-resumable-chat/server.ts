@@ -460,9 +460,15 @@ async function handleChat(req: Request): Promise<Response> {
 }
 
 async function handleStream(chatId: string): Promise<Response> {
-	const { messages: history } = await readHistory(chatId);
-	// History can finish before the live stream's terminal fence is persisted.
-	if (history.at(-1)?.role === "assistant") {
+	const { messages: history, nextSeqNum } = await readHistory(chatId);
+	const pending = pendingAssistantTurns.get(chatId);
+	// History can finish (or be held pending retry) before the live stream's
+	// terminal fence is persisted; return 204 so a refresh does not replay the
+	// same assistant turn after /history already served it.
+	if (
+		history.at(-1)?.role === "assistant" ||
+		(pending && nextSeqNum === pending.matchSeqNum)
+	) {
 		return new Response(null, {
 			status: 204,
 			headers: { "Cache-Control": "no-store" },
