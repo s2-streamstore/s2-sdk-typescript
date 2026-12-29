@@ -1536,77 +1536,83 @@ describe("Producer", () => {
 			}
 		});
 
-		it("does not cut a successor batch when a backpressured waiter overflows an expired partial", async () => {
-			vi.useFakeTimers();
-			try {
-				const maxBatchBytes = 512 * 1024;
-				const { makeTransport, sent, ackAt } = createSingleFlightTransport();
-				const session = await RetryAppendSession.create(
-					async () => makeTransport(),
-					{ maxUnackedBytes: 2 * maxBatchBytes },
-					{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
-					"test-stream",
-					{ singleFlight: true },
-				);
-				const producer = new Producer(
-					new Batcher({ lingerMillis: 5, maxBatchBytes }),
-					session,
-				);
+		it.each([5, 0])(
+			"does not cut a successor batch when a backpressured waiter overflows an expired partial (lingerMillis=%d)",
+			async (lingerMillis) => {
+				vi.useFakeTimers();
+				try {
+					const maxBatchBytes = 512 * 1024;
+					const { makeTransport, sent, ackAt } = createSingleFlightTransport();
+					const session = await RetryAppendSession.create(
+						async () => makeTransport(),
+						{ maxUnackedBytes: 2 * maxBatchBytes },
+						{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
+						"test-stream",
+						{ singleFlight: true },
+					);
+					const producer = new Producer(
+						new Batcher({ lingerMillis, maxBatchBytes }),
+						session,
+					);
 
-				// Full batch A (512 KiB) sends immediately.
-				const a = AppendRecord.string({ body: "a".repeat(maxBatchBytes - 8) });
-				// Partial B (512 KiB - 16 B) fits in budget; its linger expires while A is in flight.
-				const b = AppendRecord.string({ body: "b".repeat(maxBatchBytes - 24) });
-				// Waiting record C (32 B) blocks on capacity and overflows B as soon as A acks.
-				const c = AppendRecord.string({ body: "c".repeat(24) });
-				const d = AppendRecord.string({ body: "d" });
-				const e = AppendRecord.string({ body: "e" });
+					// Full batch A (512 KiB) sends immediately.
+					const a = AppendRecord.string({
+						body: "a".repeat(maxBatchBytes - 8),
+					});
+					// Partial B (512 KiB - 16 B) fits in budget; its linger expires while A is in flight.
+					const b = AppendRecord.string({
+						body: "b".repeat(maxBatchBytes - 24),
+					});
+					// Waiting record C (32 B) blocks on capacity and overflows B as soon as A acks.
+					const c = AppendRecord.string({ body: "c".repeat(24) });
+					const d = AppendRecord.string({ body: "d" });
+					const e = AppendRecord.string({ body: "e" });
 
-				const tA = await producer.submit(a);
-				await vi.advanceTimersByTimeAsync(0);
-				expect(sent.map((x) => x.bodies)).toEqual([[a.body]]);
+					const tA = await producer.submit(a);
+					await vi.advanceTimersByTimeAsync(0);
+					expect(sent.map((x) => x.bodies)).toEqual([[a.body]]);
 
-				const tB = await producer.submit(b);
-				await vi.advanceTimersByTimeAsync(20);
-				expect(sent).toHaveLength(1);
+					const tB = await producer.submit(b);
+					await vi.advanceTimersByTimeAsync(20);
+					expect(sent).toHaveLength(1);
 
-				const pC = producer.submit(c);
-				const pD = producer.submit(d);
-				const pE = producer.submit(e);
+					const pC = producer.submit(c);
+					const pD = producer.submit(d);
+					const pE = producer.submit(e);
 
-				// Acking A frees capacity: C overflows B (clearing B's expired state)
-				// and starts a fresh partial batch that D and E join rather than cutting C alone.
-				ackAt(0);
-				const [tC, tD, tE] = await Promise.all([pC, pD, pE]);
-				await vi.advanceTimersByTimeAsync(0);
-				expect(sent.map((x) => x.bodies)).toEqual([[a.body], [b.body]]);
+					// Acking A frees capacity: B seals first and C, D, E pack into one successor batch.
+					ackAt(0);
+					const [tC, tD, tE] = await Promise.all([pC, pD, pE]);
+					await vi.advanceTimersByTimeAsync(0);
+					expect(sent.map((x) => x.bodies)).toEqual([[a.body], [b.body]]);
 
-				// Even after C+D+E's linger expires while B is in flight, it waits for B.
-				await vi.advanceTimersByTimeAsync(20);
-				expect(sent).toHaveLength(2);
+					// Even after C+D+E's linger expires while B is in flight, it waits for B.
+					await vi.advanceTimersByTimeAsync(20);
+					expect(sent).toHaveLength(2);
 
-				ackAt(1);
-				await vi.advanceTimersByTimeAsync(0);
-				expect(sent.map((x) => x.bodies)).toEqual([
-					[a.body],
-					[b.body],
-					[c.body, d.body, e.body],
-				]);
+					ackAt(1);
+					await vi.advanceTimersByTimeAsync(0);
+					expect(sent.map((x) => x.bodies)).toEqual([
+						[a.body],
+						[b.body],
+						[c.body, d.body, e.body],
+					]);
 
-				ackAt(2);
-				const acks = await Promise.all([
-					tA.ack(),
-					tB.ack(),
-					tC.ack(),
-					tD.ack(),
-					tE.ack(),
-				]);
-				expect(acks.map((x) => x.seqNum)).toEqual([0, 1, 2, 3, 4]);
-				await producer.close();
-			} finally {
-				vi.useRealTimers();
-			}
-		});
+					ackAt(2);
+					const acks = await Promise.all([
+						tA.ack(),
+						tB.ack(),
+						tC.ack(),
+						tD.ack(),
+						tE.ack(),
+					]);
+					expect(acks.map((x) => x.seqNum)).toEqual([0, 1, 2, 3, 4]);
+					await producer.close();
+				} finally {
+					vi.useRealTimers();
+				}
+			},
+		);
 
 		it("keeps packing across retry backoff, preserves retry batch membership, and waits for queued sealed batches", async () => {
 			vi.useFakeTimers();
@@ -1697,6 +1703,50 @@ describe("Producer", () => {
 					t4.ack(),
 				]);
 				expect(acks.map((a) => a.seqNum)).toEqual([10, 11, 12, 13, 14]);
+				await producer.close();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("seals a deadline-eligible partial batch on idle even before its linger timer fires", async () => {
+			vi.useFakeTimers();
+			try {
+				const { makeTransport, sent, ackAt } = createSingleFlightTransport();
+				const session = await RetryAppendSession.create(
+					async () => makeTransport(),
+					undefined,
+					{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
+					"test-stream",
+					{ singleFlight: true },
+				);
+				const producer = new Producer(
+					new Batcher({ lingerMillis: 0 }),
+					session,
+				);
+
+				const tA = await producer.submit(AppendRecord.string({ body: "A" }));
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent.map((e) => e.bodies)).toEqual([["A"]]);
+
+				// Submit B while A is in flight; do NOT advance timers before A acks.
+				const tB = await producer.submit(AppendRecord.string({ body: "B" }));
+				ackAt(0);
+				await tA.ack();
+
+				// C arrives immediately after A's ticket settles; B must already be sealed.
+				const tC = await producer.submit(AppendRecord.string({ body: "C" }));
+				await flushMicrotasks();
+				expect(sent.map((e) => e.bodies)).toEqual([["A"], ["B"]]);
+
+				ackAt(1);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent.map((e) => e.bodies)).toEqual([["A"], ["B"], ["C"]]);
+
+				ackAt(2);
+				expect(
+					(await Promise.all([tB.ack(), tC.ack()])).map((a) => a.seqNum),
+				).toEqual([1, 2]);
 				await producer.close();
 			} finally {
 				vi.useRealTimers();

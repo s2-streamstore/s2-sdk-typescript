@@ -204,6 +204,8 @@ export class ProducerImpl implements Producer {
 	private readonly capacityWaiters = new FifoQueue<CapacityWaiter>();
 	private readonly inflightRecords: InflightRecord[] = [];
 	private readonly pendingAckEntries = new Set<InflightRecord>();
+	// Ticket promises currently settling across an inline onAppend callback (A7, A10).
+	private settlingAcks?: Promise<RecordAck>[];
 	private writableController: WritableStreamDefaultController | null = null;
 	private writableEnded = false;
 	// An idle failure after the final ack must not fail a later flush.
@@ -389,9 +391,11 @@ export class ProducerImpl implements Producer {
 						this.ackedRecords += recordCount;
 					}
 					for (const record of associatedRecords) record.release();
-					this.admitWaiters();
-					// Recheck A5d before onAppend, which could delay the next batch.
+					// Recheck A5d before admitting waiters (so a newly started batch from an
+					// admitted waiter isn't immediately cut under lingerMillis: 0) and before
+					// onAppend (so slow observers cannot delay dispatch).
 					if (!this.terminalError) this.#releaseExpired();
+					this.admitWaiters();
 
 					if (!this.#onAppend || !instants) {
 						for (let i = 0; i < recordCount; i++) {
@@ -409,20 +413,25 @@ export class ProducerImpl implements Producer {
 						acks[i] = recordAck;
 						this.ackStream.enqueue(recordAck);
 					}
-					notifyTiming(this.#onAppend, {
-						operation: "producer",
-						basin: this.op?.basin,
-						stream: this.op?.stream ?? "unknown",
-						ack: copyAck(ack),
-						meteredBytes: batch.meteredBytes,
-						numRecords: recordCount,
-						...instants,
-						records: associatedRecords.map((record, i) => ({
-							seqNum: ack.start.seqNum + i,
-							submittedAt: record.submittedAt,
-							acceptedAt: record.acceptedAt,
-						})),
-					});
+					this.settlingAcks = associatedRecords.map((r) => r.ackPromise);
+					try {
+						notifyTiming(this.#onAppend, {
+							operation: "producer",
+							basin: this.op?.basin,
+							stream: this.op?.stream ?? "unknown",
+							ack: copyAck(ack),
+							meteredBytes: batch.meteredBytes,
+							numRecords: recordCount,
+							...instants,
+							records: associatedRecords.map((record, i) => ({
+								seqNum: ack.start.seqNum + i,
+								submittedAt: record.submittedAt,
+								acceptedAt: record.acceptedAt,
+							})),
+						});
+					} finally {
+						this.settlingAcks = undefined;
+					}
 					for (let i = 0; i < recordCount; i++) {
 						associatedRecords[i]!.resolveAck(acks[i]!);
 					}
@@ -706,7 +715,11 @@ export class ProducerImpl implements Producer {
 	 * only this wait.
 	 */
 	flush(options?: S2RequestOptions): Promise<void> {
-		if (this.unackedBytes === 0 && this.reservedBytes === 0) {
+		if (
+			this.unackedBytes === 0 &&
+			this.reservedBytes === 0 &&
+			!this.settlingAcks
+		) {
 			return this.recordFailed
 				? Promise.reject(this.terminalError)
 				: Promise.resolve();
@@ -720,11 +733,13 @@ export class ProducerImpl implements Producer {
 	}
 
 	private async flushInternal(): Promise<void> {
+		const settling = this.settlingAcks;
 		const { acks, failure } = await this.enqueueOperation(async () => {
-			const acks = Array.from(
+			const pending = Array.from(
 				this.pendingAckEntries,
 				(entry) => entry.ackPromise,
 			);
+			const acks = settling ? [...settling, ...pending] : pending;
 			if (!this.terminalError) {
 				try {
 					this.#batcher.flush();

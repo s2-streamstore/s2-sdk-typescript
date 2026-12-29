@@ -278,6 +278,7 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		let cancelTimer: (() => void) | undefined;
 		let overflow = false;
 		let expired = false;
+		let deadline: number | undefined;
 		let stopped = false;
 		let isDispatchBlocked: (() => boolean) | undefined;
 		let onBatch: ((batch: AppendInput) => void) | undefined;
@@ -285,6 +286,7 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 			stopped = true;
 			overflow = false;
 			expired = false;
+			deadline = undefined;
 			writes.clear();
 			cancelTimer?.();
 			cancelTimer = undefined;
@@ -294,6 +296,7 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 			cancelTimer?.();
 			cancelTimer = undefined;
 			expired = false;
+			deadline = undefined;
 			overflow = false;
 			const input = batch.take();
 			if (input) {
@@ -302,7 +305,12 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 			}
 		};
 		const releaseExpired = () => {
-			if (stopped || !expired || isDispatchBlocked?.()) return;
+			const due =
+				expired ||
+				(deadline !== undefined &&
+					(lingerMillis === 0 || performance.now() >= deadline));
+			if (stopped || batch.length === 0 || !due || isDispatchBlocked?.())
+				return;
 			try {
 				flush();
 			} catch (error) {
@@ -322,8 +330,15 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		};
 		const emitWhenReady = () => {
 			if (batch.isFull) flush();
-			else if (batch.length === 1)
+			else if (batch.length === 1) {
+				deadline =
+					lingerMillis === 0
+						? 0
+						: isDispatchBlocked
+							? performance.now() + lingerMillis
+							: undefined;
 				cancelTimer = scheduleTimeout(onLinger, lingerMillis);
+			}
 		};
 		const transformer: Transformer<AppendRecord, AppendInput> & {
 			cancel(): void;

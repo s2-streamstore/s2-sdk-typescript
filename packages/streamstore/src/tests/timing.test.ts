@@ -3,6 +3,7 @@ import {
 	createServer as createNetServer,
 	type Socket,
 } from "node:net";
+import createDebug from "debug";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Batcher } from "../batching.js";
 import {
@@ -279,13 +280,26 @@ it("isolates observer throws, rejected promises, tampered .catch, and stateful .
 					},
 				};
 			},
+			() => {
+				throw {
+					[Symbol.for("nodejs.util.inspect.custom")]() {
+						throw new Error("inspect threw");
+					},
+				};
+			},
 		];
-		for (const observer of observers) {
-			const observed = baseStream.withTiming({
-				onAppend: observer as () => void,
-			});
-			const ack = await observed.append(batch);
-			expect(ack.start.seqNum).toBe(0);
+		const prevDebug = createDebug.disable();
+		createDebug.enable("s2:timing");
+		try {
+			for (const observer of observers) {
+				const observed = baseStream.withTiming({
+					onAppend: observer as () => void,
+				});
+				const ack = await observed.append(batch);
+				expect(ack.start.seqNum).toBe(0);
+			}
+		} finally {
+			createDebug.enable(prevDebug);
 		}
 		await new Promise((r) => setTimeout(r, 0));
 		expect(unhandled).toEqual([]);
@@ -360,8 +374,37 @@ it("emits unary append() and read() timing across retries, sparse batches, late 
 					tail: { seq_num: 3, timestamp: 3 },
 				});
 			}
+			if (readCalls === 5) {
+				return Response.json({
+					records: [
+						{ seq_num: Number.MAX_SAFE_INTEGER, timestamp: 1, body: "max" },
+					],
+				});
+			}
+			if (readCalls === 6) {
+				const proto = encodeProto(Proto.ReadBatchSchema, {
+					records: [
+						{
+							seqNum: BigInt(Number.MAX_SAFE_INTEGER),
+							timestamp: 1n,
+							body: new Uint8Array([1]),
+						},
+					],
+				});
+				return new Response(Buffer.from(proto), {
+					status: 200,
+					headers: { "content-type": "application/protobuf" },
+				});
+			}
+			if (readCalls === 7) {
+				return Response.json({
+					records: [{ seq_num: 0, timestamp: 1, body: "a", headers: [["k"]] }],
+				});
+			}
 			return Response.json({
-				records: [rec(Number.MAX_SAFE_INTEGER, "max")],
+				records: [
+					{ seq_num: 0, timestamp: 1, body: "a", headers: [["k", 42]] },
+				],
 			});
 		},
 	);
@@ -468,9 +511,28 @@ it("emits unary append() and read() timing across retries, sparse batches, late 
 	]);
 	expect(readEvents[1]!.numRecords).toBe(2);
 
-	// 5. Unary read rejects records whose successor seq_num + 1 exceeds MAX_SAFE_INTEGER (R3, R11).
+	// 5. Unary read rejects records whose successor seq_num + 1 exceeds MAX_SAFE_INTEGER (R3, R11)
+	//    and rejects malformed headers with ProtocolError before timing observation (E1, R11).
 	await expect(
 		stream.read({ start: { from: { seqNum: Number.MAX_SAFE_INTEGER } } }),
+	).rejects.toMatchObject({
+		name: "ProtocolError",
+		message: expect.stringContaining("seq_num"),
+	});
+	await expect(
+		stream.read(
+			{ start: { from: { seqNum: Number.MAX_SAFE_INTEGER } } },
+			{ as: "bytes" },
+		),
+	).rejects.toMatchObject({
+		name: "ProtocolError",
+		message: expect.stringContaining("seq_num"),
+	});
+	await expect(
+		stream.read({ start: { from: { seqNum: 0 } } }),
+	).rejects.toBeInstanceOf(ProtocolError);
+	await expect(
+		stream.read({ start: { from: { seqNum: 0 } } }),
 	).rejects.toBeInstanceOf(ProtocolError);
 	expect(readEvents).toHaveLength(2);
 });
@@ -648,9 +710,58 @@ it("orders AppendSession onAppend after A9 state and before tickets, flush(), an
 	expect((await at1.ack()).start.seqNum).toBe(0);
 	await expect(at2.ack()).rejects.toThrow();
 	await readerDone;
-	await expect(abortSession.close()).rejects.toThrow();
+	// Session failed pending batch 2, so subsequent flush() must still reject (A7).
+	await expect(abortSession.flush()).rejects.toBeInstanceOf(AbortedError);
+	await expect(abortSession.close()).rejects.toBeInstanceOf(AbortedError);
 	expect(abortEvents).toHaveLength(1);
 	expect(readableAcks).toEqual([0]);
+
+	// Reentrant flush() called inside onAppend on the final batch settles after covered tickets (A7, A10).
+	const flushOrder: string[] = [];
+	let flushResolver!: (result: AppendResult) => void;
+	let markFlushSent!: () => void;
+	const flushSent = new Promise<void>((r) => {
+		markFlushSent = r;
+	});
+	let flushSess!: RetryAppendSession;
+	let reentrantFlush!: Promise<void>;
+	flushSess = await RetryAppendSession.create(
+		async () => ({
+			async close() {
+				return okClose();
+			},
+			submit(_input, onSend) {
+				onSend();
+				return new Promise<AppendResult>((r) => {
+					flushResolver = r;
+					markFlushSent();
+				});
+			},
+		}),
+		undefined,
+		{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
+		"events",
+		{
+			op: { operation: "appendSession", stream: "events", readOnly: false },
+			onAppend: () => {
+				flushOrder.push("cb");
+				reentrantFlush = flushSess.flush().then(() => {
+					flushOrder.push("flush");
+				});
+			},
+		},
+	);
+	const ft = await flushSess.submit(
+		AppendInput.create([AppendRecord.string({ body: "only" })]),
+	);
+	const ftDone = ft.ack().then(() => {
+		flushOrder.push("ticket");
+	});
+	await flushSent;
+	flushResolver(ok({ start: pos(0), end: pos(1), tail: pos(1) }));
+	await Promise.all([ftDone, reentrantFlush]);
+	await flushSess.close();
+	expect(flushOrder).toEqual(["cb", "ticket", "flush"]);
 });
 
 // spec: r1 A5d, A10
@@ -1112,7 +1223,8 @@ it("wires public fetch sessions, isolates ack mutation, avoids extra clock reads
 	);
 	expect(suppressedCalls).toBe(baselineCalls);
 
-	// 5. Reentrant abort in Producer onAppend preserves batch 1 on ticket and readable.
+	// 5. Reentrant abort in Producer onAppend preserves all committed records of a multi-record batch on readable,
+	//    and rejects reader.closed immediately once the last committed record is delivered.
 	const abortEvents: AppendTimingEvent[] = [];
 	const prodAbort = new AbortController();
 	const aProd = await stream
@@ -1123,28 +1235,76 @@ it("wires public fetch sessions, isolates ack mutation, avoids extra clock reads
 			},
 		})
 		.producer(
-			{ lingerMillis: 0, maxBatchRecords: 1 },
+			{ lingerMillis: 0, maxBatchRecords: 2 },
 			{ signal: prodAbort.signal },
 		);
-	const readableSeqs: number[] = [];
-	const readableDone = (async () => {
-		try {
-			for await (const rAck of aProd.readable) readableSeqs.push(rAck.seqNum);
-		} catch {
-			// Expected abort error for batch 2.
-		}
-	})();
-	const at1 = await aProd.submit(AppendRecord.string({ body: "p0" }));
+	const aReader = aProd.readable.getReader();
+	const firstRead = aReader.read();
+	const at1a = await aProd.submit(AppendRecord.string({ body: "p0a" }));
+	const at1b = await aProd.submit(AppendRecord.string({ body: "p0b" }));
 	const at2 = await aProd.submit(AppendRecord.string({ body: "p1" }));
 	await vi.advanceTimersByTimeAsync(0);
 	postReleases.shift()!();
-	const pAck1 = await at1.ack();
-	expect(pAck1.seqNum).toBe(nextSeq - 1);
+	const [pAck1a, pAck1b] = await Promise.all([at1a.ack(), at1b.ack()]);
+	expect([pAck1a.seqNum, pAck1b.seqNum]).toEqual([nextSeq - 2, nextSeq - 1]);
 	await expect(at2.ack()).rejects.toThrow();
-	await readableDone;
-	await expect(aProd.close()).rejects.toThrow();
+	expect((await firstRead).value?.seqNum).toBe(pAck1a.seqNum);
+	expect((await aReader.read()).value?.seqNum).toBe(pAck1b.seqNum);
+	await expect(aReader.closed).rejects.toBeInstanceOf(AbortedError);
+	await expect(aReader.read()).rejects.toBeInstanceOf(AbortedError);
+	await expect(aProd.close()).rejects.toBeInstanceOf(AbortedError);
 	expect(abortEvents).toHaveLength(1);
-	expect(readableSeqs).toEqual([pAck1.seqNum]);
+
+	// 5b. Releasing a pending readable reader after pull starts + reentrant abort preserves
+	//     the committed ack and settles the replacement reader's closed promise without an extra read.
+	const relAbort = new AbortController();
+	const rProd = await stream
+		.withTiming({
+			onAppend: () => relAbort.abort(new Error("abort after releaseLock")),
+		})
+		.producer(
+			{ lingerMillis: 0, maxBatchRecords: 1 },
+			{ signal: relAbort.signal },
+		);
+	const r1 = rProd.readable.getReader();
+	const abandonedRead = r1.read().catch(() => {});
+	const rt1 = await rProd.submit(AppendRecord.string({ body: "rel0" }));
+	const rt2 = await rProd.submit(AppendRecord.string({ body: "rel1" }));
+	await vi.advanceTimersByTimeAsync(0);
+	r1.releaseLock();
+	await abandonedRead;
+	postReleases.shift()!();
+	const rAck1 = await rt1.ack();
+	await expect(rt2.ack()).rejects.toThrow();
+	const r2 = rProd.readable.getReader();
+	expect((await r2.read()).value?.seqNum).toBe(rAck1.seqNum);
+	await expect(r2.closed).rejects.toBeInstanceOf(AbortedError);
+	await expect(r2.read()).rejects.toBeInstanceOf(AbortedError);
+	await expect(rProd.close()).rejects.toBeInstanceOf(AbortedError);
+
+	// 6. Reentrant Producer.flush() inside onAppend on the final batch settles after covered tickets (A7, A10).
+	const pFlushOrder: string[] = [];
+	let pReentrantFlush!: Promise<void>;
+	let fProd!: Awaited<ReturnType<typeof stream.producer>>;
+	fProd = await stream
+		.withTiming({
+			onAppend: () => {
+				pFlushOrder.push("cb");
+				pReentrantFlush = fProd.flush().then(() => {
+					pFlushOrder.push("flush");
+				});
+			},
+		})
+		.producer({ lingerMillis: 0, maxBatchRecords: 1 });
+	const pft = await fProd.submit(AppendRecord.string({ body: "f0" }));
+	const pftDone = pft.ack().then(() => {
+		pFlushOrder.push("ticket");
+	});
+	await vi.advanceTimersByTimeAsync(0);
+	postReleases.shift()!();
+	await Promise.all([pftDone, pReentrantFlush]);
+	await fProd.close();
+	expect(pFlushOrder).toEqual(["cb", "ticket", "flush"]);
 });
 
 // spec: r1 C13, A10, R11

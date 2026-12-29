@@ -1905,13 +1905,15 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				this.lastAck = copyAck(ack);
 				this.ackedBatches++;
 				this.inflight.shift();
-				if (this.inflight.length === 0) this.lastAcceptedAck = undefined;
 				this.releaseCapacity(head.input.meteredBytes);
 
 				this.ackStream.enqueue(ack);
 				head.settle(ok(ack), instants);
-				// onAppend may have aborted the session.
+				// onAppend may have aborted the session; preserve lastAcceptedAck if it failed.
 				if (this.pumpStopped) return;
+				// Clear only after onAppend and ticket settlement so a reentrant flush()
+				// inside onAppend still waits for covered tickets (A7, A10).
+				if (this.inflight.length === 0) this.lastAcceptedAck = undefined;
 
 				// Fetch sends each batch on a separate request.
 				madeProgress = !this.singleFlight;

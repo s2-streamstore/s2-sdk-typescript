@@ -107,10 +107,15 @@ export async function streamRead<Format extends "string" | "bytes" = "string">(
 	}
 	const res: ReadBatch<"string"> = {
 		...response.data,
-		records: response.data.records.map((record: API.SequencedRecord) => ({
-			...record,
-			headers: record.headers || undefined,
-		})),
+		records: response.data.records.map((record: API.SequencedRecord) => {
+			if (!record || typeof record !== "object") {
+				throw new ProtocolError("Invalid record in response");
+			}
+			return {
+				...record,
+				headers: record.headers || undefined,
+			};
+		}),
 	};
 	return res as ReadBatch<Format>;
 }

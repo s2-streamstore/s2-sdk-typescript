@@ -193,10 +193,31 @@ export function resolveTimingConfig(
 	};
 }
 
+function describeObserverError(error: unknown): string {
+	if (error instanceof Error) {
+		try {
+			return typeof error.name === "string" && error.name
+				? error.name
+				: "Error";
+		} catch {
+			return "Error";
+		}
+	}
+	return typeof error;
+}
+
 /** @internal Invoke an observer; sync and async failures never reach the SDK (T11, E8). */
 export function notifyTiming<T>(callback: (event: T) => void, event: T): void {
-	const ignore = (error: unknown) =>
-		debugTiming("callback failed; ignoring: %O", error);
+	const ignore = (error: unknown) => {
+		try {
+			debugTiming(
+				"callback failed (%s); ignoring",
+				describeObserverError(error),
+			);
+		} catch {
+			// Debug logging must never escape observer containment.
+		}
+	};
 	try {
 		const result: unknown = callback(event);
 		if (

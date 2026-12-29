@@ -5,7 +5,7 @@
  * Info and metric types are used directly from generated types.
  */
 
-import { ValidationError } from "../error.js";
+import { ProtocolError, ValidationError } from "../error.js";
 import * as API from "../generated/types.gen.js";
 import { decodeFromBase64, encodeToBase64 } from "../lib/base64.js";
 import type * as InternalTypes from "../lib/stream/types.js";
@@ -109,19 +109,44 @@ export function toAPIAppendRecord(
 function fromAPISequencedRecordString(
 	record: API.SequencedRecord,
 ): Types.ReadRecord<"string"> {
+	if (!record || typeof record !== "object") {
+		throw new ProtocolError("Invalid record in response");
+	}
 	let headers: ReadonlyArray<readonly [string, string]> = [];
-	if (record.headers) {
+	if (record.headers != null) {
 		if (Array.isArray(record.headers)) {
-			headers = record.headers.map(([name, value]) => [name, value] as const);
+			headers = record.headers.map((entry) => {
+				if (
+					!Array.isArray(entry) ||
+					entry.length !== 2 ||
+					typeof entry[0] !== "string" ||
+					typeof entry[1] !== "string"
+				) {
+					throw new ProtocolError("Invalid record headers in response");
+				}
+				return [entry[0], entry[1]] as const;
+			});
 		} else if (typeof record.headers === "object") {
-			headers = Object.entries(record.headers as Record<string, string>);
+			headers = Object.entries(record.headers as Record<string, unknown>).map(
+				([name, value]) => {
+					if (typeof value !== "string") {
+						throw new ProtocolError("Invalid record headers in response");
+					}
+					return [name, value] as const;
+				},
+			);
+		} else {
+			throw new ProtocolError("Invalid record headers in response");
 		}
+	}
+	if (record.body != null && typeof record.body !== "string") {
+		throw new ProtocolError("Invalid record body in response");
 	}
 
 	return {
 		seqNum: responseInteger(
 			"seq_num",
-			record?.seq_num,
+			record.seq_num,
 			Number.MAX_SAFE_INTEGER - 1,
 		),
 		timestamp: responseInteger("timestamp", record.timestamp),
@@ -136,36 +161,64 @@ function fromAPISequencedRecordString(
 function fromAPISequencedRecordBytes(
 	record: API.SequencedRecord,
 ): Types.ReadRecord<"bytes"> {
+	if (!record || typeof record !== "object") {
+		throw new ProtocolError("Invalid record in response");
+	}
 	let body: Uint8Array;
-	if (!record.body) {
+	const rawBody: unknown = record.body;
+	if (rawBody == null || rawBody === "") {
 		body = new Uint8Array();
-	} else if (typeof record.body === "string") {
-		body = fromBase64(record.body);
+	} else if (typeof rawBody === "string") {
+		body = fromBase64(rawBody);
+	} else if (rawBody instanceof Uint8Array) {
+		body = rawBody;
 	} else {
-		body = record.body as Uint8Array;
+		throw new ProtocolError("Invalid record body in response");
 	}
 
 	let headers: ReadonlyArray<readonly [Uint8Array, Uint8Array]> = [];
-	if (record.headers) {
+	if (record.headers != null) {
 		if (Array.isArray(record.headers)) {
-			headers = record.headers.map(([name, value]) => {
+			headers = record.headers.map((entry: unknown) => {
+				if (!Array.isArray(entry) || entry.length !== 2) {
+					throw new ProtocolError("Invalid record headers in response");
+				}
+				const [name, value] = entry as [unknown, unknown];
 				const nameBytes =
-					typeof name === "string" ? fromBase64(name) : (name as Uint8Array);
+					typeof name === "string"
+						? fromBase64(name)
+						: name instanceof Uint8Array
+							? name
+							: undefined;
 				const valueBytes =
-					typeof value === "string" ? fromBase64(value) : (value as Uint8Array);
+					typeof value === "string"
+						? fromBase64(value)
+						: value instanceof Uint8Array
+							? value
+							: undefined;
+				if (!nameBytes || !valueBytes) {
+					throw new ProtocolError("Invalid record headers in response");
+				}
 				return [nameBytes, valueBytes] as const;
 			});
 		} else if (typeof record.headers === "object") {
-			headers = Object.entries(record.headers as Record<string, string>).map(
-				([name, value]) => [fromBase64(name), fromBase64(value)] as const,
+			headers = Object.entries(record.headers as Record<string, unknown>).map(
+				([name, value]) => {
+					if (typeof value !== "string") {
+						throw new ProtocolError("Invalid record headers in response");
+					}
+					return [fromBase64(name), fromBase64(value)] as const;
+				},
 			);
+		} else {
+			throw new ProtocolError("Invalid record headers in response");
 		}
 	}
 
 	return {
 		seqNum: responseInteger(
 			"seq_num",
-			record?.seq_num,
+			record.seq_num,
 			Number.MAX_SAFE_INTEGER - 1,
 		),
 		timestamp: responseInteger("timestamp", record.timestamp),
