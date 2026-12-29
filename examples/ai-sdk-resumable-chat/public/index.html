@@ -204,7 +204,7 @@
       const res = await fetch(`${HISTORY_API}?id=${encodeURIComponent(chatId)}`);
       if (!res.ok) {
         showEmptyState();
-        return;
+        return null;
       }
 
       const payload = await res.json();
@@ -213,12 +213,13 @@
 
       if (history.length === 0) {
         showEmptyState();
-        return;
+        return history;
       }
 
       for (const message of history) {
         addMessage(message.role, message.content);
       }
+      return history;
     }
 
     async function consumeSseInto(res) {
@@ -256,20 +257,81 @@
       streaming = true;
       setInputEnabled(false);
       setStatus('streaming');
-      addMessage('user', text);
+      const userBubble = addMessage('user', text);
 
       try {
         const userMessage = { role: 'user', content: text };
-        const res = await fetch(API, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: chatId, message: userMessage }),
-        });
+        let res;
+        try {
+          res = await fetch(API, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: chatId, message: userMessage }),
+          });
+        } catch (error) {
+          userBubble.parentElement?.remove();
+          inputEl.value = text;
+          addMessage(
+            'assistant',
+            `[error] ${error instanceof Error ? error.message : 'Request failed'}`,
+          );
+          return;
+        }
 
-        if (!res.ok) return;
+        if (!res.ok) {
+          userBubble.parentElement?.remove();
+          inputEl.value = text;
+          const detail = (await res.text().catch(() => '')).trim();
+          if (res.status === 409) {
+            // Show busy feedback immediately and preserve the draft before
+            // rejoining the competing turn.
+            const notice = addMessage(
+              'assistant',
+              `[busy] ${detail || 'Another response is already in progress.'} Rejoining active stream; your draft is preserved in the input box.`,
+            );
+            let rejoined = false;
+            try {
+              const activeBubble = await reconnectToActiveStream();
+              if (activeBubble) {
+                activeBubble.classList.remove('streaming');
+                rejoined = true;
+              }
+            } catch {
+              // Best-effort rejoin; fall through to history reload.
+            }
+            const history = await loadHistory().catch(() => null);
+            notice.textContent = rejoined || history?.at(-1)?.role === 'assistant'
+              ? '[busy] The previous turn finished. Your draft is still in the input box — send it when ready.'
+              : '[busy] Another response was in progress. Your draft is still in the input box — try sending again.';
+            chatEl.appendChild(notice.parentElement);
+            chatEl.scrollTop = chatEl.scrollHeight;
+          } else {
+            addMessage(
+              'assistant',
+              `[error] ${res.status} ${detail || res.statusText}`,
+            );
+          }
+          return;
+        }
 
-        const bubble = await consumeSseInto(res);
-        if (bubble) bubble.classList.remove('streaming');
+        // POST succeeded (200): the server claimed the turn, so a mid-stream
+        // drop must reconnect rather than rolling back or asking to resend.
+        try {
+          const bubble = await consumeSseInto(res);
+          if (bubble) bubble.classList.remove('streaming');
+        } catch {
+          const history = await loadHistory().catch(() => null);
+          if (history?.at(-1)?.role === 'assistant') return;
+          const recovered = await reconnectToActiveStream().catch(() => null);
+          if (recovered) {
+            recovered.classList.remove('streaming');
+          } else {
+            addMessage(
+              'assistant',
+              '[error] Connection interrupted. Refresh to check the completed response.',
+            );
+          }
+        }
       } finally {
         streaming = false;
         setInputEnabled(true);
