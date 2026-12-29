@@ -10,9 +10,9 @@ import {
 	reconfigureBasin,
 } from "./generated/index.js";
 import type * as API from "./generated/types.gen.js";
-import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { toCamelCase } from "./internal/case-transform.js";
+import { toAPIBasinConfig, toSDKBasinConfig } from "./internal/config.js";
 import { optionalDate, responseDate } from "./internal/dates.js";
-import { toAPIStreamConfig, toSDKStreamConfig } from "./internal/mappers.js";
 import {
 	deleteResource,
 	provisionResultFromResponse,
@@ -29,32 +29,6 @@ function transformBasinInfo(basin: any): Types.BasinInfo {
 		location: basin.location,
 		createdAt: responseDate(basin.createdAt),
 		deletedAt: optionalDate(basin.deletedAt),
-	};
-}
-
-/** Convert SDK BasinConfig to API format. */
-function toAPIBasinConfig(
-	config: Types.BasinConfig | Types.ReconfigureBasinInput | null | undefined,
-	patch = false,
-): any {
-	if (config === null || config === undefined) return config;
-	return {
-		createStreamOnAppend: config.createStreamOnAppend,
-		createStreamOnRead: config.createStreamOnRead,
-		defaultStreamConfig: toAPIStreamConfig(config.defaultStreamConfig, patch),
-		streamCipher: config.streamCipher,
-	};
-}
-
-/** Convert API BasinConfig to SDK format. */
-function toSDKBasinConfig(config: API.BasinConfig): Types.BasinConfig {
-	const { default_stream_config, ...rest } = config;
-	return {
-		...toCamelCase<typeof rest>(rest),
-		defaultStreamConfig:
-			default_stream_config == null
-				? default_stream_config
-				: toSDKStreamConfig(default_stream_config),
 	};
 }
 
@@ -171,12 +145,11 @@ export class S2Basins {
 		withOpScope(op, () => validateBasinName(basin));
 		const requestToken = randomToken();
 		// Convert SDK config to API format (ageSecs → age)
-		const apiArgs = {
+		const body = {
 			basin,
 			location: args.location,
 			config: withOpScope(op, () => toAPIBasinConfig(args.config)),
 		};
-		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
@@ -271,13 +244,10 @@ export class S2Basins {
 		const basin = args?.basin;
 		const op = { operation: "ensureBasin", basin, readOnly: false };
 		withOpScope(op, () => validateBasinName(basin));
-		const apiArgs = {
-			location: args.location,
-			config: withOpScope(op, () => toAPIBasinConfig(args.config)),
-		};
-		const hasBody =
-			apiArgs.config !== undefined || apiArgs.location !== undefined;
-		const body = hasBody ? toSnakeCase<typeof apiArgs>(apiArgs) : undefined;
+		const location = args.location;
+		const config = withOpScope(op, () => toAPIBasinConfig(args.config));
+		const hasBody = config !== undefined || location !== undefined;
+		const body = hasBody ? { location, config } : undefined;
 		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
@@ -311,8 +281,10 @@ export class S2Basins {
 		const basin = args?.basin;
 		const op = { operation: "reconfigureBasin", basin, readOnly: false };
 		withOpScope(op, () => validateBasinName(basin));
-		const apiArgs = withOpScope(op, () => toAPIBasinConfig(args, true));
-		const body = toSnakeCase<typeof apiArgs>(apiArgs);
+		const body = withOpScope(
+			op,
+			() => toAPIBasinConfig(args, { patch: true, excludeKey: "basin" })!,
+		);
 		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
