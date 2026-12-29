@@ -262,7 +262,8 @@ export class S2Stream {
 	 * this handle. Sibling handles and already-opened sessions are unaffected.
 	 *
 	 * @throws {ValidationError} If `streamConfig` is invalid (for example, contains an
-	 * unrecognized `retentionPolicy` variant or an invalid whole-second duration).
+	 * unrecognized property, an unrecognized `retentionPolicy` variant, or an invalid
+	 * whole-second duration).
 	 * @throws {ClientClosedError} If the stream or client is closed.
 	 */
 	public withStreamConfig(streamConfig: Types.StreamConfig): S2Stream {

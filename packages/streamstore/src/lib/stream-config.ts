@@ -41,6 +41,13 @@ function validateAndSnapshotDeleteOnEmpty(
 			"Invalid streamConfig.deleteOnEmpty: expected an object or null",
 		);
 	}
+	for (const key of Object.keys(value)) {
+		if (key !== "minAgeSecs" && value[key] !== undefined) {
+			throw new ValidationError(
+				`Invalid streamConfig.deleteOnEmpty: unrecognized property ${JSON.stringify(key)}`,
+			);
+		}
+	}
 	const { minAgeSecs } = value;
 	if (minAgeSecs === undefined) {
 		return {};
@@ -81,6 +88,10 @@ function validateAndSnapshotTimestamping(
 				);
 			}
 			snapshot.uncapped = field;
+		} else {
+			throw new ValidationError(
+				`Invalid streamConfig.timestamping: unrecognized property ${JSON.stringify(key)}`,
+			);
 		}
 	}
 	return snapshot;
@@ -91,9 +102,9 @@ function validateAndSnapshotTimestamping(
  *
  * Returns `undefined` when unset (`undefined` or `null`).
  *
- * @throws {ValidationError} If `config` is not a plain object, contains an invalid
- * whole-second duration, or specifies a missing, ambiguous, or unrecognized
- * `retentionPolicy` variant.
+ * @throws {ValidationError} If `config` is not a plain object, contains an
+ * unrecognized property, contains an invalid whole-second duration, or
+ * specifies a missing, ambiguous, or unrecognized `retentionPolicy` variant.
  */
 export function resolveStreamConfig(
 	config: Types.StreamConfig | undefined | null,
@@ -121,6 +132,10 @@ export function resolveStreamConfig(
 			snapshot.storageClass = field;
 		} else if (key === "timestamping") {
 			snapshot.timestamping = validateAndSnapshotTimestamping(field);
+		} else {
+			throw new ValidationError(
+				`Invalid streamConfig: unrecognized property ${JSON.stringify(key)}`,
+			);
 		}
 	}
 	return snapshot;

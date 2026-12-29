@@ -10,7 +10,6 @@ import * as API from "../generated/types.gen.js";
 import { decodeFromBase64, encodeToBase64 } from "../lib/base64.js";
 import type * as InternalTypes from "../lib/stream/types.js";
 import * as Types from "../types.js";
-import { toCamelCase } from "./case-transform.js";
 import { integer, responseInteger, U32_MAX } from "./numbers.js";
 import { unknownVariant } from "./variants.js";
 
@@ -358,15 +357,40 @@ export function toAPIStreamConfig(
 export function toSDKStreamConfig(
 	config: API.StreamConfig,
 ): Types.StreamConfig {
-	const { retention_policy, ...rest } = config;
-	if (config.delete_on_empty?.min_age_secs !== undefined) {
-		responseInteger(
-			"delete_on_empty.min_age_secs",
-			config.delete_on_empty.min_age_secs,
-		);
+	const result: Types.StreamConfig = {};
+	if (config.delete_on_empty !== undefined) {
+		if (config.delete_on_empty === null) {
+			result.deleteOnEmpty = null;
+		} else {
+			const deleteOnEmpty: Types.DeleteOnEmptyConfig = {};
+			if (config.delete_on_empty.min_age_secs !== undefined) {
+				deleteOnEmpty.minAgeSecs = responseInteger(
+					"delete_on_empty.min_age_secs",
+					config.delete_on_empty.min_age_secs,
+				);
+			}
+			result.deleteOnEmpty = deleteOnEmpty;
+		}
 	}
-	return {
-		...toCamelCase<typeof rest>(rest),
-		retentionPolicy: toSDKRetentionPolicy(retention_policy),
-	};
+	if (config.retention_policy !== undefined) {
+		result.retentionPolicy = toSDKRetentionPolicy(config.retention_policy);
+	}
+	if (config.storage_class !== undefined) {
+		result.storageClass = config.storage_class;
+	}
+	if (config.timestamping !== undefined) {
+		if (config.timestamping === null) {
+			result.timestamping = null;
+		} else {
+			const timestamping: Types.TimestampingConfig = {};
+			if (config.timestamping.mode !== undefined) {
+				timestamping.mode = config.timestamping.mode;
+			}
+			if (config.timestamping.uncapped !== undefined) {
+				timestamping.uncapped = config.timestamping.uncapped;
+			}
+			result.timestamping = timestamping;
+		}
+	}
+	return result;
 }
