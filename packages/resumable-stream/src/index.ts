@@ -19,14 +19,13 @@ import {
 	isTerminalFence,
 	isTrimRecord,
 	persistToS2,
+	stoppingGenerationStart,
 	terminalFenceToken,
 } from "./protocol.js";
 import {
 	claimStream,
-	consumeGenerationSession,
 	isExpectedTakeover,
 	isMissingStreamError,
-	openGenerationSession,
 	readGenerationRecords,
 	readLastFence,
 	type TailedStringRecord,
@@ -295,6 +294,16 @@ async function* chunkedStringRecords(
 	}
 }
 
+// Best-effort GC backstop for idle streams abandoned between pulls without
+// cancel(). Streams with an active pending pull remain reachable until that
+// read settles, so consumers should still call cancel() explicitly.
+const streamFinalizer =
+	typeof FinalizationRegistry === "function"
+		? new FinalizationRegistry<() => void>((teardown) => {
+				teardown();
+			})
+		: undefined;
+
 function recordsToReadableStream(
 	streamId: string,
 	getIterator: () => AsyncIterator<TailedStringRecord>,
@@ -307,8 +316,10 @@ function recordsToReadableStream(
 	let iterator: AsyncIterator<TailedStringRecord> | undefined;
 	let cancelled = false;
 	let cleanupPromise: Promise<void> | undefined;
+	const unregisterToken = {};
 
 	const cleanup = (reason?: unknown) => {
+		streamFinalizer?.unregister(unregisterToken);
 		cleanupPromise ??= (async () => {
 			onAbort(reason);
 			try {
@@ -322,7 +333,7 @@ function recordsToReadableStream(
 
 	// highWaterMark: 0 ensures pull() runs strictly on demand and never opens
 	// an S2 read session if the caller discards the stream unread (SPEC R10).
-	return new ReadableStream<string>(
+	const stream = new ReadableStream<string>(
 		{
 			async pull(controller) {
 				try {
@@ -363,6 +374,14 @@ function recordsToReadableStream(
 		},
 		{ highWaterMark: 0 },
 	);
+	streamFinalizer?.register(
+		stream,
+		() => {
+			void cleanup().catch(() => {});
+		},
+		unregisterToken,
+	);
+	return stream;
 }
 
 /**
@@ -523,6 +542,46 @@ interface Generation {
 	done: boolean;
 }
 
+async function readSingleRecord(handle: S2Stream, start: ReadStart) {
+	return await handle
+		.read(
+			{ start, stop: { limits: { count: 1 }, waitSecs: 0 } },
+			{ as: "string" },
+		)
+		.then(
+			(batch) => batch.records[0],
+			(error: unknown) => {
+				if (
+					error instanceof ReadUnwrittenError ||
+					isMissingStreamError(error)
+				) {
+					return undefined;
+				}
+				throw error;
+			},
+		);
+}
+
+function parseOpeningClaim(
+	first:
+		| {
+				seqNum: number;
+				body: string;
+				headers: ReadonlyArray<readonly [string, string]>;
+		  }
+		| undefined,
+): { seqNum: number; token: string } | null {
+	if (
+		!first ||
+		!isFenceRecord(first) ||
+		isTerminalFence(first) ||
+		stoppingGenerationStart(first.body) !== undefined
+	) {
+		return null;
+	}
+	return { seqNum: first.seqNum, token: first.body };
+}
+
 /** Reads the generation a generic stream holds, or `null` if missing or its claim expired. */
 async function readGeneration(
 	s2: S2,
@@ -530,30 +589,15 @@ async function readGeneration(
 	streamId: string,
 ): Promise<Generation | null> {
 	const handle = s2.basin(basin).stream(streamId);
-	const readOne = (start: ReadStart) =>
-		handle
-			.read(
-				{ start, stop: { limits: { count: 1 }, waitSecs: 0 } },
-				{ as: "string" },
-			)
-			.then(
-				(batch) => batch.records[0],
-				(error: unknown) => {
-					if (
-						error instanceof ReadUnwrittenError ||
-						isMissingStreamError(error)
-					) {
-						return undefined;
-					}
-					throw error;
-				},
-			);
 	try {
-		const first = await readOne({ from: { seqNum: 0 }, clamp: true });
-		const last = first && (await readOne({ from: { tailOffset: 1 } }));
-		if (!first || !last) return null;
-		// Fail closed if the claim fence itself expired or only trims remain (R7).
-		if (!isFenceRecord(first) || isTerminalFence(first)) return null;
+		const first = await readSingleRecord(handle, {
+			from: { seqNum: 0 },
+			clamp: true,
+		});
+		const claim = parseOpeningClaim(first);
+		if (!claim) return null;
+		const last = await readSingleRecord(handle, { from: { tailOffset: 1 } });
+		if (!last) return null;
 		let done = isFenceRecord(last) && isTerminalFence(last);
 		if (isTrimRecord(last)) {
 			const { fence } = await readLastFence(handle);
@@ -561,8 +605,8 @@ async function readGeneration(
 			done = !fence.active;
 		}
 		return {
-			seqNum: first.seqNum,
-			token: first.body,
+			seqNum: claim.seqNum,
+			token: claim.token,
 			done,
 		};
 	} finally {
@@ -742,9 +786,31 @@ async function createResumableStream(
 }
 
 /**
+ * Probes the stream's opening claim fence with a one-shot read and closes its
+ * handle immediately. Returns `null` if the stream is missing, empty, or its
+ * opening claim expired.
+ */
+async function readOpeningClaim(
+	s2: S2,
+	basin: string,
+	streamId: string,
+): Promise<{ seqNum: number; token: string } | null> {
+	const handle = s2.basin(basin).stream(streamId);
+	try {
+		const first = await readSingleRecord(handle, {
+			from: { seqNum: 0 },
+			clamp: true,
+		});
+		return parseOpeningClaim(first);
+	} finally {
+		await handle.close?.();
+	}
+}
+
+/**
  * Reads one generation: `generation`, from its claim, or else the one the
  * stream starts with (SPEC 6.5 R1–R10, 6.6). Returns `null` if missing or its
- * claim expired, then pulls subsequent records on demand with backpressure.
+ * claim expired, and opens no live S2 read session until first pulled.
  */
 async function resumeStream(
 	streamId: string,
@@ -753,47 +819,23 @@ async function resumeStream(
 	config: S2Config,
 	generation?: Generation,
 ): Promise<ReadableStream<string> | null> {
-	const fromSeqNum = generation?.seqNum ?? 0;
 	debugLog("Resuming stream:", streamId);
-	const handle = s2.basin(config.basin).stream(streamId);
-	const readAbort = new AbortController();
-
-	try {
-		const opened = await openGenerationSession(handle, {
-			fromSeqNum,
-			expectedClaimSeqNum: generation?.seqNum,
-			expectedClaimToken: generation?.token,
-			signal: readAbort.signal,
-		});
-		if (!opened) {
-			debugLog("Stream not found or generation expired:", streamId);
-			await handle.close?.();
-			return null;
-		}
-		return recordsToReadableStream(
-			streamId,
-			() =>
-				consumeGenerationSession(handle, opened, {
-					streamName: streamId,
-					onForeignClaim: "error",
-					onErrorFence: "throw",
-					leaseDurationMs: config.leaseDurationMs,
-				})[Symbol.asyncIterator](),
-			(reason) => readAbort.abort(reason),
-			async (reason) => {
-				await opened.cleanup(reason);
-				await handle.close?.();
-			},
-			skipCharacters,
-		);
-	} catch (error: unknown) {
-		await handle.close?.();
-		if (isMissingStreamError(error)) {
-			debugLog("Stream not found:", streamId);
-			return null;
-		}
-		throw error;
+	const claim = generation
+		? { seqNum: generation.seqNum, token: generation.token }
+		: await readOpeningClaim(s2, config.basin, streamId);
+	if (!claim) {
+		debugLog("Stream not found or generation expired:", streamId);
+		return null;
 	}
+	return createLazyTailStream(
+		s2,
+		config.basin,
+		streamId,
+		claim.seqNum + 1,
+		claim.token,
+		skipCharacters,
+		{ leaseDurationMs: config.leaseDurationMs },
+	);
 }
 
 // Appends a terminal end- fence conditional on the active generation's claim token (SPEC 6.4).

@@ -187,7 +187,7 @@ Returns a `ResumableStreamContext`.
 | `close()` | `Promise<void>` | Closes the internally created `S2` client. No-op when `s2` was supplied by the caller. |
 
 - **`skip`**: Drops the specified number of leading UTF-16 code units from the stream output.
-- **Lazy readers**: Readers returned by `resumableStream` and `createNewResumableStream` open no S2 read session until first pulled, so discarding an unread stream (as in `consumeSseStream`) incurs no read traffic.
+- **Lazy readers**: Readers returned by `resumableStream`, `createNewResumableStream`, `resumeExistingStream`, and `resumeStream` open no live S2 read session until first pulled, so discarding an unread stream (as in `consumeSseStream`) leaks no open read session or handle (state checks perform only bounded probes that close before returning; if a generation expires before the first pull, the first pull fails with `StreamExpiredError`). Call `cancel()` if you stop consuming a stream after pulling.
 - **Error semantics**: `null` represents stream state only; S2 errors reject the returned promise. The only exception is `createNewResumableStream` (which the AI SDK's `consumeSseStream` does not await), which reports S2 errors to `onPersistError` and resolves to `null`.
 
 ## AI SDK

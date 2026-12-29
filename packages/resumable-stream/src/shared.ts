@@ -403,7 +403,9 @@ export async function openGenerationSession(
 		);
 	} catch (error) {
 		options.signal?.removeEventListener("abort", forwardAbort);
-		if (isMissingStreamError(error)) return null;
+		if (isMissingStreamError(error) || error instanceof ReadUnwrittenError) {
+			return null;
+		}
 		throw error;
 	}
 
@@ -454,9 +456,12 @@ export async function openGenerationSession(
 			result = await first;
 		}
 	} catch (error) {
+		const aborted = abort.signal.aborted;
 		await cleanup();
-		if (abort.signal.aborted) return null;
-		if (isMissingStreamError(error)) return null;
+		if (aborted) return null;
+		if (isMissingStreamError(error) || error instanceof ReadUnwrittenError) {
+			return null;
+		}
 		throw error;
 	}
 
