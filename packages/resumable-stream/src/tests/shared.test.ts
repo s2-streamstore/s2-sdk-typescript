@@ -17,6 +17,7 @@ import {
 	replayActiveGenerationStringRecords,
 	replaySessionStringRecords,
 	tailStringRecords,
+	toAbortableAsyncIterable,
 } from "../shared.js";
 
 it("PR #398: cancellation releases a reader while its transport is still opening", async () => {
@@ -1065,4 +1066,79 @@ describe("replaySessionStringRecords", () => {
 			{ body: "live", nextSeqNum: 3 },
 		]);
 	});
+});
+
+describe("toAbortableAsyncIterable", () => {
+	it("does not hang on abort when paused at yield or while iterator.return() is already in flight (bug_60882f2b)", async () => {
+		const runCase = async (abortDuringReturn: boolean) => {
+			const abort = new AbortController();
+			let releaseReturn!: () => void;
+			const returnStall = new Promise<void>((resolve) => {
+				releaseReturn = resolve;
+			});
+			let returnStarted!: () => void;
+			const returnInFlight = new Promise<void>((resolve) => {
+				returnStarted = resolve;
+			});
+			const onReturn = vi.fn(async () => {
+				returnStarted();
+				await returnStall;
+				return { done: true as const, value: undefined };
+			});
+
+			let calls = 0;
+			const source: AsyncIterable<string> = {
+				[Symbol.asyncIterator]() {
+					return {
+						next() {
+							calls += 1;
+							if (calls === 1) {
+								return Promise.resolve({ done: false, value: "first" });
+							}
+							return Promise.resolve({ done: true, value: undefined });
+						},
+						return: onReturn,
+					};
+				},
+			};
+
+			const received: string[] = [];
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				const drain = (async () => {
+					for await (const chunk of toAbortableAsyncIterable(
+						source,
+						abort.signal,
+					)) {
+						received.push(chunk);
+						if (abortDuringReturn) {
+							break;
+						}
+						abort.abort();
+					}
+				})();
+
+				if (abortDuringReturn) {
+					await returnInFlight;
+					abort.abort();
+				}
+
+				const outcome = await Promise.race([
+					drain.then(() => "settled" as const),
+					new Promise<"timed_out">((resolve) => {
+						timer = setTimeout(() => resolve("timed_out"), 500);
+					}),
+				]);
+				expect(outcome).toBe("settled");
+				expect(received).toEqual(["first"]);
+				expect(onReturn).toHaveBeenCalledOnce();
+			} finally {
+				clearTimeout(timer);
+				releaseReturn();
+			}
+		};
+
+		await runCase(false);
+		await runCase(true);
+	}, 2_000);
 });

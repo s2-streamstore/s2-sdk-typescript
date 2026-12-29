@@ -417,13 +417,18 @@ describeIf("resumable-stream/aisdk", () => {
 				});
 				const streamName = makeStreamName("stop");
 				let pulled = 0;
+				let exited = false;
 				async function* endless(): AsyncIterable<UIMessageChunk> {
-					yield { type: "start" };
-					yield { type: "text-start", id: "t" };
-					while (true) {
-						pulled += 1;
-						yield { type: "text-delta", id: "t", delta: "x" };
-						await sleep(20);
+					try {
+						yield { type: "start" };
+						yield { type: "text-start", id: "t" };
+						while (true) {
+							pulled += 1;
+							yield { type: "text-delta", id: "t", delta: "x" };
+							await sleep(20);
+						}
+					} finally {
+						exited = true;
 					}
 				}
 
@@ -434,7 +439,13 @@ describeIf("resumable-stream/aisdk", () => {
 				const chunks = await readSseResponse(res);
 				expect(chunks.at(-1)).toEqual({ type: "abort" });
 				await bg;
+				const pulledAtBg = pulled;
+				// Persistence settles without waiting on the in-flight sleep(20) inside
+				// next(); once that single call resolves, the queued return() exits the
+				// generator without pulling again.
+				await waitFor(() => exited);
 				const pulledAfterStop = pulled;
+				expect(pulledAfterStop).toBeLessThanOrEqual(pulledAtBg + 1);
 				await sleep(200);
 				expect(pulled).toBe(pulledAfterStop);
 
