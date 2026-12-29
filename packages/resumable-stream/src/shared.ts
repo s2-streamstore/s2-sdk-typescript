@@ -1447,13 +1447,29 @@ export async function* tailStringRecords(
 				const currentReconnects = session.reconnects?.() ?? 0;
 				if (currentReconnects !== seenReconnects) {
 					seenReconnects = currentReconnects;
-					if (incarnation !== undefined) {
+					// Verify incarnation on reconnect once the tail has progressed or
+					// already observed record 0. Fail closed if record 0 cannot be
+					// verified on the reconnected stream (including unknown-to-unknown,
+					// SPEC A5/I5/D4), except when receiving the initial record 0 of a
+					// fresh stream before any delivery.
+					if (
+						typeof stream.read === "function" &&
+						(incarnation !== undefined ||
+							delivered ||
+							startSeq > 0 ||
+							result.value.seqNum > 0)
+					) {
 						const currentIncarnation = await readStreamIncarnation(
 							stream,
 							abort.signal,
 						);
 						if (abort.signal.aborted) return;
-						if (currentIncarnation !== incarnation) return;
+						if (
+							currentIncarnation === undefined ||
+							currentIncarnation !== incarnation
+						) {
+							return;
+						}
 					}
 				}
 				delivered = true;

@@ -1068,6 +1068,193 @@ describe("replaySessionStringRecords", () => {
 	});
 });
 
+describe("tailStringRecords: delete-and-recreate without record 0 (bug_3d484a0d)", () => {
+	const ts = 10_000_000;
+
+	it("closes cleanly on reconnect after delete-and-recreate even when record 0 was unreadable", async () => {
+		let currentRecords: ReadRecord<"string">[] = [
+			readRecord({ seqNum: 5, body: "old-chunk", timestamp: ts }),
+		];
+		let reconnectCount = 0;
+
+		const handle = {
+			async read(input?: {
+				start?: { from?: { seqNum?: number; tailOffset?: number } };
+				stop?: { limits?: { count?: number } };
+			}) {
+				const fromSeq = input?.start?.from?.seqNum ?? 0;
+				const count = input?.stop?.limits?.count ?? currentRecords.length;
+				return {
+					records: currentRecords
+						.filter((r) => r.seqNum >= fromSeq)
+						.slice(0, count),
+				};
+			},
+			async readSession() {
+				let step = 0;
+				const stream = new ReadableStream<ReadRecord<"string">>(
+					{
+						pull(controller) {
+							step += 1;
+							if (step === 1) {
+								controller.enqueue(currentRecords[0]!);
+								return;
+							}
+							if (step === 2) {
+								currentRecords = [
+									readRecord({
+										seqNum: 0,
+										body: "recreated-incarnation-claim",
+										headers: [["", "fence"]],
+										timestamp: ts + 1000,
+									}),
+									readRecord({
+										seqNum: 6,
+										body: "leaked-from-new-incarnation",
+										timestamp: ts + 1000,
+									}),
+								];
+								reconnectCount = 1;
+								controller.enqueue(currentRecords[1]!);
+								return;
+							}
+							controller.close();
+						},
+					},
+					{ highWaterMark: 0 },
+				);
+				return Object.assign(stream, {
+					reconnects: () => reconnectCount,
+				});
+			},
+			async close() {},
+		};
+
+		const records = await drainAsyncIterable(tailStringRecords(handle as any));
+		expect(records).toEqual([{ body: "old-chunk", nextSeqNum: 6 }]);
+	});
+
+	it("fails closed on reconnect when record 0 is unreadable both before and after reconnect", async () => {
+		let currentRecords: ReadRecord<"string">[] = [
+			readRecord({ seqNum: 5, body: "old-chunk", timestamp: ts }),
+		];
+		let reconnectCount = 0;
+
+		const handle = {
+			async read(input?: {
+				start?: { from?: { seqNum?: number; tailOffset?: number } };
+				stop?: { limits?: { count?: number } };
+			}) {
+				const fromSeq = input?.start?.from?.seqNum ?? 0;
+				const count = input?.stop?.limits?.count ?? currentRecords.length;
+				return {
+					records: currentRecords
+						.filter((r) => r.seqNum >= fromSeq)
+						.slice(0, count),
+				};
+			},
+			async readSession() {
+				let step = 0;
+				const stream = new ReadableStream<ReadRecord<"string">>(
+					{
+						pull(controller) {
+							step += 1;
+							if (step === 1) {
+								controller.enqueue(currentRecords[0]!);
+								return;
+							}
+							if (step === 2) {
+								currentRecords = [
+									readRecord({
+										seqNum: 6,
+										body: "unverifiable-after-reconnect",
+										timestamp: ts + 1000,
+									}),
+								];
+								reconnectCount = 1;
+								controller.enqueue(currentRecords[0]!);
+								return;
+							}
+							controller.close();
+						},
+					},
+					{ highWaterMark: 0 },
+				);
+				return Object.assign(stream, {
+					reconnects: () => reconnectCount,
+				});
+			},
+			async close() {},
+		};
+
+		const records = await drainAsyncIterable(tailStringRecords(handle as any));
+		expect(records).toEqual([{ body: "old-chunk", nextSeqNum: 6 }]);
+	});
+
+	it("does not drop a fresh stream that reconnects before its initial record 0 arrives", async () => {
+		let currentRecords: ReadRecord<"string">[] = [];
+		let reconnectCount = 0;
+
+		const handle = {
+			async read(input?: {
+				start?: { from?: { seqNum?: number; tailOffset?: number } };
+				stop?: { limits?: { count?: number } };
+			}) {
+				const fromSeq = input?.start?.from?.seqNum ?? 0;
+				const count = input?.stop?.limits?.count ?? currentRecords.length;
+				return {
+					records: currentRecords
+						.filter((r) => r.seqNum >= fromSeq)
+						.slice(0, count),
+				};
+			},
+			async readSession() {
+				let step = 0;
+				const stream = new ReadableStream<ReadRecord<"string">>(
+					{
+						pull(controller) {
+							step += 1;
+							if (step === 1) {
+								currentRecords = [
+									readRecord({
+										seqNum: 0,
+										body: "first-claim",
+										headers: [["", "fence"]],
+										timestamp: ts,
+									}),
+									readRecord({ seqNum: 1, body: "hello", timestamp: ts }),
+								];
+								reconnectCount = 1;
+								controller.enqueue(currentRecords[0]!);
+								return;
+							}
+							if (step === 2) {
+								controller.enqueue(currentRecords[1]!);
+								return;
+							}
+							controller.close();
+						},
+					},
+					{ highWaterMark: 0 },
+				);
+				return Object.assign(stream, {
+					reconnects: () => reconnectCount,
+				});
+			},
+			async close() {},
+		};
+
+		const records = await drainAsyncIterable(tailStringRecords(handle as any));
+		expect(records).toEqual([
+			{
+				body: "hello",
+				nextSeqNum: 2,
+				cursor: expect.stringMatching(/^[0-9a-f]{16}:2$/),
+			},
+		]);
+	});
+});
+
 describe("toAbortableAsyncIterable", () => {
 	it("does not hang on abort when paused at yield or while iterator.return() is already in flight (bug_60882f2b)", async () => {
 		const runCase = async (abortDuringReturn: boolean) => {
