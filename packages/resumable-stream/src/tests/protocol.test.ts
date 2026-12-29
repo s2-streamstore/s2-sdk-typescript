@@ -1309,6 +1309,16 @@ describe("Vercel resumable-stream drop-in context", () => {
 		let pulled = 0;
 		let readSignal: AbortSignal | undefined;
 		const fakeHandle = {
+			async read(input?: {
+				start?: { from?: { seqNum?: number } };
+				stop?: { limits?: { count?: number } };
+			}) {
+				const fromSeq = input?.start?.from?.seqNum ?? 0;
+				const count = input?.stop?.limits?.count ?? records.length;
+				return {
+					records: records.filter((r) => r.seqNum >= fromSeq).slice(0, count),
+				};
+			},
 			async readSession(_input?: unknown, options?: { signal?: AbortSignal }) {
 				readSignal = options?.signal;
 				let index = 0;
@@ -1345,6 +1355,189 @@ describe("Vercel resumable-stream drop-in context", () => {
 
 		await reader.cancel("client disconnected");
 		expect(readSignal?.aborted).toBe(true);
+		reader.releaseLock();
+	}, 3_000);
+
+	// Detail bug_4a4194f0: resumeStream, resumeExistingStream, and
+	// resumableStream's rejoin path must not eagerly open an S2 read session
+	// before first pull (SPEC R10 / I11), so discarding the stream unread
+	// leaves no open session or stream handle behind.
+	it("does not open an S2 readSession until first pull in resumeStream, resumeExistingStream, and resumableStream rejoin", async () => {
+		const records: ReadRecord<"string">[] = [
+			{
+				seqNum: 0,
+				body: "session-active",
+				headers: [["", "fence"]],
+				timestamp: Date.now(),
+			},
+			{ seqNum: 1, body: "hello", headers: [], timestamp: Date.now() },
+		];
+		let readSessionCalls = 0;
+		let openHandles = 0;
+		const s2 = {
+			basin: () => ({
+				stream: () => {
+					openHandles += 1;
+					let closed = false;
+					return {
+						async append() {
+							throw new FencingTokenMismatchError({
+								message: "in use",
+								currentFencingToken: "session-active",
+							});
+						},
+						async checkTail() {
+							return { tail: { seqNum: records.length, timestamp: 0 } };
+						},
+						async read(input?: {
+							start?: { from?: { seqNum?: number; tailOffset?: number } };
+							stop?: { limits?: { count?: number } };
+						}) {
+							const from = input?.start?.from;
+							const count = input?.stop?.limits?.count ?? records.length;
+							const slice =
+								from?.tailOffset !== undefined
+									? records.slice(-from.tailOffset)
+									: records.filter((r) => r.seqNum >= (from?.seqNum ?? 0));
+							return { records: slice.slice(0, count) };
+						},
+						async readSession() {
+							readSessionCalls += 1;
+							return new ReadableStream<ReadRecord<"string">>({
+								start(controller) {
+									for (const r of records) controller.enqueue(r);
+									controller.enqueue({
+										seqNum: 2,
+										body: "end-0-done",
+										headers: [["", "fence"]],
+										timestamp: Date.now(),
+									});
+									controller.close();
+								},
+							});
+						},
+						async close() {
+							if (!closed) {
+								closed = true;
+								openHandles -= 1;
+							}
+						},
+					};
+				},
+			}),
+		} as unknown as S2;
+
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2,
+			basin: "test-basin",
+		});
+
+		// Discard all three streams unread without calling cancel().
+		const s1 = await ctx.resumeStream("live");
+		const s2Stream = await ctx.resumeExistingStream("live");
+		const s3 = await ctx.resumableStream("live", () => new ReadableStream());
+		expect(s1).not.toBeNull();
+		expect(s2Stream).not.toBeNull();
+		expect(s3).not.toBeNull();
+		expect(readSessionCalls).toBe(0);
+		expect(openHandles).toBe(0);
+
+		// Pulling actually opens the read session, delivers data, and closes the handle.
+		const reader = s1!.getReader();
+		expect(await reader.read()).toEqual({ done: false, value: "hello" });
+		expect(await reader.read()).toEqual({ done: true, value: undefined });
+		reader.releaseLock();
+		expect(readSessionCalls).toBe(1);
+		expect(openHandles).toBe(0);
+	}, 3_000);
+
+	// Regression for openGenerationSession error classification (SPEC R9):
+	// an S2 error on the deferred first pull must propagate as that error,
+	// not be misclassified as StreamExpiredError because cleanup() aborts.
+	it("propagates non-missing S2 errors on the deferred first pull of resumeStream", async () => {
+		const authErr = new ServerError({
+			message: "forbidden",
+			status: 403,
+			code: "permission_denied",
+		});
+		const claimRecord: ReadRecord<"string"> = {
+			seqNum: 0,
+			body: "session-active",
+			headers: [["", "fence"]],
+			timestamp: Date.now(),
+		};
+		const s2 = {
+			basin: () => ({
+				stream: () => ({
+					async read() {
+						return { records: [claimRecord] };
+					},
+					async readSession() {
+						return new ReadableStream<ReadRecord<"string">>({
+							pull() {
+								return Promise.reject(authErr);
+							},
+						});
+					},
+					async close() {},
+				}),
+			}),
+		} as unknown as S2;
+
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2,
+			basin: "test-basin",
+		});
+		const stream = await ctx.resumeStream("auth-fail");
+		expect(stream).not.toBeNull();
+		const reader = stream!.getReader();
+		await expect(reader.read()).rejects.toBe(authErr);
+		reader.releaseLock();
+	}, 3_000);
+
+	// Regression: if a stream is deleted and recreated with a shorter tail
+	// between the probe and first pull, ReadUnwrittenError maps to
+	// StreamExpiredError (not raw ReadUnwrittenError).
+	it("maps ReadUnwrittenError on deferred first pull to StreamExpiredError", async () => {
+		const claimRecord: ReadRecord<"string"> = {
+			seqNum: 2,
+			body: "session-active",
+			headers: [["", "fence"]],
+			timestamp: Date.now(),
+		};
+		const s2 = {
+			basin: () => ({
+				stream: () => ({
+					async read() {
+						return { records: [claimRecord] };
+					},
+					async readSession() {
+						return new ReadableStream<ReadRecord<"string">>({
+							pull() {
+								return Promise.reject(
+									new ReadUnwrittenError({ tail: { seqNum: 1, timestamp: 0 } }),
+								);
+							},
+						});
+					},
+					async close() {},
+				}),
+			}),
+		} as unknown as S2;
+
+		const ctx = createResumableStreamContext({
+			waitUntil: null,
+			s2,
+			basin: "test-basin",
+		});
+		const stream = await ctx.resumeStream("recreated-shorter");
+		expect(stream).not.toBeNull();
+		const reader = stream!.getReader();
+		await expect(reader.read()).rejects.toMatchObject({
+			name: "StreamExpiredError",
+		});
 		reader.releaseLock();
 	}, 3_000);
 
