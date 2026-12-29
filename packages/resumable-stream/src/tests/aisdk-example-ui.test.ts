@@ -184,13 +184,34 @@ function sseResponse(frames: Array<Record<string, unknown> | "[DONE]">) {
 	);
 }
 
+function parsePostedMessage(init?: RequestInit): {
+	id?: string;
+	role: string;
+	content: string;
+} {
+	const body = JSON.parse(String(init?.body ?? "{}")) as {
+		message: { id?: string; role: string; content: string };
+	};
+	return body.message;
+}
+
 describe("AI SDK resumable chat UI recovery (bug_8a2a1a9b)", () => {
-	it("preserves draft and SSE error feedback on 409 busy replay", async () => {
+	it("refreshes the competing prompt and preserves draft + SSE error feedback on 409 busy replay", async () => {
 		let streamCalls = 0;
+		let historyCalls = 0;
 		const ui = await createHarness(async (input, init) => {
 			const url = String(input);
 			if (url.includes("/history")) {
-				return Response.json({ messages: [{ role: "user", content: "old" }] });
+				historyCalls += 1;
+				return Response.json({
+					messages:
+						historyCalls === 1
+							? [{ role: "user", content: "old" }]
+							: [
+									{ role: "user", content: "old" },
+									{ id: "peer-turn", role: "user", content: "peer prompt" },
+								],
+				});
 			}
 			if (init?.method === "POST") {
 				return new Response("Stream already in use", { status: 409 });
@@ -209,12 +230,15 @@ describe("AI SDK resumable chat UI recovery (bug_8a2a1a9b)", () => {
 		ui.input.value = "my draft";
 		await ui.send();
 		expect(ui.input.value).toBe("my draft");
-		const bubbles = ui.bubbles();
-		expect(
-			bubbles.some((b) => b.text.includes("The previous turn failed")),
-		).toBe(true);
-		expect(bubbles.some((b) => b.text.includes("[error] provider down"))).toBe(
+		const texts = ui.bubbles().map((b) => b.text);
+		// Competing tab's persisted prompt is loaded, followed by error bubble and busy notice.
+		expect(texts).toContain("peer prompt");
+		expect(texts.some((t) => t.includes("[error] provider down"))).toBe(true);
+		expect(texts.some((t) => t.includes("The previous turn failed"))).toBe(
 			true,
+		);
+		expect(texts.indexOf("peer prompt")).toBeLessThan(
+			texts.findIndex((t) => t.includes("[error] provider down")),
 		);
 	});
 
@@ -242,307 +266,397 @@ describe("AI SDK resumable chat UI recovery (bug_8a2a1a9b)", () => {
 		expect(ui.bubbles().some((b) => b.text === "keep me")).toBe(true);
 	});
 
-	it("keeps an explicitly uncertain state instead of restoring draft on rejected fetch before history updates", async () => {
+	it("does not let another tab's identical prompt confirm a rejected POST or skip replay", async () => {
+		// Case 1: peer tab commits identical "continue" before this tab's POST fails.
+		{
+			let historyCalls = 0;
+			const ui = await createHarness(async (input, init) => {
+				const url = String(input);
+				if (url.includes("/history")) {
+					historyCalls += 1;
+					if (historyCalls === 1) return Response.json({ messages: [] });
+					return Response.json({
+						messages: [
+							{ id: "peer-1", role: "user", content: "continue" },
+							{ role: "assistant", content: "peer answer" },
+						],
+					});
+				}
+				if (init?.method === "POST") {
+					throw new TypeError("connection dropped before headers");
+				}
+				if (url.includes("/stream")) return new Response(null, { status: 204 });
+				throw new Error(`unexpected ${url}`);
+			});
+
+			ui.input.value = "continue";
+			await ui.send();
+			expect(ui.input.value).toBe("");
+			const texts = ui.bubbles().map((b) => b.text);
+			expect(texts).toContain("continue");
+			expect(
+				texts.some((t) =>
+					t.includes("Refresh to check whether it was accepted"),
+				),
+			).toBe(true);
+		}
+
+		// Case 2: peer tab already committed "continue"; this tab's accepted 200
+		// POST for "continue" truncates mid-stream -> must NOT match peer's turn
+		// and must still replay this tab's active stream.
+		{
+			let streamRecoveries = 0;
+			let postedTurnId: string | undefined;
+			let history: Array<{ id?: string; role: string; content: string }> = [];
+			const ui = await createHarness(async (input, init) => {
+				const url = String(input);
+				if (url.includes("/history")) {
+					return Response.json({ messages: history });
+				}
+				if (init?.method === "POST") {
+					const msg = parsePostedMessage(init);
+					postedTurnId = msg.id;
+					history = [
+						{ id: "peer-1", role: "user", content: "continue" },
+						{ role: "assistant", content: "peer answer" },
+						{ id: postedTurnId, role: "user", content: "continue" },
+					];
+					return sseResponse([{ type: "text-delta", delta: "half" }]);
+				}
+				if (url.includes("/stream")) {
+					if (!postedTurnId) return new Response(null, { status: 204 });
+					streamRecoveries += 1;
+					history = [
+						...history,
+						{ role: "assistant", content: "my real answer" },
+					];
+					return sseResponse([
+						{ type: "text-delta", delta: "my real answer" },
+						{ type: "finish" },
+						"[DONE]",
+					]);
+				}
+				throw new Error(`unexpected ${url}`);
+			});
+
+			ui.input.value = "continue";
+			await ui.send();
+			expect(streamRecoveries).toBe(1);
+			expect(ui.bubbles().map((b) => b.text)).toEqual([
+				"continue",
+				"peer answer",
+				"continue",
+				"my real answer",
+			]);
+		}
+	});
+
+	it("keeps the accepted user prompt visible when recovery /history lags behind the 200 claim", async () => {
+		let posted = false;
+		let postTurnId: string | undefined;
+		let replayed = false;
 		const ui = await createHarness(async (input, init) => {
 			const url = String(input);
 			if (url.includes("/history")) {
+				// Before replay completes, history has NOT persisted the new user prompt yet.
+				if (!replayed) {
+					return Response.json({
+						messages: [{ role: "user", content: "older" }],
+					});
+				}
 				return Response.json({
 					messages: [
-						{ role: "user", content: "prev" },
-						{ role: "assistant", content: "prev-reply" },
+						{ role: "user", content: "older" },
+						{ id: postTurnId, role: "user", content: "accepted prompt" },
+						{ role: "assistant", content: "recovered reply" },
 					],
 				});
 			}
 			if (init?.method === "POST") {
-				throw new TypeError("connection dropped before headers");
+				posted = true;
+				postTurnId = parsePostedMessage(init).id;
+				// Truncated SSE before server persisted the user record to history.
+				return sseResponse([{ type: "text-delta", delta: "part" }]);
 			}
-			if (url.includes("/stream")) return new Response(null, { status: 204 });
+			if (url.includes("/stream")) {
+				if (!posted) return new Response(null, { status: 204 });
+				replayed = true;
+				return sseResponse([
+					{ type: "text-delta", delta: "recovered reply" },
+					{ type: "finish" },
+					"[DONE]",
+				]);
+			}
 			throw new Error(`unexpected ${url}`);
 		});
 
-		ui.input.value = "maybe accepted";
+		ui.input.value = "accepted prompt";
 		await ui.send();
-		expect(ui.input.value).toBe("");
-		const bubbles = ui.bubbles();
-		expect(bubbles.some((b) => b.text === "maybe accepted")).toBe(true);
-		expect(
-			bubbles.some((b) =>
-				b.text.includes("Refresh to check whether it was accepted"),
-			),
-		).toBe(true);
+		expect(ui.bubbles().map((b) => b.text)).toEqual([
+			"older",
+			"accepted prompt",
+			"recovered reply",
+		]);
 	});
 
-	it("recovers cleanly after an early SSE error before user append and on cleanly truncated SSE", async () => {
-		let postCount = 0;
-		let history: Array<{ role: string; content: string }> = [];
-		let streamRecoveries = 0;
+	it("reconciles an accepted turn by turnId after a rejected POST", async () => {
+		let history: Array<{ id?: string; role: string; content: string }> = [];
 		const ui = await createHarness(async (input, init) => {
 			const url = String(input);
 			if (url.includes("/history")) {
 				return Response.json({ messages: history });
 			}
 			if (init?.method === "POST") {
-				postCount += 1;
-				if (postCount === 1) {
-					// Early error before server persisted the user message: history stays empty.
-					return sseResponse([
-						{ type: "error", errorText: "failed before history write" },
-					]);
-				}
-				if (postCount === 2) {
-					// Accepted turn whose fetch rejects after history already recorded it.
-					history = [
-						{ role: "user", content: "second" },
-						{ role: "assistant", content: "second-reply" },
-					];
-					throw new TypeError("dropped headers");
-				}
-				// Post 3: cleanly truncated SSE body without finish or [DONE].
-				history = [...history, { role: "user", content: "third" }];
-				return sseResponse([{ type: "text-delta", delta: "half" }]);
-			}
-			if (url.includes("/stream")) {
-				if (postCount === 3) {
-					streamRecoveries += 1;
-					history = [
-						...history,
-						{ role: "assistant", content: "half-and-rest" },
-					];
-					return sseResponse([
-						{ type: "text-delta", delta: "half-and-rest" },
-						{ type: "finish" },
-						"[DONE]",
-					]);
-				}
-				return new Response(null, { status: 204 });
-			}
-			throw new Error(`unexpected ${url}`);
-		});
-
-		// Turn 1: early SSE error; committedHistoryCount must sync to 0, not guess 1.
-		ui.input.value = "first";
-		await ui.send();
-
-		// Turn 2: rejected fetch after server recorded it at index 0 -> must reconcile, not restore draft.
-		ui.input.value = "second";
-		await ui.send();
-		expect(ui.input.value).toBe("");
-		expect(ui.bubbles().map((b) => b.text)).toEqual(["second", "second-reply"]);
-
-		// Turn 3: cleanly truncated SSE without finish/[DONE] -> must trigger recovery.
-		ui.input.value = "third";
-		await ui.send();
-		expect(streamRecoveries).toBe(1);
-		expect(ui.bubbles().map((b) => b.text)).toEqual([
-			"second",
-			"second-reply",
-			"third",
-			"half-and-rest",
-		]);
-	});
-
-	it("keeps uncertain state instead of misidentifying an earlier identical message after failed history sync", async () => {
-		let historyCalls = 0;
-		let postCalls = 0;
-		const ui = await createHarness(async (input, init) => {
-			const url = String(input);
-			if (url.includes("/history")) {
-				historyCalls += 1;
-				if (historyCalls === 1) return Response.json({ messages: [] });
-				// Post-completion sync after turn 1 fails with 503.
-				if (historyCalls === 2)
-					return new Response("unavailable", { status: 503 });
-				// History after turn 2's rejected POST still has only turn 1.
-				return Response.json({
-					messages: [
-						{ role: "user", content: "continue" },
-						{ role: "assistant", content: "old answer" },
-					],
-				});
-			}
-			if (init?.method === "POST") {
-				postCalls += 1;
-				if (postCalls === 1) {
-					return sseResponse([
-						{ type: "text-delta", delta: "old answer" },
-						{ type: "finish" },
-						"[DONE]",
-					]);
-				}
-				throw new TypeError("network failure before dispatch");
+				const msg = parsePostedMessage(init);
+				history = [
+					{ id: msg.id, role: "user", content: msg.content },
+					{ role: "assistant", content: "committed reply" },
+				];
+				throw new TypeError("dropped headers");
 			}
 			if (url.includes("/stream")) return new Response(null, { status: 204 });
 			throw new Error(`unexpected ${url}`);
 		});
 
-		ui.input.value = "continue";
+		ui.input.value = "hello";
 		await ui.send();
-
-		ui.input.value = "continue";
-		await ui.send();
-		const texts = ui.bubbles().map((b) => b.text);
-		expect(texts.filter((t) => t === "continue")).toHaveLength(2);
-		expect(
-			texts.some((t) => t.includes("Refresh to check whether it was accepted")),
-		).toBe(true);
+		expect(ui.input.value).toBe("");
+		expect(ui.bubbles().map((b) => b.text)).toEqual([
+			"hello",
+			"committed reply",
+		]);
 	});
 
-	it("invalidates baseline when /history fails during truncated-SSE or 409 recovery, or after an uncertain POST", async () => {
-		// Case 1: truncated SSE + 503 recovery /history + 204 /stream, then resend identical text.
+	it("does not report a competing turn finished after a local turn or attach a peer answer under the local prompt", async () => {
+		// Case 1: complete a local turn, then get 409 before the peer persists its prompt.
 		{
-			let step = 0;
+			let history: Array<{ id?: string; role: string; content: string }> = [];
+			let postCount = 0;
 			const ui = await createHarness(async (input, init) => {
 				const url = String(input);
 				if (url.includes("/history")) {
-					if (step === 0) return Response.json({ messages: [] });
-					if (step === 1) return new Response("unavailable", { status: 503 });
-					return Response.json({
-						messages: [
-							{ role: "user", content: "continue" },
-							{ role: "assistant", content: "old answer" },
-						],
-					});
+					return Response.json({ messages: history });
 				}
 				if (init?.method === "POST") {
-					step += 1;
-					if (step === 1) {
-						return sseResponse([{ type: "text-delta", delta: "half" }]);
+					postCount += 1;
+					if (postCount === 1) {
+						const msg = parsePostedMessage(init);
+						history = [
+							{ id: msg.id, role: "user", content: msg.content },
+							{ role: "assistant", content: "local answer" },
+						];
+						return sseResponse([
+							{ type: "text-delta", delta: "local answer" },
+							{ type: "finish" },
+							"[DONE]",
+						]);
 					}
-					throw new TypeError("offline");
+					return new Response("Stream already in use", { status: 409 });
 				}
 				if (url.includes("/stream")) return new Response(null, { status: 204 });
 				throw new Error(`unexpected ${url}`);
 			});
-			ui.input.value = "continue";
+
+			ui.input.value = "first";
 			await ui.send();
-			ui.input.value = "continue";
+			ui.input.value = "second";
 			await ui.send();
+			expect(ui.input.value).toBe("second");
+			const texts = ui.bubbles().map((b) => b.text);
+			expect(texts.some((t) => t.includes("The previous turn finished"))).toBe(
+				false,
+			);
 			expect(
-				ui
-					.bubbles()
-					.some((b) =>
-						b.text.includes("Refresh to check whether it was accepted"),
-					),
+				texts.some((t) => t.includes("Another response was in progress")),
 			).toBe(true);
 		}
 
-		// Case 2: 409 + 204 /stream + 503 /history reload, then resend identical text.
+		// Case 2: rejected POST followed by a peer tab's replay must reconcile
+		// the peer's prompt + answer before showing our unconfirmed prompt.
 		{
-			let postCount = 0;
-			let historyCount = 0;
+			let streamCalls = 0;
+			let historyCalls = 0;
 			const ui = await createHarness(async (input, init) => {
 				const url = String(input);
 				if (url.includes("/history")) {
-					historyCount += 1;
-					if (historyCount === 1) return Response.json({ messages: [] });
-					if (historyCount === 2)
-						return new Response("unavailable", { status: 503 });
+					historyCalls += 1;
+					if (historyCalls === 1) return Response.json({ messages: [] });
 					return Response.json({
 						messages: [
-							{ role: "user", content: "continue" },
+							{ id: "peer-1", role: "user", content: "peer question" },
 							{ role: "assistant", content: "peer answer" },
 						],
 					});
 				}
 				if (init?.method === "POST") {
-					postCount += 1;
-					if (postCount === 1) return new Response("busy", { status: 409 });
-					throw new TypeError("offline");
+					throw new TypeError("network drop");
 				}
-				if (url.includes("/stream")) return new Response(null, { status: 204 });
+				if (url.includes("/stream")) {
+					streamCalls += 1;
+					if (streamCalls === 1) return new Response(null, { status: 204 });
+					return sseResponse([
+						{ type: "text-delta", delta: "peer answer" },
+						{ type: "finish" },
+						"[DONE]",
+					]);
+				}
 				throw new Error(`unexpected ${url}`);
 			});
-			ui.input.value = "continue";
+
+			ui.input.value = "my different question";
 			await ui.send();
-			// Draft was preserved on 409; send again with rejected POST.
-			await ui.send();
+			const texts = ui.bubbles().map((b) => b.text);
+			expect(texts.slice(0, 3)).toEqual([
+				"peer question",
+				"peer answer",
+				"my different question",
+			]);
 			expect(
-				ui
-					.bubbles()
-					.some((b) =>
-						b.text.includes("Refresh to check whether it was accepted"),
-					),
+				texts[3]?.includes("Refresh to check whether it was accepted"),
 			).toBe(true);
 		}
 
-		// Case 3: uncertain POST whose /history returned empty, then turn lands late before next send.
+		// Case 3: rejected POST + peer replay + /history 503 must still drop the
+		// unconfirmed replay bubble rather than leaving it under the local prompt.
+		{
+			let streamCalls = 0;
+			let historyCalls = 0;
+			const ui = await createHarness(async (input, init) => {
+				const url = String(input);
+				if (url.includes("/history")) {
+					historyCalls += 1;
+					if (historyCalls === 1) return Response.json({ messages: [] });
+					return new Response("unavailable", { status: 503 });
+				}
+				if (init?.method === "POST") {
+					throw new TypeError("network drop");
+				}
+				if (url.includes("/stream")) {
+					streamCalls += 1;
+					if (streamCalls === 1) return new Response(null, { status: 204 });
+					return sseResponse([
+						{ type: "text-delta", delta: "peer answer" },
+						{ type: "finish" },
+						"[DONE]",
+					]);
+				}
+				throw new Error(`unexpected ${url}`);
+			});
+
+			ui.input.value = "my prompt";
+			await ui.send();
+			const texts = ui.bubbles().map((b) => b.text);
+			expect(texts).not.toContain("peer answer");
+			expect(texts[0]).toBe("my prompt");
+			expect(
+				texts[1]?.includes("Refresh to check whether it was accepted"),
+			).toBe(true);
+		}
+
+		// Case 4: truncated 200 -> successful replay -> 503 history sync -> 409
+		// with 204 /stream and unchanged history must NOT claim the peer finished.
 		{
 			let postCount = 0;
 			let historyCount = 0;
+			let localHistory: Array<{ id?: string; role: string; content: string }> =
+				[];
 			const ui = await createHarness(async (input, init) => {
 				const url = String(input);
 				if (url.includes("/history")) {
 					historyCount += 1;
-					if (historyCount <= 2) return Response.json({ messages: [] });
+					if (historyCount === 1) return Response.json({ messages: [] });
+					if (historyCount === 2) {
+						return Response.json({ messages: localHistory.slice(0, 1) });
+					}
+					if (historyCount === 3) {
+						return new Response("unavailable", { status: 503 });
+					}
+					return Response.json({ messages: localHistory });
+				}
+				if (init?.method === "POST") {
+					postCount += 1;
+					if (postCount === 1) {
+						const msg = parsePostedMessage(init);
+						localHistory = [
+							{ id: msg.id, role: "user", content: msg.content },
+							{ role: "assistant", content: "recovered answer" },
+						];
+						return sseResponse([{ type: "text-delta", delta: "half" }]);
+					}
+					return new Response("Stream already in use", { status: 409 });
+				}
+				if (url.includes("/stream")) {
+					if (postCount === 1) {
+						return sseResponse([
+							{ type: "text-delta", delta: "recovered answer" },
+							{ type: "finish" },
+							"[DONE]",
+						]);
+					}
+					return new Response(null, { status: 204 });
+				}
+				throw new Error(`unexpected ${url}`);
+			});
+
+			ui.input.value = "first";
+			await ui.send();
+			ui.input.value = "second";
+			await ui.send();
+			const texts = ui.bubbles().map((b) => b.text);
+			expect(texts.some((t) => t.includes("The previous turn finished"))).toBe(
+				false,
+			);
+			expect(
+				texts.some((t) => t.includes("Another response was in progress")),
+			).toBe(true);
+		}
+
+		// Case 5: 409 -> successful replay -> 503 /history reload -> subsequent 409
+		// with 204 /stream and peer turn in history must NOT claim the second peer finished.
+		{
+			let historyCount = 0;
+			let streamCount = 0;
+			const ui = await createHarness(async (input, init) => {
+				const url = String(input);
+				if (url.includes("/history")) {
+					historyCount += 1;
+					if (historyCount === 1) return Response.json({ messages: [] });
+					if (historyCount === 2) {
+						return new Response("unavailable", { status: 503 });
+					}
 					return Response.json({
 						messages: [
-							{ role: "user", content: "continue" },
-							{ role: "assistant", content: "late answer" },
+							{ id: "peer-1", role: "user", content: "peer 1" },
+							{ role: "assistant", content: "peer 1 reply" },
 						],
 					});
 				}
 				if (init?.method === "POST") {
-					postCount += 1;
-					throw new TypeError(`drop-${postCount}`);
+					return new Response("Stream already in use", { status: 409 });
 				}
-				if (url.includes("/stream")) return new Response(null, { status: 204 });
+				if (url.includes("/stream")) {
+					streamCount += 1;
+					if (streamCount === 2) {
+						return sseResponse([
+							{ type: "text-delta", delta: "peer 1 reply" },
+							{ type: "finish" },
+							"[DONE]",
+						]);
+					}
+					return new Response(null, { status: 204 });
+				}
 				throw new Error(`unexpected ${url}`);
 			});
-			ui.input.value = "continue";
+
+			ui.input.value = "draft";
 			await ui.send();
-			ui.input.value = "continue";
+			// Retry draft: hits a second 409 while peer 2 hasn't written its prompt yet.
 			await ui.send();
-			const notices = ui
+			const lastNotice = ui
 				.bubbles()
-				.filter((b) =>
-					b.text.includes("Refresh to check whether it was accepted"),
-				);
-			expect(notices).toHaveLength(2);
-		}
-
-		// Case 4: 409 + 204 /stream + 200 unchanged /history (competing turn not
-		// yet persisted), then competing turn commits identical text before the
-		// retried POST rejects -> must keep uncertain state.
-		{
-			let postCount = 0;
-			let historyCount = 0;
-			const baseHistory = [
-				{ role: "user", content: "earlier" },
-				{ role: "assistant", content: "earlier-reply" },
-			];
-			const ui = await createHarness(async (input, init) => {
-				const url = String(input);
-				if (url.includes("/history")) {
-					historyCount += 1;
-					if (historyCount <= 2)
-						return Response.json({ messages: baseHistory });
-					return Response.json({
-						messages: [
-							...baseHistory,
-							{ role: "user", content: "continue" },
-							{ role: "assistant", content: "peer-reply" },
-						],
-					});
-				}
-				if (init?.method === "POST") {
-					postCount += 1;
-					if (postCount === 1) return new Response("busy", { status: 409 });
-					throw new TypeError("offline");
-				}
-				if (url.includes("/stream")) return new Response(null, { status: 204 });
-				throw new Error(`unexpected ${url}`);
-			});
-			ui.input.value = "continue";
-			await ui.send();
-			// Draft was preserved on 409; retry fails before dispatch after peer turn commits.
-			await ui.send();
-			expect(
-				ui
-					.bubbles()
-					.some((b) =>
-						b.text.includes("Refresh to check whether it was accepted"),
-					),
-			).toBe(true);
+				.filter((b) => b.text.startsWith("[busy]"))
+				.at(-1)?.text;
+			expect(lastNotice).toContain("Another response was in progress");
 		}
 	});
 });

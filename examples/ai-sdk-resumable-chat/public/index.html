@@ -75,8 +75,7 @@
     const copyLinkEl = document.getElementById('copy-link');
 
     let streaming = false;
-    let committedHistoryCount = 0;
-    let historyBaselineReliable = false;
+    let lastRenderedCount = null;
 
     function isValidChatId(value) {
       return typeof value === 'string' && CHAT_ID_PATTERN.test(value);
@@ -211,7 +210,7 @@
     }
 
     async function fetchHistory() {
-      historyBaselineReliable = false;
+      lastRenderedCount = null;
       const res = await fetch(`${HISTORY_API}?id=${encodeURIComponent(chatId)}`);
       if (!res.ok) return null;
 
@@ -221,8 +220,7 @@
 
     function renderHistory(history) {
       chatEl.innerHTML = '';
-      committedHistoryCount = history.length;
-      historyBaselineReliable = true;
+      lastRenderedCount = history.length;
 
       if (history.length === 0) {
         showEmptyState();
@@ -241,31 +239,24 @@
       return renderHistory(history);
     }
 
-    async function syncHistoryCount() {
+    async function syncRenderedCount() {
       const history = await fetchHistory().catch(() => null);
-      if (history !== null) {
-        committedHistoryCount = history.length;
-        historyBaselineReliable = true;
-      } else {
-        historyBaselineReliable = false;
-      }
+      lastRenderedCount = history !== null ? history.length : null;
       return history;
     }
 
-    function findSubmittedTurnIndex(history, prevCount, text) {
-      if (prevCount === null || !Array.isArray(history) || history.length <= prevCount) {
-        return -1;
-      }
-      for (let i = prevCount; i < history.length; i += 1) {
-        if (history[i]?.role === 'user' && history[i]?.content === text) {
+    function findSubmittedTurnIndex(history, turnId) {
+      if (!Array.isArray(history) || !turnId) return -1;
+      for (let i = 0; i < history.length; i += 1) {
+        if (history[i]?.role === 'user' && history[i]?.id === turnId) {
           return i;
         }
       }
       return -1;
     }
 
-    function historyTurnIsAnswered(history, prevCount, text) {
-      const userIndex = findSubmittedTurnIndex(history, prevCount, text);
+    function historyTurnIsAnswered(history, turnId) {
+      const userIndex = findSubmittedTurnIndex(history, turnId);
       if (userIndex === -1) return false;
       return history[userIndex + 1]?.role === 'assistant';
     }
@@ -300,30 +291,44 @@
         showEmptyState();
       });
 
-    async function recoverAcceptedTurn(prevCount, text) {
+    async function recoverAcceptedTurn(turnId) {
       const history = await fetchHistory().catch(() => null);
-      if (history !== null) {
+      // Only replace the optimistic prompt once history actually contains this
+      // turn; otherwise keep it visible while reconnecting to the live stream.
+      if (history !== null && findSubmittedTurnIndex(history, turnId) !== -1) {
         renderHistory(history);
-        if (historyTurnIsAnswered(history, prevCount, text)) return;
+        if (historyTurnIsAnswered(history, turnId)) return;
       }
       const recovered = await reconnectToActiveStream().catch(() => null);
       if (recovered) {
         recovered.bubble.classList.remove('streaming');
         if (recovered.completed) {
-          await syncHistoryCount();
+          const synced = await fetchHistory().catch(() => null);
+          if (synced !== null && findSubmittedTurnIndex(synced, turnId) !== -1) {
+            renderHistory(synced);
+            if (recovered.errorText) {
+              chatEl.appendChild(recovered.bubble.parentElement);
+              chatEl.scrollTop = chatEl.scrollHeight;
+            }
+          } else {
+            // Could not confirm the updated transcript count after recovery.
+            lastRenderedCount = null;
+          }
           return;
         }
         recovered.bubble.parentElement?.remove();
       } else {
         // The turn may have finished between the initial /history check and /stream.
         const finalHistory = await fetchHistory().catch(() => null);
-        if (finalHistory !== null) {
+        if (
+          finalHistory !== null &&
+          findSubmittedTurnIndex(finalHistory, turnId) !== -1
+        ) {
           renderHistory(finalHistory);
-          if (historyTurnIsAnswered(finalHistory, prevCount, text)) return;
+          if (historyTurnIsAnswered(finalHistory, turnId)) return;
         }
       }
-      // Outcome remains unresolved (the accepted turn may still commit later).
-      historyBaselineReliable = false;
+      lastRenderedCount = null;
       addMessage(
         'assistant',
         '[error] Connection interrupted. Refresh to check the completed response.',
@@ -335,7 +340,8 @@
       const text = inputEl.value.trim();
       if (!text || streaming) return;
 
-      const prevCount = historyBaselineReliable ? committedHistoryCount : null;
+      const prevRenderedCount = lastRenderedCount;
+      const turnId = crypto.randomUUID();
       inputEl.value = '';
       streaming = true;
       setInputEnabled(false);
@@ -343,7 +349,7 @@
       const userBubble = addMessage('user', text);
 
       try {
-        const userMessage = { role: 'user', content: text };
+        const userMessage = { id: turnId, role: 'user', content: text };
         let res;
         try {
           res = await fetch(API, {
@@ -353,9 +359,9 @@
           });
         } catch {
           // A rejected fetch has no HTTP status, so the server may still have
-          // claimed the turn even before history reflects it. Reconcile what we
-          // can, and retain an explicitly uncertain state rather than blindly
-          // restoring the draft when acceptance cannot be established.
+          // claimed the turn even before history reflects it. Correlate strictly
+          // by turnId, and retain an explicitly uncertain state when this turn
+          // cannot be confirmed.
           let active = null;
           try {
             active = await reconnectToActiveStream();
@@ -366,25 +372,33 @@
           const history = await fetchHistory().catch(() => null);
           if (
             history !== null &&
-            findSubmittedTurnIndex(history, prevCount, text) !== -1
+            findSubmittedTurnIndex(history, turnId) !== -1
           ) {
-            if (!active?.errorText) {
-              renderHistory(history);
-              if (!historyTurnIsAnswered(history, prevCount, text)) {
-                addMessage(
-                  'assistant',
-                  '[error] Connection interrupted after your message was accepted. Refresh to check the response.',
-                );
-              }
-            } else {
-              committedHistoryCount = history.length;
-              historyBaselineReliable = true;
+            renderHistory(history);
+            if (active?.errorText) {
+              chatEl.appendChild(active.bubble.parentElement);
+              chatEl.scrollTop = chatEl.scrollHeight;
+            } else if (!historyTurnIsAnswered(history, turnId)) {
+              addMessage(
+                'assistant',
+                '[error] Connection interrupted after your message was accepted. Refresh to check the response.',
+              );
             }
             return;
           }
-          // Acceptance could not be established; keep the baseline unreliable so
-          // a delayed commit of this turn cannot be mistaken for a later identical send.
-          historyBaselineReliable = false;
+          // Our turnId is not confirmed in history. Remove any unconfirmed
+          // replay bubble so another tab's answer is never left attached under
+          // this tab's prompt (even when /history itself is unavailable).
+          active?.bubble.parentElement?.remove();
+          if (history !== null) {
+            renderHistory(history);
+            if (active?.errorText) {
+              chatEl.appendChild(active.bubble.parentElement);
+            }
+            chatEl.appendChild(userBubble.parentElement);
+          } else {
+            lastRenderedCount = null;
+          }
           addMessage(
             'assistant',
             '[error] Network error before the server confirmed your message. Refresh to check whether it was accepted before resending.',
@@ -412,23 +426,21 @@
             } catch {
               // Best-effort rejoin; fall through to history reload.
             }
+            const history = await loadHistory().catch(() => null);
             if (rejoined?.errorText) {
-              await syncHistoryCount();
+              // Refresh the transcript so any competing tab's prompt is visible,
+              // while keeping the replayed error bubble and busy notice intact.
+              chatEl.appendChild(rejoined.bubble.parentElement);
               notice.textContent =
                 '[busy] The previous turn failed. Your draft is still in the input box — send it when ready.';
+              chatEl.appendChild(notice.parentElement);
             } else {
-              const history = await loadHistory().catch(() => null);
               const completedNewReply =
                 Boolean(rejoined?.completed) ||
-                (prevCount !== null &&
+                (prevRenderedCount !== null &&
                   history !== null &&
-                  history.length > prevCount &&
+                  history.length > prevRenderedCount &&
                   history.at(-1)?.role === 'assistant');
-              if (!completedNewReply) {
-                // The competing turn could not be confirmed complete and may
-                // still commit later; do not trust the history baseline.
-                historyBaselineReliable = false;
-              }
               notice.textContent = completedNewReply
                 ? '[busy] The previous turn finished. Your draft is still in the input box — send it when ready.'
                 : '[busy] Another response was in progress. Your draft is still in the input box — try sending again.';
@@ -452,13 +464,13 @@
             result.bubble.classList.remove('streaming');
             if (!result.completed) {
               result.bubble.parentElement?.remove();
-              await recoverAcceptedTurn(prevCount, text);
+              await recoverAcceptedTurn(turnId);
             } else {
-              await syncHistoryCount();
+              await syncRenderedCount();
             }
           }
         } catch {
-          await recoverAcceptedTurn(prevCount, text);
+          await recoverAcceptedTurn(turnId);
         }
       } finally {
         streaming = false;
@@ -479,7 +491,7 @@
         const result = await reconnectToActiveStream();
         if (result) {
           result.bubble.classList.remove('streaming');
-          await syncHistoryCount();
+          await syncRenderedCount();
         }
       } catch {
         // best-effort reconnect
