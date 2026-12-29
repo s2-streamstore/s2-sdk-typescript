@@ -49,8 +49,9 @@ type AppendTimingEventBase = {
 	readonly acceptedAt: number;
 	/**
 	 * Monotonic instant captured immediately before the SDK first handed any of
-	 * the batch's bytes to the transport on any attempt (on unary calls and
-	 * `fetch`, before handoff to the HTTP stack).
+	 * the batch's bytes to the transport on any attempt (on transports that do
+	 * not expose body handoff separately, such as plain `fetch`, when the
+	 * request is handed to the HTTP stack).
 	 */
 	readonly firstSentAt: number;
 	/**
@@ -167,6 +168,17 @@ export function resolveTimingConfig(
 	}
 	if (!timing || typeof timing !== "object" || Array.isArray(timing)) {
 		throw new ValidationError("timing must be an object");
+	}
+	for (const key of Object.keys(timing)) {
+		if (
+			key !== "onAppend" &&
+			key !== "onRead" &&
+			(timing as Record<string, unknown>)[key] !== undefined
+		) {
+			throw new ValidationError(
+				`Invalid timing: unrecognized property ${JSON.stringify(key)}`,
+			);
+		}
 	}
 	const { onAppend = parent?.onAppend, onRead = parent?.onRead } = timing;
 	for (const [key, callback] of Object.entries({ onAppend, onRead })) {

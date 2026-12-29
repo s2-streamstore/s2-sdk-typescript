@@ -1359,6 +1359,7 @@ describe("Producer", () => {
 		});
 	});
 
+	// spec: r1 A5d
 	describe("blocked-dispatch batch packing (single-flight)", () => {
 		const flushMicrotasks = async () => {
 			for (let i = 0; i < 12; i++) await Promise.resolve();
@@ -1535,6 +1536,78 @@ describe("Producer", () => {
 			}
 		});
 
+		it("does not cut a successor batch when a backpressured waiter overflows an expired partial", async () => {
+			vi.useFakeTimers();
+			try {
+				const maxBatchBytes = 512 * 1024;
+				const { makeTransport, sent, ackAt } = createSingleFlightTransport();
+				const session = await RetryAppendSession.create(
+					async () => makeTransport(),
+					{ maxUnackedBytes: 2 * maxBatchBytes },
+					{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
+					"test-stream",
+					{ singleFlight: true },
+				);
+				const producer = new Producer(
+					new Batcher({ lingerMillis: 5, maxBatchBytes }),
+					session,
+				);
+
+				// Full batch A (512 KiB) sends immediately.
+				const a = AppendRecord.string({ body: "a".repeat(maxBatchBytes - 8) });
+				// Partial B (512 KiB - 16 B) fits in budget; its linger expires while A is in flight.
+				const b = AppendRecord.string({ body: "b".repeat(maxBatchBytes - 24) });
+				// Waiting record C (32 B) blocks on capacity and overflows B as soon as A acks.
+				const c = AppendRecord.string({ body: "c".repeat(24) });
+				const d = AppendRecord.string({ body: "d" });
+				const e = AppendRecord.string({ body: "e" });
+
+				const tA = await producer.submit(a);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent.map((x) => x.bodies)).toEqual([[a.body]]);
+
+				const tB = await producer.submit(b);
+				await vi.advanceTimersByTimeAsync(20);
+				expect(sent).toHaveLength(1);
+
+				const pC = producer.submit(c);
+				const pD = producer.submit(d);
+				const pE = producer.submit(e);
+
+				// Acking A frees capacity: C overflows B (clearing B's expired state)
+				// and starts a fresh partial batch that D and E join rather than cutting C alone.
+				ackAt(0);
+				const [tC, tD, tE] = await Promise.all([pC, pD, pE]);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent.map((x) => x.bodies)).toEqual([[a.body], [b.body]]);
+
+				// Even after C+D+E's linger expires while B is in flight, it waits for B.
+				await vi.advanceTimersByTimeAsync(20);
+				expect(sent).toHaveLength(2);
+
+				ackAt(1);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent.map((x) => x.bodies)).toEqual([
+					[a.body],
+					[b.body],
+					[c.body, d.body, e.body],
+				]);
+
+				ackAt(2);
+				const acks = await Promise.all([
+					tA.ack(),
+					tB.ack(),
+					tC.ack(),
+					tD.ack(),
+					tE.ack(),
+				]);
+				expect(acks.map((x) => x.seqNum)).toEqual([0, 1, 2, 3, 4]);
+				await producer.close();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
 		it("keeps packing across retry backoff, preserves retry batch membership, and waits for queued sealed batches", async () => {
 			vi.useFakeTimers();
 			try {
@@ -1625,6 +1698,62 @@ describe("Producer", () => {
 				]);
 				expect(acks.map((a) => a.seqNum)).toEqual([10, 11, 12, 13, 14]);
 				await producer.close();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("cuts immediately on flush() while blocked and ignores late acks after local failure", async () => {
+			vi.useFakeTimers();
+			try {
+				const { makeTransport, sent, ackAt } = createSingleFlightTransport();
+				const session = await RetryAppendSession.create(
+					async () => makeTransport(),
+					undefined,
+					{ maxAttempts: 1, requestTimeoutMillis: 10_000 },
+					"test-stream",
+					{ singleFlight: true },
+				);
+				const batcher = new Batcher({ lingerMillis: 5 });
+				const producer = new Producer(batcher, session);
+
+				const t0 = await producer.submit(AppendRecord.string({ body: "r0" }));
+				await vi.advanceTimersByTimeAsync(5);
+				expect(sent.map((e) => e.bodies)).toEqual([["r0"]]);
+
+				const t1 = await producer.submit(AppendRecord.string({ body: "r1" }));
+				await vi.advanceTimersByTimeAsync(20);
+				expect(session.state().unackedBatches).toBe(1);
+
+				// flush() must cut r1 immediately and exclude r2 submitted afterward.
+				const flushing = producer.flush();
+				const t2 = await producer.submit(AppendRecord.string({ body: "r2" }));
+				await vi.advanceTimersByTimeAsync(20);
+				expect(session.state().unackedBatches).toBe(2); // r0 + flushed r1
+
+				ackAt(0);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(sent.map((e) => e.bodies)).toEqual([["r0"], ["r1"]]);
+
+				// Trigger a local failure while r1 is draining and r2 is expired-and-held.
+				const flushErr = new ProtocolError("local flush failure");
+				vi.spyOn(batcher, "flush").mockImplementationOnce(() => {
+					throw flushErr;
+				});
+				const failedFlush = producer.flush();
+				await expect(t2.ack()).rejects.toBeInstanceOf(SessionClosedError);
+
+				// Late ack for r1 must still settle r1 and flushing cleanly without
+				// attempting to enqueue r2 into the stopped batcher.
+				ackAt(1);
+				await Promise.all([
+					expect(t0.ack()).resolves.toMatchObject({ seqNum: 0 }),
+					expect(t1.ack()).resolves.toMatchObject({ seqNum: 1 }),
+					expect(flushing).resolves.toBeUndefined(),
+					expect(failedFlush).rejects.toBe(flushErr),
+					expect(producer.close()).rejects.toBe(flushErr),
+				]);
+				expect(sent.map((e) => e.bodies)).toEqual([["r0"], ["r1"]]);
 			} finally {
 				vi.useRealTimers();
 			}

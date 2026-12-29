@@ -119,7 +119,11 @@ function fromAPISequencedRecordString(
 	}
 
 	return {
-		seqNum: responseInteger("seq_num", record?.seq_num),
+		seqNum: responseInteger(
+			"seq_num",
+			record?.seq_num,
+			Number.MAX_SAFE_INTEGER - 1,
+		),
 		timestamp: responseInteger("timestamp", record.timestamp),
 		body: record.body ?? "",
 		headers,
@@ -159,7 +163,11 @@ function fromAPISequencedRecordBytes(
 	}
 
 	return {
-		seqNum: responseInteger("seq_num", record?.seq_num),
+		seqNum: responseInteger(
+			"seq_num",
+			record?.seq_num,
+			Number.MAX_SAFE_INTEGER - 1,
+		),
 		timestamp: responseInteger("timestamp", record.timestamp),
 		body,
 		headers,

@@ -1305,7 +1305,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	private readonly capacityWaiters = new FifoQueue<CapacityWaiter>();
 
 	private session?: TransportAppendSession;
-	private readonly singleFlight: boolean;
+	private singleFlight: boolean;
 	private lastSessionError?: S2Error;
 	private queuedBytes = 0;
 	private consecutiveFailures = 0;
@@ -2090,7 +2090,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 	private sendQueued(): void {
 		const session = this.session;
 		if (!session || this.idleEnd) return;
-		if (session.singleFlight) {
+		if (this.singleFlight) {
 			const head = this.inflight.peek();
 			if (head && this.toSubmit.peek() === head) {
 				this.toSubmit.shift();
@@ -2154,6 +2154,7 @@ export class RetryAppendSession implements AsyncDisposable, AppendSessionType {
 				return;
 			}
 			this.session = session;
+			if (session.singleFlight) this.singleFlight = true;
 			this.lastSessionError = undefined;
 			this.idleEnd = undefined;
 			session.onIdleEnd = (failure) => {

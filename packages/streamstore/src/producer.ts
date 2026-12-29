@@ -2,7 +2,7 @@ import createDebug from "debug";
 import {
 	type Batcher,
 	type BatcherOptions,
-	producerReader,
+	bindProducerBatcher,
 	validateRecordSize,
 } from "./batching.js";
 import type { S2RequestOptions } from "./common.js";
@@ -96,6 +96,7 @@ type CapacityWaiter = {
 	id: number;
 	record: AppendRecord;
 	submittedAt: number;
+	waited: boolean;
 	signal?: AbortSignal;
 	detach?: () => void;
 	resolve: (ticket: RecordSubmitTicket) => void;
@@ -178,6 +179,8 @@ export class ProducerImpl implements Producer {
 	readonly #batcher: Batcher;
 	readonly #transformWriter: WritableStreamDefaultWriter<AppendRecord>;
 	readonly #transformReader: ReadableStreamDefaultReader<AppendInput>;
+	readonly #releaseExpired: () => void;
+	readonly #stopBatcher: () => void;
 	readonly #retrySession?: RetryAppendSession;
 	readonly #onAppend: TimingConfig["onAppend"];
 	readonly #completedAt?: WeakMap<AppendInput, number>;
@@ -246,13 +249,19 @@ export class ProducerImpl implements Producer {
 		this.#transformWriter = batcher.writable.getWriter();
 		this.#retrySession = session;
 		this.#onAppend = session?.onAppend;
-		batcher.isDispatchBlocked = session && (() => session.isDispatchBlocked);
-		if (this.#onAppend) {
-			const completedAt = new WeakMap<AppendInput, number>();
-			this.#completedAt = completedAt;
-			batcher.onBatch = (batch) => completedAt.set(batch, performance.now());
-		}
-		this.#transformReader = producerReader(batcher);
+		const completedAt = this.#onAppend
+			? new WeakMap<AppendInput, number>()
+			: undefined;
+		this.#completedAt = completedAt;
+		const { reader, releaseExpired, stop } = bindProducerBatcher(batcher, {
+			isBlocked: session && (() => session.isDispatchBlocked),
+			onBatch: completedAt
+				? (batch) => completedAt.set(batch, performance.now())
+				: undefined,
+		});
+		this.#transformReader = reader;
+		this.#releaseExpired = releaseExpired;
+		this.#stopBatcher = stop;
 
 		this.#appendSession = appendSession;
 		debugProducer("[%s] created", this.debugName);
@@ -382,7 +391,7 @@ export class ProducerImpl implements Producer {
 					for (const record of associatedRecords) record.release();
 					this.admitWaiters();
 					// Recheck A5d before onAppend, which could delay the next batch.
-					if (!this.terminalError) this.#batcher.releaseExpired();
+					if (!this.terminalError) this.#releaseExpired();
 
 					if (!this.#onAppend || !instants) {
 						for (let i = 0; i < recordCount; i++) {
@@ -506,12 +515,18 @@ export class ProducerImpl implements Producer {
 		validateRecordSize(record, this.#batcher.maxBatchBytes);
 		if (signal?.aborted) throw submitAborted(signal, this.op);
 		const submittedAt = this.#onAppend ? performance.now() : 0;
+		const waited = !(
+			this.capacityWaiters.length === 0 &&
+			this.hasCapacity(record) &&
+			this.operationChain === undefined
+		);
 		return new Promise((resolve, reject) => {
 			const id = ++this.submitCounter;
 			const waiter: CapacityWaiter = {
 				id,
 				record,
 				submittedAt,
+				waited,
 				signal,
 				resolve,
 				reject,
@@ -565,7 +580,12 @@ export class ProducerImpl implements Producer {
 		waiter.detach?.();
 		try {
 			waiter.resolve(
-				await this.submitInternal(waiter.record, id, waiter.submittedAt),
+				await this.submitInternal(
+					waiter.record,
+					id,
+					waiter.submittedAt,
+					waiter.waited,
+				),
 			);
 		} catch (error) {
 			waiter.reject(error);
@@ -601,6 +621,7 @@ export class ProducerImpl implements Producer {
 		record: AppendRecord,
 		submitId: number,
 		submittedAt: number,
+		waited: boolean,
 	): Promise<RecordSubmitTicket> {
 		debugProducer(
 			"[%s] submit #%d: inflightRecords=%d",
@@ -613,7 +634,11 @@ export class ProducerImpl implements Producer {
 		if (this.terminalError) throw this.submissionError(this.terminalError);
 		if (this.aborted) throw producerClosedError();
 		this.#batcher.validateNext(record);
-		const acceptedAt = this.#onAppend ? performance.now() : 0;
+		const acceptedAt = this.#onAppend
+			? waited
+				? performance.now()
+				: submittedAt
+			: 0;
 
 		// Create the ack promise (resolved later by pump)
 		let resolveAck!: (ack: RecordAck) => void;
@@ -832,6 +857,7 @@ export class ProducerImpl implements Producer {
 				record.rejectAck(unsentError);
 			}
 		}
+		this.#stopBatcher();
 		this.#transformReader.cancel(error).catch(() => {});
 
 		this.ackStream.finish(error);

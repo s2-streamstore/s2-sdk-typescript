@@ -9,6 +9,7 @@ import {
 	AbortedError,
 	ClientClosedError,
 	ConnectionLostError,
+	ProtocolError,
 	ServerError,
 	ValidationError,
 } from "../error.js";
@@ -121,6 +122,8 @@ it("validates, snapshots, inherits, replaces, and suppresses timing configs", as
 		[],
 		{ onAppend: "bad" },
 		{ onRead: 42 },
+		{ on_append: () => {} },
+		{ onApend: () => {} },
 	]) {
 		const timing = bad as TimingConfig;
 		expect(() => new S2({ accessToken: "t", timing })).toThrow(ValidationError);
@@ -351,9 +354,14 @@ it("emits unary append() and read() timing across retries, sparse batches, late 
 					tail: { seq_num: 14, timestamp: 14 },
 				});
 			}
+			if (readCalls === 4) {
+				return Response.json({
+					records: [rec(0, "a"), rec(1, "f", [["", "fence"]]), rec(2, "b")],
+					tail: { seq_num: 3, timestamp: 3 },
+				});
+			}
 			return Response.json({
-				records: [rec(0, "a"), rec(1, "f", [["", "fence"]]), rec(2, "b")],
-				tail: { seq_num: 3, timestamp: 3 },
+				records: [rec(Number.MAX_SAFE_INTEGER, "max")],
 			});
 		},
 	);
@@ -459,6 +467,12 @@ it("emits unary append() and read() timing across retries, sparse batches, late 
 		{ start: 2, end: 3 },
 	]);
 	expect(readEvents[1]!.numRecords).toBe(2);
+
+	// 5. Unary read rejects records whose successor seq_num + 1 exceeds MAX_SAFE_INTEGER (R3, R11).
+	await expect(
+		stream.read({ start: { from: { seqNum: Number.MAX_SAFE_INTEGER } } }),
+	).rejects.toBeInstanceOf(ProtocolError);
+	expect(readEvents).toHaveLength(2);
 });
 
 // spec: r1 A10, T11, E8
@@ -741,6 +755,8 @@ it("emits Producer onAppend once per batch and isolates A5d packing from slow ob
 	expect(ev2.operation).toBe("producer");
 	if (ev2.operation === "producer") {
 		expect(ev2.records.map((r) => r.seqNum)).toEqual([1, 2]);
+		expect(ev2.records[0]!.acceptedAt).toBe(ev2.records[0]!.submittedAt);
+		expect(ev2.records[1]!.acceptedAt).toBe(ev2.records[1]!.submittedAt);
 		expect(ev2.submittedAt - ev2.records[0]!.acceptedAt).toBe(50);
 		expect(ev2.submittedAt - ev2.records[1]!.acceptedAt).toBe(30);
 	}

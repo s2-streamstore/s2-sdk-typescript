@@ -270,6 +270,7 @@ async function runSeed(seed: number): Promise<void> {
 	}
 }
 
+// spec: r1 A5d
 describe("Producer blocked-dispatch packing invariants", () => {
 	it("holds ordering, packing, retry, and teardown invariants across seeded interleavings", async () => {
 		vi.useFakeTimers();

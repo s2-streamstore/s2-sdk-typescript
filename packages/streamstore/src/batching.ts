@@ -195,10 +195,37 @@ function* split(
 }
 
 // A producer holds its reader for the whole session. Its pump supplies backpressure.
+type ProducerBatcherHooks = {
+	bind: (hooks: {
+		isBlocked?: () => boolean;
+		onBatch?: (batch: AppendInput) => void;
+	}) => void;
+	releaseExpired: () => void;
+	stop: () => void;
+};
 const owned = new WeakSet<Batcher>();
-export function producerReader(batcher: Batcher) {
+const producerHooks = new WeakMap<Batcher, ProducerBatcherHooks>();
+
+/** @internal Attach a Producer's A5d dispatch gate, completion observer, and teardown hooks. */
+export function bindProducerBatcher(
+	batcher: Batcher,
+	hooks?: {
+		isBlocked?: () => boolean;
+		onBatch?: (batch: AppendInput) => void;
+	},
+): {
+	reader: ReadableStreamDefaultReader<AppendInput>;
+	releaseExpired: () => void;
+	stop: () => void;
+} {
 	owned.add(batcher);
-	return batcher.readable.getReader();
+	const bound = producerHooks.get(batcher);
+	if (bound && hooks) bound.bind(hooks);
+	return {
+		reader: batcher.readable.getReader(),
+		releaseExpired: () => bound?.releaseExpired(),
+		stop: () => bound?.stop(),
+	};
 }
 
 /**
@@ -235,12 +262,6 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 	private readonly batch: BatchBuffer;
 	/** Emit any partial batch. Use Producer.flush() to wait for acknowledgment. */
 	readonly flush: () => void;
-	/** @internal True while the owning producer cannot send another batch (A5d). */
-	isDispatchBlocked?: () => boolean;
-	/** @internal Called as each batch completes. */
-	onBatch?: (batch: AppendInput) => void;
-	/** @internal Emit a partial batch held past its linger, now that dispatch may be free. */
-	readonly releaseExpired: () => void;
 
 	constructor(options?: BatcherOptions) {
 		const batch = new BatchBuffer(options);
@@ -257,7 +278,11 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		let cancelTimer: (() => void) | undefined;
 		let overflow = false;
 		let expired = false;
+		let stopped = false;
+		let isDispatchBlocked: (() => boolean) | undefined;
+		let onBatch: ((batch: AppendInput) => void) | undefined;
 		const discard = () => {
+			stopped = true;
 			overflow = false;
 			expired = false;
 			writes.clear();
@@ -272,23 +297,28 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 			overflow = false;
 			const input = batch.take();
 			if (input) {
-				this.onBatch?.(input);
+				onBatch?.(input);
 				controller.enqueue(input);
 			}
 		};
-		const onLinger = () => {
-			cancelTimer = undefined;
-			expired = true;
-			releaseExpired();
-		};
 		const releaseExpired = () => {
-			if (!expired || this.isDispatchBlocked?.()) return;
+			if (stopped || !expired || isDispatchBlocked?.()) return;
 			try {
 				flush();
 			} catch (error) {
 				discard();
-				controller.error(error);
+				try {
+					controller.error(error);
+				} catch {
+					// Stream may already be errored or cancelled during teardown.
+				}
 			}
+		};
+		const onLinger = () => {
+			cancelTimer = undefined;
+			if (stopped || batch.length === 0) return;
+			expired = true;
+			releaseExpired();
 		};
 		const emitWhenReady = () => {
 			if (batch.isFull) flush();
@@ -327,7 +357,14 @@ export class Batcher extends TransformStream<AppendRecord, AppendInput> {
 		};
 		this.flush = flush;
 		this.batch = batch;
-		this.releaseExpired = releaseExpired;
+		producerHooks.set(this, {
+			bind: (hooks) => {
+				isDispatchBlocked = hooks.isBlocked;
+				onBatch = hooks.onBatch;
+			},
+			releaseExpired,
+			stop: discard,
+		});
 	}
 
 	get maxBatchBytes(): number {
