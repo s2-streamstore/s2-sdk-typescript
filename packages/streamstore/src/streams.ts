@@ -10,9 +10,9 @@ import {
 	reconfigureStream,
 } from "./generated/index.js";
 import type * as API from "./generated/types.gen.js";
-import { toCamelCase, toSnakeCase } from "./internal/case-transform.js";
+import { toCamelCase } from "./internal/case-transform.js";
+import { toAPIStreamConfig, toSDKStreamConfig } from "./internal/config.js";
 import { optionalDate, responseDate } from "./internal/dates.js";
-import { toAPIStreamConfig, toSDKStreamConfig } from "./internal/mappers.js";
 import {
 	deleteResource,
 	provisionResultFromResponse,
@@ -154,11 +154,10 @@ export class S2Streams {
 		};
 		withOpScope(op, () => validateStreamName(stream));
 		const requestToken = randomToken();
-		const apiArgs = {
+		const body = {
 			stream,
 			config: withOpScope(op, () => toAPIStreamConfig(config)),
 		};
-		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
@@ -277,9 +276,7 @@ export class S2Streams {
 			readOnly: false,
 		};
 		withOpScope(op, () => validateStreamName(name));
-		const body = toSnakeCase<API.StreamConfig | null | undefined>(
-			withOpScope(op, () => toAPIStreamConfig(config)),
-		);
+		const body = withOpScope(op, () => toAPIStreamConfig(config));
 		const path = { stream: name };
 		return await withRetries(
 			this.retryConfig,
@@ -319,11 +316,10 @@ export class S2Streams {
 			stream,
 			readOnly: false,
 		};
-		const apiArgs = withOpScope(op, () => {
+		const body = withOpScope(op, () => {
 			validateStreamName(stream);
-			return toAPIStreamConfig(args, true);
+			return toAPIStreamConfig(args, { patch: true, excludeKey: "stream" })!;
 		});
-		const body = toSnakeCase<typeof apiArgs>(apiArgs);
 		return await withRetries(
 			this.retryConfig,
 			async (signal, headers) => {
