@@ -527,4 +527,74 @@ describe("serialization patterns", () => {
 		const reader = deserializing.getReader();
 		await expect(reader.read()).rejects.toThrow(FrameSizeError);
 	});
+
+	// Detail bug_83d92f08: aborting SerializingAppendSession re-threw the
+	// underlying session's ABORTED error from close() and discarded the abort
+	// reason (breaking pipeTo({ signal }) and writer.abort(reason)).
+	it("fulfills abort() and preserves the caller's abort reason across pipeTo", async () => {
+		const abortReasons: unknown[] = [];
+		let closed = false;
+		let fatalError: Error | undefined;
+		const underlying = {
+			writable: new WritableStream<AppendInput>({
+				write: async () => {},
+				abort: async (reason) => {
+					abortReasons.push(reason);
+					fatalError = new Error("AppendSession aborted");
+				},
+			}),
+			close: async () => {
+				closed = true;
+				if (fatalError) throw fatalError;
+			},
+			submit: async () => {
+				throw new Error("not used");
+			},
+		};
+
+		const session = new SerializingAppendSession<string>(
+			underlying as any,
+			(m) => textEncoder.encode(m),
+		);
+		const writer = session.getWriter();
+		await writer.write("hello");
+
+		const reason = new Error("user cancelled");
+		await expect(writer.abort(reason)).resolves.toBeUndefined();
+		expect(abortReasons).toEqual([reason]);
+		expect(closed).toBe(true);
+
+		// Also verify pipeTo({ signal }) rejects with the signal's reason, not
+		// the underlying session's aborted error, when aborted before any write.
+		const pipeReasons: unknown[] = [];
+		let pipeFatal: Error | undefined;
+		const pipeUnderlying = {
+			writable: new WritableStream<AppendInput>({
+				write: async () => {},
+				abort: async (r) => {
+					pipeReasons.push(r);
+					pipeFatal = new Error("AppendSession aborted");
+				},
+			}),
+			close: async () => {
+				if (pipeFatal) throw pipeFatal;
+			},
+			submit: async () => {
+				throw new Error("not used");
+			},
+		};
+		const pipeSession = new SerializingAppendSession<string>(
+			pipeUnderlying as any,
+			(m) => textEncoder.encode(m),
+		);
+		const ac = new AbortController();
+		const signalReason = new Error("stop pipe");
+		const source = new ReadableStream<string>({
+			start() {},
+		});
+		const piping = source.pipeTo(pipeSession, { signal: ac.signal });
+		ac.abort(signalReason);
+		await expect(piping).rejects.toBe(signalReason);
+		expect(pipeReasons).toEqual([signalReason]);
+	});
 });

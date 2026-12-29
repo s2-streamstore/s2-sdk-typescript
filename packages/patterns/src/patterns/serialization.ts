@@ -106,7 +106,30 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 		options?: SerializingAppendSessionOptions,
 	) {
 		let self: SerializingAppendSession<Message> | null = null;
+		const abortUnderlying = async (reason: unknown) => {
+			if (!self) return;
+			try {
+				if (self.writer) {
+					await self.writer.abort(reason);
+				} else if (!self.session.writable.locked) {
+					await self.session.writable.abort(reason);
+				}
+			} catch {
+				// Teardown errors from our own abort must not surface to the aborter.
+			}
+		};
 		super({
+			start: (controller) => {
+				// Abort the underlying session immediately even while write() is
+				// blocked on backpressure, whereas sink.abort() waits for write().
+				controller.signal?.addEventListener(
+					"abort",
+					() => {
+						void abortUnderlying(controller.signal.reason);
+					},
+					{ once: true },
+				);
+			},
 			write: async (message: Message) => {
 				if (!self) {
 					throw new Error("SerializingAppendSession sink not initialized");
@@ -138,12 +161,12 @@ export class SerializingAppendSession<Message> extends WritableStream<Message> {
 				}
 				await self.session.close();
 			},
-			abort: async () => {
+			abort: async (reason) => {
 				if (!self) return;
-				if (self.writer) {
-					await self.writer.abort();
-				}
-				await self.session.close();
+				await abortUnderlying(reason);
+				// Wait for teardown without replacing the caller's abort reason
+				// (such as a pipeTo signal reason) with the session's aborted error.
+				await self.session.close().catch(() => {});
 			},
 		});
 		self = this;
