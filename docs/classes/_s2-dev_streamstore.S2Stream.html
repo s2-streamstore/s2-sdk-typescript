@@ -16,7 +16,7 @@
 <p>Created via <a href="_s2-dev_streamstore.S2Basin.html#stream" class="tsd-kind-method">S2Basin.stream</a>. Provides direct methods plus factories for read/append sessions.</p>
 </div></section><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L63">packages/streamstore/src/stream.ts:63</a></li></ul></aside>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L71">packages/streamstore/src/stream.ts:71</a></li></ul></aside>
 <section class="tsd-panel-group tsd-index-group">
 <section class="tsd-panel tsd-index-panel">
 <details class="tsd-index-content tsd-accordion" open><summary class="tsd-accordion-summary tsd-index-summary"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>
@@ -40,6 +40,7 @@
 <a href="#withaccesstoken" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Access<wbr/>Token</span></a>
 <a href="#withencryptionkey" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Encryption<wbr/>Key</span></a>
 <a href="#withstreamconfig" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Stream<wbr/>Config</span></a>
+<a href="#withtiming" class="tsd-index-link"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Timing</span></a>
 </div></section></div></details></section></section>
 <details class="tsd-panel-group tsd-member-group tsd-accordion" open><summary class="tsd-accordion-summary" data-key="section-Properties"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>
 <h2 class="tsd-anchor-link" id="properties-1">Properties<a href="#properties-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h2></summary>
@@ -48,7 +49,7 @@
 <h3 class="tsd-anchor-link" id="name"><code class="tsd-tag">Readonly</code><span>name</span><a href="#name" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">name</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">string</span></div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L71">packages/streamstore/src/stream.ts:71</a></li></ul></aside></section></section></details>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L79">packages/streamstore/src/stream.ts:79</a></li></ul></aside></section></section></details>
 <details class="tsd-panel-group tsd-member-group tsd-accordion" open><summary class="tsd-accordion-summary" data-key="section-Methods"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>
 <h2 class="tsd-anchor-link" id="methods-1">Methods<a href="#methods-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h2></summary>
 <section>
@@ -60,7 +61,7 @@
 <div class="tsd-description">
 <h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">void</span><span class="tsd-signature-symbol">&gt;</span></h4><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L603">packages/streamstore/src/stream.ts:603</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L681">packages/streamstore/src/stream.ts:681</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="append"><span>append</span><a href="#append" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -90,7 +91,7 @@ For high-throughput sequential appends, use <code>appendSession()</code> instead
 </div></li></ul></div>
 <h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><a href="../interfaces/_s2-dev_streamstore.AppendAck.html" class="tsd-signature-type tsd-kind-interface">AppendAck</a><span class="tsd-signature-symbol">&gt;</span></h4><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L388">packages/streamstore/src/stream.ts:388</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L446">packages/streamstore/src/stream.ts:446</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="appendsession"><span>append<wbr/>Session</span><a href="#appendsession" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -119,7 +120,7 @@ Unsent and later appends reject with <a href="_s2-dev_streamstore.SessionClosedE
 </div></li></ul></div>
 <h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><a href="../interfaces/_s2-dev_streamstore.AppendSession.html" class="tsd-signature-type tsd-kind-interface">AppendSession</a><span class="tsd-signature-symbol">&gt;</span></h4><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L511">packages/streamstore/src/stream.ts:511</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L589">packages/streamstore/src/stream.ts:589</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="checktail"><span>check<wbr/>Tail</span><a href="#checktail" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -139,7 +140,7 @@ stream already exists). <code>checkTail()</code> never sends an encryption key h
 <li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <a href="../types/_s2-dev_streamstore.S2RequestOptions.html" class="tsd-signature-type tsd-kind-type-alias">S2RequestOptions</a></span></li></ul></div>
 <h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><a href="../interfaces/_s2-dev_streamstore.TailResponse.html" class="tsd-signature-type tsd-kind-interface">TailResponse</a><span class="tsd-signature-symbol">&gt;</span></h4><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L291">packages/streamstore/src/stream.ts:291</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L331">packages/streamstore/src/stream.ts:331</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="close"><span>close</span><a href="#close" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -156,7 +157,7 @@ handles share its connection. Later calls on the handle throw
 </div>
 <h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><span class="tsd-signature-type">void</span><span class="tsd-signature-symbol">&gt;</span></h4><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L574">packages/streamstore/src/stream.ts:574</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L652">packages/streamstore/src/stream.ts:652</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="producer"><span>producer</span><a href="#producer" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -172,7 +173,7 @@ handles share its connection. Later calls on the handle throw
 <li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">requestOptions</span>: <a href="../types/_s2-dev_streamstore.S2RequestOptions.html" class="tsd-signature-type tsd-kind-type-alias">S2RequestOptions</a></span></li></ul></div>
 <h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><a href="../interfaces/_s2-dev_streamstore.Producer.html" class="tsd-signature-type tsd-kind-interface">Producer</a><span class="tsd-signature-symbol">&gt;</span></h4><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L543">packages/streamstore/src/stream.ts:543</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L621">packages/streamstore/src/stream.ts:621</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="read"><span>read</span><a href="#read" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -203,7 +204,7 @@ stream handle via <a href="_s2-dev_streamstore.S2Basin.html#stream" class="tsd-k
 <li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <a href="../types/_s2-dev_streamstore.S2RequestOptions.html" class="tsd-signature-type tsd-kind-type-alias">S2RequestOptions</a> <span class="tsd-signature-symbol">&amp;</span> <span class="tsd-signature-symbol">{</span> <span class="tsd-kind-property">as</span><span class="tsd-signature-symbol">?:</span> <a class="tsd-signature-type tsd-kind-type-parameter" href="#readformat">Format</a> <span class="tsd-signature-symbol">}</span></span></li></ul></div>
 <h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><a href="../interfaces/_s2-dev_streamstore.ReadBatch.html" class="tsd-signature-type tsd-kind-interface">ReadBatch</a><span class="tsd-signature-symbol">&lt;</span><a class="tsd-signature-type tsd-kind-type-parameter" href="#readformat">Format</a><span class="tsd-signature-symbol">&gt;</span><span class="tsd-signature-symbol">&gt;</span></h4><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L330">packages/streamstore/src/stream.ts:330</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L370">packages/streamstore/src/stream.ts:370</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="readbatchsession"><span>read<wbr/>Batch<wbr/>Session</span><a href="#readbatchsession" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -233,7 +234,7 @@ rejects with it, and reading the session throws it. An abort is never retried.</
 <li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <a href="../types/_s2-dev_streamstore.S2RequestOptions.html" class="tsd-signature-type tsd-kind-type-alias">S2RequestOptions</a> <span class="tsd-signature-symbol">&amp;</span> <span class="tsd-signature-symbol">{</span> <span class="tsd-kind-property">as</span><span class="tsd-signature-symbol">?:</span> <a class="tsd-signature-type tsd-kind-type-parameter" href="#readbatchsessionformat">Format</a> <span class="tsd-signature-symbol">}</span></span></li></ul></div>
 <h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><a href="../interfaces/_s2-dev_streamstore.ReadBatchSession.html" class="tsd-signature-type tsd-kind-interface">ReadBatchSession</a><span class="tsd-signature-symbol">&lt;</span><a class="tsd-signature-type tsd-kind-type-parameter" href="#readbatchsessionformat">Format</a><span class="tsd-signature-symbol">&gt;</span><span class="tsd-signature-symbol">&gt;</span></h4><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L478">packages/streamstore/src/stream.ts:478</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L556">packages/streamstore/src/stream.ts:556</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="readsession"><span>read<wbr/>Session</span><a href="#readsession" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -261,7 +262,7 @@ with it, and reading the session throws it. An abort is never retried.</p>
 <li><span><code class="tsd-tag">Optional</code><span class="tsd-kind-parameter">options</span>: <a href="../types/_s2-dev_streamstore.S2RequestOptions.html" class="tsd-signature-type tsd-kind-type-alias">S2RequestOptions</a> <span class="tsd-signature-symbol">&amp;</span> <span class="tsd-signature-symbol">{</span> <span class="tsd-kind-property">as</span><span class="tsd-signature-symbol">?:</span> <a class="tsd-signature-type tsd-kind-type-parameter" href="#readsessionformat">Format</a> <span class="tsd-signature-symbol">}</span></span></li></ul></div>
 <h4 class="tsd-returns-title">Returns <span class="tsd-signature-type">Promise</span><span class="tsd-signature-symbol">&lt;</span><a href="../interfaces/_s2-dev_streamstore.ReadSession.html" class="tsd-signature-type tsd-kind-interface">ReadSession</a><span class="tsd-signature-symbol">&lt;</span><a class="tsd-signature-type tsd-kind-type-parameter" href="#readsessionformat">Format</a><span class="tsd-signature-symbol">&gt;</span><span class="tsd-signature-symbol">&gt;</span></h4><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L451">packages/streamstore/src/stream.ts:451</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L529">packages/streamstore/src/stream.ts:529</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="withaccesstoken"><span>with<wbr/>Access<wbr/>Token</span><a href="#withaccesstoken" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -287,7 +288,7 @@ sessions keep their own access tokens.</p>
 <h4 class="tsd-anchor-link" id="throws-1">Throws<a href="#throws-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><p>If the stream or client is closed.</p>
 </div></div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L199">packages/streamstore/src/stream.ts:199</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L207">packages/streamstore/src/stream.ts:207</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="withencryptionkey"><span>with<wbr/>Encryption<wbr/>Key</span><a href="#withencryptionkey" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -318,7 +319,7 @@ required length depends on the stream's cipher.</p>
 <h4 class="tsd-anchor-link" id="throws-4">Throws<a href="#throws-4" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><p>If the stream or client is closed.</p>
 </div></div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L241">packages/streamstore/src/stream.ts:241</a></li></ul></aside></div></li></ul></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L249">packages/streamstore/src/stream.ts:249</a></li></ul></aside></div></li></ul></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="withstreamconfig"><span>with<wbr/>Stream<wbr/>Config</span><a href="#withstreamconfig" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <ul class="tsd-signatures">
@@ -341,13 +342,43 @@ this handle. Sibling handles and already-opened sessions are unaffected.</p>
 <div class="tsd-comment tsd-typography">
 <div class="tsd-tag-throws">
 <h4 class="tsd-anchor-link" id="throws-5">Throws<a href="#throws-5" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><p>If <code>streamConfig</code> is invalid (for example, contains an
-unrecognized <code>retentionPolicy</code> variant or an invalid whole-second duration).</p>
+unrecognized property, an unrecognized <code>retentionPolicy</code> variant, or an invalid
+whole-second duration).</p>
 </div>
 <div class="tsd-tag-throws">
 <h4 class="tsd-anchor-link" id="throws-6">Throws<a href="#throws-6" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><p>If the stream or client is closed.</p>
 </div></div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L268">packages/streamstore/src/stream.ts:268</a></li></ul></aside></div></li></ul></section></section></details></div>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L277">packages/streamstore/src/stream.ts:277</a></li></ul></aside></div></li></ul></section>
+<section class="tsd-panel tsd-member">
+<h3 class="tsd-anchor-link" id="withtiming"><span>with<wbr/>Timing</span><a href="#withtiming" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
+<ul class="tsd-signatures">
+<li class="">
+<div class="tsd-signature tsd-anchor-link" id="withtiming-1"><span class="tsd-kind-call-signature">withTiming</span><span class="tsd-signature-symbol">(</span><span class="tsd-kind-parameter">timing</span><span class="tsd-signature-symbol">:</span> <a href="../types/_s2-dev_streamstore.TimingConfig.html" class="tsd-signature-type tsd-kind-type-alias">TimingConfig</a><span class="tsd-signature-symbol">)</span><span class="tsd-signature-symbol">:</span> <a href="" class="tsd-signature-type tsd-kind-class">S2Stream</a><a href="#withtiming-1" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></div>
+<div class="tsd-description">
+<div class="tsd-comment tsd-typography"><p>Return a new stream handle configured with opt-in monotonic timing
+callbacks (<code>onAppend</code>, <code>onRead</code>) while sharing the parent client's
+connection pool and <code>close()</code> lifecycle.</p>
+<p>Callbacks omitted (<code>undefined</code>) inherit from this handle; functions replace
+any inherited callback (never chained); <code>null</code> explicitly suppresses
+inheritance without reading timing clocks. Preserves <code>accessToken</code>,
+<code>encryptionKey</code>, and <code>streamConfig</code>. Sibling handles and already-opened
+sessions are unaffected.</p>
+</div>
+<div class="tsd-parameters">
+<h4 class="tsd-parameters-title">Parameters</h4>
+<ul class="tsd-parameter-list">
+<li><span><span class="tsd-kind-parameter">timing</span>: <a href="../types/_s2-dev_streamstore.TimingConfig.html" class="tsd-signature-type tsd-kind-type-alias">TimingConfig</a></span></li></ul></div>
+<h4 class="tsd-returns-title">Returns <a href="" class="tsd-signature-type tsd-kind-class">S2Stream</a></h4>
+<div class="tsd-comment tsd-typography">
+<div class="tsd-tag-throws">
+<h4 class="tsd-anchor-link" id="throws-7">Throws<a href="#throws-7" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><p>If <code>timing</code> or either callback is invalid.</p>
+</div>
+<div class="tsd-tag-throws">
+<h4 class="tsd-anchor-link" id="throws-8">Throws<a href="#throws-8" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h4><p>If the stream or client is closed.</p>
+</div></div><aside class="tsd-sources">
+<ul>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/stream.ts#L304">packages/streamstore/src/stream.ts:304</a></li></ul></aside></div></li></ul></section></section></details></div>
 <div class="col-sidebar">
 <div class="page-menu">
 <div class="tsd-navigation settings">
@@ -366,7 +397,7 @@ unrecognized <code>retentionPolicy</code> variant or an invalid whole-second dur
 <details open class="tsd-accordion tsd-page-navigation-section"><summary class="tsd-accordion-summary" data-key="section-Properties"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>Properties</summary>
 <div><a href="#name"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Property"><use href="../assets/icons.svg#icon-1024"></use></svg><span>name</span></a></div></details>
 <details open class="tsd-accordion tsd-page-navigation-section"><summary class="tsd-accordion-summary" data-key="section-Methods"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>Methods</summary>
-<div><a href="#asyncdispose"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>[async<wbr/>Dispose]</span></a><a href="#append"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>append</span></a><a href="#appendsession"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>append<wbr/>Session</span></a><a href="#checktail"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>check<wbr/>Tail</span></a><a href="#close"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>close</span></a><a href="#producer"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>producer</span></a><a href="#read"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>read</span></a><a href="#readbatchsession"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>read<wbr/>Batch<wbr/>Session</span></a><a href="#readsession"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>read<wbr/>Session</span></a><a href="#withaccesstoken"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Access<wbr/>Token</span></a><a href="#withencryptionkey"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Encryption<wbr/>Key</span></a><a href="#withstreamconfig"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Stream<wbr/>Config</span></a></div></details></div></details></div>
+<div><a href="#asyncdispose"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>[async<wbr/>Dispose]</span></a><a href="#append"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>append</span></a><a href="#appendsession"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>append<wbr/>Session</span></a><a href="#checktail"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>check<wbr/>Tail</span></a><a href="#close"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>close</span></a><a href="#producer"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>producer</span></a><a href="#read"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>read</span></a><a href="#readbatchsession"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>read<wbr/>Batch<wbr/>Session</span></a><a href="#readsession"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>read<wbr/>Session</span></a><a href="#withaccesstoken"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Access<wbr/>Token</span></a><a href="#withencryptionkey"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Encryption<wbr/>Key</span></a><a href="#withstreamconfig"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Stream<wbr/>Config</span></a><a href="#withtiming"><svg class="tsd-kind-icon" viewBox="0 0 24 24" aria-label="Method"><use href="../assets/icons.svg#icon-2048"></use></svg><span>with<wbr/>Timing</span></a></div></details></div></details></div>
 <div class="site-menu">
 <nav class="tsd-navigation"><a href="../modules.html">S2 TypeScript SDK</a>
 <ul class="tsd-small-nested-navigation" id="tsd-nav-container">

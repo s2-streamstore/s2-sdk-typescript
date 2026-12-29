@@ -15,14 +15,14 @@
 <div class="tsd-comment tsd-typography"><p>High-level producer with automatic batching.</p>
 </div></section>
 <div class="tsd-signature"><span class="tsd-signature-keyword">interface</span> <span class="tsd-kind-interface">ProducerOptions</span> <span class="tsd-signature-symbol">{</span><br/>    <a class="tsd-kind-property" href="#fencingtoken">fencingToken</a><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">string</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#lingermillis">lingerMillis</a><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#matchseqnum">matchSeqNum</a><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#maxbatchbytes">maxBatchBytes</a><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#maxbatchrecords">maxBatchRecords</a><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#maxunackedbytes">maxUnackedBytes</a><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span><span class="tsd-signature-symbol">;</span><br/><span class="tsd-signature-symbol">}</span></div>
-<section class="tsd-panel tsd-hierarchy" data-refl="4965">
+<section class="tsd-panel tsd-hierarchy" data-refl="5038">
 <h4>Hierarchy (<a href="../hierarchy.html#@s2-dev/streamstore.ProducerOptions">View Summary</a>)</h4>
 <ul class="tsd-hierarchy">
 <li class="tsd-hierarchy-item"><a href="_s2-dev_streamstore.BatcherOptions.html" class="tsd-signature-type tsd-kind-interface">BatcherOptions</a>
 <ul class="tsd-hierarchy">
 <li class="tsd-hierarchy-item"><span class="tsd-hierarchy-target">ProducerOptions</span></li></ul></li></ul></section><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/producer.ts#L84">packages/streamstore/src/producer.ts:84</a></li></ul></aside>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/producer.ts#L89">packages/streamstore/src/producer.ts:89</a></li></ul></aside>
 <section class="tsd-panel-group tsd-index-group">
 <section class="tsd-panel tsd-index-panel">
 <details class="tsd-index-content tsd-accordion" open><summary class="tsd-accordion-summary tsd-index-summary"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>
@@ -51,11 +51,14 @@
 <section class="tsd-panel tsd-member tsd-is-inherited">
 <h3 class="tsd-anchor-link" id="lingermillis"><code class="tsd-tag">Optional</code> <code class="tsd-tag">Readonly</code><span>linger<wbr/>Millis</span><a href="#lingermillis" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">lingerMillis</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span></div>
-<div class="tsd-comment tsd-typography"><p>How long to wait for more records after the first arrives. Defaults to 5 ms.</p>
+<div class="tsd-comment tsd-typography"><p>How long a partial batch waits for more records before sending when idle. Defaults to 5 ms.
+On single-flight transports (<code>fetch</code>), a <code>Producer</code> keeps packing an expired partial batch
+until earlier batches are acknowledged (including when set to <code>0</code>; use <code>maxBatchRecords: 1</code>
+to force single-record batches).</p>
 </div><aside class="tsd-sources">
 <p>Inherited from <a href="_s2-dev_streamstore.BatcherOptions.html">BatcherOptions</a>.<a href="_s2-dev_streamstore.BatcherOptions.html#lingermillis">lingerMillis</a></p>
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/batching.ts#L31">packages/streamstore/src/batching.ts:31</a></li></ul></aside></section>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/batching.ts#L34">packages/streamstore/src/batching.ts:34</a></li></ul></aside></section>
 <section class="tsd-panel tsd-member tsd-is-inherited">
 <h3 class="tsd-anchor-link" id="matchseqnum"><code class="tsd-tag">Optional</code> <code class="tsd-tag">Readonly</code><span>match<wbr/>Seq<wbr/>Num</span><a href="#matchseqnum" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">matchSeqNum</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">number</span></div>
@@ -87,7 +90,7 @@
 Defaults to 5 MiB. Must be at least 1 MiB and twice maxBatchBytes.</p>
 </div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/producer.ts#L87">packages/streamstore/src/producer.ts:87</a></li></ul></aside></section></section></details></div>
+<li>Defined in <a href="https://github.com/s2-streamstore/s2-sdk-typescript/blob/main/packages/streamstore/src/producer.ts#L92">packages/streamstore/src/producer.ts:92</a></li></ul></aside></section></section></details></div>
 <div class="col-sidebar">
 <div class="page-menu">
 <div class="tsd-navigation settings">
