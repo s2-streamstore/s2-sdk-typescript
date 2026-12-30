@@ -108,6 +108,23 @@ export function decodeFrameBody(
 	}
 }
 
+/** @internal Raised when a decompressed buffer exceeds `maxOutputLength`. */
+export class DecompressedLimitError extends ProtocolError {
+	constructor(cause?: unknown) {
+		super(
+			"payload exceeds decompressed limit",
+			cause !== undefined ? { cause } : undefined,
+		);
+	}
+}
+
+function isBufferTooLargeError(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		(error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE"
+	);
+}
+
 export function decompressFrameBody(
 	body: Uint8Array,
 	type: CompressionType,
@@ -115,7 +132,7 @@ export function decompressFrameBody(
 ): Uint8Array {
 	function checked(bytes: Uint8Array) {
 		if (bytes.byteLength > maxOutputLength) {
-			throw new ProtocolError("payload exceeds decompressed limit");
+			throw new DecompressedLimitError();
 		}
 		return bytes;
 	}
@@ -123,14 +140,30 @@ export function decompressFrameBody(
 		case "none":
 			return checked(body);
 		case "gzip":
-			return checked(getLoadedZlib(type).gunzipSync(body, { maxOutputLength }));
+			try {
+				return checked(
+					getLoadedZlib(type).gunzipSync(body, { maxOutputLength }),
+				);
+			} catch (error) {
+				if (isBufferTooLargeError(error)) {
+					throw new DecompressedLimitError(error);
+				}
+				throw error;
+			}
 		case "zstd": {
 			const z = getLoadedZlib(type);
 			if (!z.zstdDecompressSync) {
 				throw new ProtocolError("zstd decompression requires Node.js v22.15+");
 			}
 			validateZstdFrames(body);
-			return checked(z.zstdDecompressSync(body, { maxOutputLength }));
+			try {
+				return checked(z.zstdDecompressSync(body, { maxOutputLength }));
+			} catch (error) {
+				if (isBufferTooLargeError(error)) {
+					throw new DecompressedLimitError(error);
+				}
+				throw error;
+			}
 		}
 	}
 }

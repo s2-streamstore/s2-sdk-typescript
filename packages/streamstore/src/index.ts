@@ -184,6 +184,7 @@ export type {
 	S2RequestOptions,
 } from "./common.js";
 export type { S2EndpointsInit } from "./endpoints.js";
+export type { ResponseCallback, ResponseEvent } from "./lib/response.js";
 export type {
 	AppendTimingEvent,
 	AppendTimingOperation,
@@ -208,6 +209,7 @@ export {
 	IndefiniteAppendError,
 	ProtocolError,
 	ReadUnwrittenError,
+	ResponseTooLargeError,
 	S2Error,
 	SeqNumMismatchError,
 	ServerError,
@@ -255,6 +257,7 @@ export {
 	MAX_APPEND_BYTES,
 	MAX_APPEND_RECORDS,
 	MAX_FENCING_TOKEN_BYTES,
+	MAX_RESPONSE_BYTES,
 	MIN_RECORD_BYTES,
 } from "./limits.js";
 export { isCommandRecord, meteredBytes, utf8ByteLength } from "./utils.js";

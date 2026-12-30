@@ -36,6 +36,11 @@ import { S2_ENCRYPTION_KEY_HEADER } from "../../../encryption.js";
 import { FifoQueue } from "../../../queue.js";
 import { AdvisedReconnects } from "../../../reconnect.js";
 import * as Redacted from "../../../redacted.js";
+import {
+	formatUserAgent,
+	notifyResponse,
+	type ResponseCallback,
+} from "../../../response.js";
 import type { AppendResult, CloseResult } from "../../../result.js";
 import { err, errClose, ok, okClose } from "../../../result.js";
 import {
@@ -50,7 +55,6 @@ import {
 } from "../../../stream-config.js";
 import { sessionHttp2Settings } from "../../http2-settings.js";
 import { OpenSessions } from "../../open-sessions.js";
-import { DEFAULT_USER_AGENT } from "../../runtime.js";
 import type {
 	AppendRecord,
 	AppendSession,
@@ -129,6 +133,7 @@ function decodeErrorBody(
 	body: Uint8Array,
 	headers: Record<string, unknown> | undefined,
 	compression: CompressionType,
+	maxErrorBytes: number = MAX_ERROR_BODY_BYTES,
 ): Uint8Array | undefined {
 	const raw = headers?.["content-encoding"];
 	if (raw === undefined) {
@@ -149,7 +154,7 @@ function decodeErrorBody(
 	let bytes = body;
 	try {
 		for (let i = 0; i < steps; i++) {
-			bytes = decompressFrameBody(bytes, compression, MAX_ERROR_BODY_BYTES);
+			bytes = decompressFrameBody(bytes, compression, maxErrorBytes);
 		}
 	} catch {
 		return undefined;
@@ -157,22 +162,50 @@ function decodeErrorBody(
 	return bytes;
 }
 
+function parseS2sRequestId(
+	headers: Record<string, unknown> | undefined,
+): string | undefined {
+	const raw = headers?.["x-request-id"];
+	if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		return trimmed.length > 0 ? trimmed : undefined;
+	}
+	if (Array.isArray(raw)) {
+		const joined = raw
+			.filter((value): value is string => typeof value === "string")
+			.join(", ")
+			.trim();
+		return joined.length > 0 ? joined : undefined;
+	}
+	return undefined;
+}
+
 function parseHttpError(
 	status: number,
 	body: Uint8Array | undefined,
 	headers?: Record<string, unknown>,
 	compression: CompressionType = "none",
+	maxErrorBytes: number = MAX_ERROR_BODY_BYTES,
 ): S2Error {
 	const decodedBytes =
 		body && body.byteLength > 0
-			? decodeErrorBody(body, headers, compression)
+			? decodeErrorBody(body, headers, compression, maxErrorBytes)
 			: undefined;
 	const retryAfter = singleHeader(headers, "retry-after-ms");
+	const requestId = parseS2sRequestId(headers);
 	const headersLike =
-		typeof retryAfter === "string"
+		typeof retryAfter === "string" || requestId !== undefined
 			? {
-					get: (name: string) =>
-						name.toLowerCase() === "retry-after-ms" ? retryAfter : null,
+					get: (name: string) => {
+						const lower = name.toLowerCase();
+						if (lower === "retry-after-ms") {
+							return typeof retryAfter === "string" ? retryAfter : null;
+						}
+						if (lower === "x-request-id") {
+							return requestId ?? null;
+						}
+						return null;
+					},
 				}
 			: undefined;
 	return decodeServerError(status, decodedBytes, headersLike);
@@ -186,23 +219,39 @@ function parseHttpError(
 function parseTerminalFrameError(
 	statusCode: number | undefined,
 	body: Uint8Array,
+	openingHeaders?: Record<string, unknown>,
 ): S2Error {
 	if (typeof statusCode === "number" && statusCode >= 300 && statusCode < 600) {
-		return parseHttpError(statusCode, body);
+		const requestId = parseS2sRequestId(openingHeaders);
+		const headersLike =
+			requestId !== undefined
+				? {
+						get: (name: string) =>
+							name.toLowerCase() === "x-request-id" ? requestId : null,
+					}
+				: undefined;
+		return decodeServerError(statusCode, body, headersLike);
 	}
 	return new ProtocolError(
 		`Unexpected status code in terminal frame: ${statusCode}`,
 	);
 }
 
-function createErrorBuffer(compression: CompressionType) {
+function createErrorBuffer(
+	compression: CompressionType,
+	maxResponseBytes?: number,
+) {
+	const maxErrorBytes = Math.min(
+		maxResponseBytes ?? MAX_ERROR_BODY_BYTES,
+		MAX_ERROR_BODY_BYTES,
+	);
 	const chunks: Buffer[] = [];
 	let bytes = 0;
 	let overflow = false;
 	return {
 		push(chunk: Buffer): boolean {
 			if (overflow) return false;
-			if (bytes + chunk.byteLength > MAX_ERROR_BODY_BYTES) {
+			if (bytes + chunk.byteLength > maxErrorBytes) {
 				overflow = true;
 				chunks.length = 0;
 				return false;
@@ -225,7 +274,7 @@ function createErrorBuffer(compression: CompressionType) {
 						? chunks[0]
 						: Buffer.concat(chunks);
 			chunks.length = 0;
-			return parseHttpError(status, body, headers, compression);
+			return parseHttpError(status, body, headers, compression, maxErrorBytes);
 		},
 	};
 }
@@ -295,6 +344,7 @@ export class S2STransport implements SessionTransport {
 		const snapshotOptions = sessionOptions ? { ...sessionOptions } : undefined;
 		await assertCompressionSupported(this.compression);
 		const advisedReconnects = new AdvisedReconnects();
+		const basin = this.transportConfig.basin ?? this.transportConfig.basinName;
 		return AppendSessionImpl.create(
 			() => {
 				return S2SAppendSession.create(
@@ -307,6 +357,11 @@ export class S2STransport implements SessionTransport {
 					this.transportConfig.streamConfig,
 					this.compression,
 					advisedReconnects,
+					this.transportConfig.userAgentSuffix,
+					this.transportConfig.onResponse,
+					operation,
+					basin,
+					this.transportConfig.maxResponseBytes,
 				);
 			},
 			snapshotOptions,
@@ -318,7 +373,7 @@ export class S2STransport implements SessionTransport {
 				onAppend: this.transportConfig.timing?.onAppend,
 				op: {
 					operation,
-					basin: this.transportConfig.basin ?? this.transportConfig.basinName,
+					basin,
 					stream,
 					readOnly: false,
 				},
@@ -329,6 +384,7 @@ export class S2STransport implements SessionTransport {
 	private readSessionGenerator<Format extends "string" | "bytes">(
 		stream: string,
 		advisedReconnects: AdvisedReconnects,
+		operation: "readSession" | "readBatchSession",
 	) {
 		const rawRequestTimeout =
 			this.transportConfig.retry?.requestTimeoutMillis ??
@@ -337,6 +393,7 @@ export class S2STransport implements SessionTransport {
 			typeof rawRequestTimeout === "number" && !Number.isNaN(rawRequestTimeout)
 				? Math.max(0, rawRequestTimeout)
 				: DEFAULT_RETRY_CONFIG.requestTimeoutMillis;
+		const basin = this.transportConfig.basin ?? this.transportConfig.basinName;
 		return (myArgs: ReadArgs<Format>, signal: AbortSignal, attempt: number) =>
 			S2SReadSession.create(
 				this.transportConfig.baseUrl,
@@ -351,6 +408,11 @@ export class S2STransport implements SessionTransport {
 				advisedReconnects,
 				requestTimeoutMillis,
 				attempt,
+				this.transportConfig.userAgentSuffix,
+				this.transportConfig.onResponse,
+				operation,
+				basin,
+				this.transportConfig.maxResponseBytes,
 			);
 	}
 
@@ -363,7 +425,11 @@ export class S2STransport implements SessionTransport {
 		await assertCompressionSupported(this.compression);
 		const advisedReconnects = new AdvisedReconnects();
 		return ReadSessionImpl.create(
-			this.readSessionGenerator<Format>(stream, advisedReconnects),
+			this.readSessionGenerator<Format>(
+				stream,
+				advisedReconnects,
+				"readSession",
+			),
 			snapshotArgs,
 			this.transportConfig.retry,
 			{
@@ -389,7 +455,11 @@ export class S2STransport implements SessionTransport {
 		await assertCompressionSupported(this.compression);
 		const advisedReconnects = new AdvisedReconnects();
 		return ReadBatchSessionImpl.create(
-			this.readSessionGenerator<Format>(stream, advisedReconnects),
+			this.readSessionGenerator<Format>(
+				stream,
+				advisedReconnects,
+				"readBatchSession",
+			),
 			snapshotArgs,
 			this.transportConfig.retry,
 			{
@@ -461,6 +531,11 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		advisedReconnects: AdvisedReconnects = new AdvisedReconnects(),
 		requestTimeoutMillis: number = DEFAULT_RETRY_CONFIG.requestTimeoutMillis,
 		attempt = 1,
+		userAgentSuffix?: string,
+		onResponse?: ResponseCallback,
+		operation: "readSession" | "readBatchSession" = "readSession",
+		basin?: string,
+		maxResponseBytes?: number,
 	): Promise<S2SReadSession<Format>> {
 		const url = new URL(baseUrl);
 		return new S2SReadSession(
@@ -476,6 +551,11 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 			advisedReconnects,
 			requestTimeoutMillis,
 			attempt,
+			userAgentSuffix,
+			onResponse,
+			operation,
+			basin,
+			maxResponseBytes,
 		);
 	}
 
@@ -492,12 +572,18 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 		advisedReconnects: AdvisedReconnects = new AdvisedReconnects(),
 		requestTimeoutMillis: number = DEFAULT_RETRY_CONFIG.requestTimeoutMillis,
 		attempt = 1,
+		userAgentSuffix?: string,
+		onResponse?: ResponseCallback,
+		operation: "readSession" | "readBatchSession" = "readSession",
+		basin?: string,
+		maxResponseBytes?: number,
 	) {
 		const parser = new S2SFrameParser();
-		const errorBody = createErrorBuffer(compression);
+		const errorBody = createErrorBuffer(compression, maxResponseBytes);
 		let stream: ClientHttp2Stream | undefined;
 		let responseCode: number | undefined;
 		let responseHeaders: Record<string, unknown> | undefined;
+		let responseNotified = false;
 		let poison: (() => void) | undefined;
 		let ending: { error?: S2Error } | undefined;
 		let cancelled = false;
@@ -541,7 +627,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 				":path": path,
 				":scheme": url.protocol.slice(0, -1),
 				":authority": url.host,
-				"user-agent": DEFAULT_USER_AGENT,
+				"user-agent": formatUserAgent(userAgentSuffix),
 				authorization: `Bearer ${Redacted.value(authToken)}`,
 				accept: "application/protobuf",
 				"content-type": "s2s/proto",
@@ -567,6 +653,19 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 				if (ending || cancelled) return;
 				responseCode = headers[":status"] ?? 500;
 				responseHeaders = headers;
+				if (!responseNotified && onResponse) {
+					responseNotified = true;
+					const requestId = parseS2sRequestId(headers);
+					notifyResponse(onResponse, {
+						operation,
+						...(basin !== undefined ? { basin } : {}),
+						stream: streamName,
+						attempt,
+						status: Number(responseCode),
+						...(requestId !== undefined ? { requestId } : {}),
+					});
+					if (ending || cancelled) return;
+				}
 				if (responseCode === 200) {
 					if (!validSessionEncoding(headers)) {
 						end(new ProtocolError("Unexpected HTTP encoding on s2s response"));
@@ -657,6 +756,7 @@ class S2SReadSession<Format extends "string" | "bytes" = "string">
 									const error = parseTerminalFrameError(
 										frame.statusCode,
 										frame.body,
+										responseHeaders,
 									);
 									if (isHotServer(error) || isServerDraining(error)) poison?.();
 									controller.enqueue({ ok: false, error });
@@ -848,6 +948,11 @@ class S2SAppendSession implements TransportAppendSession {
 		streamConfig: Types.StreamConfig | undefined,
 		compression: CompressionType,
 		advisedReconnects: AdvisedReconnects,
+		userAgentSuffix?: string,
+		onResponse?: ResponseCallback,
+		operation = "appendSession",
+		basin?: string,
+		maxResponseBytes?: number,
 	): Promise<S2SAppendSession> {
 		return new S2SAppendSession(
 			baseUrl,
@@ -859,6 +964,11 @@ class S2SAppendSession implements TransportAppendSession {
 			streamConfig,
 			compression,
 			advisedReconnects,
+			userAgentSuffix,
+			onResponse,
+			operation,
+			basin,
+			maxResponseBytes,
 		);
 	}
 
@@ -872,6 +982,11 @@ class S2SAppendSession implements TransportAppendSession {
 		private streamConfig: Types.StreamConfig | undefined,
 		private compression: CompressionType,
 		private advisedReconnects: AdvisedReconnects,
+		private userAgentSuffix: string | undefined,
+		private onResponse: ResponseCallback | undefined,
+		private operation: string,
+		private basin: string | undefined,
+		private maxResponseBytes: number | undefined,
 	) {
 		// No stream setup
 		// Initialization happens lazily on first submit
@@ -890,7 +1005,7 @@ class S2SAppendSession implements TransportAppendSession {
 			":path": path,
 			":scheme": url.protocol.slice(0, -1),
 			":authority": url.host,
-			"user-agent": DEFAULT_USER_AGENT,
+			"user-agent": formatUserAgent(this.userAgentSuffix),
 			authorization: `Bearer ${Redacted.value(this.authToken)}`,
 			"content-type": "s2s/proto",
 			accept: "application/protobuf",
@@ -915,7 +1030,11 @@ class S2SAppendSession implements TransportAppendSession {
 
 		let responseCode: number | undefined;
 		let responseHeaders: Record<string, unknown> | undefined;
-		const errorBody = createErrorBuffer(this.compression);
+		let responseNotified = false;
+		const errorBody = createErrorBuffer(
+			this.compression,
+			this.maxResponseBytes,
+		);
 
 		let receivedAck = false;
 		const safeError = (error: unknown) => {
@@ -990,6 +1109,21 @@ class S2SAppendSession implements TransportAppendSession {
 			}
 			responseCode = headers[":status"] ?? 500;
 			responseHeaders = headers;
+			if (!responseNotified && this.onResponse) {
+				responseNotified = true;
+				const requestId = parseS2sRequestId(headers);
+				notifyResponse(this.onResponse, {
+					operation: this.operation,
+					...(this.basin !== undefined ? { basin: this.basin } : {}),
+					stream: this.streamName,
+					attempt,
+					status: Number(responseCode),
+					...(requestId !== undefined ? { requestId } : {}),
+				});
+				if (this.closed || this.terminalError) {
+					return;
+				}
+			}
 			if (responseCode === 200) {
 				if (!validSessionEncoding(headers)) {
 					safeError(
@@ -1032,7 +1166,11 @@ class S2SAppendSession implements TransportAppendSession {
 				while (frame) {
 					if (frame.terminal) {
 						handleServerError(
-							parseTerminalFrameError(frame.statusCode, frame.body),
+							parseTerminalFrameError(
+								frame.statusCode,
+								frame.body,
+								responseHeaders,
+							),
 						);
 						stream.close();
 						return;

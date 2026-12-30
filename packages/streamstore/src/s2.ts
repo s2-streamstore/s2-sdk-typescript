@@ -14,6 +14,12 @@ import { resolveAccessToken } from "./lib/access-token.js";
 import { createApiClient } from "./lib/client.js";
 import { ClientLifecycle } from "./lib/lifecycle.js";
 import * as Redacted from "./lib/redacted.js";
+import {
+	type ResponseCallback,
+	resolveMaxResponseBytes,
+	resolveOnResponse,
+	resolveUserAgentSuffix,
+} from "./lib/response.js";
 import { DEFAULT_RETRY_CONFIG } from "./lib/retry.js";
 import { resolveHttp2Settings } from "./lib/stream/http2-settings.js";
 import { detectRuntime } from "./lib/stream/runtime.js";
@@ -32,6 +38,9 @@ interface DerivedS2Init {
 	http2: Http2Settings;
 	forceTransport?: SessionTransports;
 	timing?: TimingConfig;
+	userAgentSuffix?: string;
+	onResponse?: ResponseCallback;
+	maxResponseBytes?: number;
 }
 
 // Handoff for `S2.prototype.withAccessToken` so the public constructor signature stays clean.
@@ -118,6 +127,9 @@ export class S2 implements Disposable {
 	private readonly http2: Http2Settings;
 	private readonly forceTransport?: SessionTransports;
 	private readonly timing?: TimingConfig;
+	private readonly userAgentSuffix?: string;
+	private readonly onResponse?: ResponseCallback;
+	private readonly maxResponseBytes?: number;
 
 	/**
 	 * Account-scoped basin management operations.
@@ -155,6 +167,9 @@ export class S2 implements Disposable {
 			this.http2 = derived.http2;
 			this.forceTransport = derived.forceTransport;
 			this.timing = derived.timing;
+			this.userAgentSuffix = derived.userAgentSuffix;
+			this.onResponse = derived.onResponse;
+			this.maxResponseBytes = derived.maxResponseBytes;
 		} else {
 			const {
 				accessToken,
@@ -163,6 +178,9 @@ export class S2 implements Disposable {
 				http2,
 				forceTransport,
 				timing,
+				userAgentSuffix,
+				onResponse,
+				maxResponseBytes,
 			} = options ?? {};
 			this.accessToken = resolveAccessToken(accessToken);
 			this.lifecycle = new ClientLifecycle();
@@ -183,6 +201,9 @@ export class S2 implements Disposable {
 				throw new ValidationError('forceTransport must be "fetch" or "s2s"');
 			this.forceTransport = forceTransport;
 			this.timing = resolveTimingConfig(timing);
+			this.userAgentSuffix = resolveUserAgentSuffix(userAgentSuffix);
+			this.onResponse = resolveOnResponse(onResponse);
+			this.maxResponseBytes = resolveMaxResponseBytes(maxResponseBytes);
 		}
 		this.client = createApiClient(
 			this.endpoints.accountBaseUrl(),
@@ -194,6 +215,9 @@ export class S2 implements Disposable {
 				connectionTimeoutMillis: this.retryConfig.connectionTimeoutMillis,
 				http2: this.http2,
 				forceTransport: this.forceTransport,
+				userAgentSuffix: this.userAgentSuffix,
+				onResponse: this.onResponse,
+				maxResponseBytes: this.maxResponseBytes,
 			},
 		);
 
@@ -208,7 +232,12 @@ export class S2 implements Disposable {
 	}
 
 	private derive(
-		overrides: Partial<Pick<DerivedS2Init, "accessToken" | "timing">>,
+		overrides: Partial<
+			Pick<
+				DerivedS2Init,
+				"accessToken" | "timing" | "userAgentSuffix" | "onResponse"
+			>
+		>,
 	): S2 {
 		pendingDerivedInit = {
 			accessToken:
@@ -222,6 +251,13 @@ export class S2 implements Disposable {
 			http2: { ...this.http2 },
 			forceTransport: this.forceTransport,
 			timing: "timing" in overrides ? overrides.timing : this.timing,
+			userAgentSuffix:
+				"userAgentSuffix" in overrides
+					? overrides.userAgentSuffix
+					: this.userAgentSuffix,
+			onResponse:
+				"onResponse" in overrides ? overrides.onResponse : this.onResponse,
+			maxResponseBytes: this.maxResponseBytes,
 		};
 		try {
 			return new S2(undefined as unknown as S2ClientOptions);
@@ -262,6 +298,36 @@ export class S2 implements Disposable {
 		});
 	}
 
+	/**
+	 * Return a new client appending `suffix` to the default `User-Agent` header
+	 * while sharing this client's connection pool and {@link close} lifecycle.
+	 *
+	 * Pass `null` to suppress an inherited suffix and restore the default
+	 * `User-Agent`. Ignored on runtimes where `User-Agent` cannot be set.
+	 *
+	 * @throws {ValidationError} If `suffix` is not a non-empty printable ASCII string or `null`.
+	 */
+	public withUserAgentSuffix(suffix: string | null): S2 {
+		return this.derive({
+			userAgentSuffix: resolveUserAgentSuffix(suffix, true),
+		});
+	}
+
+	/**
+	 * Return a new client configured with a synchronous HTTP response observer
+	 * while sharing this client's connection pool and {@link close} lifecycle.
+	 *
+	 * Replaces any inherited callback (never chained). Pass `null` to suppress
+	 * inheritance.
+	 *
+	 * @throws {ValidationError} If `onResponse` is not a function or `null`.
+	 */
+	public withOnResponse(onResponse: ResponseCallback | null): S2 {
+		return this.derive({
+			onResponse: resolveOnResponse(onResponse, true),
+		});
+	}
+
 	/** Abort outstanding calls and sessions and release this client's connections. */
 	public close(): void {
 		this.lifecycle.close();
@@ -294,6 +360,9 @@ export class S2 implements Disposable {
 			http2: this.http2,
 			forceTransport: this.forceTransport,
 			timing,
+			userAgentSuffix: this.userAgentSuffix,
+			onResponse: this.onResponse,
+			maxResponseBytes: this.maxResponseBytes,
 		});
 	}
 }

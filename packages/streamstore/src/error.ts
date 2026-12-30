@@ -365,6 +365,8 @@ export class ServerError extends S2Error {
 	 * status when the body is empty, non-UTF-8, or unreadable.
 	 */
 	public readonly serverMessage: string;
+	/** Server-assigned request ID from the `x-request-id` response header, when present. */
+	public readonly requestId?: string;
 	/** @hidden */
 	[NO_SIDE_EFFECTS]: boolean;
 
@@ -372,6 +374,7 @@ export class ServerError extends S2Error {
 		status: number;
 		message: string;
 		code?: string;
+		requestId?: string;
 		noSideEffects?: boolean;
 		cause?: unknown;
 	}) {
@@ -383,6 +386,7 @@ export class ServerError extends S2Error {
 		this.status = options.status;
 		this.code = options.code;
 		this.serverMessage = options.message;
+		this.requestId = options.requestId;
 		this[NO_SIDE_EFFECTS] = options.noSideEffects ?? false;
 	}
 
@@ -443,6 +447,7 @@ export class ServerError extends S2Error {
 			status: this.status,
 			message: this.serverMessage,
 			code: this.code,
+			requestId: this.requestId,
 			noSideEffects: this[NO_SIDE_EFFECTS],
 			cause: this.cause,
 		});
@@ -464,15 +469,18 @@ export class SeqNumMismatchError extends ServerError {
 		assignableSeqNum,
 		message,
 		status = 412,
+		requestId,
 	}: {
 		assignableSeqNum: number;
 		message?: string;
 		status?: number;
+		requestId?: string;
 	}) {
 		const detail = `sequence number mismatch (assignableSeqNum=${assignableSeqNum})`;
 		super({
 			status,
 			message: message ?? detail,
+			requestId,
 		});
 		this.name = "SeqNumMismatchError";
 		this.assignableSeqNum = assignableSeqNum;
@@ -498,6 +506,7 @@ export class SeqNumMismatchError extends ServerError {
 			assignableSeqNum: this.assignableSeqNum,
 			message: this.serverMessage,
 			status: this.status,
+			requestId: this.requestId,
 		});
 		copy[ERROR_CONTEXT] = ctx;
 		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
@@ -517,15 +526,18 @@ export class FencingTokenMismatchError extends ServerError {
 		currentFencingToken,
 		message,
 		status = 412,
+		requestId,
 	}: {
 		currentFencingToken: string;
 		message?: string;
 		status?: number;
+		requestId?: string;
 	}) {
 		const detail = `fencing token mismatch (currentFencingToken=${JSON.stringify(currentFencingToken)})`;
 		super({
 			status,
 			message: message ?? detail,
+			requestId,
 		});
 		this.name = "FencingTokenMismatchError";
 		this.currentFencingToken = currentFencingToken;
@@ -551,6 +563,7 @@ export class FencingTokenMismatchError extends ServerError {
 			currentFencingToken: this.currentFencingToken,
 			message: this.serverMessage,
 			status: this.status,
+			requestId: this.requestId,
 		});
 		copy[ERROR_CONTEXT] = ctx;
 		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
@@ -570,15 +583,18 @@ export class ReadUnwrittenError extends ServerError {
 		tail,
 		message,
 		status = 416,
+		requestId,
 	}: {
 		tail: StreamPosition;
 		message?: string;
 		status?: number;
+		requestId?: string;
 	}) {
 		const detail = `read from unwritten position (tail seqNum=${tail.seqNum})`;
 		super({
 			status,
 			message: message ?? detail,
+			requestId,
 			noSideEffects: true,
 		});
 		this.name = "ReadUnwrittenError";
@@ -605,6 +621,7 @@ export class ReadUnwrittenError extends ServerError {
 			tail: this.tail,
 			message: this.serverMessage,
 			status: this.status,
+			requestId: this.requestId,
 		});
 		copy[ERROR_CONTEXT] = ctx;
 		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
@@ -774,6 +791,38 @@ export class ProtocolError extends S2Error {
 	/** @internal */
 	override [WITH_CONTEXT](ctx: ErrorContext): ProtocolError {
 		const copy = new ProtocolError(this[BASE_MESSAGE], {
+			cause: this.cause,
+			noSideEffects: this[NO_SIDE_EFFECTS],
+		});
+		copy[ERROR_CONTEXT] = ctx;
+		copy.message = `${formatContextPrefix(ctx)}${this[FORMAT_DETAIL]()}`;
+		return preserveStack(this, copy);
+	}
+}
+
+/**
+ * A buffered unary response exceeded the configured or maximum response byte limit.
+ */
+export class ResponseTooLargeError extends ProtocolError {
+	/** Configured or default response byte limit that was exceeded. */
+	public readonly maxResponseBytes: number;
+
+	constructor(
+		maxResponseBytes: number,
+		options?: ErrorOptions & { noSideEffects?: boolean; message?: string },
+	) {
+		super(
+			options?.message ??
+				`Response body exceeds size limit of ${maxResponseBytes} bytes`,
+			options,
+		);
+		this.maxResponseBytes = maxResponseBytes;
+	}
+
+	/** @internal */
+	override [WITH_CONTEXT](ctx: ErrorContext): ResponseTooLargeError {
+		const copy = new ResponseTooLargeError(this.maxResponseBytes, {
+			message: this[BASE_MESSAGE],
 			cause: this.cause,
 			noSideEffects: this[NO_SIDE_EFFECTS],
 		});
@@ -1276,6 +1325,14 @@ export function isRepresentableJsonUint(value: unknown): value is number {
 
 type HeadersLike = { get(name: string): string | null };
 
+/** @internal Extract a trimmed non-empty `x-request-id` header value. */
+export function parseRequestId(headers?: HeadersLike): string | undefined {
+	const raw = headers?.get("x-request-id");
+	if (typeof raw !== "string") return undefined;
+	const trimmed = raw.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
 const MAX_RETRY_AFTER_MILLIS = 60_000;
 
 /**
@@ -1310,6 +1367,7 @@ function decodeStructuredError(
 	status: number,
 	parsed: Record<string, unknown>,
 	rawText: string,
+	requestId?: string,
 ): ServerError | undefined {
 	if (status === 412) {
 		const hasSeq =
@@ -1326,6 +1384,7 @@ function decodeStructuredError(
 				assignableSeqNum: parsed.seq_num_mismatch,
 				status,
 				message: rawText,
+				requestId,
 			});
 		}
 		if (
@@ -1337,6 +1396,7 @@ function decodeStructuredError(
 				currentFencingToken: parsed.fencing_token_mismatch,
 				status,
 				message: rawText,
+				requestId,
 			});
 		}
 	}
@@ -1355,6 +1415,7 @@ function decodeStructuredError(
 				},
 				status,
 				message: rawText,
+				requestId,
 			});
 		}
 	}
@@ -1364,6 +1425,7 @@ function decodeStructuredError(
 			status,
 			code: parsed.code,
 			message: parsed.message,
+			requestId,
 		});
 	}
 
@@ -1381,9 +1443,10 @@ export function decodeServerError(
 	body?: Uint8Array,
 	headers?: HeadersLike,
 ): ServerError {
+	const requestId = parseRequestId(headers);
 	if (!body || body.byteLength === 0) {
 		return attachRetryAfter(
-			new ServerError({ status, message: String(status) }),
+			new ServerError({ status, message: String(status), requestId }),
 			headers,
 		);
 	}
@@ -1392,7 +1455,7 @@ export function decodeServerError(
 		rawText = new TextDecoder("utf-8", { fatal: true }).decode(body);
 	} catch {
 		return attachRetryAfter(
-			new ServerError({ status, message: String(status) }),
+			new ServerError({ status, message: String(status), requestId }),
 			headers,
 		);
 	}
@@ -1410,16 +1473,22 @@ export function decodeServerErrorText(
 	rawText: string,
 	headers?: HeadersLike,
 ): ServerError {
+	const requestId = parseRequestId(headers);
 	if (rawText.length === 0) {
 		return attachRetryAfter(
-			new ServerError({ status, message: String(status) }),
+			new ServerError({ status, message: String(status), requestId }),
 			headers,
 		);
 	}
 	try {
 		const parsed: unknown = JSON.parse(rawText);
 		if (isPlainObject(parsed)) {
-			const structured = decodeStructuredError(status, parsed, rawText);
+			const structured = decodeStructuredError(
+				status,
+				parsed,
+				rawText,
+				requestId,
+			);
 			if (structured) {
 				return attachRetryAfter(structured, headers);
 			}
@@ -1428,7 +1497,7 @@ export function decodeServerErrorText(
 		// Non-JSON body text is preserved verbatim in `rawText`.
 	}
 	return attachRetryAfter(
-		new ServerError({ status, message: rawText }),
+		new ServerError({ status, message: rawText, requestId }),
 		headers,
 	);
 }
@@ -1456,28 +1525,38 @@ export function makeServerError(
 	if (typeof payload === "string") {
 		return decodeServerErrorText(status, payload, response.headers);
 	}
+	const requestId = parseRequestId(response.headers);
 	if (isPlainObject(payload)) {
 		const rawText =
 			Object.keys(payload).length === 0
 				? String(status)
 				: JSON.stringify(payload);
-		const structured = decodeStructuredError(status, payload, rawText);
+		const structured = decodeStructuredError(
+			status,
+			payload,
+			rawText,
+			requestId,
+		);
 		if (structured) {
 			return attachRetryAfter(structured, response.headers);
 		}
 		return attachRetryAfter(
-			new ServerError({ status, message: rawText }),
+			new ServerError({ status, message: rawText, requestId }),
 			response.headers,
 		);
 	}
 	if (Array.isArray(payload)) {
 		return attachRetryAfter(
-			new ServerError({ status, message: JSON.stringify(payload) }),
+			new ServerError({
+				status,
+				message: JSON.stringify(payload),
+				requestId,
+			}),
 			response.headers,
 		);
 	}
 	return attachRetryAfter(
-		new ServerError({ status, message: String(status) }),
+		new ServerError({ status, message: String(status), requestId }),
 		response.headers,
 	);
 }

@@ -411,6 +411,14 @@ async function runAttempts<T>(
 		}
 
 		const attempt = createAttemptTimeout(timeoutMillis, signal, client, onSend);
+		if (client?.responseContext && op) {
+			client.responseContext.set(attempt.signal, {
+				operation: op.operation,
+				basin: op.basin,
+				stream: op.stream,
+				attempt: attemptNo,
+			});
+		}
 		let outcome:
 			| { ok: true; value: T }
 			| { ok: false; error: unknown; timedOut: boolean };

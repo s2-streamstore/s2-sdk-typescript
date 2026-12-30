@@ -7,7 +7,14 @@ import {
 } from "node:zlib";
 import { expect, it } from "vitest";
 import * as Proto from "../generated/proto/s2.js";
-import { AppendInput, AppendRecord, S2, type S2Compression } from "../index.js";
+import {
+	AppendInput,
+	AppendRecord,
+	ProtocolError,
+	ResponseTooLargeError,
+	S2,
+	type S2Compression,
+} from "../index.js";
 import { frameMessage } from "../lib/stream/transport/s2s/framing.js";
 import {
 	cleanupAfterEach,
@@ -282,7 +289,10 @@ it("distinguishes an empty protobuf batch from a missing or oversized response",
 	body = gzipSync('{"records":[]}').subarray(0, -8);
 	await expect(stream.read()).rejects.toMatchObject({ name: "ProtocolError" });
 	body = gzipSync('{"records":[]}' + " ".repeat(8 * 1024 * 1024));
-	await expect(stream.read()).rejects.toMatchObject({ name: "ProtocolError" });
+	const oversized = await stream.read().catch((e) => e);
+	expect(oversized).toMatchObject({ name: "ProtocolError" });
+	expect(oversized).toBeInstanceOf(ProtocolError);
+	expect(oversized).toBeInstanceOf(ResponseTooLargeError);
 });
 
 // spec: r1 T7a, T2c

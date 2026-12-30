@@ -18,13 +18,22 @@ import {
 	toAPIReadQuery,
 } from "./internal/mappers.js";
 import { resolveAccessToken } from "./lib/access-token.js";
-import { cloneApiClientWithAuth, createApiClient } from "./lib/client.js";
+import {
+	cloneApiClient,
+	cloneApiClientWithAuth,
+	createApiClient,
+} from "./lib/client.js";
 import {
 	type EncryptionKeyInput,
 	resolveEncryptionKey,
 	S2_ENCRYPTION_KEY_HEADER,
 } from "./lib/encryption.js";
 import * as Redacted from "./lib/redacted.js";
+import {
+	type ResponseCallback,
+	resolveOnResponse,
+	resolveUserAgentSuffix,
+} from "./lib/response.js";
 import { withRetries } from "./lib/retry.js";
 import { copyAck } from "./lib/stream/append-state.js";
 import { createSessionTransport } from "./lib/stream/factory.js";
@@ -314,6 +323,90 @@ export class S2Stream {
 				...this.transportConfig,
 				timing: resolvedTiming,
 			},
+			this.retryConfig,
+		);
+	}
+
+	/**
+	 * Return a new stream handle appending `suffix` to the default `User-Agent`
+	 * header while sharing the parent client's connection pool and `close()`
+	 * lifecycle.
+	 *
+	 * Pass `null` to suppress an inherited suffix and restore the default
+	 * `User-Agent`. Preserves `accessToken`, `encryptionKey`, `streamConfig`,
+	 * `timing`, and `onResponse`. Sibling handles and already-opened sessions
+	 * are unaffected.
+	 *
+	 * @throws {ValidationError} If `suffix` is not a non-empty printable ASCII string or `null`.
+	 * @throws {ClientClosedError} If the stream or client is closed.
+	 */
+	public withUserAgentSuffix(suffix: string | null): S2Stream {
+		const op = this.opScope("withUserAgentSuffix", true);
+		const resolved = withOpScope(op, () =>
+			resolveUserAgentSuffix(suffix, true),
+		);
+		this.ensureOpen(op);
+		const nextTransportConfig: TransportConfig = {
+			...this.transportConfig,
+			userAgentSuffix: resolved,
+		};
+		const headers: Record<string, string> = {};
+		if (nextTransportConfig.basinName) {
+			headers["s2-basin"] = nextTransportConfig.basinName;
+		}
+		const client =
+			cloneApiClient(this.client, { userAgentSuffix: resolved }) ??
+			createApiClient(
+				nextTransportConfig.baseUrl,
+				() => Redacted.value(nextTransportConfig.accessToken),
+				headers,
+				nextTransportConfig,
+			);
+		return new S2Stream(
+			this.name,
+			client,
+			nextTransportConfig,
+			this.retryConfig,
+		);
+	}
+
+	/**
+	 * Return a new stream handle configured with a synchronous HTTP response
+	 * observer while sharing the parent client's connection pool and `close()`
+	 * lifecycle.
+	 *
+	 * Replaces any inherited callback (never chained). Pass `null` to suppress
+	 * inheritance. Preserves `accessToken`, `encryptionKey`, `streamConfig`,
+	 * `timing`, and `userAgentSuffix`. Sibling handles and already-opened
+	 * sessions are unaffected.
+	 *
+	 * @throws {ValidationError} If `onResponse` is not a function or `null`.
+	 * @throws {ClientClosedError} If the stream or client is closed.
+	 */
+	public withOnResponse(onResponse: ResponseCallback | null): S2Stream {
+		const op = this.opScope("withOnResponse", true);
+		const resolved = withOpScope(op, () => resolveOnResponse(onResponse, true));
+		this.ensureOpen(op);
+		const nextTransportConfig: TransportConfig = {
+			...this.transportConfig,
+			onResponse: resolved,
+		};
+		const headers: Record<string, string> = {};
+		if (nextTransportConfig.basinName) {
+			headers["s2-basin"] = nextTransportConfig.basinName;
+		}
+		const client =
+			cloneApiClient(this.client, { onResponse: resolved }) ??
+			createApiClient(
+				nextTransportConfig.baseUrl,
+				() => Redacted.value(nextTransportConfig.accessToken),
+				headers,
+				nextTransportConfig,
+			);
+		return new S2Stream(
+			this.name,
+			client,
+			nextTransportConfig,
 			this.retryConfig,
 		);
 	}

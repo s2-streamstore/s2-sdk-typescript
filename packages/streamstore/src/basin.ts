@@ -1,5 +1,6 @@
 import { validateBasinName } from "./basins.js";
 import type { RetryConfig, S2Compression } from "./common.js";
+import { ValidationError } from "./error.js";
 import type { Client } from "./generated/client/types.gen.js";
 import { resolveAccessToken } from "./lib/access-token.js";
 import { cloneApiClientWithAuth, createApiClient } from "./lib/client.js";
@@ -7,6 +8,12 @@ import type { EncryptionKeyInput } from "./lib/encryption.js";
 import { resolveEncryptionKey } from "./lib/encryption.js";
 import type { ClientLifecycle } from "./lib/lifecycle.js";
 import * as Redacted from "./lib/redacted.js";
+import {
+	type ResponseCallback,
+	resolveMaxResponseBytes,
+	resolveOnResponse,
+	resolveUserAgentSuffix,
+} from "./lib/response.js";
 import type {
 	Http2Settings,
 	SessionTransports,
@@ -44,9 +51,19 @@ export class S2Basin {
 			http2?: Http2Settings;
 			forceTransport?: SessionTransports;
 			timing?: TimingConfig;
+			userAgentSuffix?: string;
+			onResponse?: ResponseCallback;
+			maxResponseBytes?: number;
 		},
 	) {
 		validateBasinName(name);
+		if (
+			options.forceTransport !== undefined &&
+			options.forceTransport !== "fetch" &&
+			options.forceTransport !== "s2s"
+		) {
+			throw new ValidationError('forceTransport must be "fetch" or "s2s"');
+		}
 		this.name = name;
 		this.retryConfig = options.retryConfig && { ...options.retryConfig };
 		this.transportConfig = {
@@ -62,6 +79,9 @@ export class S2Basin {
 			http2: options.http2 && { ...options.http2 },
 			forceTransport: options.forceTransport,
 			timing: resolveTimingConfig(options.timing),
+			userAgentSuffix: resolveUserAgentSuffix(options.userAgentSuffix),
+			onResponse: resolveOnResponse(options.onResponse),
+			maxResponseBytes: resolveMaxResponseBytes(options.maxResponseBytes),
 		};
 		const headers: Record<string, string> = {};
 		if (options.includeBasinHeader) {
@@ -80,6 +100,8 @@ export class S2Basin {
 	private derive(overrides: {
 		accessToken?: Redacted.Redacted;
 		timing?: TimingConfig;
+		userAgentSuffix?: string;
+		onResponse?: ResponseCallback;
 	}): S2Basin {
 		return new S2Basin(this.name, {
 			accessToken:
@@ -95,6 +117,15 @@ export class S2Basin {
 			forceTransport: this.transportConfig.forceTransport,
 			timing:
 				"timing" in overrides ? overrides.timing : this.transportConfig.timing,
+			userAgentSuffix:
+				"userAgentSuffix" in overrides
+					? overrides.userAgentSuffix
+					: this.transportConfig.userAgentSuffix,
+			onResponse:
+				"onResponse" in overrides
+					? overrides.onResponse
+					: this.transportConfig.onResponse,
+			maxResponseBytes: this.transportConfig.maxResponseBytes,
 		});
 	}
 
@@ -129,9 +160,41 @@ export class S2Basin {
 	}
 
 	/**
+	 * Return a new basin handle appending `suffix` to the default `User-Agent`
+	 * header while sharing the parent client's connection pool and `close()`
+	 * lifecycle.
+	 *
+	 * Pass `null` to suppress an inherited suffix and restore the default
+	 * `User-Agent`. Ignored on runtimes where `User-Agent` cannot be set.
+	 *
+	 * @throws {ValidationError} If `suffix` is not a non-empty printable ASCII string or `null`.
+	 */
+	public withUserAgentSuffix(suffix: string | null): S2Basin {
+		return this.derive({
+			userAgentSuffix: resolveUserAgentSuffix(suffix, true),
+		});
+	}
+
+	/**
+	 * Return a new basin handle configured with a synchronous HTTP response
+	 * observer while sharing the parent client's connection pool and `close()`
+	 * lifecycle.
+	 *
+	 * Replaces any inherited callback (never chained). Pass `null` to suppress
+	 * inheritance.
+	 *
+	 * @throws {ValidationError} If `onResponse` is not a function or `null`.
+	 */
+	public withOnResponse(onResponse: ResponseCallback | null): S2Basin {
+		return this.derive({
+			onResponse: resolveOnResponse(onResponse, true),
+		});
+	}
+
+	/**
 	 * Create a stream-scoped helper bound to `this` basin.
 	 * @param name Stream name (1-253 bytes, no NUL bytes)
-	 * @throws {ValidationError} If the stream name, `accessToken`, `encryptionKey`, or `streamConfig` is invalid.
+	 * @throws {ValidationError} If the stream name, `accessToken`, `encryptionKey`, `forceTransport`, or `streamConfig` is invalid.
 	 */
 	public stream(name: string, options?: StreamOptions) {
 		validateStreamName(name);
@@ -140,6 +203,14 @@ export class S2Basin {
 			rawToken !== undefined
 				? resolveAccessToken(rawToken)
 				: this.transportConfig.accessToken;
+		const forceTransport = options?.forceTransport;
+		if (
+			forceTransport !== undefined &&
+			forceTransport !== "fetch" &&
+			forceTransport !== "s2s"
+		) {
+			throw new ValidationError('forceTransport must be "fetch" or "s2s"');
+		}
 		const streamConfig = resolveStreamConfig(options?.streamConfig);
 		const timing = resolveTimingConfig(
 			options?.timing,
@@ -150,8 +221,7 @@ export class S2Basin {
 			accessToken,
 			encryptionKey: resolveEncryptionKey(options?.encryptionKey),
 			...(streamConfig !== undefined ? { streamConfig } : {}),
-			forceTransport:
-				options?.forceTransport ?? this.transportConfig.forceTransport,
+			forceTransport: forceTransport ?? this.transportConfig.forceTransport,
 			timing,
 		};
 		const client =

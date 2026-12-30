@@ -6,6 +6,8 @@ import {
 	isHotServer,
 	isServerDraining,
 	ProtocolError,
+	parseRequestId,
+	ResponseTooLargeError,
 	S2Error,
 	s2Error,
 	setStalledHttpError,
@@ -19,12 +21,18 @@ import {
 } from "../generated/client/index.js";
 import { loadNodeBuiltin } from "../internal/node-builtin.js";
 import { scheduleTimeout } from "../internal/timer.js";
+import { MAX_RESPONSE_BYTES } from "../limits.js";
 import { CLIENT_CLOSE_ABORT, type ClientLifecycle } from "./lifecycle.js";
+import {
+	formatUserAgent,
+	notifyResponse,
+	type ResponseCallback,
+	type ResponseContext,
+} from "./response.js";
 import { DEFAULT_RETRY_CONFIG } from "./retry.js";
 import { unaryHttp2Settings } from "./stream/http2-settings.js";
 import {
 	canSetUserAgentHeader,
-	DEFAULT_USER_AGENT,
 	detectRuntime,
 	supportsHttp2,
 } from "./stream/runtime.js";
@@ -32,6 +40,7 @@ import {
 	acceptEncodingHeader,
 	assertCompressionSupported,
 	compressIfSmaller,
+	DecompressedLimitError,
 	decodingSteps,
 	decompressFrameBody,
 } from "./stream/transport/s2s/compression.js";
@@ -78,8 +87,16 @@ async function compressRequest(
 	return result;
 }
 
-const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_ERROR_BYTES = 1024 * 1024;
+
+function parseContentLength(headers: Headers): number | undefined {
+	const raw = headers.get("content-length");
+	if (!raw) return undefined;
+	const trimmed = raw.trim();
+	if (!/^[0-9]+$/.test(trimmed)) return undefined;
+	const value = Number(trimmed);
+	return Number.isSafeInteger(value) ? value : Number.POSITIVE_INFINITY;
+}
 
 // Node fetch can silently accept incomplete compressed bodies. Use the raw
 // HTTP response for compressed unary calls so we can check the entire frame.
@@ -184,7 +201,7 @@ async function readBody(
 			total += value.length;
 			if (total > limit) {
 				void reader.cancel().catch(() => {});
-				throw new ProtocolError("Response body exceeds size limit");
+				throw new ResponseTooLargeError(limit);
 			}
 			chunks.push(value);
 		}
@@ -208,6 +225,12 @@ async function readBody(
 			for (let i = 0; i < steps; i++)
 				bytes = decompressFrameBody(bytes, compression, limit);
 		} catch (error) {
+			if (error instanceof DecompressedLimitError) {
+				throw new ResponseTooLargeError(limit, {
+					message: `Decompressed response body exceeds size limit of ${limit} bytes`,
+					cause: error.cause ?? error,
+				});
+			}
 			throw new ProtocolError("Invalid or oversized compressed response", {
 				cause: error,
 			});
@@ -264,6 +287,7 @@ async function readNonOkError(
 	raw: boolean,
 	compression: S2Compression,
 	signal: AbortSignal | undefined,
+	errorLimit: number,
 ): Promise<S2Error> {
 	const { status, body, headers } = response;
 	if (response.type === "opaqueredirect") {
@@ -282,6 +306,13 @@ async function readNonOkError(
 		}
 		steps = parsedSteps;
 	}
+	if (encoding === null) {
+		const contentLength = parseContentLength(headers);
+		if (contentLength !== undefined && contentLength > errorLimit) {
+			void body?.cancel().catch(() => {});
+			return fallback;
+		}
+	}
 
 	const onAbort = () => {
 		if (signal?.reason instanceof TimeoutError) {
@@ -299,15 +330,15 @@ async function readNonOkError(
 			body,
 			compression,
 			decode ? steps : 0,
-			MAX_ERROR_BYTES,
+			errorLimit,
 		);
 		return decodeServerError(status, bytes, headers);
 	} catch {
 		if (isCallerAbort(signal)) {
 			return abortErrorFromSignal(signal!);
 		}
-		// Unreadable, truncated, corrupt-encoding, or timed-out non-2xx body falls
-		// back to a plain ServerError carrying the HTTP status.
+		// Unreadable, truncated, corrupt-encoding, oversized, or timed-out non-2xx
+		// body falls back to a plain ServerError carrying the HTTP status and requestId.
 		return fallback;
 	} finally {
 		signal?.removeEventListener("abort", onAbort);
@@ -320,9 +351,17 @@ async function checkResponse(
 	request: Request,
 	streaming: boolean,
 	raw: boolean,
+	maxResponseBytes?: number,
 ): Promise<Response> {
+	const responseLimit = maxResponseBytes ?? MAX_RESPONSE_BYTES;
 	if (!response.ok) {
-		throw await readNonOkError(response, raw, compression, request.signal);
+		throw await readNonOkError(
+			response,
+			raw,
+			compression,
+			request.signal,
+			Math.min(responseLimit, MAX_ERROR_BYTES),
+		);
 	}
 	const { status, body } = response;
 	const encoding = response.headers.get("content-encoding");
@@ -336,11 +375,18 @@ async function checkResponse(
 	}
 	if (!streaming) {
 		if (request.method === "DELETE" && !body) return response;
+		if (encoding === null) {
+			const contentLength = parseContentLength(response.headers);
+			if (contentLength !== undefined && contentLength > responseLimit) {
+				void body?.cancel().catch(() => {});
+				throw new ResponseTooLargeError(responseLimit);
+			}
+		}
 		const bytes = await readBody(
 			body,
 			compression,
 			raw ? steps : 0,
-			MAX_RESPONSE_BYTES,
+			responseLimit,
 		);
 		// Response.text() strips a lone UTF-8 BOM to "", which the generated
 		// client's JSON parser treats as {}.
@@ -407,6 +453,9 @@ async function fetchReportingAborts(
 	connectionTimeoutMillis: number,
 	onSend?: () => void,
 	http2?: UnaryHttp2,
+	onResponse?: ResponseCallback,
+	responseContext?: ResponseContext,
+	maxResponseBytes?: number,
 ): Promise<Response> {
 	if (compression !== "none" && request.body)
 		request = await compressRequest(request, compression);
@@ -463,7 +512,33 @@ async function fetchReportingAborts(
 				response = await fetch(request);
 			}
 		}
-		return await checkResponse(response, compression, request, streaming, raw);
+		if (onResponse && responseContext && response.type !== "opaqueredirect") {
+			const requestId = parseRequestId(response.headers);
+			notifyResponse(onResponse, {
+				operation: responseContext.operation,
+				...(responseContext.basin !== undefined
+					? { basin: responseContext.basin }
+					: {}),
+				...(responseContext.stream !== undefined
+					? { stream: responseContext.stream }
+					: {}),
+				attempt: responseContext.attempt,
+				status: response.status,
+				...(requestId !== undefined ? { requestId } : {}),
+			});
+			if (isCallerAbort(request.signal)) {
+				void response.body?.cancel().catch(() => {});
+				throw abortErrorFromSignal(request.signal!);
+			}
+		}
+		return await checkResponse(
+			response,
+			compression,
+			request,
+			streaming,
+			raw,
+			maxResponseBytes,
+		);
 	} catch (error) {
 		if (
 			error instanceof S2Error &&
@@ -485,6 +560,8 @@ export type ApiClient = Client & {
 	readonly onSend?: WeakMap<AbortSignal, () => void>;
 	/** Timing-only handoff hook for plain fetch (never used for timeout deferral or retry safety). */
 	readonly onTimingSend?: WeakMap<AbortSignal, () => void>;
+	/** Operation and attempt metadata attached to each attempt's AbortSignal when `onResponse` is active. */
+	readonly responseContext?: WeakMap<AbortSignal, ResponseContext>;
 };
 
 type ApiClientOptions = Pick<
@@ -494,10 +571,14 @@ type ApiClientOptions = Pick<
 	| "lifecycle"
 	| "http2"
 	| "forceTransport"
+	| "userAgentSuffix"
+	| "onResponse"
+	| "maxResponseBytes"
 >;
 
 type ApiClientFactoryConfig = {
 	baseUrl: string;
+	auth: () => string;
 	headers: Record<string, string>;
 	options: ApiClientOptions;
 };
@@ -515,6 +596,9 @@ export function createApiClient(
 		lifecycle,
 		http2,
 		forceTransport,
+		userAgentSuffix,
+		onResponse,
+		maxResponseBytes,
 	}: ApiClientOptions,
 ): ApiClient {
 	// Runtimes with usable HTTP/2 send unary calls over the client's pool when they can.
@@ -534,6 +618,9 @@ export function createApiClient(
 		? undefined
 		: new WeakMap<AbortSignal, () => void>();
 	const sendHooks = onSend ?? onTimingSend!;
+	const responseContext = onResponse
+		? new WeakMap<AbortSignal, ResponseContext>()
+		: undefined;
 	const client = createClient(
 		createConfig({
 			baseUrl,
@@ -543,7 +630,7 @@ export function createApiClient(
 				? headers
 				: {
 						...headers,
-						"user-agent": DEFAULT_USER_AGENT,
+						"user-agent": formatUserAgent(userAgentSuffix),
 						"accept-encoding": acceptEncodingHeader(compression),
 					},
 			// Cast: some runtimes' `typeof fetch` carries extra members, such as Bun's `preconnect`.
@@ -554,18 +641,31 @@ export function createApiClient(
 					connectionTimeoutMillis,
 					sendHooks.get(request.signal),
 					unaryHttp2,
+					onResponse,
+					responseContext?.get(request.signal),
+					maxResponseBytes,
 				)) as typeof fetch,
 		}),
 	);
 	// Request creates a new signal that follows the original attempt signal.
 	client.interceptors.request.use((request, options) => {
-		const start = options.signal && sendHooks.get(options.signal);
-		if (start && request.signal) sendHooks.set(request.signal, start);
+		if (options.signal && request.signal) {
+			const start = sendHooks.get(options.signal);
+			if (start) sendHooks.set(request.signal, start);
+			const ctx = responseContext?.get(options.signal);
+			if (ctx) responseContext?.set(request.signal, ctx);
+		}
 		return request;
 	});
-	const apiClient = Object.assign(client, { lifecycle, onSend, onTimingSend });
+	const apiClient = Object.assign(client, {
+		lifecycle,
+		onSend,
+		onTimingSend,
+		responseContext,
+	});
 	apiClientConfigs.set(apiClient, {
 		baseUrl,
+		auth,
 		headers: { ...headers },
 		options: {
 			compression,
@@ -573,9 +673,39 @@ export function createApiClient(
 			lifecycle,
 			http2,
 			forceTransport,
+			userAgentSuffix,
+			onResponse,
+			maxResponseBytes,
 		},
 	});
 	return apiClient;
+}
+
+/** Create a sibling API client with overridden auth, User-Agent suffix, or response observer. */
+export function cloneApiClient(
+	client: Client,
+	overrides: {
+		auth?: () => string;
+		userAgentSuffix?: string;
+		onResponse?: ResponseCallback;
+	},
+): ApiClient | undefined {
+	const config = apiClientConfigs.get(client);
+	if (!config) return undefined;
+	return createApiClient(
+		config.baseUrl,
+		overrides.auth ?? config.auth,
+		config.headers,
+		{
+			...config.options,
+			...("userAgentSuffix" in overrides
+				? { userAgentSuffix: overrides.userAgentSuffix }
+				: {}),
+			...("onResponse" in overrides
+				? { onResponse: overrides.onResponse }
+				: {}),
+		},
+	);
 }
 
 /** Create a sibling API client with a different auth callback and identical transport settings. */
@@ -583,7 +713,5 @@ export function cloneApiClientWithAuth(
 	client: Client,
 	auth: () => string,
 ): ApiClient | undefined {
-	const config = apiClientConfigs.get(client);
-	if (!config) return undefined;
-	return createApiClient(config.baseUrl, auth, config.headers, config.options);
+	return cloneApiClient(client, { auth });
 }

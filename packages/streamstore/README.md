@@ -78,6 +78,13 @@ for (const record of batch.records) {
 
 > Tip: snippets look for `S2_ACCESS_TOKEN`, `S2_BASIN`, and `S2_STREAM` so you can run them with `npx tsx examples/<file>.ts`.
 
+## Client observability & gateway ergonomics
+
+- **Custom `User-Agent` suffix**: pass `userAgentSuffix` on `new S2({ ... })` or derive handles via `.withUserAgentSuffix(suffix | null)` on `S2`, `S2Basin`, and `S2Stream`.
+- **Response observer**: pass `onResponse` on `new S2({ ... })` or `.withOnResponse(callback | null)` to observe `{ operation, basin, stream, attempt, status, requestId }` synchronously when HTTP response headers arrive.
+- **Request IDs on errors**: `ServerError.requestId` (and subclasses `SeqNumMismatchError`, `FencingTokenMismatchError`, `ReadUnwrittenError`) exposes the server's `x-request-id` response header when present.
+- **Response size cap**: pass `maxResponseBytes` (up to `MAX_RESPONSE_BYTES`, 8 MiB) on `new S2({ ... })` to bound buffered unary responses (`ResponseTooLargeError`, a `ProtocolError` subclass) without capping streaming read sessions.
+
 ## More documentation
 
 - Full SDK overview and additional examples: see the root repo README at <https://github.com/s2-streamstore/s2-sdk-typescript>.

@@ -1,5 +1,6 @@
 import { S2Endpoints, type S2EndpointsInit } from "./endpoints.js";
 import { ValidationError } from "./error.js";
+import type { ResponseCallback } from "./lib/response.js";
 import type { CompressionType } from "./lib/stream/transport/s2s/framing.js";
 import type { Http2Settings, SessionTransports } from "./lib/stream/types.js";
 import type { TimingConfig } from "./lib/timing.js";
@@ -193,6 +194,31 @@ export type S2ClientOptions = {
 	 * when omitted, replaced when set, and suppressed when set to `null`.
 	 */
 	timing?: TimingConfig;
+	/**
+	 * Optional suffix appended to the default `User-Agent` header
+	 * (`s2-sdk-typescript/<version> <suffix>`).
+	 *
+	 * Must be a non-empty printable ASCII string (`0x21..=0x7E` plus internal
+	 * ASCII spaces `0x20`) with no leading/trailing whitespace or control
+	 * characters. Ignored on runtimes where `User-Agent` cannot be set (browsers).
+	 */
+	userAgentSuffix?: string;
+	/**
+	 * Opt-in synchronous observer invoked once per actual HTTP response as soon
+	 * as response headers arrive (before reading or decoding the body).
+	 *
+	 * Inherited by derived handles; replaced (never chained) or suppressed via
+	 * `withOnResponse(null)`.
+	 */
+	onResponse?: ResponseCallback;
+	/**
+	 * Maximum size in bytes accepted for buffered unary response bodies.
+	 *
+	 * Must be a positive safe integer at most {@link MAX_RESPONSE_BYTES} (8 MiB).
+	 * Defaults to 8 MiB. Does not limit cumulative bytes across long-lived
+	 * streaming read sessions.
+	 */
+	maxResponseBytes?: number;
 };
 
 /**

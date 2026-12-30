@@ -12,6 +12,7 @@ import {
 	clientCallError,
 	decodeServerErrorText,
 	ProtocolError,
+	parseRequestId,
 	S2Error,
 	s2Error,
 	TimeoutError,
@@ -70,7 +71,10 @@ const debug = createDebug("s2:fetch");
  * `300`–`599` (producing a {@link ServerError}); any other payload or status
  * fails with {@link ProtocolError}.
  */
-function parseSseErrorEvent(data: string | undefined): S2Error {
+function parseSseErrorEvent(
+	data: string | undefined,
+	requestId?: string,
+): S2Error {
 	if (!data) {
 		return new ProtocolError("SSE error event missing payload");
 	}
@@ -92,7 +96,14 @@ function parseSseErrorEvent(data: string | undefined): S2Error {
 	) {
 		return new ProtocolError("Invalid status code in SSE error event");
 	}
-	return decodeServerErrorText(status, data);
+	const headers =
+		requestId !== undefined
+			? {
+					get: (name: string) =>
+						name.toLowerCase() === "x-request-id" ? requestId : null,
+				}
+			: undefined;
+	return decodeServerErrorText(status, data, headers);
 }
 
 export class FetchReadSession<Format extends "string" | "bytes" = "string">
@@ -139,15 +150,21 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 			throw new ProtocolError("No body in SSE response");
 		}
 		const format = (args?.as ?? "string") as Format;
-		return new FetchReadSession(response.response.body, format, abortRequest);
+		return new FetchReadSession(
+			response.response.body,
+			format,
+			abortRequest,
+			parseRequestId(response.response.headers),
+		);
 	}
 
 	/** @internal */
 	static _createForTesting<Format extends "string" | "bytes" = "string">(
 		stream: ReadableStream<Uint8Array>,
 		format: Format,
+		requestId?: string,
 	): FetchReadSession<Format> {
-		return new FetchReadSession(stream, format);
+		return new FetchReadSession(stream, format, undefined, requestId);
 	}
 
 	private _lastObservedTail: API.StreamPosition | undefined = undefined;
@@ -156,6 +173,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 		stream: ReadableStream<Uint8Array>,
 		format: Format,
 		abortRequest?: () => void,
+		requestId?: string,
 	) {
 		let parserError: S2Error | null = null;
 		let receivedDone = false;
@@ -209,7 +227,7 @@ export class FetchReadSession<Format extends "string" | "bytes" = "string">
 				}
 				if (msg.event === "error") {
 					debug("parse event error");
-					parserError = parseSseErrorEvent(msg.data);
+					parserError = parseSseErrorEvent(msg.data, requestId);
 					return { done: true };
 				}
 				if (msg.event === "ping") {
@@ -373,6 +391,8 @@ export class FetchAppendSession implements TransportAppendSession {
 		onTimingSend?: () => void;
 	}>();
 	private readonly stream: string;
+	private readonly operation: string;
+	private readonly basin?: string;
 	// Why the session sends nothing more: it closed, or an append failed.
 	private endedWith?: S2Error;
 	private processingPromise: Promise<void> | null = null;
@@ -386,12 +406,19 @@ export class FetchAppendSession implements TransportAppendSession {
 	static async create(
 		stream: string,
 		transportConfig: TransportConfig,
+		operation = "appendSession",
 	): Promise<FetchAppendSession> {
-		return new FetchAppendSession(stream, transportConfig);
+		return new FetchAppendSession(stream, transportConfig, operation);
 	}
 
-	private constructor(stream: string, transportConfig: TransportConfig) {
+	private constructor(
+		stream: string,
+		transportConfig: TransportConfig,
+		operation: string,
+	) {
 		this.stream = stream;
+		this.operation = operation;
+		this.basin = transportConfig.basin ?? transportConfig.basinName;
 		debug("[%s] FetchAppendSession created", stream);
 		const headers: Record<string, string> = {};
 		if (transportConfig.basinName) {
@@ -543,6 +570,14 @@ export class FetchAppendSession implements TransportAppendSession {
 			);
 
 			const requestAbort = new AbortController();
+			if (this.client.responseContext) {
+				this.client.responseContext.set(requestAbort.signal, {
+					operation: this.operation,
+					basin: this.basin,
+					stream: this.stream,
+					attempt,
+				});
+			}
 			if (this.client.onSend) {
 				this.client.onSend.set(requestAbort.signal, () => {
 					this.connecting = false;
@@ -641,7 +676,7 @@ export class FetchAppendSession implements TransportAppendSession {
  * Works in all JavaScript environments (browser, Node.js, Bun, etc.)
  */
 export class FetchTransport implements SessionTransport {
-	private readonly client: Client;
+	private readonly client: ApiClient;
 	private readonly transportConfig: TransportConfig;
 	private readonly sessions: OpenSessions;
 	constructor(config: TransportConfig) {
@@ -675,7 +710,11 @@ export class FetchTransport implements SessionTransport {
 		const snapshotOptions = sessionOptions ? { ...sessionOptions } : undefined;
 		return AppendSessionImpl.create(
 			() => {
-				return FetchAppendSession.create(stream, this.transportConfig);
+				return FetchAppendSession.create(
+					stream,
+					this.transportConfig,
+					operation,
+				);
 			},
 			snapshotOptions,
 			this.transportConfig.retry,
@@ -697,18 +736,28 @@ export class FetchTransport implements SessionTransport {
 
 	private readSessionGenerator<Format extends "string" | "bytes">(
 		stream: string,
+		operation: "readSession" | "readBatchSession",
 		options?: S2RequestOptions,
 	) {
 		const timeout =
 			this.transportConfig.retry?.requestTimeoutMillis ??
 			this.transportConfig.requestTimeoutMillis ??
 			DEFAULT_RETRY_CONFIG.requestTimeoutMillis;
+		const basin = this.transportConfig.basin ?? this.transportConfig.basinName;
 		return async (
 			myArgs: ReadArgs<Format>,
 			signal: AbortSignal,
 			attempt: number,
 		) => {
 			const deadline = createAttemptTimeout(timeout, signal);
+			if (this.client.responseContext) {
+				this.client.responseContext.set(deadline.signal, {
+					operation,
+					basin,
+					stream,
+					attempt,
+				});
+			}
 			const opening = FetchReadSession.create(
 				this.client,
 				stream,
@@ -738,7 +787,7 @@ export class FetchTransport implements SessionTransport {
 	): Promise<ReadSession<Format>> {
 		const snapshotArgs = args ? ({ ...args } as ReadArgs<Format>) : undefined;
 		return ReadSessionImpl.create(
-			this.readSessionGenerator<Format>(stream, options),
+			this.readSessionGenerator<Format>(stream, "readSession", options),
 			snapshotArgs,
 			this.transportConfig.retry,
 			{
@@ -762,7 +811,7 @@ export class FetchTransport implements SessionTransport {
 	): Promise<ReadBatchSession<Format>> {
 		const snapshotArgs = args ? ({ ...args } as ReadArgs<Format>) : undefined;
 		return ReadBatchSessionImpl.create(
-			this.readSessionGenerator<Format>(stream, options),
+			this.readSessionGenerator<Format>(stream, "readBatchSession", options),
 			snapshotArgs,
 			this.transportConfig.retry,
 			{

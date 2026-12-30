@@ -4,6 +4,7 @@ import type * as API from "../../generated/types.gen.js";
 import type * as Types from "../../types.js";
 import type { ClientLifecycle } from "../lifecycle.js";
 import type * as Redacted from "../redacted.js";
+import type { ResponseCallback } from "../response.js";
 import type * as Result from "../result.js";
 import type { TimingConfig } from "../timing.js";
 import type { AppendSessionState } from "./append-state.js";
@@ -497,4 +498,16 @@ export interface TransportConfig {
 	 * Opt-in monotonic timing callbacks inherited from the client or handle.
 	 */
 	timing?: TimingConfig;
+	/**
+	 * Optional User-Agent suffix appended to the default SDK User-Agent header.
+	 */
+	userAgentSuffix?: string;
+	/**
+	 * Opt-in synchronous HTTP response observer inherited from the client or handle.
+	 */
+	onResponse?: ResponseCallback;
+	/**
+	 * Optional maximum buffered unary response size in bytes (at most 8 MiB).
+	 */
+	maxResponseBytes?: number;
 }

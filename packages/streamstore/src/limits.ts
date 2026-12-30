@@ -9,3 +9,6 @@ export const MAX_APPEND_RECORDS = 1000;
 
 /** Maximum UTF-8 byte length of a fencing token. */
 export const MAX_FENCING_TOKEN_BYTES = 36;
+
+/** Maximum buffered unary response body size in bytes (8 MiB). */
+export const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
